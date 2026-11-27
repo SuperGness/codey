@@ -1101,7 +1101,7 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
   const { patch } = runtime;
   const eventsBeforePush = client.events.length;
 
-  assert.equal(patch.version, "86");
+  assert.equal(patch.version, "87");
   assert.equal(await patch.setCatalog({
     status: "ok",
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
@@ -4902,6 +4902,37 @@ test("CDP accepts a cold picker as deferred rather than requiring a restart", as
   runtime.patch.dispose();
 });
 
+test("scheduled refresh discovers a QueryClient mounted after cold catalog delivery", async () => {
+  const catalog = {
+    status: "ok",
+    models: ["gpt-6.2-sol"],
+    default_model: "gpt-6.2-sol",
+    model_metadata: [{
+      model: "gpt-6.2-sol",
+      display_name: "[plus] gpt-6.2-sol",
+      route_name: "官方账号",
+      route_prefix: "plus",
+      provider_id: "codey_router",
+      route_provider_id: "codey-official-account-1",
+      source_model: "gpt-6.2-sol",
+      official_account: true,
+    }],
+  };
+  const body = new FakeElementCore("body", { connected: true });
+  const runtime = await loadPatch(catalog, [statsigClient()], { documentBody: body });
+  const scansAfterColdLoad = runtime.wildcardScanCount();
+  assert.equal(runtime.patch.delivery().queryClients, 0);
+
+  const lateQueryClient = activeModelQueryClient(["gpt-6.2-sol"]);
+  body.__reactFiber$lateMount = { memoizedProps: { queryClient: lateQueryClient } };
+  await runtime.runTimers(0);
+
+  assert.equal(runtime.patch.delivery().queryClients, 1);
+  assert.equal(lateQueryClient.model("gpt-6.2-sol").displayName, "[plus] gpt-6.2-sol");
+  assert.equal(runtime.wildcardScanCount(), scansAfterColdLoad, "primary-root discovery must not repeat a full wildcard scan");
+  runtime.patch.dispose();
+});
+
 test("an empty model-array query receives newly added route models", async () => {
   let models = [];
   const queryKey = ["models", "list", "local"];
@@ -5517,6 +5548,68 @@ test("composer trigger handles late catalogs and model changes from native label
   runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: textNode }]);
   assert.equal(textNode.nodeValue, "[主] gpt-6-astra");
   runtime.patch.dispose();
+});
+
+test("composer trigger prefixes unaliased single-account official models via data-model-selection-label", async () => {
+  const catalog = {
+    status: "ok",
+    models: ["gpt-6.2-sol", "route-b/gpt-6.2-sol"],
+    default_model: "gpt-6.2-sol",
+    model_metadata: [
+      {
+        model: "gpt-6.2-sol",
+        display_name: "[plus] gpt-6.2-sol",
+        route_name: "官方账号",
+        route_prefix: "plus",
+        provider_id: "codey_router",
+        route_provider_id: "codey-official-account-1",
+        source_model: "gpt-6.2-sol",
+        official_account: true,
+      },
+      {
+        model: "route-b/gpt-6.2-sol",
+        display_name: "[og] gpt-6.2-sol",
+        route_name: "第三方",
+        route_prefix: "og",
+        provider_id: "codey_router",
+        route_provider_id: "route-b",
+        source_model: "gpt-6.2-sol",
+      },
+    ],
+  };
+  const body = new FakeElementCore("body", { connected: true });
+  const trigger = body.appendChild(new FakeElementCore("button", {
+    attributes: { "aria-haspopup": "menu" },
+  }));
+  const selectionSpan = trigger.appendChild(new FakeElementCore("span", {
+    attributes: { "data-model-selection-label": "gpt-6.2-sol" },
+  }));
+  const moonIcon = selectionSpan.appendChild(new FakeElementCore("span", {
+    attributes: { "aria-hidden": "true" },
+  }));
+  const moonNode = { nodeType: 3, nodeValue: "🌙", parentElement: moonIcon };
+  moonIcon.childNodes = [moonNode];
+  const labelSpan = selectionSpan.appendChild(new FakeElementCore("span"));
+  const textNode = { nodeType: 3, nodeValue: "GPT-6.2 Sol", parentElement: labelSpan };
+  labelSpan.childNodes = [textNode];
+  Object.defineProperty(selectionSpan, "childNodes", { get: () => selectionSpan.children });
+  const effortSpan = trigger.appendChild(new FakeElementCore("span"));
+  const effortNode = { nodeType: 3, nodeValue: "高", parentElement: effortSpan };
+  effortSpan.childNodes = [effortNode];
+  Object.defineProperty(trigger, "childNodes", { get: () => trigger.children });
+
+  const runtime = await loadPatch(catalog, [statsigClient()], { documentBody: body });
+  assert.equal(textNode.nodeValue, "[plus] gpt-6.2-sol");
+  assert.equal(moonNode.nodeValue, "🌙");
+  assert.equal(effortNode.nodeValue, "高");
+
+  selectionSpan.setAttribute("data-model-selection-label", "route-b/gpt-6.2-sol");
+  textNode.nodeValue = "GPT-6.2 Sol";
+  runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: textNode }]);
+  assert.equal(textNode.nodeValue, "[og] gpt-6.2-sol");
+
+  runtime.patch.dispose();
+  assert.equal(textNode.nodeValue, "GPT-6.2 Sol");
 });
 
 test("composer trigger fallback stays inside popup buttons and handles historical models", async () => {

@@ -1,6 +1,6 @@
 // Keep Codex's native model allowlist aligned with the current Codey channel.
 (() => {
-  const patchVersion = "86";
+  const patchVersion = "87";
   const nativeSelectionOnly = window.__codeyNativeModelSelectionOnly === true;
   const officialProviderId = "openai";
   const localRouterProviderId = "codey_router";
@@ -1733,11 +1733,48 @@
     return null;
   };
 
+  const pickerRoutableModel = (model) => (
+    typeof model === "string"
+    && Boolean(
+      (!nativeSelectionOnly && catalog.routeBySelectorKey.has(modelKey(model)))
+      || pickerModelText(model),
+    )
+  );
+
+  const selectionLabelModel = (element, node) => {
+    for (
+      let current = node?.parentElement;
+      current && current !== element;
+      current = current.parentElement
+    ) {
+      if (
+        current.getAttribute?.("aria-hidden") === "true"
+        || (typeof current.className === "string" && /\bsr-only\b/.test(current.className))
+      ) {
+        return "";
+      }
+      const raw = current.getAttribute?.("data-model-selection-label");
+      if (typeof raw === "string" && raw.trim()) {
+        const model = cleanText(raw);
+        return pickerRoutableModel(model) ? model : "";
+      }
+    }
+    return "";
+  };
+
   const pickerFallbackText = (element, text) => {
     const parts = /^(\s*)(Custom|自定义|自訂)(?=\s|·|$)([\s\S]*)$/i.exec(text);
     if (!parts) return null;
     const model = modelPickerProps(element)?.model;
-    if (typeof model !== "string" || !pickerModelText(model)) return null;
+    if (!pickerRoutableModel(model)) return null;
+    return { model, prefix: parts[1], nativeLabel: parts[2], suffix: parts[3], nativeText: text };
+  };
+
+  const pickerSelectionLabelText = (element, node, text) => {
+    const model = selectionLabelModel(element, node);
+    if (!model || !text.trim()) return null;
+    const parts = /^(\s*)([\s\S]*?)((?:\s+·\s+[^·]+)?\s*)$/.exec(text);
+    if (!parts || !parts[2]) return null;
     return { model, prefix: parts[1], nativeLabel: parts[2], suffix: parts[3], nativeText: text };
   };
 
@@ -1753,8 +1790,9 @@
     for (const node of nodes) {
       let text = node.nodeValue || "";
       let textState = state.nodes.get(node);
+      const activeFallbackModel = selectionLabelModel(element, node) || modelPickerProps(element)?.model;
       if (textState?.fallback && text === textState.renderedText
-        && modelPickerProps(element)?.model !== textState.model) {
+        && activeFallbackModel !== textState.model) {
         restorePickerText(node, textState);
         text = node.nodeValue || "";
         textState = null;
@@ -1765,7 +1803,8 @@
         const previousLabel = textState && `${textState.prefix}${textState.displayName}`;
         const retainedLabel = previousLabel && text.startsWith(previousLabel)
           && /^(?:\s|·|$)/.test(text.slice(previousLabel.length));
-        const fallbackState = pickerFallbackText(element, text);
+        const fallbackState = pickerFallbackText(element, text)
+          || pickerSelectionLabelText(element, node, text);
         textState = fallbackState
           ? { ...fallbackState, fallback: true }
           : retainedLabel
@@ -1797,7 +1836,9 @@
     if (disposed || !element?.matches?.(modelPickerTriggerSelector)
       || (!allowTurn && element.closest?.("[data-turn-key]"))) return false;
     if (!modelPickerTriggers.has(element)) {
-      const isPicker = !!modelPickerProps(element);
+      const isPicker = Boolean(
+        modelPickerProps(element) || element.querySelector?.("[data-model-selection-label]"),
+      );
       if (!isPicker && !pickerTextNodes(element).some((node) => pickerModelText(node.nodeValue || ""))) {
         return false;
       }
@@ -2279,7 +2320,10 @@
       if (catalog.loaded) {
         if (!refreshDeliveryInFlight) {
           refreshDeliveryInFlight = true;
-          void deliverModelCatalog({ invalidate: false }).then(
+          void deliverModelCatalog({
+            discoverQueryClients: knownModelQueryClients.size === 0,
+            invalidate: false,
+          }).then(
             () => {
               refreshDeliveryInFlight = false;
             },

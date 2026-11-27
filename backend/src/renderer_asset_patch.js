@@ -836,6 +836,27 @@
       );
     }
     if (
+      !source.includes("/*codey-hosted-model-list*/") &&
+      source.includes("includeUltraReasoningEffort:") &&
+      source.includes("isCustomModelProvider:") &&
+      source.includes("teamCatalog:") &&
+      source.includes("1186680773") &&
+      source.includes("model/list")
+    ) {
+      // 宿主托管 AppServerManager 时 model/list 经 RPC 存根直达宿主，不再经过
+      // AppServerRequestClient.onResult；在查询函数出口同步改写本地目录结果，
+      // 避免进入新会话或缓存刷新时用未带线路前缀的原生列表覆盖模型展示。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<prefix>\(\{(?=[^{}]*\bhostId\s*:\s*(?<host>[$A-Z_a-z][$\w]*))(?=[^{}]*\bteamCatalog\s*:\s*(?<team>[$A-Z_a-z][$\w]*))[^{}]*\bincludeUltraReasoningEffort\s*:[^{}]*\}\s*,\s*\{[^{}]*\}\)\s*=>\s*\{[\s\S]{0,2400}?\bqueryFn\s*:\s*)(?<queryFn>async\s*(?:\(\{[^{}]*\}\)|[$A-Z_a-z][$\w]*)\s*=>\s*\{[\s\S]{0,1200}?\.sendRequest\(\s*(?<quote>["'`])model\/list\k<quote>[\s\S]{0,600}?\})(?=\s*,\s*select\s*:)/g,
+        (...args) => {
+          const { prefix, host, team, queryFn } = args.at(-1);
+          return `${prefix}/*codey-hosted-model-list*/(...__codeyArgs)=>(${queryFn})(...__codeyArgs).then(__codeyRes=>null==${team}?globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult?.("model/list",__codeyRes,${host})??__codeyRes:__codeyRes)`;
+        },
+        "hosted model list query rewrite",
+      );
+    }
+    if (
       source.includes("supportsIndependentSpeedModes") &&
       source.includes("ultrafast_mode") &&
       !source.includes("/*codey-service-tier-access*/")

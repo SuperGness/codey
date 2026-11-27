@@ -144,6 +144,60 @@ test("rspack Ultra reasoning gate unlocks custom providers from computed local f
   assert.deepEqual(logs, [], "a gate argument without the catalog query is not a drift");
 });
 
+test("rspack hosted model/list query rewrites local catalog replies before caching", async () => {
+  const { logs, patch } = await installPatch();
+  const source = [
+    'const q=({additionalAvailableModels:e,authMethod:t,hostId:l,includeUltraReasoningEffort:r=!0,limit:i,teamCatalog:d,conversationId:f},{get:h,queryClient:g,scope:v})=>{',
+    'let E=(0,p.cc)(l,d),W=r&&h(M.JW,"1186680773");',
+    'return{queryKey:["models","list",l],queryFn:async({queryKey:e,signal:t})=>{',
+    'let r=(0,u.V)(v,l),o=[],a=null;',
+    'do{t.throwIfAborted();let e=await r.sendRequest("model/list",{modelProvider:void 0,includeHidden:!0,cursor:a,limit:i??100},{priority:"interactive"});',
+    'if(null!=i)return e;o.push(...e.data),a=e.nextCursor}while(null!=a)return{data:o,nextCursor:null}},',
+    'select:({data:n})=>({models:n,includeUltraReasoningEffort:W,isCustomModelProvider:E})}};',
+  ].join("");
+  const patched = patch(source);
+  assert.ok(patched?.includes("/*codey-hosted-model-list*/"));
+  assert.equal(patch(patched), null, "hosted model/list query patch is idempotent");
+
+  const rewrites = [];
+  globalThis.__codeyModelWhitelistPatch = {
+    rewriteIncomingResult: (method, value, hostId) => {
+      rewrites.push({ method, hostId, count: value.data.length });
+      return hostId === "local"
+        ? { ...value, data: value.data.map((entry) => ({ ...entry, displayName: `[plus] ${entry.model}` })) }
+        : value;
+    },
+  };
+  let pages = [
+    { data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: "c2" },
+    { data: [{ model: "gpt-6-luna", displayName: "GPT-6-Luna" }], nextCursor: null },
+  ];
+  const makeQuery = Function("p", "M", "u", `${patched};return q`)(
+    { cc: () => true },
+    { JW: "gate" },
+    {
+      V: () => ({
+        sendRequest: async () => pages.shift(),
+      }),
+    },
+  );
+  const signal = { throwIfAborted() {} };
+
+  const paginated = await makeQuery({ hostId: "local", limit: null, teamCatalog: null }, { get: () => false }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(paginated.data.map((m) => m.displayName), ["[plus] gpt-6.2-sol", "[plus] gpt-6-luna"]);
+  assert.deepEqual(rewrites, [{ method: "model/list", hostId: "local", count: 2 }]);
+
+  pages = [{ data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: null }];
+  const singlePage = await makeQuery({ hostId: "local", limit: 100, teamCatalog: null }, { get: () => false }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(singlePage.data.map((m) => m.displayName), ["[plus] gpt-6.2-sol"]);
+
+  pages = [{ data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: null }];
+  const teamResult = await makeQuery({ hostId: "local", limit: 100, teamCatalog: "team-1" }, { get: () => false }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(teamResult.data.map((m) => m.displayName), ["GPT-6.2-Sol"], "team catalog queries are left untouched");
+  assert.equal(rewrites.length, 2);
+  assert.deepEqual(logs, []);
+});
+
 test("rspack telemetry patches skip heartbeat snapshots and interaction sampling", async () => {
   const { logs, patch } = await installPatch();
   const snapshot = 'async function h(e,t){switch(e.type){case"electron-app-state-snapshot-request":{let a=await t.collectAppStateSnapshot(e.hostId,e.reason);if(null==a)break;t.dispatchMessage("electron-app-state-snapshot-response",{requestId:e.requestId,snapshot:a});break}default:return"other"}return"replied"}';
