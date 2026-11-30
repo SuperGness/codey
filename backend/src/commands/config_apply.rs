@@ -109,16 +109,11 @@ async fn apply(state: &Arc<AppState>, config: &CodeyConfig, reconcile: bool) -> 
     } else {
         SubagentHotReloadOutcome::default()
     };
-    if let Some(error) = models
-        .error
-        .as_deref()
-        .or(logs.error())
-        .or_else(|| {
-            (subagents.status != SubagentHotReloadStatus::PendingRestart)
-                .then(|| subagents.error())
-                .flatten()
-        })
-    {
+    if let Some(error) = models.error.as_deref().or(logs.error()).or_else(|| {
+        (subagents.status != SubagentHotReloadStatus::PendingRestart)
+            .then(|| subagents.error())
+            .flatten()
+    }) {
         error_log::record_failure(
             "config_apply_failed",
             "apply_saved_config",

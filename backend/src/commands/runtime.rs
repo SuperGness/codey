@@ -514,21 +514,16 @@ async fn launch_codey_inner_locked_for_intent(
         }
     }
     let handler = make_bridge_handler(state);
-    let (runtime, codex_exit) = match CodeyRuntime::start(
-        &config,
-        handler,
-        Arc::clone(&state.account_usage_cache),
-    )
-    .await
-    {
-        Ok(started) => started,
-        Err(error) => {
-            *state.failed_runtime_start.lock().await =
-                crate::launcher::PendingRuntimeCleanup::from_error(&error);
-            reclaim_initial_session_scan(state, initial_scan_task).await;
-            return Err(error);
-        }
-    };
+    let (runtime, codex_exit) =
+        match CodeyRuntime::start(&config, handler, Arc::clone(&state.account_usage_cache)).await {
+            Ok(started) => started,
+            Err(error) => {
+                *state.failed_runtime_start.lock().await =
+                    crate::launcher::PendingRuntimeCleanup::from_error(&error);
+                reclaim_initial_session_scan(state, initial_scan_task).await;
+                return Err(error);
+            }
+        };
     if ensure_launch_intent(state, recovery_intent).is_err() {
         let stop_error = runtime.stop().await.err();
         if stop_error.is_some() {
