@@ -1,5 +1,5 @@
 import type React from "react";
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, Card, Chip, CloseButton, Pagination, Spinner, Table, Tabs } from "@heroui/react";
 import {
   IconActivity,
@@ -28,6 +28,7 @@ import {
 import type { Config, OfficialAccount, Profile } from "./App.types";
 import { invoke } from "./api";
 import { listOfficialAccounts } from "./officialAccountsRequests";
+import { FIRST_CONTENT_LIMITS_MS, TOTAL_DURATION_LIMITS_MS, latencyTone } from "./requestLogLatency";
 import { loadRequestLogModels, type ModelPage } from "./requestLogModels";
 import { errorText } from "./appUtils";
 import { formatBytes, formatTimestamp } from "./formatters";
@@ -184,7 +185,7 @@ const statusSegmentOptions = [
   { label: "全部", value: "all", tone: "" },
   { label: "成功", value: "succeeded", tone: "is-success" },
   { label: "失败", value: "failed", tone: "is-danger" },
-  { label: "未完成", value: "incomplete", tone: "is-warning" },
+  { label: "未完成", value: "incomplete", tone: "is-muted" },
   { label: "中断", value: "cancelled", tone: "is-muted" },
 ];
 
@@ -237,28 +238,6 @@ const officialGroupByOptions = [
   ...baseGroupByOptions.slice(2),
 ];
 
-type ChipColor = "accent" | "default" | "success" | "warning" | "danger";
-
-// 表格与详情里的标签统一用 HeroUI Chip（soft 变体），只通过语义色区分，不改写组件样式。
-function protocolChipColor(transport?: string | null): ChipColor {
-  const norm = (transport || "").toLowerCase();
-  if (norm === "http_sse" || norm === "sse") return "accent";
-  if (norm === "ws" || norm === "websocket") return "success";
-  if (norm === "grpc") return "warning";
-  return "default";
-}
-
-// 中性色的 soft 变体没有底色，统一换成 secondary，保证每种标签都有可见的胶囊底。
-function chipVariant(color: ChipColor): "soft" | "secondary" {
-  return color === "default" ? "secondary" : "soft";
-}
-
-function cacheChipColor(rate: number): ChipColor {
-  if (rate >= 50) return "success";
-  if (rate >= 10) return "warning";
-  return "default";
-}
-
 type PaginationEntry = number | "ellipsis";
 // 首页、末页与当前页前后各一页，其余以省略号折叠。
 function paginationItems(current: number, total: number): PaginationEntry[] {
@@ -299,11 +278,11 @@ const groupByLabels: Record<string, string> = {
 
 const statusPresentation: Record<
   string,
-  { label: string; color: "success" | "danger" | "warning" | "default" }
+  { label: string; color: "success" | "danger" | "default" }
 > = {
   succeeded: { label: "成功", color: "success" },
   failed: { label: "失败", color: "danger" },
-  incomplete: { label: "未完成", color: "warning" },
+  incomplete: { label: "未完成", color: "default" },
   cancelled: { label: "已中断", color: "default" },
 };
 
@@ -356,13 +335,20 @@ function optionalFilter(value: string) {
 }
 
 function formatDuration(value?: number | null) {
-  if (value == null || !Number.isFinite(value)) return "—";
+  if (value == null || !Number.isFinite(value) || value < 0) return "—";
   if (value < 1_000) return `${Math.round(value).toLocaleString()} ms`;
   if (value < 60_000) return `${(value / 1_000).toFixed(value < 10_000 ? 2 : 1)} s`;
   // 超过一分钟换成 Xm Ys 免脑内换算；超过一小时进位为 Xh Ym。
   const totalSec = Math.round(value / 1_000);
   if (totalSec < 3_600) return `${Math.floor(totalSec / 60)}m ${totalSec % 60}s`;
   return `${Math.floor(totalSec / 3_600)}h ${Math.floor((totalSec % 3_600) / 60)}m`;
+}
+
+function DurationValue({ milliseconds, limits }: {
+  milliseconds: number | null | undefined;
+  limits?: typeof FIRST_CONTENT_LIMITS_MS;
+}) {
+  return <span className={`request-log-latency-${latencyTone(milliseconds, limits)}`}>{formatDuration(milliseconds)}</span>;
 }
 
 function formatTokens(value?: number | null) {
@@ -388,8 +374,8 @@ function LogCellDetail({
   total,
 }: {
   title: string;
-  rows: Array<[label: string, value: string]>;
-  total?: [label: string, value: string];
+  rows: Array<[label: string, value: React.ReactNode]>;
+  total?: [label: string, value: React.ReactNode];
 }) {
   return (
     <span className="request-log-cell-detail">
@@ -409,24 +395,6 @@ function LogCellDetail({
     </span>
   );
 }
-
-// 延迟按固定阈值分四档着色：首字 10s/30s/60s，总耗时 60s/180s/300s。
-function latencySeverity(ms: number | null | undefined, thresholds: readonly [number, number, number]) {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return "none";
-  if (ms >= thresholds[2]) return "critical";
-  if (ms >= thresholds[1]) return "slow";
-  if (ms >= thresholds[0]) return "warn";
-  return "good";
-}
-
-// 与读数分档同一份语义色，供耗时格的渐变健康竖条取色。
-const latencySeverityColor: Record<string, string> = {
-  none: "var(--codey-subtle, #8e8e93)",
-  good: "var(--codey-green, #047857)",
-  warn: "var(--codey-amber, #b45309)",
-  slow: "color-mix(in oklch, var(--codey-amber, #b45309) 55%, var(--codey-red, #b91c1c))",
-  critical: "var(--codey-red, #b91c1c)",
-};
 
 // 上游常回报带日期或快照后缀的同型变体（如 -20250929），与真正换了型号区分开。
 function normalizeModelVariant(model: string) {
@@ -489,9 +457,15 @@ function formatStatNumber(value?: number | null) {
   return Math.abs(value) < 100_000 ? value.toLocaleString() : formatCompactUsageNumber(value);
 }
 // 概览说明行保持单行：读数用短写法，完整数值与口径放在悬停提示里。
-function StatDetail({ parts, title }: { parts: string[]; title?: string }) {
-  const text = parts.join(" · ");
-  return <span className="request-log-stat-detail" title={title ?? text}>{text}</span>;
+function StatDetail({ parts, title }: { parts: React.ReactNode[]; title?: string }) {
+  const plainText = parts.every((part) => typeof part === "string") ? parts.join(" · ") : undefined;
+  return (
+    <span className="request-log-stat-detail" title={title ?? plainText}>
+      {parts.map((part, index) => (
+        <Fragment key={index}>{index > 0 ? " · " : null}{part}</Fragment>
+      ))}
+    </span>
+  );
 }
 function formatTokensPerSecondValue(value?: number | null) {
   if (value == null || !Number.isFinite(value) || value <= 0) return null;
@@ -589,15 +563,6 @@ function reasoningLabel(item: RouteRequestLogItem) {
     return `${item.thinkingBudgetTokens.toLocaleString()} tokens`;
   }
   return "—";
-}
-
-// 思考强度按档位着色：低档位克制、高档位醒目，与协议徽章的用色体系一致。
-function reasoningChipColor(label: string): ChipColor {
-  const normalized = label.trim().toLowerCase();
-  if (normalized === "low" || normalized === "minimal" || normalized === "none") return "default";
-  if (normalized === "high") return "warning";
-  if (normalized === "max" || normalized === "xhigh") return "danger";
-  return "accent";
 }
 
 function unavailableMessage(reason?: string) {
@@ -763,7 +728,7 @@ const RequestLogRow = memo(function RequestLogRow({
   onOpen: (item: RouteRequestLogItem) => void;
   onCopyId: (requestId: string, options: CopyIdOptions) => void;
 }) {
-  const presentation = statusPresentation[item.status] ?? { label: item.status || "未知", color: "default" as const };
+  const presentation = statusPresentation[item.status] ?? { label: item.status || "未知", color: "accent" as const };
   const hasUpstreamError = [item.statusCode, item.upstreamStatusCode].some((statusCode) => statusCode != null && (statusCode < 200 || statusCode >= 300));
   const upstreamErrorSummary = item.upstreamErrorSummary || item.errorCode || "上游未提供具体错误信息";
   const upstreamErrorPreview = upstreamErrorSummary.length > 512
@@ -774,6 +739,8 @@ const RequestLogRow = memo(function RequestLogRow({
   const cancellation = cancellationPresentation(item);
   const reasoning = reasoningLabel(item);
   const displayedTtft = item.downstreamFirstContentMs ?? item.ttftMs;
+  const firstContentTone = latencyTone(displayedTtft);
+  const totalDurationTone = latencyTone(item.totalDurationMs, TOTAL_DURATION_LIMITS_MS);
   // 模型链分三级：客户端的请求模型是主读数，网关映射后的发送模型与上游
   // 响应回报的模型在与上一级不同时各挂一行路由标记；仅请求选择器恢复上游名称。
   const requestedModelText = item.requestedModel.trim();
@@ -805,7 +772,7 @@ const RequestLogRow = memo(function RequestLogRow({
   const renderStatusPill = (focusable: boolean) => (
     <Chip
       size="sm"
-      variant={chipVariant(presentation.color)}
+      variant={presentation.color === "default" ? "secondary" : "soft"}
       color={presentation.color}
       tabIndex={focusable ? 0 : undefined}
     >
@@ -932,7 +899,7 @@ const RequestLogRow = memo(function RequestLogRow({
       {/* 上游协议 */}
       <Table.Cell className="request-log-td">
       <div className="request-log-cell request-log-cell-protocol">
-        <Chip size="sm" variant={chipVariant(protocolChipColor(item.upstreamTransport))} color={protocolChipColor(item.upstreamTransport)}>
+        <Chip size="sm" variant="soft" color="accent">
           {item.upstreamTransport === "http_sse" ? "SSE" : (item.upstreamTransport || "—").toUpperCase()}
         </Chip>
       </div>
@@ -951,7 +918,7 @@ const RequestLogRow = memo(function RequestLogRow({
         </span>
         {kindLabel ? (
           <span className="request-log-model-tags">
-            <Chip size="sm" variant="secondary">{kindLabel}</Chip>
+            <Chip size="sm" variant="soft" color="accent">{kindLabel}</Chip>
           </span>
         ) : null}
         {mappedModel ? (
@@ -977,14 +944,14 @@ const RequestLogRow = memo(function RequestLogRow({
       </div>
       </Table.Cell>
 
-      {/* 思考强度：独立成列，档位胶囊按强度分色；无记录时留安静的占位 */}
+      {/* 思考强度 */}
       <Table.Cell className="request-log-td">
       <div className="request-log-cell request-log-cell-effort">
         {reasoning !== "—" ? (
           <Chip
             size="sm"
-            variant={chipVariant(reasoningChipColor(reasoning))}
-            color={reasoningChipColor(reasoning)}
+            variant="soft"
+            color="accent"
             title={`思考强度：${reasoning}`}
           >
             <span className="request-log-chip-label">
@@ -1014,8 +981,8 @@ const RequestLogRow = memo(function RequestLogRow({
                 [item.downstreamFirstContentMs != null ? "端到端首字" : "首字", displayedTtft],
               ] as Array<[string, number | null | undefined]>)
                 .filter(([, ms]) => ms != null && Number.isFinite(ms))
-                .map(([label, ms]) => [label, formatDuration(ms)] as [string, string])}
-              total={["总耗时", formatDuration(item.totalDurationMs)]}
+                .map(([label, ms]) => [label, <DurationValue milliseconds={ms} />])}
+              total={["总耗时", <DurationValue milliseconds={item.totalDurationMs} limits={TOTAL_DURATION_LIMITS_MS} />]}
             />
           )}
         >
@@ -1023,21 +990,19 @@ const RequestLogRow = memo(function RequestLogRow({
             <i
               className="request-log-latency-bar"
               style={{
-                "--bar-top": latencySeverityColor[latencySeverity(
-                  displayedTtft ?? item.totalDurationMs, [10_000, 30_000, 60_000],
-                )],
-                "--bar-bottom": latencySeverityColor[latencySeverity(item.totalDurationMs, [60_000, 180_000, 300_000])],
+                "--bar-top": `var(--request-log-latency-${firstContentTone === "subtle" ? totalDurationTone : firstContentTone})`,
+                "--bar-bottom": `var(--request-log-latency-${totalDurationTone})`,
               } as React.CSSProperties}
               aria-hidden="true"
             />
             <span className="request-log-latency-grid">
               <span className="request-log-latency-label">首字</span>
-              <span className={`request-log-latency-value request-log-sev-${latencySeverity(displayedTtft, [10_000, 30_000, 60_000])}`}>
-                {formatDuration(displayedTtft)}
+              <span className="request-log-latency-value">
+                <DurationValue milliseconds={displayedTtft} />
               </span>
               <span className="request-log-latency-label">总耗时</span>
-              <span className={`request-log-latency-value request-log-sev-${latencySeverity(item.totalDurationMs, [60_000, 180_000, 300_000])}`}>
-                {formatDuration(item.totalDurationMs)}
+              <span className="request-log-latency-value">
+                <DurationValue milliseconds={item.totalDurationMs} limits={TOTAL_DURATION_LIMITS_MS} />
               </span>
               <span
                 className="request-log-latency-label"
@@ -1113,7 +1078,6 @@ const RequestLogRow = memo(function RequestLogRow({
                 ) : null}
                 {item.reasoningOutputTokens != null && item.reasoningOutputTokens > 0 ? (
                   <span
-                    className="request-log-tokens-reasoning"
                     title={`思考输出 Token：${formatTokens(item.reasoningOutputTokens)}`}
                   >
                     <IconBulb size={10} aria-hidden="true" />
@@ -1147,7 +1111,7 @@ const RequestLogRow = memo(function RequestLogRow({
                 {formatTokens(item.cachedInputTokens)}
               </span>
               {cacheRate != null ? (
-                <Chip size="sm" variant={chipVariant(cacheChipColor(cacheRate))} color={cacheChipColor(cacheRate)}>
+                <Chip size="sm" variant="soft" color="accent">
                   {cacheRate.toFixed(1)}%
                 </Chip>
               ) : null}
@@ -1545,7 +1509,7 @@ export function RequestLogDialog({
   if (!opened) return null;
 
   const successRateTone = (rate: number | null | undefined) =>
-    rate != null && rate >= 95 ? "is-good" : rate != null && rate >= 80 ? "is-warn" : "is-bad";
+    rate == null ? "" : rate >= 95 ? "is-good" : rate >= 80 ? "is-warn" : "is-bad";
   const healthTitle = health
     ? `当前记录周期已处理 ${health.entriesWritten.toLocaleString()} 条 · 待写入 ${health.pendingEntries.toLocaleString()} 条 · 异步记录；异常退出可能丢失尚未落盘的日志。${
       healthWarning
@@ -1671,7 +1635,7 @@ export function RequestLogDialog({
         <section className={`request-log-summary${statsLoading && stats ? " is-stale" : ""}`} aria-label="范围概览" aria-busy={statsLoading}>
           <Card>
             <div className="request-log-stat">
-              <span className="request-log-stat-icon is-blue"><IconActivity aria-hidden="true" /></span>
+              <span className="request-log-stat-icon"><IconActivity aria-hidden="true" /></span>
               <div className="request-log-stat-body">
                 <span className="request-log-stat-label">总请求数</span>
                 <strong className="request-log-stat-value" title={stats ? `${stats.total.toLocaleString()} 条` : undefined}>
@@ -1684,7 +1648,7 @@ export function RequestLogDialog({
           </Card>
           <Card>
             <div className="request-log-stat">
-              <span className="request-log-stat-icon is-green"><IconCircleCheck aria-hidden="true" /></span>
+              <span className="request-log-stat-icon"><IconCircleCheck aria-hidden="true" /></span>
               <div className="request-log-stat-body">
                 <span className="request-log-stat-label">请求成功率</span>
                 <strong className={`request-log-stat-value ${stats ? successRateTone(stats.successRate) : ""}`}>
@@ -1705,16 +1669,19 @@ export function RequestLogDialog({
           </Card>
           <Card>
             <div className="request-log-stat">
-              <span className="request-log-stat-icon is-purple"><IconBolt aria-hidden="true" /></span>
+              <span className="request-log-stat-icon"><IconBolt aria-hidden="true" /></span>
               <div className="request-log-stat-body">
                 <span className="request-log-stat-label">平均首字耗时 (TTFT)</span>
-                <strong className="request-log-stat-value">{stats ? formatDuration(stats.avgTtft) : "—"}</strong>
+                <strong className="request-log-stat-value"><DurationValue milliseconds={stats?.avgTtft} /></strong>
                 <StatDetail
                   title={stats
                     ? `平均总耗时 ${formatDuration(stats.avgDuration)} · 平均输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}（合格请求的全部输出 Token（含思考）除以上游首包后的总响应时间）`
                     : undefined}
                   parts={stats
-                    ? [`总耗时 ${formatDuration(stats.avgDuration)}`, `输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}`]
+                    ? [
+                      <>总耗时 <DurationValue milliseconds={stats.avgDuration} limits={TOTAL_DURATION_LIMITS_MS} /></>,
+                      `输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}`,
+                    ]
                     : [statPending]}
                 />
               </div>
@@ -1722,7 +1689,7 @@ export function RequestLogDialog({
           </Card>
           <Card>
             <div className="request-log-stat">
-              <span className="request-log-stat-icon is-orange"><IconCoins aria-hidden="true" /></span>
+              <span className="request-log-stat-icon"><IconCoins aria-hidden="true" /></span>
               <div className="request-log-stat-body">
                 <span className="request-log-stat-label">Token 消耗</span>
                 <strong className="request-log-stat-value" title={stats ? `${formatTokens(stats.totalTokensSum)} tokens` : undefined}>
@@ -1743,13 +1710,17 @@ export function RequestLogDialog({
           </Card>
           <Card>
             <div className="request-log-stat">
-              <span className="request-log-stat-icon is-cyan"><IconServerBolt aria-hidden="true" /></span>
+              <span className="request-log-stat-icon"><IconServerBolt aria-hidden="true" /></span>
               <div className="request-log-stat-body">
                 <span className="request-log-stat-label">上游首字节</span>
-                <strong className="request-log-stat-value">{stats ? formatDuration(stats.avgUpstreamFirstByte) : "—"}</strong>
+                <strong className="request-log-stat-value"><DurationValue milliseconds={stats?.avgUpstreamFirstByte} /></strong>
                 <StatDetail
+                  title={stats ? `路由准备 ${formatDuration(stats.avgRouterPreUpstream)} · 响应头 ${formatDuration(stats.avgUpstreamHeader)}` : undefined}
                   parts={stats
-                    ? [`路由准备 ${formatDuration(stats.avgRouterPreUpstream)}`, `响应头 ${formatDuration(stats.avgUpstreamHeader)}`]
+                    ? [
+                      <>路由准备 <DurationValue milliseconds={stats.avgRouterPreUpstream} /></>,
+                      <>响应头 <DurationValue milliseconds={stats.avgUpstreamHeader} /></>,
+                    ]
                     : [statPending]}
                 />
               </div>
@@ -1831,10 +1802,10 @@ export function RequestLogDialog({
                                     {formatTokens(bucket.totalTokensSum)}
                                   </Table.Cell>
                                   <Table.Cell className="text-right tabular-nums">
-                                    {formatDuration(bucket.avgDuration)}
+                                    <DurationValue milliseconds={bucket.avgDuration} limits={TOTAL_DURATION_LIMITS_MS} />
                                   </Table.Cell>
                                   <Table.Cell className="text-right tabular-nums">
-                                    {formatDuration(bucket.avgDownstreamFirstContent)}
+                                    <DurationValue milliseconds={bucket.avgDownstreamFirstContent} />
                                   </Table.Cell>
                                 </Table.Row>
                               )}
@@ -2076,7 +2047,7 @@ export function RequestLogDialog({
                 ) : (
             <Table
               variant="secondary"
-              className={`request-log-stream ${loading && result ? "is-refreshing" : ""}`}
+              className="request-log-stream"
               aria-busy={loading}
               aria-label="请求日志记录，点击行查看详情"
             >
@@ -2100,7 +2071,7 @@ export function RequestLogDialog({
                       </Table.Column>
                     )}
                   </Table.Header>
-                  <Table.Body className="request-log-stream-body" items={streamItems}>
+                  <Table.Body className="request-log-stream-body" items={streamItems} dependencies={[selectedItem]}>
                     {({ item }) => (
                       <RequestLogRow
                         item={item}
@@ -2273,23 +2244,23 @@ export function RequestLogDialog({
 
       <Drawer open={selectedItem != null} onOpenChange={(open) => { if (!open) setSelectedItem(null); }}>
         {selectedItem ? (
-          <DrawerContent className="w-[640px]" container={standalone ? null : container}>
+          <DrawerContent className="request-log-drawer w-[640px]" container={standalone ? null : container}>
             <DrawerHeader>
               <div className="request-log-detail-title">
                 <DrawerTitle>请求详情</DrawerTitle>
                 {(() => {
                   const pres = statusPresentation[selectedItem.status] ?? {
                     label: selectedItem.status || "未知",
-                    color: "default" as const,
+                    color: "accent" as const,
                   };
                   return (
-                    <Chip size="sm" variant={chipVariant(pres.color)} color={pres.color}>
+                    <Chip size="sm" variant={pres.color === "default" ? "secondary" : "soft"} color={pres.color}>
                       {pres.label}
                     </Chip>
                   );
                 })()}
                 {selectedItem.statusCode != null ? (
-                  <Chip size="sm" variant="secondary">HTTP {selectedItem.statusCode}</Chip>
+                  <Chip size="sm" variant="soft" color="accent">HTTP {selectedItem.statusCode}</Chip>
                 ) : null}
               </div>
               <DrawerDescription className="request-log-detail-subtitle">
@@ -2302,35 +2273,39 @@ export function RequestLogDialog({
                 <section className="request-log-panel" aria-label="耗时">
                   <div className="request-log-panel-head">
                     <h4 className="request-log-panel-title">端到端耗时分解</h4>
-                    <strong className="request-log-panel-figure">{formatDuration(selectedItem.totalDurationMs)}</strong>
+                    <strong className="request-log-panel-figure">
+                      <DurationValue milliseconds={selectedItem.totalDurationMs} limits={TOTAL_DURATION_LIMITS_MS} />
+                    </strong>
                   </div>
                   <div className="request-log-rows">
                     <div className="request-log-kv">
                       <span>端到端首内容 (TTFT)</span>
-                      <strong className="is-accent">{formatDuration(selectedItem.downstreamFirstContentMs ?? selectedItem.ttftMs)}</strong>
+                      <strong>
+                        <DurationValue milliseconds={selectedItem.downstreamFirstContentMs ?? selectedItem.ttftMs} />
+                      </strong>
                     </div>
                     {selectedItem.routerPreUpstreamMs != null ? (
                       <div className="request-log-kv">
                         <span>路由前置耗时</span>
-                        <strong>{formatDuration(selectedItem.routerPreUpstreamMs)}</strong>
+                        <strong><DurationValue milliseconds={selectedItem.routerPreUpstreamMs} /></strong>
                       </div>
                     ) : null}
                     {selectedItem.upstreamFirstByteMs != null ? (
                       <div className="request-log-kv">
                         <span>上游首包耗时</span>
-                        <strong>{formatDuration(selectedItem.upstreamFirstByteMs)}</strong>
+                        <strong><DurationValue milliseconds={selectedItem.upstreamFirstByteMs} /></strong>
                       </div>
                     ) : null}
                     {selectedItem.upstreamHeaderMs != null ? (
                       <div className="request-log-kv">
                         <span>上游响应头耗时</span>
-                        <strong>{formatDuration(selectedItem.upstreamHeaderMs)}</strong>
+                        <strong><DurationValue milliseconds={selectedItem.upstreamHeaderMs} /></strong>
                       </div>
                     ) : null}
                     {selectedItem.queueDelayMs > 0 ? (
                       <div className="request-log-kv">
                         <span>排队延迟</span>
-                        <strong className="is-warning">{formatDuration(selectedItem.queueDelayMs)}</strong>
+                        <strong><DurationValue milliseconds={selectedItem.queueDelayMs} /></strong>
                       </div>
                     ) : null}
                     <div className="request-log-kv" title="全部输出 Token（含思考）除以上游首包后的响应时间；计时不完整或输出样本不足时未知">
@@ -2424,11 +2399,7 @@ export function RequestLogDialog({
                     <div>
                       <dt>上游传输方式</dt>
                       <dd>
-                        <Chip
-                          size="sm"
-                          variant={chipVariant(protocolChipColor(selectedItem.upstreamTransport))}
-                          color={protocolChipColor(selectedItem.upstreamTransport)}
-                        >
+                        <Chip size="sm" variant="soft" color="accent">
                           {selectedItem.upstreamTransport === "http_sse" ? "SSE" : (selectedItem.upstreamTransport || "—").toUpperCase()}
                         </Chip>
                       </dd>
@@ -2462,7 +2433,7 @@ export function RequestLogDialog({
                         <dt>Codex 会话 ID</dt>
                         <dd className="request-log-field-inline is-mono">
                           {selectedItem.codexSessionIsParent ? (
-                            <Chip size="sm" variant="secondary">父会话</Chip>
+                            <Chip size="sm" variant="soft" color="accent">父会话</Chip>
                           ) : null}
                           <span className="truncate">{selectedItem.codexSessionId}</span>
                           <Button

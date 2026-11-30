@@ -1,3 +1,5 @@
+import { TOTAL_DURATION_LIMITS_MS, latencyTone } from "./requestLogLatency";
+
 export type RouteDecision = {
   settingsRevision: number;
   reason: string;
@@ -90,8 +92,10 @@ function milliseconds(value?: number | null): string {
 }
 
 function outcomeClass(outcome: string): string {
-  if (outcome === "succeeded") return "text-emerald-700 dark:text-emerald-400";
-  if (["rejected", "failed", "timed_out", "delivery_failed"].includes(outcome)) return "text-red-700 dark:text-red-400";
+  if (outcome === "succeeded") return "request-log-value-green";
+  if (["rejected", "failed", "timed_out", "delivery_failed"].includes(outcome)) {
+    return "request-log-value-red";
+  }
   return "text-muted";
 }
 
@@ -152,8 +156,8 @@ export function RequestLogRouteDiagnostics({ item }: { item: RouteDiagnostics })
                 <p className="m-0 mt-1 break-words text-muted">{labelFor(triggerLabels, attempt.trigger)} · {labelFor(phaseLabels, attempt.phase)}{attempt.statusCode != null ? ` · HTTP ${attempt.statusCode}` : ""}</p>
                 <dl className="mb-0 mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 sm:grid-cols-3">
                   <div><dt className={labelClass}>请求开始后</dt><dd className="m-0 mt-0.5 font-mono">{milliseconds(attempt.startedMs)}</dd></div>
-                  <div><dt className={labelClass}>本次耗时</dt><dd className="m-0 mt-0.5 font-mono">{milliseconds(attempt.durationMs)}</dd></div>
-                  <div><dt className={labelClass}>收到响应头</dt><dd className="m-0 mt-0.5 font-mono">{milliseconds(attempt.headerMs)}</dd></div>
+                  <div><dt className={labelClass}>本次耗时</dt><dd className={`m-0 mt-0.5 font-mono request-log-latency-${latencyTone(attempt.durationMs, TOTAL_DURATION_LIMITS_MS)}`}>{milliseconds(attempt.durationMs)}</dd></div>
+                  <div><dt className={labelClass}>收到响应头</dt><dd className={`m-0 mt-0.5 font-mono request-log-latency-${latencyTone(attempt.headerMs)}`}>{milliseconds(attempt.headerMs)}</dd></div>
                 </dl>
               </li>
             ))}

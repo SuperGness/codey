@@ -1,11 +1,26 @@
 /* 请求日志独立页：页头 → 概览卡片 → 统计卡片 → 请求明细卡片。
    HeroUI 标准组件（Card、Tabs、Table、Pagination、Chip、Tag、Drawer）保持组件库默认外观，
    这里只负责页面布局与自有元素；颜色取 HeroUI 语义变量，深浅主题自动跟随。 */
+/* 耗时读数与指示条共用 Sub2API 的三组文字色。 */
+:root,
+:host {
+  --request-log-latency-green: #059669;
+  --request-log-latency-amber: #d97706;
+  --request-log-latency-red: #dc2626;
+  --request-log-latency-subtle: transparent;
+}
+
+[data-theme="dark"] {
+  --request-log-latency-green: #34d399;
+  --request-log-latency-amber: #fbbf24;
+  --request-log-latency-red: #f87171;
+}
+
 .request-log-workspace {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  background: var(--codey-surface-sunken, var(--surface-tertiary));
+  background: var(--codey-canvas);
   color: var(--foreground);
   font-size: 13px;
 }
@@ -61,7 +76,36 @@
   .request-log-health-dot.is-warning { animation: none; }
 }
 
-/* 概览指标：色块图标 + 标签 + 等宽读数 + 说明行。 */
+/* 普通标签与请求状态沿用配置页配色。 */
+:is(.request-log-workspace, .request-log-drawer) .chip--accent.chip--soft {
+  color: var(--codey-blue);
+  background: var(--codey-blue-soft);
+}
+
+:is(.request-log-workspace, .request-log-drawer) .chip--success.chip--soft {
+  color: var(--codey-green);
+  background: var(--codey-green-soft);
+}
+
+:is(.request-log-workspace, .request-log-drawer) .chip--danger.chip--soft {
+  color: var(--codey-red);
+  background: var(--codey-red-soft);
+}
+
+:is(.request-log-workspace, .request-log-drawer) .chip--warning.chip--soft {
+  color: var(--codey-amber);
+  background: var(--codey-amber-soft);
+}
+
+:is(.request-log-workspace, .request-log-drawer) .chip--secondary {
+  color: var(--codey-muted);
+  background: var(--codey-control-fill);
+}
+
+.request-log-status .tabs__tab[data-selected="true"] { color: var(--codey-blue); }
+.request-log-status .tabs__indicator { background: var(--codey-nav-active); box-shadow: none; }
+
+/* 概览指标：图标 + 标签 + 等宽读数 + 说明行。 */
 .request-log-summary {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -77,22 +121,16 @@
   min-width: 0;
 }
 .request-log-stat-icon {
-  --tone: var(--accent);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 34px;
   height: 34px;
   border-radius: 8px;
-  color: var(--tone);
-  background: color-mix(in oklab, var(--tone) 11%, transparent);
+  color: var(--codey-blue);
+  background: var(--codey-blue-soft);
 }
 .request-log-stat-icon svg { width: 17px; height: 17px; }
-.request-log-stat-icon.is-blue { --tone: var(--accent); }
-.request-log-stat-icon.is-green { --tone: var(--success); }
-.request-log-stat-icon.is-orange { --tone: var(--warning); }
-.request-log-stat-icon.is-purple { --tone: var(--codey-purple, #6b57b5); }
-.request-log-stat-icon.is-cyan { --tone: #2d7d96; }
 .request-log-stat-body { display: flex; flex-direction: column; min-width: 0; }
 .request-log-stat-label {
   font-size: 12px;
@@ -110,7 +148,7 @@
   font-weight: 650;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  color: var(--foreground);
+  color: var(--codey-blue);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -125,22 +163,22 @@
 .request-log-stat-detail {
   font-size: 11.5px;
   line-height: 1.2;
-  color: color-mix(in oklab, var(--muted) 80%, transparent);
+  color: var(--codey-subtle);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .request-log-stat-value.is-good,
-.request-log-rate.is-good { color: var(--success); }
+.request-log-rate.is-good { color: var(--codey-green); }
 .request-log-stat-value.is-warn,
-.request-log-rate.is-warn { color: var(--warning); }
+.request-log-rate.is-warn { color: var(--codey-amber); }
 .request-log-stat-value.is-bad,
-.request-log-rate.is-bad { color: var(--danger); }
+.request-log-rate.is-bad { color: var(--codey-red); }
 .request-log-rate { font-weight: 600; }
 
-/* 统计刷新中沿用上一次结果，调暗提示数据待更新。 */
-.request-log-summary.is-stale,
-.request-log-stale { opacity: .6; transition: opacity .15s ease; }
+/* 刷新时调暗标题，保留已显示数值的颜色。 */
+.request-log-summary.is-stale .request-log-stat-label,
+.request-log-stale .request-log-card-head { opacity: .6; transition: opacity .15s ease; }
 
 /* 卡片头：标题说明在左，卡片级操作在右。 */
 .request-log-card-head {
@@ -189,6 +227,7 @@
   gap: 10px 16px;
 }
 .request-log-search { display: flex; flex: 1 1 360px; align-items: center; gap: 8px; min-width: 260px; max-width: 560px; }
+.request-log-search .input-group__input { min-width: 0; }
 .request-log-facets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .request-log-tab-label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 
@@ -244,7 +283,14 @@
 .request-log-pagination-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }
 .request-log-page-jump { display: flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12px; color: var(--muted); }
 
-/* 标签内容：图标或色点与文字之间留出间距（Chip 自身样式保持组件库默认）。 */
+/* 列表标签与次要读数使用相同字号，保留胶囊内边距。 */
+.request-log-row .chip {
+  min-height: 20px;
+  padding-inline: 7px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
 .request-log-chip-label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 
 /* 判定色点：在状态筛选里按 tone 类取色，在状态 Chip 里跟随 Chip 的文字色。 */
@@ -257,14 +303,12 @@
 }
 .request-log-result-dot.is-success { color: var(--codey-green, #34c759); }
 .request-log-result-dot.is-danger { color: var(--codey-red, #ff3b30); }
-.request-log-result-dot.is-warning { color: var(--codey-amber, #ff9500); }
-.request-log-result-dot.is-muted { color: var(--codey-muted, #6e6e73); }
+.request-log-result-dot.is-muted { color: var(--codey-muted); }
 
 /* ── 请求流 ─────────────────────────────────────────────────────────────
    HeroUI Table：ScrollContainer 承担横向滚动与容器查询，表头（thead）吸顶；
-   table-layout:fixed 取表头单元格宽度为列宽，标识列全部固定像素，耗时/
-   用量/缓存三个读数列平分剩余宽度——宽屏下供应商与模型也不会被拉成
-   大片空白。容器查询在更窄时把行折叠成三行堆叠记录。 */
+   表头定义标识列和数值列的宽度，供应商与模型平分剩余空间。
+   窄容器使用堆叠布局。 */
 .request-log-stream {
   --reqlog-pad: 14px;
   --reqlog-min: 1440px;
@@ -274,12 +318,11 @@
   flex: 1;
   grid-template-rows: minmax(0, 1fr);
 }
-.request-log-stream.is-refreshing { opacity: .75; transition: opacity .15s ease; }
 .request-log-stream-scroll { min-height: 0; overflow: auto; }
 .request-log-table {
   min-width: var(--reqlog-min);
   table-layout: fixed;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--codey-text, #1d1d1f);
 }
 .request-log-stream-header {
@@ -287,7 +330,7 @@
   top: 0;
   z-index: 3;
   background: var(--codey-surface-muted, #fafafb);
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--codey-muted, #6e6e73);
   letter-spacing: .02em;
@@ -297,6 +340,8 @@
   height: 34px;
   padding: 0 7px;
   border-bottom: 1px solid var(--codey-border, #e7e8eb);
+  font-size: inherit;
+  font-weight: inherit;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -314,12 +359,12 @@
 .request-log-th-effort { text-align: center; }
 /* 列宽模板：时间列容纳完整的 36 位请求 / 会话 ID 与复制图标；标签与读数列固定像素，
    保证耗时/Token/缓存的两行读数不会互相挤压；供应商与模型不设宽，平分剩余空间。 */
-.request-log-th-time { width: 310px; }
+.request-log-th-time { width: 332px; }
 .request-log-th-status { width: 108px; }
 .request-log-th-protocol { width: 76px; }
 .request-log-th-effort { width: 104px; }
-.request-log-th-latency { width: 156px; }
-.request-log-th-tokens { width: 140px; }
+.request-log-th-latency { width: 168px; }
+.request-log-th-tokens { width: 150px; }
 .request-log-th-cache { width: 104px; }
 .request-log-th-chevron { width: 32px; }
 .request-log-row {
@@ -333,16 +378,17 @@
   background: transparent;
   border-bottom: 1px solid var(--codey-border-subtle, rgba(0, 0, 0, .05));
   vertical-align: middle;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--codey-text, #1d1d1f);
 }
 .request-log-td:first-child { padding-left: var(--reqlog-pad); }
 .request-log-td:last-child { padding-right: var(--reqlog-pad); }
 .request-log-row:last-child .request-log-td { border-bottom: 0; }
+.request-log-row:nth-child(even) { background: var(--codey-surface-muted); }
 @media (hover: hover) {
-  .request-log-row:hover { background: var(--codey-surface-muted, #fafafc); }
+  .request-log-row:hover { background: var(--codey-row-hover); }
 }
-.request-log-row.is-selected { background: var(--codey-surface-muted, #fafafc); }
+.request-log-row.is-selected { background: var(--codey-nav-active); }
 .request-log-row.is-selected .request-log-td:first-child {
   box-shadow: inset 3px 0 0 0 var(--codey-blue, #007aff);
 }
@@ -360,13 +406,6 @@
 /* 思考强度列：胶囊包裹读数居中，长预算值截断后由悬浮提示兜底。 */
 .request-log-cell-effort,
 .request-log-cell-protocol { align-items: center; }
-/* 偶数行淡底：宽表里的横向视线引导，悬停与选中仍覆盖其上。 */
-.request-log-row:nth-child(even) { background: var(--codey-surface-muted, #fafafc); }
-@media (hover: hover) {
-  .request-log-row:nth-child(even):hover { background: rgba(var(--codey-ink-rgb, 0, 0, 0), .05); }
-}
-.request-log-row.is-selected,
-.request-log-row.is-selected:nth-child(even) { background: rgba(var(--codey-ink-rgb, 0, 0, 0), .05); }
 
 /* 时间列：扫读时间 + 等宽 ID 子行，复制图标悬浮出现。 */
 .request-log-time-row {
@@ -376,7 +415,7 @@
   min-width: 0;
 }
 .request-log-time {
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--codey-text, #1d1d1f);
@@ -386,9 +425,9 @@
 .request-log-id-label {
   flex: none;
   width: 2em;
-  font-size: 10px;
+  font-size: 12px;
   white-space: nowrap;
-  color: var(--codey-subtle, #8e8e93);
+  color: var(--codey-muted);
 }
 .request-log-id {
   height: auto;
@@ -398,10 +437,10 @@
   gap: 4px;
   padding: 0 2px;
   font-family: var(--codey-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 400;
-  line-height: 16px;
-  color: var(--codey-subtle, #8e8e93);
+  line-height: 18px;
+  color: var(--codey-muted);
 }
 .request-log-id:hover { color: var(--codey-text, #1d1d1f); }
 .request-log-id-icon { flex: none; opacity: 0; transition: opacity .12s ease; }
@@ -411,21 +450,23 @@
 @media (hover: none) {
   .request-log-id-icon { opacity: .55; }
 }
-.request-log-none { color: var(--codey-subtle, #8e8e93); font-size: 10.5px; }
+.request-log-none { color: var(--codey-muted); font-size: 12px; }
 
 /* 状态列：带色点的判定 Chip，错误细节交给悬浮提示。 */
 .request-log-cell-status { align-items: flex-start; gap: 4px; }
 .request-log-status-sub {
   font-family: var(--codey-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 10.5px;
-  color: var(--codey-subtle, #8e8e93);
+  font-size: 12px;
+  color: var(--codey-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 /* 供应商列。 */
 .request-log-provider-main { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .request-log-provider-name {
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--codey-text, #1d1d1f);
   overflow: hidden;
@@ -433,7 +474,7 @@
   white-space: nowrap;
 }
 .request-log-provider-sub {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--codey-muted, #6e6e73);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -444,7 +485,7 @@
 .request-log-model-main { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .request-log-model-name {
   font-family: var(--codey-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--codey-text, #1d1d1f);
   overflow: hidden;
@@ -459,7 +500,7 @@
   gap: 4px;
   min-width: 0;
 }
-/* 模型路由副行：映射后的发送模型用蓝箭头，上游回报的模型用琥珀箭头。 */
+/* 模型路由副行展示映射和上游回报的模型。 */
 .request-log-model-route {
   display: inline-flex;
   align-items: center;
@@ -467,12 +508,11 @@
   min-width: 0;
   max-width: 100%;
   font-family: var(--codey-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 10.5px;
+  font-size: 12px;
 }
-.request-log-model-route.is-mapped { color: var(--codey-blue, #007aff); }
-.request-log-model-route.is-returned { color: var(--codey-amber, #b45309); }
-/* 回报模型只是同型快照变体（差个日期后缀）时用中性色，警示色留给真正换型。 */
-.request-log-model-route.is-variant { color: var(--codey-muted, #6e6e73); }
+.request-log-model-route.is-mapped,
+.request-log-model-route.is-variant { color: var(--codey-blue); }
+.request-log-model-route.is-returned { color: var(--codey-amber); }
 
 /* 耗时列：左缘竖条上端随首字档、下端随总耗时档，纵向扫读即可分辨健康度；
    读数是标签-读数两行网格（首字/总耗时/速度），按阈值分档着色。 */
@@ -483,16 +523,15 @@
   cursor: help;
 }
 .request-log-latency-bar {
-  width: 3px;
+  width: 4px;
+  flex: none;
   border-radius: 2px;
-  background: linear-gradient(to bottom,
-    var(--bar-top, var(--codey-subtle)) 0%, var(--bar-top, var(--codey-subtle)) 40%,
-    var(--bar-bottom, var(--codey-subtle)) 60%, var(--bar-bottom, var(--codey-subtle)) 100%);
+  background: linear-gradient(to bottom, var(--bar-top) 40%, var(--bar-bottom) 60%);
 }
 .request-log-latency-grid {
   display: grid;
   /* 固定两列宽让每行的读数块同宽，竖条在纵向对齐成一条线。 */
-  grid-template-columns: 34px 78px;
+  grid-template-columns: 38px 86px;
   column-gap: 7px;
   row-gap: 3px;
   justify-content: end;
@@ -501,22 +540,23 @@
 }
 .request-log-latency-label {
   align-self: center;
-  font-size: 9px;
+  font-size: 12px;
   color: var(--codey-subtle, #8e8e93);
 }
 .request-log-latency-value {
   justify-self: end;
   font-family: var(--codey-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
+  color: var(--codey-blue);
 }
-.request-log-sev-good { color: var(--codey-green, #047857); }
-.request-log-sev-warn { color: var(--codey-amber, #b45309); }
-/* 琥珀与红之间取一档中间色，让相邻两档可区分。 */
-.request-log-sev-slow { color: color-mix(in oklch, var(--codey-amber) 55%, var(--codey-red)); }
-.request-log-sev-critical { color: var(--codey-red, #b91c1c); }
-.request-log-sev-none { color: var(--codey-subtle, #8e8e93); }
+.request-log-value-green { color: var(--codey-green); }
+.request-log-value-red { color: var(--codey-red); }
+.request-log-latency-green { color: var(--request-log-latency-green); }
+.request-log-latency-amber { color: var(--request-log-latency-amber); }
+.request-log-latency-red { color: var(--request-log-latency-red); }
+.request-log-latency-subtle { color: var(--codey-muted); }
 
 /* Token 列：新鲜输入与输出是第一行读数，缓存读写与思考量收进副行。 */
 .request-log-token-grid {
@@ -527,24 +567,18 @@
   row-gap: 3px;
   justify-content: end;
   font-family: var(--codey-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1.3;
 }
-.request-log-token-in {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  justify-self: end;
-  color: var(--codey-green, #047857);
-}
+.request-log-token-in,
 .request-log-token-out {
   display: inline-flex;
   align-items: center;
   gap: 3px;
   justify-self: end;
-  color: var(--codey-blue, #007aff);
+  color: var(--codey-blue);
 }
 .request-log-token-extra {
   grid-column: 1 / -1;
@@ -552,21 +586,20 @@
   align-items: center;
   justify-content: flex-end;
   gap: 7px;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--codey-muted, #6e6e73);
   white-space: nowrap;
 }
 .request-log-token-extra > span { display: inline-flex; align-items: center; gap: 2px; white-space: nowrap; }
-.request-log-tokens-reasoning { color: var(--codey-amber, #b45309); }
-.request-log-usage-none { font-size: 10.5px; color: var(--codey-subtle, #8e8e93); cursor: help; white-space: nowrap; }
+.request-log-usage-none { font-size: 12px; color: var(--codey-muted); cursor: help; white-space: nowrap; }
 
 /* 单元格悬浮明细：标签-读数两列，总量行前置一条分隔线。 */
 .request-log-cell-detail {
   display: grid;
   gap: 4px;
   min-width: 196px;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
 }
 .request-log-cell-detail-title {
@@ -607,22 +640,20 @@
   align-items: center;
   gap: 3px;
   font-family: var(--codey-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--codey-text, #1d1d1f);
+  color: var(--codey-blue);
   line-height: 1.3;
   white-space: nowrap;
 }
 .request-log-cache-read svg {
-  color: var(--codey-muted, #6e6e73);
   flex-shrink: 0;
 }
 
 .request-log-chevron { color: var(--codey-subtle, #8e8e93); justify-self: end; flex-shrink: 0; }
 
-/* 窄容器下的堆叠记录：表格退化为块级，单元格用 display:contents 拆开，
-   伪元素换行使每条记录稳定成三行——模型与判定、供应商与用量、时间与耗时。 */
+/* 窄容器内按模型与判定、供应商与用量、时间与耗时分组换行。 */
 @container reqlog (max-width: 780px) {
   .request-log-stream-header { display: none; }
   .request-log-table { display: block; min-width: 0; }
@@ -661,9 +692,9 @@
   .request-log-cell-tokens > * { order: 40; margin-left: auto; }
   .request-log-cell-tokens::after { content: ""; order: 45; flex: 0 0 100%; height: 0; }
 
-  /* 第三行：时间、协议与耗时块收进一行安静的元数据。 */
+  /* 时间、协议与耗时，空间不足时换行。 */
   .request-log-time-row { order: 50; }
-  .request-log-time { font-size: 11px; font-weight: 400; color: var(--codey-muted, #6e6e73); }
+  .request-log-time { font-size: 13px; font-weight: 500; color: var(--codey-muted, #6e6e73); }
   .request-log-id-line { display: none; }
   .request-log-cell-protocol { order: 52; }
   .request-log-cell-latency { order: 55; margin-left: auto; }
@@ -712,8 +743,7 @@
   text-align: right;
   overflow-wrap: anywhere;
 }
-.request-log-kv .is-accent { color: var(--accent); }
-.request-log-kv .is-warning { color: var(--warning); }
+:where(.request-log-kv) > strong { color: var(--codey-blue); }
 .request-log-panel.is-danger code { color: var(--danger); }
 .request-log-fields {
   display: grid;
