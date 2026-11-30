@@ -61,8 +61,6 @@ const QUOTA_NOTICE_DISMISS_SCRIPT: &str =
     include_str!("../../dist-overlay/inject/quota-notice-dismiss.js");
 const QUOTA_UNLOCK_SCRIPT: &str = include_str!("../../dist-overlay/inject/quota-unlock.js");
 const SETTINGS_OVERLAY_SCRIPT: &str = include_str!("../../dist-overlay/codey-overlay.js");
-const PLUGIN_MARKETPLACE_FIX_SCRIPT: &str =
-    include_str!("../../dist-overlay/inject/plugin-marketplace-fix.js");
 const PROMPT_OPTIMIZE_SCRIPT: &str = include_str!("../../dist-overlay/inject/prompt-optimize.js");
 const CONVERSATION_STATS_SCRIPT: &str =
     include_str!("../../dist-overlay/inject/conversation-stats-inject.js");
@@ -382,17 +380,6 @@ pub fn prepare_injection_scripts(
             Internal,
         ),
         (
-            "plugin-marketplace-compatibility",
-            "插件市场兼容",
-            PLUGIN_MARKETPLACE_FIX_SCRIPT,
-            r#"window.__codeyPluginMarketplaceFixInstalled === true
-              && typeof window.__codeyEnsurePluginBridge === "function"
-              && window.electronBridge?.sendMessageFromView?.__codeyPatched === true
-              ? "插件市场桥接已接管" : """#
-                .to_string(),
-            Internal,
-        ),
-        (
             "prompt-optimize",
             "提示词优化",
             PROMPT_OPTIMIZE_SCRIPT,
@@ -436,7 +423,6 @@ pub fn prepare_injection_scripts(
             + SECURITY_WARNING_SHIELD_SCRIPT.len()
             + QUOTA_NOTICE_DISMISS_SCRIPT.len()
             + QUOTA_UNLOCK_SCRIPT.len()
-            + PLUGIN_MARKETPLACE_FIX_SCRIPT.len()
             + PROMPT_OPTIMIZE_SCRIPT.len()
             + CONVERSATION_STATS_SCRIPT.len()
             + 4096,
@@ -3407,12 +3393,13 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         assert!(!core.contains("codey-settings-overlay-host"));
         assert!(!core.contains("hardDeletedMessageKeys"));
         assert!(core.len() < SETTINGS_OVERLAY_SCRIPT.len());
-        assert!(core.contains("插件市场兼容 injection failed"));
+        assert!(core.contains("会话状态条 injection failed"));
+        assert!(!core.contains("plugin-marketplace-compatibility"));
         assert!(core.contains("window.__codeyInjectionStatus"));
         assert!(prepared.scripts[1].contains("window.userScriptRan = true;"));
         assert!(prepared.scripts[1].contains(r#"status = "executed""#));
         assert!(prepared.scripts[1].contains("用户脚本 1 injection failed"));
-        assert_eq!(prepared.descriptors.len(), 12);
+        assert_eq!(prepared.descriptors.len(), 11);
         let user_script = prepared
             .descriptors
             .iter()
@@ -3449,7 +3436,7 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         assert!(snapshot_script.contains("[\"executed\", \"effective\", \"inactive\"].includes"));
         assert!(snapshot_script.contains("Object.prototype.hasOwnProperty.call"));
         assert!(snapshot_script.contains("模型目录已加载"));
-        assert!(snapshot_script.contains("插件市场桥接已接管"));
+        assert!(snapshot_script.contains("会话状态条已就绪"));
         assert!(snapshot_script.contains("for (const delay of [50, 200, 750])"));
         assert!(!snapshot_script.contains("user-script-1\": () =>"));
         let overlay_load_script = prepared_settings_overlay_load_script();

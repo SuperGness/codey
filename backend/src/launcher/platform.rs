@@ -542,11 +542,18 @@ pub(super) fn windows_codex_launch_environment(
     let home = home.to_str().context("Codex 配置目录不是有效 UTF-8")?;
     let mut environment = environment
         .iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"))
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("CODEX_HOME")
+                && !name.eq_ignore_ascii_case("CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE")
+        })
         .cloned()
         .collect::<Vec<_>>();
-    // Store 激活不继承 Codey 进程的环境，显式使用准备配置时的同一目录。
+    // Store 激活不继承 Codey 进程的环境，显式使用准备配置时的同一目录，并解锁内置 Windows Computer Use。
     environment.push(("CODEX_HOME".to_string(), home.to_string()));
+    environment.push((
+        "CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE".to_string(),
+        "1".to_string(),
+    ));
     Ok(environment)
 }
 
@@ -2687,6 +2694,10 @@ mod compatibility_tests {
             "model = 'custom-model'\n"
         );
         assert!(environment.contains(&("CODEY_TEST_WRAPPER".into(), "enabled".into())));
+        assert!(environment.contains(&(
+            "CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE".into(),
+            "1".into()
+        )));
     }
 
     #[test]

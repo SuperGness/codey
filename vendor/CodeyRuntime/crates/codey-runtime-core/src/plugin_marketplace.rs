@@ -10,13 +10,17 @@ const OPENAI_CURATED_MARKETPLACE: &str = "openai-curated";
 const OPENAI_API_CURATED_MARKETPLACE: &str = "openai-api-curated";
 const LEGACY_REMOTE_MARKETPLACE: &str = "openai-curated-remote";
 const CODEY_CURATED_MARKETPLACE: &str = "codey-curated";
-const ROLE_SPECIFIC_PLUGINS_MARKETPLACE: &str = "role-specific-plugins";
+const LEGACY_CODEY_LOCAL_MARKETPLACE: &str = "codey-local";
+const LEGACY_CODEY_COMPUTER_USE_PLUGIN: &str = "codey-computer-use";
+const LEGACY_CODEY_COMPUTER_USE_PLUGIN_ID: &str = "codey-computer-use@codey-local";
+const LEGACY_CODEY_COMPUTER_USE_OWNER: &[u8] = b"Codey managed computer-use plugin v1\n";
 const CODEY_CURATED_MARKETPLACE_ZIP: &[u8] =
     include_bytes!("../../../assets/plugin-marketplaces/openai-curated-remote.zip");
 
 pub fn ensure_openai_curated_marketplace_config(home: &Path) -> anyhow::Result<bool> {
     ensure_managed_remote_registration_available(home)?;
     let mut changed = cleanup_managed_reserved_marketplace_configs(home)?;
+    changed |= retire_managed_legacy_computer_use(home)?;
     if let Some(remote_marketplace_root) = local_openai_curated_remote_marketplace_root(home)? {
         rewrite_marketplace_name(&remote_marketplace_root)?;
         changed |= ensure_marketplace_configs(
@@ -35,23 +39,6 @@ pub fn ensure_openai_curated_remote_marketplace_config(home: &Path) -> anyhow::R
     };
     rewrite_marketplace_name(&marketplace_root)?;
     ensure_marketplace_configs(home, &[CODEY_CURATED_MARKETPLACE], &marketplace_root)
-}
-
-pub fn ensure_role_specific_plugins_marketplace_config(home: &Path) -> anyhow::Result<bool> {
-    let Some(marketplace_root) = local_role_specific_plugins_marketplace_root(home)? else {
-        return Ok(false);
-    };
-    let plugin_ids =
-        local_marketplace_plugin_names(&marketplace_root, ROLE_SPECIFIC_PLUGINS_MARKETPLACE)?
-            .into_iter()
-            .map(|name| format!("{name}@{ROLE_SPECIFIC_PLUGINS_MARKETPLACE}"))
-            .collect::<Vec<_>>();
-    ensure_marketplace_configs_with_plugins(
-        home,
-        &[ROLE_SPECIFIC_PLUGINS_MARKETPLACE],
-        &marketplace_root,
-        &plugin_ids,
-    )
 }
 
 pub fn ensure_openai_curated_remote_marketplace_available(
@@ -76,10 +63,11 @@ pub fn openai_curated_marketplace_status(home: &Path) -> MarketplaceStatus {
         .ok()
         .flatten();
     let snapshot = ConfigManager::for_home(home).load().ok();
-    let reserved_present = snapshot
-        .as_deref()
-        .is_some_and(|snapshot| managed_reserved_marketplace_in_doc(snapshot.document(), home));
-    let config_registered = !reserved_present
+    let legacy_present = snapshot.as_deref().is_some_and(|snapshot| {
+        managed_reserved_marketplace_in_doc(snapshot.document(), home)
+            || managed_legacy_computer_use_in_doc(snapshot.document(), home)
+    }) || managed_legacy_computer_use_dir_exists(home);
+    let config_registered = !legacy_present
         && remote_marketplace_root
             .as_deref()
             .map(|remote_root| {
@@ -135,14 +123,6 @@ fn local_openai_curated_marketplace_root(home: &Path) -> anyhow::Result<Option<P
     local_marketplace_root_from_root(&root, OPENAI_CURATED_MARKETPLACE)
 }
 
-fn local_role_specific_plugins_marketplace_root(home: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let root = home
-        .join(".tmp")
-        .join("marketplaces")
-        .join(ROLE_SPECIFIC_PLUGINS_MARKETPLACE);
-    local_marketplace_root_from_root(&root, ROLE_SPECIFIC_PLUGINS_MARKETPLACE)
-}
-
 fn local_marketplace_root_from_root(
     root: &Path,
     marketplace_name: &str,
@@ -170,37 +150,6 @@ fn local_marketplace_root_from_root(
         return Ok(None);
     }
     Ok(Some(root.to_path_buf()))
-}
-
-fn local_marketplace_plugin_names(
-    root: &Path,
-    marketplace_name: &str,
-) -> anyhow::Result<Vec<String>> {
-    let marketplace_path = root
-        .join(".agents")
-        .join("plugins")
-        .join("marketplace.json");
-    let text = std::fs::read_to_string(&marketplace_path)
-        .with_context(|| format!("failed to read {}", marketplace_path.display()))?;
-    let marketplace: serde_json::Value = serde_json::from_str(&text)
-        .with_context(|| format!("failed to parse {}", marketplace_path.display()))?;
-    if marketplace.get("name").and_then(serde_json::Value::as_str) != Some(marketplace_name) {
-        return Ok(Vec::new());
-    }
-    Ok(marketplace
-        .get("plugins")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|plugin| {
-            plugin
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_string)
-        })
-        .collect())
 }
 
 fn local_openai_curated_remote_marketplace_root(home: &Path) -> anyhow::Result<Option<PathBuf>> {
@@ -382,6 +331,13 @@ fn extract_zip_exact(bytes: &[u8], destination: &Path) -> anyhow::Result<()> {
             .by_index(index)
             .with_context(|| format!("failed to read zip entry {index}"))?;
         let relative_path = safe_zip_path(file.name())?;
+        if relative_path.starts_with("__MACOSX")
+            || relative_path
+                .file_name()
+                .is_some_and(|name| name == ".DS_Store")
+        {
+            continue;
+        }
         let output_path = destination.join(relative_path);
         if file.is_dir() {
             std::fs::create_dir_all(&output_path)
@@ -505,27 +461,13 @@ fn ensure_marketplace_configs(
     marketplace_names: &[&str],
     marketplace_root: &Path,
 ) -> anyhow::Result<bool> {
-    ensure_marketplace_configs_with_plugins(home, marketplace_names, marketplace_root, &[])
-}
-
-fn ensure_marketplace_configs_with_plugins(
-    home: &Path,
-    marketplace_names: &[&str],
-    marketplace_root: &Path,
-    plugin_ids: &[String],
-) -> anyhow::Result<bool> {
     let manager = ConfigManager::for_home(home);
     let snapshot = manager.load()?;
     let existing = std::str::from_utf8(snapshot.raw())
         .with_context(|| format!("failed to read UTF-8 {}", manager.path().display()))?;
     let without_bom = existing.trim_start_matches('\u{feff}');
     let mut doc = (*snapshot.document()).clone();
-    merge_marketplace_configs_and_plugins_into_doc(
-        &mut doc,
-        marketplace_names,
-        marketplace_root,
-        plugin_ids,
-    )?;
+    merge_marketplace_configs_into_doc(&mut doc, marketplace_names, marketplace_root)?;
     let updated = ensure_trailing_newline(doc.to_string());
     if updated.as_bytes() == without_bom.as_bytes() {
         return Ok(false);
@@ -534,9 +476,210 @@ fn ensure_marketplace_configs_with_plugins(
         Some(snapshot.revision()),
         doc,
         "register plugin marketplace without changing provider configuration",
-        "plugin_marketplace.ensure_marketplace_configs_with_plugins",
+        "plugin_marketplace.ensure_marketplace_configs",
     )?;
     Ok(true)
+}
+
+/// Retires Codey-managed legacy `codey-computer-use@codey-local` registrations
+/// and owned directories. Custom `codey-local` marketplaces or unowned files
+/// are preserved untouched.
+pub fn retire_managed_legacy_computer_use(home: &Path) -> anyhow::Result<bool> {
+    let mut changed = false;
+    let manager = ConfigManager::for_home(home);
+    let snapshot = manager.load()?;
+    if managed_legacy_computer_use_in_doc(snapshot.document(), home) {
+        let mut doc = (*snapshot.document()).clone();
+        let roots = managed_legacy_codey_local_roots(home);
+        let custom_codey_local = doc
+            .get("marketplaces")
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get(LEGACY_CODEY_LOCAL_MARKETPLACE))
+            .is_some_and(|entry| {
+                !entry.as_table().is_some_and(|table| {
+                    roots
+                        .iter()
+                        .any(|root| marketplace_table_points_to_root(table, root))
+                })
+            });
+        if !custom_codey_local {
+            let mut remove_marketplaces_table = false;
+            if let Some(marketplaces) = doc.get_mut("marketplaces").and_then(Item::as_table_mut) {
+                if marketplaces
+                    .remove(LEGACY_CODEY_LOCAL_MARKETPLACE)
+                    .is_some()
+                {
+                    changed = true;
+                }
+                remove_marketplaces_table = marketplaces.is_empty();
+            }
+            if remove_marketplaces_table {
+                doc.as_table_mut().remove("marketplaces");
+            }
+            let mut remove_plugins_table = false;
+            if let Some(plugins) = doc.get_mut("plugins").and_then(Item::as_table_mut) {
+                if plugins
+                    .remove(LEGACY_CODEY_COMPUTER_USE_PLUGIN_ID)
+                    .is_some()
+                {
+                    changed = true;
+                }
+                remove_plugins_table = plugins.is_empty();
+            }
+            if remove_plugins_table {
+                doc.as_table_mut().remove("plugins");
+            }
+            if changed {
+                manager.replace_document(
+                    Some(snapshot.revision()),
+                    doc,
+                    "retire Codey-managed legacy computer-use plugin registration",
+                    "plugin_marketplace.retire_managed_legacy_computer_use",
+                )?;
+            }
+        }
+    }
+    changed |= retire_managed_legacy_computer_use_files(home)?;
+    Ok(changed)
+}
+
+fn managed_legacy_codey_local_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![home.join(".tmp/marketplaces/codey-local")];
+    if let Ok(canonical) = home.canonicalize() {
+        let candidate = canonical.join(".tmp/marketplaces/codey-local");
+        if !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    }
+    roots
+}
+
+fn managed_legacy_computer_use_in_doc(doc: &DocumentMut, home: &Path) -> bool {
+    let roots = managed_legacy_codey_local_roots(home);
+    let codey_local_entry = doc
+        .get("marketplaces")
+        .and_then(Item::as_table_like)
+        .and_then(|table| table.get(LEGACY_CODEY_LOCAL_MARKETPLACE));
+    let managed_marketplace = codey_local_entry.is_some_and(|entry| {
+        entry.as_table().is_some_and(|table| {
+            roots
+                .iter()
+                .any(|root| marketplace_table_points_to_root(table, root))
+        })
+    });
+    if codey_local_entry.is_some() && !managed_marketplace {
+        return false;
+    }
+    let managed_plugin = doc
+        .get("plugins")
+        .and_then(Item::as_table_like)
+        .is_some_and(|table| table.contains_key(LEGACY_CODEY_COMPUTER_USE_PLUGIN_ID));
+    managed_marketplace || managed_plugin
+}
+
+fn is_owned_legacy_computer_use_dir(root: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let marker = root.join(".codey-owner");
+    let Ok(marker_meta) = std::fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    marker_meta.is_file()
+        && !marker_meta.file_type().is_symlink()
+        && std::fs::read(&marker).is_ok_and(|bytes| bytes == LEGACY_CODEY_COMPUTER_USE_OWNER)
+}
+
+fn is_owned_legacy_computer_use_cache_dir(plugin_cache_dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(plugin_cache_dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let check_manifest = |dir: &Path| -> bool {
+        let manifest_path = dir.join(".codex-plugin/plugin.json");
+        let Ok(m_meta) = std::fs::symlink_metadata(&manifest_path) else {
+            return false;
+        };
+        if !m_meta.is_file() || m_meta.file_type().is_symlink() {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&manifest_path) else {
+            return false;
+        };
+        let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        manifest.get("name").and_then(serde_json::Value::as_str)
+            == Some(LEGACY_CODEY_COMPUTER_USE_PLUGIN)
+            && manifest
+                .get("author")
+                .and_then(|author| author.get("name"))
+                .and_then(serde_json::Value::as_str)
+                == Some("Codey")
+    };
+    if check_manifest(plugin_cache_dir) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(plugin_cache_dir) else {
+        return false;
+    };
+    let mut saw_child = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(child_meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if child_meta.file_type().is_symlink() || !child_meta.is_dir() || !check_manifest(&path) {
+            return false;
+        }
+        saw_child = true;
+    }
+    saw_child
+}
+
+fn managed_legacy_computer_use_dir_exists(home: &Path) -> bool {
+    is_owned_legacy_computer_use_dir(&home.join(".tmp/marketplaces/codey-local"))
+        || is_owned_legacy_computer_use_cache_dir(
+            &home
+                .join("plugins/cache")
+                .join(LEGACY_CODEY_LOCAL_MARKETPLACE)
+                .join(LEGACY_CODEY_COMPUTER_USE_PLUGIN),
+        )
+}
+
+fn retire_managed_legacy_computer_use_files(home: &Path) -> anyhow::Result<bool> {
+    let mut removed = false;
+    let marketplaces_parent = home.join(".tmp/marketplaces");
+    let root = marketplaces_parent.join(LEGACY_CODEY_LOCAL_MARKETPLACE);
+    if is_owned_legacy_computer_use_dir(&root) {
+        std::fs::remove_dir_all(&root)
+            .with_context(|| format!("failed to remove {}", root.display()))?;
+        removed = true;
+        if std::fs::symlink_metadata(&marketplaces_parent)
+            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        {
+            let _ = std::fs::remove_dir(&marketplaces_parent);
+        }
+    }
+    let cache_marketplace_dir = home
+        .join("plugins/cache")
+        .join(LEGACY_CODEY_LOCAL_MARKETPLACE);
+    let cache_plugin_dir = cache_marketplace_dir.join(LEGACY_CODEY_COMPUTER_USE_PLUGIN);
+    if std::fs::symlink_metadata(&cache_marketplace_dir)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        && is_owned_legacy_computer_use_cache_dir(&cache_plugin_dir)
+    {
+        std::fs::remove_dir_all(&cache_plugin_dir)
+            .with_context(|| format!("failed to remove {}", cache_plugin_dir.display()))?;
+        removed = true;
+        let _ = std::fs::remove_dir(&cache_marketplace_dir);
+    }
+    Ok(removed)
 }
 
 pub fn cleanup_managed_reserved_marketplace_configs(home: &Path) -> anyhow::Result<bool> {
@@ -615,11 +758,10 @@ fn marketplace_table_points_to_root(table: &Table, root: &Path) -> bool {
     source_type == "local" && managed_marketplace_path_matches(source, root)
 }
 
-fn merge_marketplace_configs_and_plugins_into_doc(
+fn merge_marketplace_configs_into_doc(
     doc: &mut DocumentMut,
     marketplace_names: &[&str],
     marketplace_root: &Path,
-    plugin_ids: &[String],
 ) -> anyhow::Result<()> {
     let marketplaces = table_mut_or_insert(doc, "marketplaces")?;
     for marketplace_name in marketplace_names {
@@ -650,39 +792,17 @@ fn merge_marketplace_configs_and_plugins_into_doc(
         marketplaces[marketplace_name]["source"] =
             toml_edit::value(marketplace_config_path(marketplace_root));
     }
-    if !plugin_ids.is_empty() {
-        let plugins = table_mut_or_insert(doc, "plugins")?;
-        for plugin_id in plugin_ids {
-            let existing_enabled = plugins
-                .get(plugin_id)
-                .and_then(Item::as_table)
-                .and_then(|table| table.get("enabled"))
-                .and_then(Item::as_bool);
-            if plugins.get(plugin_id).and_then(Item::as_table).is_none() {
-                plugins[plugin_id] = toml_edit::table();
-            }
-            if existing_enabled.is_none() {
-                plugins[plugin_id]["enabled"] = toml_edit::value(true);
-            }
-        }
-    }
     Ok(())
 }
 
 #[cfg(test)]
-fn merge_marketplace_configs_and_plugins_into_text(
+fn merge_marketplace_configs_into_text(
     config_text: &str,
     marketplace_names: &[&str],
     marketplace_root: &Path,
-    plugin_ids: &[String],
 ) -> anyhow::Result<String> {
     let mut doc = parse_toml_document(config_text)?;
-    merge_marketplace_configs_and_plugins_into_doc(
-        &mut doc,
-        marketplace_names,
-        marketplace_root,
-        plugin_ids,
-    )?;
+    merge_marketplace_configs_into_doc(&mut doc, marketplace_names, marketplace_root)?;
     Ok(ensure_trailing_newline(doc.to_string()))
 }
 
@@ -837,30 +957,6 @@ mod tests {
         .unwrap();
     }
 
-    fn write_role_specific_marketplace(home: &Path) {
-        let root = home
-            .join(".tmp")
-            .join("marketplaces")
-            .join("role-specific-plugins");
-        std::fs::create_dir_all(root.join(".agents").join("plugins")).unwrap();
-        for plugin in [
-            "sales",
-            "data-analytics",
-            "product-design",
-            "financial-markets",
-            "customer-support",
-        ] {
-            write_plugin_manifest(&root, plugin);
-        }
-        std::fs::write(
-            root.join(".agents")
-                .join("plugins")
-                .join("marketplace.json"),
-            r#"{"name":"role-specific-plugins","plugins":[{"name":"sales"},{"name":"data-analytics"},{"name":"product-design"},{"name":"financial-markets"},{"name":"customer-support"}]}"#,
-        )
-        .unwrap();
-    }
-
     #[test]
     fn damaged_managed_snapshots_are_replaced_and_preserved() {
         for damage in [
@@ -1006,11 +1102,10 @@ mod tests {
         let config =
             "[marketplaces.codey-curated]\nsource_type = \"local\"\nsource = \"/missing/custom\"\n";
         assert!(
-            merge_marketplace_configs_and_plugins_into_text(
+            merge_marketplace_configs_into_text(
                 config,
                 &[CODEY_CURATED_MARKETPLACE],
                 Path::new("/managed/plugins-remote"),
-                &[]
             )
             .is_err()
         );
@@ -1147,76 +1242,59 @@ source = {}
     }
 
     #[test]
-    fn ensure_role_specific_plugins_marketplace_config_repairs_installed_plugin_entries() {
+    fn retire_managed_legacy_computer_use_cleans_owned_state_and_preserves_custom() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        write_role_specific_marketplace(home);
+        let canonical_home = home.canonicalize().unwrap();
+        let managed_root = canonical_home.join(".tmp/marketplaces/codey-local");
+        std::fs::create_dir_all(managed_root.join("plugins/codey-computer-use")).unwrap();
+        std::fs::write(
+            managed_root.join(".codey-owner"),
+            LEGACY_CODEY_COMPUTER_USE_OWNER,
+        )
+        .unwrap();
+        let cache_dir =
+            home.join("plugins/cache/codey-local/codey-computer-use/1.0.0+abc/.codex-plugin");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            cache_dir.join("plugin.json"),
+            r#"{"name":"codey-computer-use","author":{"name":"Codey"}}"#,
+        )
+        .unwrap();
         std::fs::write(
             home.join("config.toml"),
-            "model_provider = \"custom\"\nexperimental_bearer_token = \"sk-redacted\"\n",
+            format!(
+                "model = \"gpt-5\"\n\n[marketplaces.codey-local]\nsource_type = \"local\"\nsource = {}\n\n[plugins.\"codey-computer-use@codey-local\"]\nenabled = true\n\n[plugins.\"sales@codey-curated\"]\nenabled = true\n",
+                toml_edit::value(managed_root.to_string_lossy().as_ref()),
+            ),
         )
         .unwrap();
 
-        let changed = ensure_role_specific_plugins_marketplace_config(home).unwrap();
+        assert!(!openai_curated_marketplace_status(home).config_registered);
+        assert!(retire_managed_legacy_computer_use(home).unwrap());
+        assert!(!retire_managed_legacy_computer_use(home).unwrap());
+        assert!(!home.join(".tmp/marketplaces/codey-local").exists());
+        assert!(
+            !home
+                .join("plugins/cache/codey-local/codey-computer-use")
+                .exists()
+        );
 
-        assert!(changed);
-        let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
-        let parsed = config.parse::<DocumentMut>().unwrap();
-        assert_eq!(
-            parsed["marketplaces"]["role-specific-plugins"]["source_type"].as_str(),
-            Some("local")
+        let parsed = std::fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(parsed.get("marketplaces").is_none());
+        assert!(
+            parsed["plugins"]
+                .get("codey-computer-use@codey-local")
+                .is_none()
         );
         assert_eq!(
-            parsed["marketplaces"]["role-specific-plugins"]["source"].as_str(),
-            Some(
-                expected_marketplace_path(
-                    &home
-                        .join(".tmp")
-                        .join("marketplaces")
-                        .join("role-specific-plugins"),
-                )
-                .as_str()
-            )
-        );
-        for plugin in [
-            "sales@role-specific-plugins",
-            "data-analytics@role-specific-plugins",
-            "product-design@role-specific-plugins",
-            "financial-markets@role-specific-plugins",
-            "customer-support@role-specific-plugins",
-        ] {
-            assert_eq!(parsed["plugins"][plugin]["enabled"].as_bool(), Some(true));
-        }
-        assert_eq!(
-            parsed["experimental_bearer_token"].as_str(),
-            Some("sk-redacted")
-        );
-    }
-
-    #[test]
-    fn ensure_role_specific_plugins_marketplace_config_preserves_disabled_plugin_choice() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
-        write_role_specific_marketplace(home);
-        std::fs::write(
-            home.join("config.toml"),
-            "[plugins.\"sales@role-specific-plugins\"]\nenabled = false\n",
-        )
-        .unwrap();
-
-        let changed = ensure_role_specific_plugins_marketplace_config(home).unwrap();
-
-        assert!(changed);
-        let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
-        let parsed = config.parse::<DocumentMut>().unwrap();
-        assert_eq!(
-            parsed["plugins"]["sales@role-specific-plugins"]["enabled"].as_bool(),
-            Some(false)
-        );
-        assert_eq!(
-            parsed["plugins"]["customer-support@role-specific-plugins"]["enabled"].as_bool(),
+            parsed["plugins"]["sales@codey-curated"]["enabled"].as_bool(),
             Some(true)
         );
+        assert!(openai_curated_marketplace_status(home).config_registered);
     }
 
     #[test]

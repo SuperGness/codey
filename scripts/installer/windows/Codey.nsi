@@ -42,8 +42,6 @@ Section "Codey" SEC_CODEY
   SetOutPath "$INSTDIR\licenses\FastCtx"
   File "${PROJECT_ROOT}\licenses\FastCtx\LICENSE-APACHE"
   File "${PROJECT_ROOT}\licenses\FastCtx\NOTICE"
-  SetOutPath "$INSTDIR\licenses\ComputerUse"
-  File "${PROJECT_ROOT}\vendor\ComputerUse\LICENSE"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 

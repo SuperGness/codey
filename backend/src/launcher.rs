@@ -2320,12 +2320,7 @@ impl CodeyRuntime {
         }
         stage_timings.mark("validateRouterProviderMs");
         let (storage_result, local_router_result) = tokio::join!(
-            prepare_startup_storage(
-                home,
-                config,
-                startup_profile.as_ref(),
-                &mut stage_timings,
-            ),
+            prepare_startup_storage(home, config, startup_profile.as_ref(), &mut stage_timings,),
             async {
                 if config.local_router_enabled {
                     LocalRouter::start_with_usage(config, account_usage_cache)
@@ -2348,6 +2343,21 @@ impl CodeyRuntime {
             (Err(storage_error), Err(_)) => return Err(storage_error),
         };
         stage_timings.mark("storageCatalogAndRouterMs");
+        let legacy_home = home.to_path_buf();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            crate::plugin_marketplace::retire_legacy_computer_use(&legacy_home)
+        })
+        .await
+        .context("清理已退役的旧桌面插件任务异常退出")
+        .and_then(|result| result)
+        {
+            error_log::record_failure(
+                "patch_failed",
+                "retire_legacy_computer_use",
+                format!("{error:#}"),
+                serde_json::json!({ "codexHome": home }),
+            );
+        }
         let prepared_provider_state =
             if let (Some(startup_profile), Some(local_router), Some(startup_catalog)) = (
                 startup_profile.as_ref(),

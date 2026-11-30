@@ -153,7 +153,6 @@ export function App({
     });
   const [pluginMarketplaceStatus, setPluginMarketplaceStatus] =
     useState<PluginMarketplaceStatus | null>(null);
-  const [computerUseNotice, setComputerUseNotice] = useState<Notice | null>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(
     null,
   );
@@ -1186,25 +1185,6 @@ export function App({
     });
   }
 
-  async function prepareComputerUse() {
-    await runOperation("prepare-computer-use", async () => {
-      setComputerUseNotice(null);
-      try {
-        const result = await withTimeout(
-          invoke<PluginMarketplaceStatus>("prepare_computer_use"),
-          30_000,
-          "桌面插件准备超时，请重新打开设置检查状态",
-        );
-        setPluginMarketplaceStatus(result);
-        setComputerUseNotice(result.computerUse?.ready
-          ? { tone: "success", text: "桌面插件已准备，请在 Codex 插件页面安装或更新 Codey Computer Use。" }
-          : { tone: "error", text: "桌面插件尚未准备完整，请重新准备。" });
-      } catch (error) {
-        setComputerUseNotice({ tone: "error", text: errorText(error) });
-      }
-    });
-  }
-
   function askRepairCodexConfig() {
     if (isBusy) return;
     setConfirmation({
@@ -1255,9 +1235,6 @@ export function App({
   });
   const handleRepairPluginMarketplace = useStableEvent(
     () => void repairPluginMarketplace(),
-  );
-  const handlePrepareComputerUse = useStableEvent(
-    () => void prepareComputerUse(),
   );
   const handleRestartCodex = useStableEvent(askRestartCodex);
   const handleFooterUpdateClick = useStableEvent(() => void checkForUpdates());
@@ -1655,8 +1632,6 @@ export function App({
                 isBusy={isBusy}
                 pluginMarketplaceStatus={pluginMarketplaceStatus}
                 onRepairPluginMarketplace={handleRepairPluginMarketplace}
-                onPrepareComputerUse={handlePrepareComputerUse}
-                computerUseNotice={computerUseNotice}
                 configRepairNotice={configRepairNotice}
               />
               <div className="overview-config">

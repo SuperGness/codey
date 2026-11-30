@@ -599,7 +599,6 @@ if (import.meta.env.DEV) {
     let activePluginConfigContent: string | null = null;
     const configHash = async (text: string) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))), byte => byte.toString(16).padStart(2, "0")).join("");
     const extensionsPreview = createCodexExtensionsPreview(previewClientPlatform);
-    let computerUseReady = false;
     const previewPackageUploads = new Map<string, { name: string; size: number; signature: string }>();
     window.__codeyInvokeApi = async (command, args) => {
       console.log(`[Mock API Call] ${command}`, args);
@@ -608,17 +607,11 @@ if (import.meta.env.DEV) {
 
       if (command === "codex_extensions") return extensionsPreview(args?.request as Record<string, unknown>);
 
-      if (command === "plugin_marketplace_status" || command === "repair_plugin_marketplace" || command === "prepare_computer_use") {
-        const supported = previewClientPlatform === "macos" || previewClientPlatform === "windows";
-        if (command === "prepare_computer_use") {
-          if (!supported) throw new Error("当前平台不支持桌面工具");
-          computerUseReady = true;
-        }
+      if (command === "plugin_marketplace_status" || command === "repair_plugin_marketplace") {
         return {
           status: "ready", needsRepair: false,
           officialMarketplace: false, remoteMarketplace: true,
           remoteRegistered: true, managedConfigCompatible: true,
-          computerUse: { supported, ready: computerUseReady },
         };
       }
 
@@ -842,14 +835,6 @@ if (import.meta.env.DEV) {
               visibility: "internal",
               status: "effective",
               detail: "渲染器控制与按需加载 API 可用",
-            },
-            {
-              id: "plugin-marketplace-compatibility",
-              name: "插件市场兼容",
-              source: "builtin",
-              visibility: "internal",
-              status: "effective",
-              detail: "插件市场桥接已接管",
             },
           ],
           fastContextToolsActive: previewConfig.fastContextTools,

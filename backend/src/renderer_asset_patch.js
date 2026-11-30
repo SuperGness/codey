@@ -79,6 +79,8 @@
     "bluetooth_signal_ready",
     "removeConversationBrowserStateIfEmpty(",
     "request-user-input-auto-resolution-changed",
+    "isComputerUseGateEnabled:",
+    "electron-desktop-features-changed",
   ];
   const rendererGateFailureExcerpts = (source) => {
     const excerpts = [];
@@ -235,7 +237,9 @@
     { "allOf": ["chatgpt-work-flat-project-sidebar-mode-v2", "SIDEBAR_PROJECT_THREAD_ORDERS", "manualThreadIds:"] },
     { "allOf": ["bluetooth_signal_ready", "hands_free", "Microphone input ended"] },
     { "allOf": ["removeConversationBrowserStateIfEmpty(", "ownerRoutePathsByConversation.delete(", "evictConversation("] },
-    { "allOf": ["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"] }
+    { "allOf": ["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"] },
+    { "allOf": ["isComputerUseGateEnabled:", "areRequiredFeaturesEnabled:", "windows_computer_use"] },
+    { "allOf": ["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"] }
   ]/*end-codey-renderer-patch-rules*/;
   const jsRendererPatchRules = rendererPatchRules.filter((rule) => rule.kind !== "css");
   const hostedTurnCall = "(globalThis.__codeyModelWhitelistPatch?.hostedTurnCall??((t,m,...a)=>t[m](...a)))";
@@ -883,6 +887,59 @@
         /(\b([$A-Z_a-z][$\w]*)=)[$A-Z_a-z][$\w]*&&![$A-Z_a-z][$\w]*&&null!=[$A-Z_a-z][$\w]*\?\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\([$A-Z_a-z][$\w]*\):null(?=[^;]{0,200};let [$A-Z_a-z][$\w]*=\2(?:,[$A-Z_a-z][$\w]*)?;return[^;]{0,200}?\{serviceTierAccess:)/g,
         (_match, assignment) => `${assignment}{fast:!0,ultrafast:!0}`,
         "service tier access state",
+      );
+    }
+    if (
+      !source.includes("/*codey-computer-use-gate*/") &&
+      source.includes("isComputerUseGateEnabled:") &&
+      source.includes("areRequiredFeaturesEnabled:") &&
+      source.includes("windows_computer_use")
+    ) {
+      // 解锁 Codex 内置 Computer Use（macOS / Windows）：放行客户端 Statsig 灰度门禁
+      // 与 Windows 账号侧 beta_settings 检查，保留管理员 allowBrowserAndComputerUse
+      // 策略及用户 config.toml 中显式关闭 computer_use 的开关。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /,(?<winBeta>[$A-Z_a-z][$\w]*)="windows"===[$A-Z_a-z][$\w]*&&![$A-Z_a-z][$\w]*,(?<winGate>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*&&\k<winBeta>;(?=[\s\S]{0,1600}?beta_settings\?\.windows_computer_use)/g,
+        (...args) => {
+          const { winBeta, winGate } = args.at(-1);
+          return `,${winBeta}=/*codey-computer-use-win-beta*/!1,${winGate}=!1;`;
+        },
+        "windows computer use beta requirement",
+      );
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<prefix>\{areRequirementsPending:[$A-Z_a-z][$\w]*,areRequiredFeaturesEnabled:[$A-Z_a-z][$\w]*,[^{}]{0,240}?isComputerUseGateEnabled:)[$A-Z_a-z][$\w]*(?<suffix>,isHostCompatiblePlatform:"macOS"===[$A-Z_a-z][$\w]*\|\|"windows"===[$A-Z_a-z][$\w]*,isPlatformLoading:[$A-Z_a-z][$\w]*,windowType:"electron"\})/g,
+        (...args) => {
+          const { prefix, suffix } = args.at(-1);
+          return `${prefix}/*codey-computer-use-gate*/!0${suffix}`;
+        },
+        "computer use availability gate",
+      );
+    }
+    if (
+      !source.includes("/*codey-cua-features*/") &&
+      source.includes("electron-desktop-features-changed") &&
+      source.includes("browserUseTinysky:") &&
+      source.includes("nodeReplEnforceModelCheck:") &&
+      source.includes("deferCuaTools:")
+    ) {
+      // 确保离线或 API Key / 本地路由模式下及时向 Electron 主进程同步桌面特性，
+      // 启用 unified-computer-use（cua_repl）直出工具并关闭 node_repl 官方模型名限制。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<head>\.isLoading\|\|)(?:![$A-Z_a-z][$\w]*&&"statsig-disabled"===[$A-Z_a-z][$\w]*\.reason\|\|)(?=[\s\S]{0,300}?\.dispatchMessage\("electron-desktop-features-changed",\{)/g,
+        (...args) => `${args.at(-1).head}/*codey-desktop-features-sync*/`,
+        "desktop features sync statsig guard",
+      );
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<head>\.dispatchMessage\("electron-desktop-features-changed",\{[\s\S]{0,600}?\bdeferCuaTools:)[$A-Z_a-z][$\w]*(?<mid1>,[\s\S]{0,600}?\bbrowserUseTinysky:)[$A-Z_a-z][$\w]*(?<mid2>,[\s\S]{0,600}?\bcomputerUse:[$A-Z_a-z][$\w]*\.available,[\s\S]{0,240}?\bnodeReplEnforceModelCheck:)[$A-Z_a-z][$\w]*(?=,)/g,
+        (...args) => {
+          const { head, mid1, mid2 } = args.at(-1);
+          return `${head}/*codey-cua-features*/!1${mid1}!0${mid2}!1`;
+        },
+        "desktop computer use runtime features",
       );
     }
     patched = patchPerformanceAndPrewarmGates(patched, source);
