@@ -2,7 +2,7 @@
    Feature Policy Card & Webhook Card
    ========================================================================== */
 
-/* 功能开关：卡片内的单列设置行。左侧彩色图标块，标题与开关同行、说明在下；分隔线从文字起始处开始。 */
+/* 功能开关：卡片内的单列设置行。左侧图标，标题与开关同行、说明在下；分隔线从文字起始处开始。 */
 .feature-grid {
   --feature-icon: 26px;
   --feature-gap: 11px;
@@ -32,6 +32,8 @@
   width: var(--feature-icon, 26px);
   height: var(--feature-icon, 26px);
   border-radius: 7px;
+  background: var(--codey-surface-sunken);
+  color: var(--codey-muted);
 }
 
 .feature-card > .feature-card-header,

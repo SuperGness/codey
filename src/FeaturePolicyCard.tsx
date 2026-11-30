@@ -609,7 +609,7 @@ function FeaturePolicyCardComponent({
             {/* GPU 渲染模式：仅 Windows 客户端展示 */}
             {isWindowsClient && (
               <div className={`feature-card gpu-mode-card full-width-card ${gpuLaunchMode.value !== "off" ? "active" : ""}`}>
-                <span className="feature-card-icon" data-tone="graphite" aria-hidden="true">
+                <span className="feature-card-icon" aria-hidden="true">
                   <IconCpu2 size={15} />
                 </span>
                 <div className="feature-card-header">
@@ -663,7 +663,7 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.slimCodexPet ? "active" : ""}`}
             >
-              <span className="feature-card-icon" data-tone="orange" aria-hidden="true">
+              <span className="feature-card-icon" aria-hidden="true">
                 <IconPaw size={15} />
               </span>
               <div className="feature-card-header">
@@ -689,7 +689,7 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${fastContextToolsEnabled ? "active" : ""}`}
             >
-              <span className="feature-card-icon" data-tone="blue" aria-hidden="true">
+              <span className="feature-card-icon" aria-hidden="true">
                 <IconFileSearch size={15} />
               </span>
               <div className="feature-card-header">
@@ -730,7 +730,7 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.scopeGuard ? "active" : ""}`}
             >
-              <span className="feature-card-icon" data-tone="green" aria-hidden="true">
+              <span className="feature-card-icon" aria-hidden="true">
                 <IconShieldCode size={15} />
               </span>
               <div className="feature-card-header">
@@ -756,7 +756,7 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.hideFullAccessWarning ? "active" : ""}`}
             >
-              <span className="feature-card-icon" data-tone="purple" aria-hidden="true">
+              <span className="feature-card-icon" aria-hidden="true">
                 <IconBellOff size={15} />
               </span>
               <div className="feature-card-header">

@@ -15,7 +15,7 @@
   margin-right: 4px;
 }
 
-/* 运行状态：三张并排的状态卡片，顶部是语义色图标块与状态胶囊，点击展开对应诊断。 */
+/* 运行状态：三张并排的状态卡片，状态标签用颜色区分运行情况，点击展开对应诊断。 */
 .operations-status-cards {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -86,9 +86,8 @@
   flex: none;
   place-items: center;
   border-radius: 8px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 80%, #ffffff), var(--tone));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 2px 6px -1px color-mix(in srgb, var(--tone) 50%, transparent);
-  color: #ffffff;
+  background: var(--codey-surface-sunken);
+  color: var(--codey-muted);
 }
 
 .status-strip-title {

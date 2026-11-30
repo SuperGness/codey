@@ -1,7 +1,3 @@
-/*
- * 视觉语言：液态玻璃。导航、工具条与浮层是悬浮在内容之上的半透明玻璃，
- * 内容层是近白画布上的大圆角实色卡片；圆角按外壳向内同心递减，按钮与标签为胶囊形。
- */
 :root,
 :host {
   color-scheme: light;
@@ -58,11 +54,6 @@
   --codey-tint-green: #34c759;
   --codey-tint-orange: #ff9500;
   --codey-tint-red: #ff3b30;
-  --codey-tint-purple: #af52de;
-  --codey-tint-indigo: #5856d6;
-  --codey-tint-teal: #30b0c7;
-  --codey-tint-pink: #ff2d55;
-  --codey-tint-graphite: #8e8e93;
 
   --mac-blue: var(--codey-blue);
   --mac-gray-bg: var(--codey-surface-sunken);
@@ -70,7 +61,6 @@
   --mac-text-secondary: var(--codey-muted);
   --mac-text-tertiary: var(--codey-subtle);
 
-  --codey-sidebar: #f2f2f7;
   --codey-canvas: #f2f2f7;
   --codey-card: #ffffff;
   --codey-panel: #f5f5f8;
@@ -82,15 +72,10 @@
   --codey-popover-shadow: 0 18px 50px -12px rgba(0, 0, 0, 0.22), 0 4px 14px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.12);
 
   /* 玻璃材质：半透明底 + 背景模糊增饱和 + 上沿高光，悬浮层共用。 */
-  --codey-glass: rgba(255, 255, 255, 0.62);
   --codey-glass-strong: rgba(255, 255, 255, 0.8);
   --codey-glass-filter: blur(30px) saturate(180%);
   --codey-glass-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.9);
   --codey-glass-shadow: 0 10px 34px -8px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.05), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
-  --codey-ambient:
-    radial-gradient(46% 42% at 2% 0%, rgba(0, 122, 255, 0.26), transparent 72%),
-    radial-gradient(40% 46% at 6% 100%, rgba(175, 82, 222, 0.2), transparent 72%),
-    radial-gradient(34% 30% at 100% 0%, rgba(48, 176, 199, 0.1), transparent 72%);
 
   --codey-font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
   --codey-pill: 980px;
@@ -119,7 +104,6 @@
   --codey-surface-sunken: #2a2a2d;
   --codey-surface-elevated: #2c2c2e;
 
-  --codey-sidebar: #0b0b0d;
   --codey-canvas: #0b0b0d;
   --codey-card: #1c1c1e;
   --codey-panel: #252528;
@@ -130,15 +114,10 @@
   --codey-popover-shadow: 0 22px 60px -12px rgba(0, 0, 0, 0.7), 0 4px 14px rgba(0, 0, 0, 0.36), 0 0 0 0.5px rgba(255, 255, 255, 0.16);
   --codey-ink-rgb: 245, 245, 247;
 
-  --codey-glass: rgba(50, 50, 56, 0.55);
   --codey-glass-strong: rgba(40, 40, 44, 0.78);
   --codey-glass-filter: blur(30px) saturate(170%);
   --codey-glass-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.16);
   --codey-glass-shadow: 0 12px 38px -8px rgba(0, 0, 0, 0.6), 0 2px 8px rgba(0, 0, 0, 0.3);
-  --codey-ambient:
-    radial-gradient(46% 42% at 2% 0%, rgba(10, 132, 255, 0.34), transparent 72%),
-    radial-gradient(40% 46% at 6% 100%, rgba(191, 90, 242, 0.26), transparent 72%),
-    radial-gradient(34% 30% at 100% 0%, rgba(64, 200, 224, 0.1), transparent 72%);
 
   --codey-border: #2e2e32;
   --codey-border-subtle: #29292c;
@@ -180,11 +159,6 @@
   --codey-tint-green: #30d158;
   --codey-tint-orange: #ff9f0a;
   --codey-tint-red: #ff453a;
-  --codey-tint-purple: #bf5af2;
-  --codey-tint-indigo: #5e5ce6;
-  --codey-tint-teal: #40c8e0;
-  --codey-tint-pink: #ff375f;
-  --codey-tint-graphite: #8e8e93;
 
   --mac-blue: var(--codey-blue);
   --mac-gray-bg: var(--codey-surface-sunken);
@@ -199,7 +173,6 @@
   :root,
   :host,
   [data-theme="dark"] {
-    --codey-glass: var(--codey-surface-elevated);
     --codey-glass-strong: var(--codey-surface-elevated);
     --codey-glass-filter: none;
   }
@@ -704,17 +677,16 @@ button,
   gap: 12px;
 }
 
-/* 外壳底面铺一层低饱和的环境色，让悬浮其上的玻璃有可透出的内容。 */
 .settings-layout {
   display: grid;
   grid-template-columns: 216px minmax(0, 1fr);
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  background: var(--codey-ambient), var(--codey-canvas);
+  background: var(--codey-canvas);
 }
 
-/* ---------- 悬浮玻璃侧栏 ---------- */
+/* ---------- 配置侧栏 ---------- */
 
 .settings-sidebar {
   display: flex;
@@ -723,12 +695,9 @@ button,
   overflow: hidden;
   overscroll-behavior: contain;
   margin: 8px 0 8px 8px;
-  border: 0;
+  border: 1px solid var(--codey-border);
   border-radius: calc(var(--codey-radius-shell) - 8px);
-  background: var(--codey-glass);
-  -webkit-backdrop-filter: var(--codey-glass-filter);
-  backdrop-filter: var(--codey-glass-filter);
-  box-shadow: var(--codey-glass-edge), var(--codey-glass-shadow);
+  background: var(--codey-card);
   padding: 12px 8px 8px;
 }
 
@@ -837,44 +806,27 @@ button,
   white-space: nowrap;
 }
 
-/* 图标块：系统设置式的彩色圆角方块配白色图形，导航与设置行共用。 */
 .settings-nav-icon,
 .feature-card-icon {
-  --tone: var(--codey-tint-graphite);
   display: grid;
   width: 22px;
   height: 22px;
   flex: none;
   place-items: center;
-  border-radius: 6px;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 80%, #ffffff), var(--tone));
-  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 1px 2px rgba(0, 0, 0, 0.14);
-  color: #ffffff;
 }
 
 .settings-nav-icon svg {
-  width: 14px;
-  height: 14px;
-  stroke-width: 2;
+  width: 16px;
+  height: 16px;
 }
-
-:is(.settings-nav-icon, .feature-card-icon)[data-tone="blue"] { --tone: var(--codey-tint-blue); }
-:is(.settings-nav-icon, .feature-card-icon)[data-tone="purple"] { --tone: var(--codey-tint-purple); }
-:is(.settings-nav-icon, .feature-card-icon)[data-tone="orange"] { --tone: var(--codey-tint-orange); }
-:is(.settings-nav-icon, .feature-card-icon)[data-tone="indigo"] { --tone: var(--codey-tint-indigo); }
-:is(.settings-nav-icon, .feature-card-icon)[data-tone="teal"] { --tone: var(--codey-tint-teal); }
-:is(.settings-nav-icon, .feature-card-icon)[data-tone="pink"] { --tone: var(--codey-tint-pink); }
-:is(.settings-nav-icon, .feature-card-icon)[data-tone="green"] { --tone: var(--codey-tint-green); }
 
 .settings-nav-item:hover {
   background: var(--codey-hover);
 }
 
 .settings-nav-item[aria-current="page"] {
-  background: var(--codey-accent);
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0) 70%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 3px 10px -2px rgba(0, 113, 227, 0.4);
-  color: #ffffff;
+  background: var(--codey-nav-active);
+  color: var(--codey-blue);
   font-weight: 600;
 }
 
@@ -891,7 +843,7 @@ button,
   margin-top: 8px;
 }
 
-/* Codex 运行状态条：玻璃侧栏内的浅填充胶囊。 */
+/* Codex 运行状态条：侧栏内的运行提示。 */
 .codex-status-card {
   display: flex;
   align-items: center;
@@ -1175,7 +1127,7 @@ button,
   align-items: center;
   justify-content: flex-start;
   gap: 12px;
-  padding: 16px 22px 4px;
+  padding: 16px max(22px, calc((100% - 1320px) / 2)) 6px;
   background: var(--codey-canvas);
 }
 
@@ -1192,7 +1144,7 @@ button,
 .usage-analysis-heading p { margin: 3px 0 0; font-size: 13px; color: var(--codey-muted); }
 
 .app-shell.embedded .usage-analysis-topbar {
-  padding-right: 64px;
+  padding-right: max(64px, calc((100% - 1320px) / 2));
 }
 
 .settings-page-header {
