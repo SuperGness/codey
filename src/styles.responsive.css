@@ -10,10 +10,6 @@
   .settings-page .official-account-usage-grid {
     grid-template-columns: 1fr;
   }
-
-  .settings-page .official-account-usage-cell-foot {
-    white-space: normal;
-  }
 }
 
 @media (max-width: 760px) {

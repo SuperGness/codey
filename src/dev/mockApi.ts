@@ -956,7 +956,11 @@ if (import.meta.env.DEV) {
         // 预览模式按账号返回不同的额度，避免所有线路显示同一份数据。
         let seed = 0;
         for (const character of accountId) seed = (seed * 31 + character.charCodeAt(0)) % 60;
-        return { status: "ok", fetchedAt, planType: account?.planType, secondary: {
+        // 默认账号同时返回 5 小时与每周两个窗口，其余账号只有每周窗口，覆盖两种排布。
+        const primary = account?.isDefault
+          ? { usedPercent: 10 + (seed % 40), windowMinutes: 300, resetsAt: fetchedAt + 3 * 3600 + 1500 }
+          : undefined;
+        return { status: "ok", fetchedAt, planType: account?.planType, primary, secondary: {
           usedPercent: 20 + seed, windowMinutes: 10080, resetsAt: fetchedAt + 3 * 86400,
         }, resetCredits: { availableCount: 1 + (seed % 3), nextExpiresAt: fetchedAt + (seed % 2 ? 6 * 3600 : 5 * 86400) } };
       }

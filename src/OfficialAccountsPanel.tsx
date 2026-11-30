@@ -201,9 +201,11 @@ function UsageLine({
             <div className="official-account-usage-cell-foot">
               {resetLabel ? (
                 <>
-                  <IconClock size={11} className="official-account-usage-clock" aria-hidden="true" />
-                  <span>{resetLabel}</span>
-                  {resetInfo?.exact && <span className="official-account-usage-reset-time">（{resetInfo.exact}）</span>}
+                  <span className="official-account-usage-reset">
+                    <IconClock size={11} className="official-account-usage-clock" aria-hidden="true" />
+                    <span>{resetLabel}</span>
+                  </span>
+                  {resetInfo?.relative && <span className="official-account-usage-reset-time">{resetInfo.exact}</span>}
                 </>
               ) : (
                 <span className="official-account-usage-reset-none">暂无重置信息</span>
