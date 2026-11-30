@@ -64,7 +64,6 @@ import type {
 } from "./App.types";
 import { Button, Tooltip } from "./components/ui";
 
-const Check = IconCheck;
 const extensionRequest: ExtensionTransport = request => invoke("codex_extensions", { request });
 const X = IconX;
 const FEEDBACK_GROUP_QR_BASE_URL =
@@ -1246,6 +1245,14 @@ export function App({
 
   const handleCloseSettings = useStableEvent(requestCloseSettings);
   const handleSaveCurrent = useStableEvent(() => void saveCurrent());
+  const handleDiscardChanges = useStableEvent(discardDraft);
+  // 仅响应设置页内的快捷键；弹窗各自管理保存动作。
+  const handleSaveShortcut = useStableEvent((event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.key.toLowerCase() !== "s" || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
+    if (!dirty || !(event.target as Element).closest?.(".settings-layout")) return;
+    event.preventDefault();
+    if (!isBusy) void saveCurrent();
+  });
   const handleRepairPluginMarketplace = useStableEvent(
     () => void repairPluginMarketplace(),
   );
@@ -1431,23 +1438,29 @@ export function App({
   );
 
   const saving = busy === "save";
-  const saveButtonText = saving ? "保存中" : dirty ? "保存更改" : "已保存";
-  const saveButton = (
-    <Button
-      aria-label={saving ? "正在保存设置" : saveButtonText}
-      className="sidebar-save-button"
-      disabled={!dirty || isBusy}
-      loading={saving}
-      onClick={handleSaveCurrent}
-      variant={dirty ? "default" : "secondary"}
-    >
-      {!saving && (dirty ? (
-        <Save size={14} aria-hidden="true" />
-      ) : (
-        <Check size={14} aria-hidden="true" />
-      ))}
-      <span>{saveButtonText}</span>
-    </Button>
+  const saveShortcut = status.clientPlatform === "macos" ? "⌘S" : "Ctrl+S";
+  const saveBar = (dirty || saving) && (
+    <div className="settings-save-bar" role="region" aria-label="未保存的更改">
+      <span className="settings-save-bar-text" role="status">
+        <span aria-hidden="true" />
+        有未保存的更改
+      </span>
+      <Button disabled={isBusy} onClick={handleDiscardChanges} size="sm" variant="ghost">
+        放弃
+      </Button>
+      <Button
+        aria-keyshortcuts={status.clientPlatform === "macos" ? "Meta+S" : "Control+S"}
+        aria-label={saving ? "正在保存设置" : "保存更改"}
+        disabled={isBusy}
+        loading={saving}
+        onClick={handleSaveCurrent}
+        size="sm"
+      >
+        {!saving && <Save size={14} aria-hidden="true" />}
+        <span>{saving ? "保存中" : "保存更改"}</span>
+        {!saving && <kbd className="settings-save-bar-kbd" aria-hidden="true">{saveShortcut}</kbd>}
+      </Button>
+    </div>
   );
 
   const restarting = busy === "restart" || (status.restartInProgress && !restartStatusError);
@@ -1492,15 +1505,6 @@ export function App({
           {restartButton}
         </div>
       )}
-      <div className="sidebar-save">
-        {dirty && (
-          <span className="sidebar-dirty-hint" role="status">
-            <span aria-hidden="true" />
-            有未保存的更改
-          </span>
-        )}
-        {saveButton}
-      </div>
       <div className="sidebar-footer-bar">
         <div className="sidebar-footer-left">
           <span className="sidebar-footer-version font-mono">
@@ -1589,7 +1593,7 @@ export function App({
   );
 
   const appContent = (
-    <main className={`app-shell${embedded ? " embedded" : ""}`}>
+    <main className={`app-shell${embedded ? " embedded" : ""}`} onKeyDown={handleSaveShortcut}>
       <a
         className="skip-link"
         href={usageAnalysisOpen ? "#usage-analysis-title" : "#codey-settings-content"}
@@ -1632,6 +1636,7 @@ export function App({
         hidden={usageAnalysisOpen}
         brand={brand}
         contentRef={settingsScroll}
+        contentFooter={saveBar}
         sidebarFooter={sidebarFooter}
         sections={{
           overview: (active) => (

@@ -202,7 +202,7 @@ export function ExtensionScope({
             >
               {configPath}
             </span>
-            <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-accent">
+            <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-link">
               <span className="group-open:hidden">范围说明</span>
               <span className="hidden group-open:inline">收起说明</span>
               <IconChevronDown

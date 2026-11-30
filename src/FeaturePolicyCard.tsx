@@ -1,10 +1,15 @@
 import { memo, type CSSProperties } from "react";
 import {
   IconAdjustments,
+  IconBellOff,
+  IconCpu2,
+  IconFileSearch,
   IconHelpCircle,
   IconInfoCircle,
   IconNetwork,
+  IconPaw,
   IconPhotoSearch,
+  IconShieldCode,
   IconTerminal2,
   IconUsersGroup,
   IconWorldSearch,
@@ -604,6 +609,9 @@ function FeaturePolicyCardComponent({
             {/* GPU 渲染模式：仅 Windows 客户端展示 */}
             {isWindowsClient && (
               <div className={`feature-card gpu-mode-card full-width-card ${gpuLaunchMode.value !== "off" ? "active" : ""}`}>
+                <span className="feature-card-icon" data-tone="graphite" aria-hidden="true">
+                  <IconCpu2 size={15} />
+                </span>
                 <div className="feature-card-header">
                   <div className="feature-card-title">
                     <strong>GPU 渲染模式</strong>
@@ -655,6 +663,9 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.slimCodexPet ? "active" : ""}`}
             >
+              <span className="feature-card-icon" data-tone="orange" aria-hidden="true">
+                <IconPaw size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>精简 Codex 宠物模块</strong>
                 <Switch
@@ -678,6 +689,9 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${fastContextToolsEnabled ? "active" : ""}`}
             >
+              <span className="feature-card-icon" data-tone="blue" aria-hidden="true">
+                <IconFileSearch size={15} />
+              </span>
               <div className="feature-card-header">
                 <div className="feature-card-title">
                   <strong>FastCtx 上下文工具</strong>
@@ -716,6 +730,9 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.scopeGuard ? "active" : ""}`}
             >
+              <span className="feature-card-icon" data-tone="green" aria-hidden="true">
+                <IconShieldCode size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>防御性编程控制</strong>
                 <Switch
@@ -739,6 +756,9 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.hideFullAccessWarning ? "active" : ""}`}
             >
+              <span className="feature-card-icon" data-tone="purple" aria-hidden="true">
+                <IconBellOff size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>屏蔽完全访问安全提示</strong>
                 <Switch

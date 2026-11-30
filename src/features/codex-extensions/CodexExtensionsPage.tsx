@@ -522,7 +522,7 @@ function CodexExtensionsPageComponent({
                   >
                     <IconRefresh
                       size={12}
-                      className="motion-safe:animate-spin text-accent"
+                      className="motion-safe:animate-spin text-link"
                       aria-hidden="true"
                     />
                     <span>正在刷新…</span>
@@ -607,7 +607,7 @@ function CodexExtensionsPageComponent({
             <div className="flex items-center gap-2 font-medium text-foreground/80">
               <IconRefresh
                 size={14}
-                className="motion-safe:animate-spin text-accent"
+                className="motion-safe:animate-spin text-link"
                 aria-hidden="true"
               />
               正在读取配置…
@@ -696,7 +696,7 @@ function CodexExtensionsPageComponent({
           >
             <DialogHeader className="shrink-0 pb-3">
               <div className="flex items-start gap-3.5">
-                <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent">
+                <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-link">
                   {draft.kind === "mcp" ? (
                     <IconServer size={20} stroke={1.75} aria-hidden="true" />
                   ) : draft.kind === "install" ? (

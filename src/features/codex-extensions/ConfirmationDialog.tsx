@@ -40,7 +40,7 @@ export function ConfirmationDialog({
         }}
       >
         <DialogHeader className="space-y-3">
-          <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${destructive ? "bg-danger/10 text-danger" : "bg-accent/10 text-accent"}`} aria-hidden="true">
+          <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${destructive ? "bg-danger/10 text-danger" : "bg-accent/10 text-link"}`} aria-hidden="true">
             {destructive ? <IconAlertTriangle size={21} /> : <IconInfoCircle size={21} />}
           </div>
           <DialogTitle>{title}</DialogTitle>

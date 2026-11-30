@@ -2,7 +2,11 @@
    Route and model management
    ========================================================================== */
 
+/* 分区标签留在画布上，各分区面板各自成卡。 */
 .settings-page .route-content {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -32,12 +36,30 @@
   outline-offset: 1px;
 }
 
+/* 页头工具条：开关与入口收进同一条悬浮玻璃胶囊。 */
 .route-header-controls {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
   flex-wrap: wrap;
-  gap: 10px 14px;
+  gap: 4px 10px;
+  padding: 3px 3px 3px 12px;
+  border-radius: 18px;
+  background: var(--codey-glass-strong);
+  -webkit-backdrop-filter: var(--codey-glass-filter);
+  backdrop-filter: var(--codey-glass-filter);
+  box-shadow: var(--codey-glass-edge), 0 2px 10px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.07);
+}
+
+.settings-page-actions .route-header-controls .button {
+  --button-bg: transparent;
+  --button-bg-hover: var(--codey-hover);
+  --button-bg-pressed: var(--codey-press);
+  box-shadow: none;
+}
+
+.route-header-controls > .route-header-switch-item:last-child {
+  padding-right: 10px;
 }
 
 .route-header-switch-item {
@@ -65,7 +87,7 @@
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 2px;
 }
 
 @container settings-content (max-width: 640px) {
@@ -84,8 +106,26 @@
 }
 
 .settings-page .route-catalog-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   min-width: 0;
-  padding: 8px 0 20px;
+}
+
+.settings-page .route-catalog-pane > div:not([hidden]):not(:empty),
+.settings-page .route-auxiliary-bar {
+  --page-gutter: 18px;
+  --page-gutter-end: 18px;
+  min-width: 0;
+  padding: 15px 18px;
+  border: 0;
+  border-radius: var(--codey-radius-card);
+  background: var(--codey-card);
+  box-shadow: var(--codey-card-shadow);
+}
+
+.settings-page .route-manager:not(:has(.route-catalog-pane > div:not([hidden]):not(:empty))) {
+  display: none;
 }
 
 .settings-page .route-catalog-pane > div:not([hidden]),
@@ -102,7 +142,7 @@
 }
 
 .catalog-aggregate-heading {
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .catalog-aggregate-title {
@@ -156,8 +196,8 @@
   margin-inline: 0;
   padding: 0;
   border: 0;
+  margin-bottom: -6px;
   border-top: 1px solid var(--codey-border-subtle);
-  border-bottom: 1px solid var(--codey-border-subtle);
   border-radius: 0;
   background: transparent;
   box-shadow: none;
@@ -167,8 +207,8 @@
 .provider-model-group {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 0;
+  gap: 6px;
+  padding: 10px 0;
   overflow: visible;
   border: 0;
   border-radius: 0;
@@ -245,10 +285,10 @@
 .provider-avatar-pill {
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
+  width: 32px;
+  height: 32px;
   border: 0;
-  border-radius: 10px;
+  border-radius: 9px;
   background: var(--codey-surface-sunken);
   color: var(--codey-text-soft);
   flex-shrink: 0;
@@ -636,11 +676,11 @@
 
 .route-status-switch {
   flex-shrink: 0;
-  --switch-control-bg: var(--codey-border-strong);
-  --switch-control-bg-hover: color-mix(in srgb, var(--codey-border-strong) 80%, var(--codey-text));
-  --switch-control-bg-pressed: color-mix(in srgb, var(--codey-border-strong) 70%, var(--codey-text));
-  --switch-control-bg-checked: var(--codey-blue);
-  --switch-control-bg-checked-hover: var(--codey-blue-hover);
+  --switch-control-bg: color-mix(in srgb, var(--codey-border-strong) 72%, var(--codey-subtle));
+  --switch-control-bg-hover: color-mix(in srgb, var(--codey-border-strong) 60%, var(--codey-subtle));
+  --switch-control-bg-pressed: color-mix(in srgb, var(--codey-border-strong) 50%, var(--codey-subtle));
+  --switch-control-bg-checked: var(--codey-accent);
+  --switch-control-bg-checked-hover: var(--codey-accent-hover);
 }
 
 .route-status-switch .switch__control {
@@ -992,13 +1032,7 @@
   display: flex;
   flex-direction: column;
   gap: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  margin-top: 18px;
-  margin-bottom: 14px;
+  padding-bottom: 6px;
 }
 
 .route-auxiliary-header {
@@ -1006,12 +1040,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 13px 0 9px;
+  padding: 0 0 14px;
   border-bottom: 0;
 }
 
 .route-auxiliary-header:last-child {
-  padding-bottom: 13px;
+  padding-bottom: 12px;
 }
 
 .route-auxiliary-title-wrap {
@@ -1145,7 +1179,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 2px 0;
+  padding: 0 4px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -1175,7 +1209,7 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
-  margin: 0 0 18px;
+  margin: 0;
   padding: 0;
   border: none;
   background: transparent;
@@ -1290,12 +1324,12 @@
 .settings-page .official-account-item {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(190px, 1.05fr) minmax(280px, 1.85fr) auto;
+  grid-template-columns: minmax(210px, 1.35fr) minmax(240px, 1.55fr) auto;
   align-items: center;
   column-gap: 16px;
   row-gap: 12px;
-  min-height: 60px;
-  padding: 12px 0;
+  min-height: 54px;
+  padding: 10px 0;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -1320,6 +1354,13 @@
   .settings-page .official-account-item .official-account-controls {
     grid-column: 2;
     grid-row: 1;
+  }
+}
+
+/* 失效账号没有额度条，身份列按内容收窄，把宽度让给失效说明与恢复入口。 */
+@container settings-content (min-width: 721px) {
+  .settings-page .official-account-item.is-invalid {
+    grid-template-columns: minmax(190px, auto) minmax(240px, 1fr) auto;
   }
 }
 
@@ -1777,15 +1818,15 @@
 }
 
 .official-account-progress-fill.is-normal {
-  background: var(--codey-green);
+  background: var(--codey-tint-green);
 }
 
 .official-account-progress-fill.is-warning {
-  background: var(--codey-amber);
+  background: var(--codey-tint-orange);
 }
 
 .official-account-progress-fill.is-danger {
-  background: var(--codey-red);
+  background: var(--codey-tint-red);
 }
 
 .official-account-usage-cell-foot {
@@ -1902,23 +1943,22 @@
   user-select: all;
 }
 
-/* 线路与模型分区标签：左对齐紧凑桌面标签栏，选中项带 2px 细底线。 */
 .route-content [hidden] {
   display: none !important;
 }
 
-/* 线路与模型分区：Apple 分段控件，浅灰轨道内的白色胶囊表示当前分区。 */
+/* 线路与模型分区：与其他分段控件共用轨道和滑块。 */
 .route-tabs {
   display: flex;
   width: fit-content;
   max-width: 100%;
   align-items: center;
   gap: 0;
-  padding: 2px;
-  margin: 0 0 18px;
+  padding: 3px;
+  margin: 0;
   border: 0;
-  border-radius: 9px;
-  background: rgba(var(--codey-ink-rgb), 0.06);
+  border-radius: var(--codey-pill);
+  background: var(--codey-segment-track);
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -1933,10 +1973,10 @@
   height: 26px;
   padding: 0 13px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--codey-pill);
   background: transparent;
-  color: var(--codey-text-soft);
-  font-size: 12.5px;
+  color: var(--codey-muted);
+  font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
@@ -1944,8 +1984,8 @@
 }
 
 .route-tab svg {
-  width: 14px;
-  height: 14px;
+  width: 15px;
+  height: 15px;
 }
 
 .route-tab:hover {
@@ -1953,14 +1993,9 @@
 }
 
 .route-tab[aria-selected="true"] {
-  background: var(--codey-surface);
+  background: var(--codey-segment-thumb);
   color: var(--mac-text-primary);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
-}
-
-[data-theme="dark"] .route-tab[aria-selected="true"] {
-  background: #5a5a62;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  box-shadow: var(--codey-segment-thumb-shadow);
 }
 
 .route-tab:focus-visible {
@@ -1991,16 +2026,4 @@
     padding: 0 9px;
     gap: 5px;
   }
-}
-
-.settings-page .route-tabs ~ .route-manager .route-catalog-pane {
-  padding: 0;
-}
-
-.settings-page .route-tabs ~ .route-manager .provider-model-groups {
-  margin-bottom: 14px;
-}
-
-.settings-page .route-tabs ~ .route-auxiliary-bar {
-  margin-top: 0;
 }

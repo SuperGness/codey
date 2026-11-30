@@ -1,6 +1,6 @@
 /*
- * 视觉语言：参照 Apple 官网的克制质感。大面积纯白与 #f5f5f7 浅灰承载层级，
- * 以留白和发丝线分隔内容而非卡片描边，强调色只用于主操作、选中与状态。
+ * 视觉语言：液态玻璃。导航、工具条与浮层是悬浮在内容之上的半透明玻璃，
+ * 内容层是近白画布上的大圆角实色卡片；圆角按外壳向内同心递减，按钮与标签为胶囊形。
  */
 :root,
 :host {
@@ -11,43 +11,58 @@
   font-synthesis: none;
 
   --codey-text: #1d1d1f;
-  --codey-text-soft: #424245;
-  --codey-muted: #6e6e73;
-  --codey-subtle: #86868b;
+  --codey-text-soft: #3a3a3c;
+  --codey-muted: #636366;
+  --codey-subtle: #68686d;
 
   --codey-surface: #ffffff;
-  --codey-surface-muted: #fbfbfd;
-  --codey-surface-sunken: #f4f5f8;
+  --codey-surface-muted: #fafafc;
+  --codey-surface-sunken: #f0f0f4;
   --codey-surface-elevated: #ffffff;
   --codey-ink-rgb: 29, 29, 31;
 
-  --codey-border: #e4e5ea;
-  --codey-border-subtle: #eeeff2;
-  --codey-border-strong: #d4d5da;
-  --codey-hover: rgba(29, 29, 31, 0.035);
-  --codey-press: rgba(29, 29, 31, 0.07);
-  --codey-nav-active: rgba(0, 122, 255, 0.1);
+  --codey-border: #e3e3e8;
+  --codey-border-subtle: #ececf0;
+  --codey-border-strong: #d1d1d6;
+  --codey-hover: rgba(120, 120, 128, 0.1);
+  --codey-press: rgba(120, 120, 128, 0.18);
+  --codey-nav-active: rgba(0, 113, 227, 0.1);
 
-  --codey-blue: #0a72ef;
-  --codey-blue-hover: #2b85ff;
+  --codey-accent: #0071e3;
+  --codey-accent-hover: #0077ed;
+  --codey-accent-press: #0066cc;
+
+  --codey-blue: #0066cc;
+  --codey-blue-hover: #0077ed;
   --codey-blue-soft: rgba(0, 122, 255, 0.1);
-  --codey-blue-border: rgba(0, 122, 255, 0.28);
+  --codey-blue-border: rgba(0, 122, 255, 0.3);
 
-  --codey-green: #1e9e4a;
-  --codey-green-soft: rgba(52, 199, 89, 0.14);
-  --codey-green-border: rgba(52, 199, 89, 0.34);
+  --codey-green: #1f7a34;
+  --codey-green-soft: rgba(52, 199, 89, 0.15);
+  --codey-green-border: rgba(52, 199, 89, 0.36);
 
-  --codey-red: #e8343a;
+  --codey-red: #d70015;
   --codey-red-soft: rgba(255, 59, 48, 0.1);
   --codey-red-border: rgba(255, 59, 48, 0.3);
 
-  --codey-amber: #d26e00;
-  --codey-amber-soft: rgba(255, 149, 0, 0.13);
-  --codey-amber-border: rgba(255, 149, 0, 0.34);
+  --codey-amber: #a85400;
+  --codey-amber-soft: rgba(255, 149, 0, 0.14);
+  --codey-amber-border: rgba(255, 149, 0, 0.36);
 
-  --codey-purple: #9f4fd8;
+  --codey-purple: #8944ab;
   --codey-purple-soft: rgba(175, 82, 222, 0.11);
   --codey-purple-border: rgba(175, 82, 222, 0.3);
+
+  /* 系统色：只用于图标块、状态点与进度等图形，不直接承载正文。 */
+  --codey-tint-blue: #007aff;
+  --codey-tint-green: #34c759;
+  --codey-tint-orange: #ff9500;
+  --codey-tint-red: #ff3b30;
+  --codey-tint-purple: #af52de;
+  --codey-tint-indigo: #5856d6;
+  --codey-tint-teal: #30b0c7;
+  --codey-tint-pink: #ff2d55;
+  --codey-tint-graphite: #8e8e93;
 
   --mac-blue: var(--codey-blue);
   --mac-gray-bg: var(--codey-surface-sunken);
@@ -55,68 +70,121 @@
   --mac-text-secondary: var(--codey-muted);
   --mac-text-tertiary: var(--codey-subtle);
 
-  /* 侧栏使用 Apple 标志性的 #f5f5f7，正文保持纯白，内嵌面板只用浅灰填充不加描边。 */
-  --codey-sidebar: #f6f7f9;
-  --codey-canvas: #ffffff;
+  --codey-sidebar: #f2f2f7;
+  --codey-canvas: #f2f2f7;
   --codey-card: #ffffff;
-  --codey-panel: #f4f5f8;
-  --codey-card-shadow: none;
-  --codey-popover-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.05), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
+  --codey-panel: #f5f5f8;
+  --codey-card-shadow: 0 1px 3px rgba(0, 0, 0, 0.04), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
+  --codey-control-fill: rgba(120, 120, 128, 0.12);
+  --codey-control-fill-hover: rgba(120, 120, 128, 0.18);
+  --codey-control-fill-press: rgba(120, 120, 128, 0.26);
+  --codey-control-shadow: none;
+  --codey-popover-shadow: 0 18px 50px -12px rgba(0, 0, 0, 0.22), 0 4px 14px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.12);
+
+  /* 玻璃材质：半透明底 + 背景模糊增饱和 + 上沿高光，悬浮层共用。 */
+  --codey-glass: rgba(255, 255, 255, 0.62);
+  --codey-glass-strong: rgba(255, 255, 255, 0.8);
+  --codey-glass-filter: blur(30px) saturate(180%);
+  --codey-glass-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --codey-glass-shadow: 0 10px 34px -8px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.05), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --codey-ambient:
+    radial-gradient(46% 42% at 2% 0%, rgba(0, 122, 255, 0.26), transparent 72%),
+    radial-gradient(40% 46% at 6% 100%, rgba(175, 82, 222, 0.2), transparent 72%),
+    radial-gradient(34% 30% at 100% 0%, rgba(48, 176, 199, 0.1), transparent 72%);
 
   --codey-font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
   --codey-pill: 980px;
-  --codey-row-hover: rgba(29, 29, 31, 0.035);
+  --codey-radius-shell: 22px;
+  --codey-radius-card: 16px;
+  --codey-radius-control: 10px;
+  --codey-row-hover: rgba(120, 120, 128, 0.08);
+  --codey-spring: cubic-bezier(0.32, 1.28, 0.6, 1);
+
+  /* 分段控件：胶囊轨道内浮起的滑块，四处分段切换共用。 */
+  --codey-segment-track: rgba(120, 120, 128, 0.14);
+  --codey-segment-thumb: #ffffff;
+  --codey-segment-thumb-shadow: 0 2px 6px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
 }
 
-/* 深色模式：参照 Apple 深色界面的近黑层级与系统色，保持清晰对比。 */
+/* 深色模式：近黑画布与深灰卡片，玻璃改为低亮度半透明并保留上沿高光。 */
 [data-theme="dark"] {
   color-scheme: dark;
   --codey-text: #f5f5f7;
-  --codey-text-soft: #dcdce1;
-  --codey-muted: #aeaeb4;
-  --codey-subtle: #8e8e94;
+  --codey-text-soft: #d7d7dc;
+  --codey-muted: #a1a1a6;
+  --codey-subtle: #8e8e93;
 
-  --codey-surface: #25252a;
-  --codey-surface-muted: #28282d;
-  --codey-surface-sunken: #34343a;
-  --codey-surface-elevated: #34343a;
+  --codey-surface: #1c1c1e;
+  --codey-surface-muted: #202023;
+  --codey-surface-sunken: #2a2a2d;
+  --codey-surface-elevated: #2c2c2e;
 
-  --codey-sidebar: #1e1e22;
-  --codey-canvas: #25252a;
-  --codey-card: #25252a;
-  --codey-panel: #2d2d32;
-  --codey-card-shadow: none;
-  --codey-popover-shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.6), 0 3px 10px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(255, 255, 255, 0.14);
+  --codey-sidebar: #0b0b0d;
+  --codey-canvas: #0b0b0d;
+  --codey-card: #1c1c1e;
+  --codey-panel: #252528;
+  --codey-card-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.07);
+  --codey-control-fill: rgba(120, 120, 128, 0.26);
+  --codey-control-fill-hover: rgba(120, 120, 128, 0.36);
+  --codey-control-fill-press: rgba(120, 120, 128, 0.46);
+  --codey-popover-shadow: 0 22px 60px -12px rgba(0, 0, 0, 0.7), 0 4px 14px rgba(0, 0, 0, 0.36), 0 0 0 0.5px rgba(255, 255, 255, 0.16);
   --codey-ink-rgb: 245, 245, 247;
 
-  --codey-border: #404046;
-  --codey-border-subtle: #36363c;
-  --codey-border-strong: #505057;
-  --codey-hover: rgba(245, 245, 247, 0.06);
-  --codey-press: rgba(245, 245, 247, 0.1);
-  --codey-nav-active: rgba(64, 160, 255, 0.2);
-  --codey-row-hover: rgba(245, 245, 247, 0.05);
+  --codey-glass: rgba(50, 50, 56, 0.55);
+  --codey-glass-strong: rgba(40, 40, 44, 0.78);
+  --codey-glass-filter: blur(30px) saturate(170%);
+  --codey-glass-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --codey-glass-shadow: 0 12px 38px -8px rgba(0, 0, 0, 0.6), 0 2px 8px rgba(0, 0, 0, 0.3);
+  --codey-ambient:
+    radial-gradient(46% 42% at 2% 0%, rgba(10, 132, 255, 0.34), transparent 72%),
+    radial-gradient(40% 46% at 6% 100%, rgba(191, 90, 242, 0.26), transparent 72%),
+    radial-gradient(34% 30% at 100% 0%, rgba(64, 200, 224, 0.1), transparent 72%);
 
-  --codey-blue: #40a0ff;
-  --codey-blue-hover: #5cb0ff;
-  --codey-blue-soft: rgba(64, 160, 255, 0.16);
-  --codey-blue-border: rgba(64, 160, 255, 0.36);
+  --codey-border: #2e2e32;
+  --codey-border-subtle: #29292c;
+  --codey-border-strong: #3d3d42;
+  --codey-hover: rgba(120, 120, 128, 0.2);
+  --codey-press: rgba(120, 120, 128, 0.32);
+  --codey-nav-active: rgba(10, 132, 255, 0.2);
+  --codey-row-hover: rgba(120, 120, 128, 0.14);
+  --codey-segment-track: rgba(120, 120, 128, 0.24);
+  --codey-segment-thumb: #5b5b60;
+  --codey-segment-thumb-shadow: 0 2px 6px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.1);
 
-  --codey-green: #32d74b;
-  --codey-green-soft: rgba(50, 215, 75, 0.15);
-  --codey-green-border: rgba(50, 215, 75, 0.34);
+  --codey-accent: #0071e3;
+  --codey-accent-hover: #0a84ff;
+  --codey-accent-press: #0066cc;
 
-  --codey-red: #ff6b63;
-  --codey-red-soft: rgba(255, 107, 99, 0.15);
-  --codey-red-border: rgba(255, 107, 99, 0.34);
+  --codey-blue: #4da3ff;
+  --codey-blue-hover: #6cb4ff;
+  --codey-blue-soft: rgba(10, 132, 255, 0.18);
+  --codey-blue-border: rgba(10, 132, 255, 0.4);
 
-  --codey-amber: #ffb73d;
-  --codey-amber-soft: rgba(255, 183, 61, 0.15);
-  --codey-amber-border: rgba(255, 183, 61, 0.34);
+  --codey-green: #30d158;
+  --codey-green-soft: rgba(48, 209, 88, 0.16);
+  --codey-green-border: rgba(48, 209, 88, 0.36);
 
-  --codey-purple: #da8fff;
-  --codey-purple-soft: rgba(218, 143, 255, 0.13);
-  --codey-purple-border: rgba(218, 143, 255, 0.3);
+  --codey-red: #ff6961;
+  --codey-red-soft: rgba(255, 69, 58, 0.16);
+  --codey-red-border: rgba(255, 69, 58, 0.38);
+
+  --codey-amber: #ff9f0a;
+  --codey-amber-soft: rgba(255, 159, 10, 0.16);
+  --codey-amber-border: rgba(255, 159, 10, 0.38);
+
+  --codey-purple: #bf8cf0;
+  --codey-purple-soft: rgba(191, 90, 242, 0.16);
+  --codey-purple-border: rgba(191, 90, 242, 0.36);
+
+  --codey-tint-blue: #0a84ff;
+  --codey-tint-green: #30d158;
+  --codey-tint-orange: #ff9f0a;
+  --codey-tint-red: #ff453a;
+  --codey-tint-purple: #bf5af2;
+  --codey-tint-indigo: #5e5ce6;
+  --codey-tint-teal: #40c8e0;
+  --codey-tint-pink: #ff375f;
+  --codey-tint-graphite: #8e8e93;
 
   --mac-blue: var(--codey-blue);
   --mac-gray-bg: var(--codey-surface-sunken);
@@ -124,6 +192,17 @@
   --mac-text-secondary: var(--codey-muted);
   --mac-text-tertiary: var(--codey-subtle);
   color: var(--mac-text-primary);
+}
+
+/* 系统要求降低透明度时，玻璃退回不透明表面。 */
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  :host,
+  [data-theme="dark"] {
+    --codey-glass: var(--codey-surface-elevated);
+    --codey-glass-strong: var(--codey-surface-elevated);
+    --codey-glass-filter: none;
+  }
 }
 
 :host {
@@ -163,20 +242,26 @@ body {
 }
 
 @layer components {
-  /* Apple 式胶囊按钮：主操作为品牌蓝实底，次要操作为浅灰填充，不使用描边。 */
+  /* 按钮：胶囊形。主操作是带上沿高光的强调色，次要操作是半透明灰填充，按下时轻微收缩。 */
   .button {
     height: 30px;
     gap: 5px;
     border-radius: var(--codey-pill);
-    padding-inline: 14px;
+    padding-inline: 13px;
     font-size: 13px;
     font-weight: 500;
-    letter-spacing: -0.005em;
+    letter-spacing: 0;
     transition:
+      transform 220ms var(--codey-spring),
       background-color 140ms ease,
       border-color 140ms ease,
       color 140ms ease,
       box-shadow 140ms ease;
+  }
+
+  .button:active,
+  .button[data-pressed="true"] {
+    transform: scale(0.96);
   }
 
   .button--sm {
@@ -187,7 +272,7 @@ body {
 
   .button--lg {
     height: 36px;
-    padding-inline: 20px;
+    padding-inline: 18px;
     font-size: 14px;
   }
 
@@ -201,27 +286,27 @@ body {
   }
 
   .button--primary {
-    --button-bg: #007aff;
-    --button-bg-hover: #1a87ff;
-    --button-bg-pressed: #006fe8;
+    --button-bg: var(--codey-accent);
+    --button-bg-hover: var(--codey-accent-hover);
+    --button-bg-pressed: var(--codey-accent-press);
     --button-fg: #ffffff;
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0) 62%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 1px 2px rgba(0, 60, 130, 0.22);
+  }
+
+  .button--danger {
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0) 62%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
   }
 
   .button--outline,
-  .button--secondary {
-    --button-bg: rgba(var(--codey-ink-rgb), 0.06);
-    --button-bg-hover: rgba(var(--codey-ink-rgb), 0.1);
-    --button-bg-pressed: rgba(var(--codey-ink-rgb), 0.14);
+  .button--secondary,
+  .button--tertiary {
+    --button-bg: var(--codey-control-fill);
+    --button-bg-hover: var(--codey-control-fill-hover);
+    --button-bg-pressed: var(--codey-control-fill-press);
     --button-fg: var(--codey-text);
     border: 0;
-    box-shadow: none;
-  }
-
-  .button--tertiary {
-    --button-bg: rgba(var(--codey-ink-rgb), 0.06);
-    --button-bg-hover: rgba(var(--codey-ink-rgb), 0.1);
-    --button-bg-pressed: rgba(var(--codey-ink-rgb), 0.14);
-    --button-fg: var(--codey-text);
     box-shadow: none;
   }
 
@@ -230,17 +315,17 @@ body {
     --button-bg-pressed: var(--codey-press);
   }
 
-  .button--secondary:disabled,
-  .button--secondary[aria-disabled="true"],
-  .button--tertiary:disabled,
-  .button--tertiary[aria-disabled="true"] {
+  .button--primary:disabled,
+  .button--primary[aria-disabled="true"],
+  .button--danger:disabled,
+  .button--danger[aria-disabled="true"] {
     box-shadow: none;
   }
 
-  /* 表单控件统一压缩到 30px 行高，与胶囊按钮的密度一致。 */
+  /* 表单控件：浅灰填充加细描边，10px 圆角；聚焦时转白底并亮起强调色光环。 */
   .input,
   .textarea {
-    padding: 5px 11px;
+    padding: 5px 12px;
     font-size: 13.5px;
     line-height: 20px;
   }
@@ -253,7 +338,7 @@ body {
 
   .select__trigger {
     padding-block: 5px;
-    padding-inline: 11px;
+    padding-inline: 12px;
   }
 
   .chip {
@@ -262,12 +347,6 @@ body {
     line-height: 17px;
     font-weight: 500;
     letter-spacing: 0;
-  }
-
-  .toast {
-    border-radius: 12px;
-    border: 0;
-    box-shadow: var(--codey-popover-shadow);
   }
 }
 
@@ -361,7 +440,7 @@ button,
 @keyframes codey-modal-enter {
   from {
     opacity: 0;
-    transform: translateY(4px) scale(0.992);
+    transform: translateY(12px) scale(0.965);
   }
   to {
     opacity: 1;
@@ -406,18 +485,60 @@ button,
   animation: codey-dialog-zoom-in 150ms ease-out;
 }
 
+/* 浮层统一为玻璃材质：对话框、下拉、提示与通知都透出其下内容并带上沿高光。 */
+@layer components {
+  .modal__dialog {
+    border-radius: 20px;
+  }
+
+  .modal__dialog:not(.settings-modal-shell) {
+    background: var(--codey-glass-strong);
+    -webkit-backdrop-filter: var(--codey-glass-filter);
+    backdrop-filter: var(--codey-glass-filter);
+    box-shadow: var(--codey-glass-edge), var(--codey-popover-shadow);
+  }
+
+  .popover,
+  .select__popover,
+  .combo-box__popover {
+    border-radius: 14px;
+    background: var(--codey-glass-strong);
+    -webkit-backdrop-filter: var(--codey-glass-filter);
+    backdrop-filter: var(--codey-glass-filter);
+    box-shadow: var(--codey-glass-edge), var(--codey-popover-shadow);
+  }
+
+  .list-box-item {
+    border-radius: var(--codey-radius-control);
+  }
+
+  .tooltip {
+    border-radius: 12px;
+    background: var(--codey-glass-strong);
+    -webkit-backdrop-filter: var(--codey-glass-filter);
+    backdrop-filter: var(--codey-glass-filter);
+    box-shadow: var(--codey-glass-edge), var(--codey-popover-shadow);
+  }
+
+  .toast {
+    border: 0;
+    border-radius: 18px;
+    background: var(--codey-glass-strong);
+    -webkit-backdrop-filter: var(--codey-glass-filter);
+    backdrop-filter: var(--codey-glass-filter);
+    box-shadow: var(--codey-glass-edge), var(--codey-popover-shadow);
+  }
+}
+
 .settings-modal-shell {
   border: 0;
   background: var(--codey-canvas);
-  box-shadow: 0 24px 60px -16px rgba(0, 0, 0, 0.28), 0 0 0 0.5px rgba(0, 0, 0, 0.12);
-  animation: codey-modal-enter 160ms ease-out;
+  box-shadow: 0 40px 100px -24px rgba(0, 0, 0, 0.42), 0 0 0 0.5px rgba(0, 0, 0, 0.18), inset 0 0 0 1px rgba(255, 255, 255, 0.5);
+  animation: codey-modal-enter 320ms var(--codey-spring);
 }
 
 [data-theme="dark"] .settings-modal-shell {
-  box-shadow:
-    0 0 0 0.5px rgba(255, 255, 255, 0.16),
-    0 20px 54px -10px rgba(0, 0, 0, 0.48),
-    0 6px 20px -4px rgba(0, 0, 0, 0.26);
+  box-shadow: 0 40px 100px -20px rgba(0, 0, 0, 0.8), 0 0 0 0.5px rgba(0, 0, 0, 0.6), inset 0 0 0 1px rgba(255, 255, 255, 0.1);
 }
 
 .sr-only {
@@ -539,54 +660,61 @@ button,
   scrollbar-gutter: stable;
 }
 
-/* 内容列贴住侧栏左对齐，区块之间用通栏细线分隔。 */
-/* 分隔线通栏，内容在左侧 1000px 内排布，宽窗口下右侧留白。 */
+/* 内容列在画布上居中，分区纵向堆叠为卡片。 */
 .page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
   width: 100%;
   min-height: 100%;
   margin: 0;
-  padding: 0 0 32px;
+  padding: 12px var(--page-pad-inline) 32px;
 }
 
+/* 分区卡片：无描边的大圆角实色面。卡片内边距同时作为 --page-gutter，供贴边列表行使用。 */
 .page > section,
 .page > .secondary-section,
 .overview-config > section {
+  --page-gutter: 18px;
+  --page-gutter-end: 18px;
+  --card-pad-end: 16px;
   position: relative;
+  min-width: 0;
   margin: 0;
-  padding: 18px var(--page-gutter-end) 20px var(--page-gutter);
-  border-bottom: 0;
+  padding: 15px var(--page-gutter-end) var(--card-pad-end) var(--page-gutter);
+  border: 0;
+  border-radius: var(--codey-radius-card);
+  background: var(--codey-card);
+  box-shadow: var(--codey-card-shadow);
 }
 
-/* 区块之间只在内容列宽度内画一条发丝线，两侧留白不通栏。 */
-.page > section + section::before,
-.page > section + .secondary-section::before,
-.page > .secondary-section + section::before,
-.page > .secondary-section + .secondary-section::before,
-.overview-config > section + section::before {
-  position: absolute;
-  top: 0;
-  right: var(--page-gutter-end);
-  left: var(--page-gutter);
-  border-top: 1px solid var(--codey-border-subtle);
-  content: "";
+/* 列表类页面由页内面板各自成卡，分区本身只负责纵向排布。 */
+.page > section.route-section,
+.page > section.operations-hub {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
-/* 基础功能页配置区：标题在上，配置项按两列分组排列；保持与 DOM 焦点顺序一致。 */
+/* 基础功能页配置区：分区卡片纵向排列，保持与 DOM 焦点顺序一致。 */
 .overview-config {
   display: flex;
   flex-direction: column;
+  gap: 12px;
 }
 
+/* 外壳底面铺一层低饱和的环境色，让悬浮其上的玻璃有可透出的内容。 */
 .settings-layout {
   display: grid;
-  grid-template-columns: 208px minmax(0, 1fr);
+  grid-template-columns: 216px minmax(0, 1fr);
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  background: var(--codey-canvas);
+  background: var(--codey-ambient), var(--codey-canvas);
 }
 
-/* ---------- 左侧导航 ---------- */
+/* ---------- 悬浮玻璃侧栏 ---------- */
 
 .settings-sidebar {
   display: flex;
@@ -594,29 +722,35 @@ button,
   flex-direction: column;
   overflow: hidden;
   overscroll-behavior: contain;
-  border-right: 1px solid var(--codey-border-subtle);
-  background: var(--codey-sidebar);
-  padding: 12px 8px 10px;
+  margin: 8px 0 8px 8px;
+  border: 0;
+  border-radius: calc(var(--codey-radius-shell) - 8px);
+  background: var(--codey-glass);
+  -webkit-backdrop-filter: var(--codey-glass-filter);
+  backdrop-filter: var(--codey-glass-filter);
+  box-shadow: var(--codey-glass-edge), var(--codey-glass-shadow);
+  padding: 12px 8px 8px;
 }
 
 .settings-sidebar-header {
   flex: none;
-  padding: 4px 8px 14px;
+  padding: 2px 8px 12px;
 }
 
 .sidebar-brand {
   display: flex;
   flex-shrink: 0;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   min-width: max-content;
 }
 
 .sidebar-brand > .codey-brand-mark {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   flex: none;
-  border-radius: 6px;
+  border-radius: 8px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
 }
 
 .sidebar-brand-text {
@@ -631,9 +765,9 @@ button,
   margin: 0;
   color: var(--codey-text);
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 700;
   line-height: 18px;
-  letter-spacing: -0.016em;
+  letter-spacing: -0.014em;
 }
 
 .sidebar-brand-text span {
@@ -659,14 +793,14 @@ button,
 }
 
 .settings-nav-group + .settings-nav-group {
-  margin-top: 16px;
+  margin-top: 12px;
 }
 
 .settings-nav-group-title {
-  padding: 4px 10px 4px;
+  padding: 4px 9px 5px;
   color: var(--codey-subtle);
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: 11px;
+  font-weight: 600;
   letter-spacing: 0;
   user-select: none;
 }
@@ -680,101 +814,117 @@ button,
   align-items: center;
   gap: 9px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 9px;
   background: transparent;
-  padding: 0 10px;
+  padding: 0 9px 0 6px;
   color: var(--codey-text);
-  font-size: 13.5px;
-  font-weight: 400;
+  font-size: 13px;
+  font-weight: 450;
   line-height: 1.25;
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 220ms var(--codey-spring);
 }
 
-.settings-nav-item span {
+.settings-nav-item:active {
+  transform: scale(0.98);
+}
+
+.settings-nav-item > span:last-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.settings-nav-item svg {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  color: var(--codey-muted);
-  stroke-width: 1.75;
-  transition: color 140ms ease;
+/* 图标块：系统设置式的彩色圆角方块配白色图形，导航与设置行共用。 */
+.settings-nav-icon,
+.feature-card-icon {
+  --tone: var(--codey-tint-graphite);
+  display: grid;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  place-items: center;
+  border-radius: 6px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 80%, #ffffff), var(--tone));
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 1px 2px rgba(0, 0, 0, 0.14);
+  color: #ffffff;
 }
+
+.settings-nav-icon svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 2;
+}
+
+:is(.settings-nav-icon, .feature-card-icon)[data-tone="blue"] { --tone: var(--codey-tint-blue); }
+:is(.settings-nav-icon, .feature-card-icon)[data-tone="purple"] { --tone: var(--codey-tint-purple); }
+:is(.settings-nav-icon, .feature-card-icon)[data-tone="orange"] { --tone: var(--codey-tint-orange); }
+:is(.settings-nav-icon, .feature-card-icon)[data-tone="indigo"] { --tone: var(--codey-tint-indigo); }
+:is(.settings-nav-icon, .feature-card-icon)[data-tone="teal"] { --tone: var(--codey-tint-teal); }
+:is(.settings-nav-icon, .feature-card-icon)[data-tone="pink"] { --tone: var(--codey-tint-pink); }
+:is(.settings-nav-icon, .feature-card-icon)[data-tone="green"] { --tone: var(--codey-tint-green); }
 
 .settings-nav-item:hover {
   background: var(--codey-hover);
-  color: var(--codey-text);
-}
-
-.settings-nav-item:hover svg {
-  color: var(--codey-text-soft);
 }
 
 .settings-nav-item[aria-current="page"] {
-  background: var(--codey-nav-active);
-  color: var(--codey-blue);
-  font-weight: 500;
-}
-
-.settings-nav-item[aria-current="page"] svg {
-  stroke-width: 1.9;
-  color: var(--codey-blue);
+  background: var(--codey-accent);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0) 70%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 3px 10px -2px rgba(0, 113, 227, 0.4);
+  color: #ffffff;
+  font-weight: 600;
 }
 
 .settings-nav-item:focus-visible {
   outline: 2px solid var(--codey-blue);
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
 
 .settings-sidebar-footer {
   display: flex;
   flex: none;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--codey-border-subtle);
+  gap: 6px;
+  margin-top: 8px;
 }
 
-/* Codex 运行状态条：收敛圆角卡片，保持低干扰层次。 */
+/* Codex 运行状态条：玻璃侧栏内的浅填充胶囊。 */
 .codex-status-card {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 6px 6px 10px;
+  padding: 5px 5px 5px 10px;
   border: 0;
-  border-radius: 10px;
-  background: rgba(var(--codey-ink-rgb), 0.045);
+  border-radius: 12px;
+  background: var(--codey-control-fill);
   transition: background-color 140ms ease;
 }
 
 .codex-status-dot {
   position: relative;
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   flex: none;
   border-radius: 50%;
   background: var(--codey-subtle);
 }
 
 .codex-status-card.is-running .codex-status-dot {
-  background: var(--codey-green);
+  background: var(--codey-tint-green);
+  box-shadow: 0 0 0 3px var(--codey-green-soft);
 }
 
 .codex-status-card.is-pending .codex-status-dot {
-  background: var(--codey-blue);
+  background: var(--codey-tint-blue);
   animation: codey-pulse 1.2s ease-in-out infinite;
 }
 
 .codex-status-card.is-warning .codex-status-dot {
-  background: var(--codey-amber);
+  background: var(--codey-tint-orange);
+  box-shadow: 0 0 0 3px var(--codey-amber-soft);
 }
 
 @keyframes codey-pulse {
@@ -807,9 +957,8 @@ button,
   flex: none;
   height: 26px !important;
   padding-inline: 10px !important;
-  border: 0 !important;
-  border-radius: var(--codey-pill) !important;
-  background-color: var(--codey-surface);
+  background-color: var(--codey-glass-strong);
+  box-shadow: var(--codey-glass-edge), 0 1px 3px rgba(0, 0, 0, 0.1);
   color: var(--codey-text) !important;
   font-size: 12px !important;
   font-weight: 500 !important;
@@ -818,72 +967,11 @@ button,
 .codex-status-action.is-warning {
   color: var(--codey-amber) !important;
   background-color: var(--codey-amber-soft);
+  box-shadow: none;
 }
 
 .codex-status-action.is-warning:hover:not(:disabled) {
   background-color: color-mix(in srgb, var(--codey-amber-soft) 80%, var(--codey-amber));
-}
-
-.sidebar-save {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.sidebar-dirty-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding-inline: 4px;
-  color: var(--codey-amber);
-  font-size: 11.5px;
-  font-weight: 550;
-  animation: codey-panel-enter 140ms ease-out;
-}
-
-.sidebar-dirty-hint > span {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  animation: codey-pulse 1.5s ease-in-out infinite;
-}
-
-/* 保存按钮：有未保存更改时使用克制主题色，已保存时退为中性禁用态。 */
-.sidebar-save-button {
-  width: 100% !important;
-  height: 32px !important;
-  border-radius: var(--codey-pill) !important;
-  font-size: 13px !important;
-  font-weight: 500 !important;
-  border: 1px solid transparent !important;
-  box-shadow: none !important;
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease,
-    opacity 140ms ease !important;
-}
-
-.sidebar-save-button.button--primary:not(:disabled) {
-  background: #007aff !important;
-  border-color: #007aff !important;
-  color: #ffffff !important;
-  box-shadow: none !important;
-}
-
-.sidebar-save-button.button--primary:hover:not(:disabled) {
-  background: #1a87ff !important;
-  border-color: #1a87ff !important;
-  box-shadow: none !important;
-}
-
-.sidebar-save-button:disabled {
-  background: rgba(var(--codey-ink-rgb), 0.05) !important;
-  border-color: transparent !important;
-  color: var(--codey-muted) !important;
-  opacity: 1 !important;
-  box-shadow: none !important;
 }
 
 .sidebar-footer-bar {
@@ -891,7 +979,7 @@ button,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 2px 2px 0;
+  padding: 0 2px;
 }
 
 .sidebar-footer-left {
@@ -911,7 +999,7 @@ button,
 .sidebar-footer-version {
   display: inline-flex;
   align-items: center;
-  padding: 0 6px 0 4px;
+  padding: 0 6px 0 8px;
   color: var(--codey-muted);
   font-family: var(--codey-font-mono);
   font-size: 11px;
@@ -923,7 +1011,6 @@ button,
 
 .sidebar-footer-icon-btn {
   color: var(--codey-muted) !important;
-  border-radius: 6px !important;
   transition: color 0.14s ease, background-color 0.14s ease !important;
 }
 
@@ -935,15 +1022,15 @@ button,
 /* ---------- 右侧内容区 ---------- */
 
 .settings-content {
-  --page-gutter: 32px;
-  --page-gutter-end: max(var(--page-gutter), calc(100cqi - 920px + var(--page-gutter)));
+  --page-pad: 22px;
+  --page-pad-inline: max(var(--page-pad), calc((100cqi - 860px) / 2));
   position: relative;
   display: flex;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
   container: settings-content / inline-size;
-  background: var(--codey-canvas);
+  background: transparent;
 }
 
 .settings-content:focus-visible,
@@ -963,7 +1050,7 @@ button,
 }
 
 .settings-page:not([hidden]) {
-  animation: codey-page-enter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: codey-page-enter 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .settings-layout[hidden],
@@ -971,40 +1058,115 @@ button,
   display: none;
 }
 
+/* 滚动边缘：内容在上下边缘渐隐消失，不用分隔线切断。 */
+.settings-page-scroll {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 calc(100% - 20px), transparent 100%);
+}
+
+/* 页头固定在滚动区外，直接落在画布上。 */
 .settings-page-header-host {
+  position: relative;
+  z-index: 2;
   flex: none;
   overflow: hidden;
   scrollbar-gutter: stable;
-  border-bottom: 1px solid var(--codey-border-subtle);
-  background: var(--codey-canvas);
+  background: transparent;
 }
 
 .settings-page-header-host .settings-page-header {
   position: static;
   width: 100%;
   margin: 0;
-  padding: 16px var(--page-gutter-end) 12px var(--page-gutter);
+  padding: 18px var(--page-pad-inline) 4px;
   border-bottom: 0;
   box-shadow: none;
   background: transparent;
 }
 
 .app-shell.embedded .settings-page-header-host .settings-page-header {
-  padding-right: max(64px, var(--page-gutter-end));
+  padding-right: max(56px, var(--page-pad-inline));
 }
 
+/* 关闭按钮：悬浮的圆形玻璃。 */
 .settings-close-button {
   position: absolute !important;
-  top: 14px;
-  right: 14px;
+  top: 12px;
+  right: 12px;
   z-index: 50;
-  border-radius: var(--codey-pill) !important;
-  color: var(--codey-muted) !important;
+  width: 28px !important;
+  height: 28px !important;
+  background-color: var(--codey-glass-strong) !important;
+  -webkit-backdrop-filter: var(--codey-glass-filter);
+  backdrop-filter: var(--codey-glass-filter);
+  box-shadow: var(--codey-glass-edge), 0 2px 8px rgba(0, 0, 0, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  color: var(--codey-text-soft) !important;
 }
 
 .settings-close-button:hover {
   color: var(--codey-text) !important;
-  background: var(--codey-hover) !important;
+  background-color: var(--codey-surface-elevated) !important;
+}
+
+/* ---------- 未保存更改条 ---------- */
+
+/* 有改动时从内容区底部弹出的玻璃胶囊，承载放弃与保存；页面底部同步留白避免遮挡最后一行。 */
+.settings-save-bar {
+  position: absolute;
+  z-index: 40;
+  bottom: 18px;
+  left: 50%;
+  display: flex;
+  max-width: calc(100% - 32px);
+  align-items: center;
+  gap: 6px;
+  padding: 5px 5px 5px 16px;
+  border-radius: var(--codey-pill);
+  background: var(--codey-glass-strong);
+  -webkit-backdrop-filter: var(--codey-glass-filter);
+  backdrop-filter: var(--codey-glass-filter);
+  box-shadow: var(--codey-glass-edge), var(--codey-popover-shadow);
+  transform: translateX(-50%);
+  animation: codey-save-bar-enter 420ms var(--codey-spring);
+}
+
+@keyframes codey-save-bar-enter {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 16px) scale(0.94);
+  }
+}
+
+.settings-save-bar-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 10px;
+  color: var(--codey-text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.settings-save-bar-text > span {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--codey-tint-orange);
+  box-shadow: 0 0 0 3px var(--codey-amber-soft);
+}
+
+.settings-save-bar-kbd {
+  margin-left: 2px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  opacity: 0.76;
+}
+
+.settings-content:has(> .settings-save-bar) .page {
+  padding-bottom: 92px;
 }
 
 .usage-analysis-topbar {
@@ -1013,15 +1175,21 @@ button,
   align-items: center;
   justify-content: flex-start;
   gap: 12px;
-  padding: 12px 24px;
-  border-bottom: 1px solid var(--codey-border-subtle);
+  padding: 16px 22px 4px;
   background: var(--codey-canvas);
 }
 
-.usage-analysis-topbar .usage-back { flex: none; width: 32px; height: 32px; color: var(--codey-text); }
+.usage-analysis-topbar .usage-back {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  background-color: var(--codey-card);
+  box-shadow: var(--codey-card-shadow);
+  color: var(--codey-text);
+}
 .usage-analysis-heading { min-width: 0; }
-.usage-analysis-heading h1 { margin: 0; font-size: 21px; line-height: 1.25; font-weight: 600; letter-spacing: -0.022em; outline: none; }
-.usage-analysis-heading p { margin: 2px 0 0; font-size: 13px; color: var(--codey-muted); }
+.usage-analysis-heading h1 { margin: 0; font-size: 21px; line-height: 1.25; font-weight: 700; letter-spacing: -0.02em; outline: none; }
+.usage-analysis-heading p { margin: 3px 0 0; font-size: 13px; color: var(--codey-muted); }
 
 .app-shell.embedded .usage-analysis-topbar {
   padding-right: 64px;
@@ -1052,9 +1220,8 @@ button,
   }
 
   .settings-sidebar {
-    border-right: 0;
-    border-bottom: 1px solid var(--codey-border);
-    padding: 0 12px 8px;
+    margin: 8px 8px 0;
+    padding: 0 10px 8px;
   }
 
   .settings-sidebar-header {
@@ -1065,6 +1232,7 @@ button,
     display: flex;
     flex: none;
     overflow-x: auto;
+    padding-block: 2px;
   }
 
   .settings-sidebar-menu .settings-nav-group {
@@ -1073,7 +1241,7 @@ button,
   }
 
   .settings-sidebar-menu .settings-nav-group + .settings-nav-group {
-    margin: 0 0 0 4px;
+    margin: 0 0 0 2px;
   }
 
   .settings-sidebar-menu .settings-nav-group-title {
@@ -1082,15 +1250,9 @@ button,
 
   .settings-nav-item {
     width: auto;
-    min-height: 34px;
-    gap: 7px;
-    padding: 0 11px 0 9px;
+    gap: 8px;
+    padding: 0 12px 0 7px;
     font-size: 13px;
-  }
-
-  .settings-nav-item svg {
-    width: 16px;
-    height: 16px;
   }
 
   .settings-sidebar-footer {
@@ -1104,31 +1266,29 @@ button,
     flex: 1 1 180px;
   }
 
-  .sidebar-save {
+  .sidebar-footer-bar {
     flex: 1 1 160px;
   }
 
-  .sidebar-save-button {
-    height: 34px !important;
-    font-size: 13px !important;
-  }
-
-  .sidebar-dirty-hint {
-    padding-inline: 6px;
-    font-size: 11.5px;
-  }
-
-  .sidebar-footer-bar {
-    flex: 1 1 100%;
-  }
-
   .settings-content {
-    --page-gutter: 16px;
+    --page-pad: 10px;
+  }
+
+  .page {
+    gap: 12px;
   }
 
   .page > section,
-  .page > .secondary-section {
-    padding-block: 18px 22px;
+  .page > .secondary-section,
+  .overview-config > section {
+    --page-gutter: 16px;
+    --page-gutter-end: 16px;
+    --card-pad-end: 18px;
+    padding-top: 16px;
+  }
+
+  .overview-config {
+    gap: 12px;
   }
 
   .settings-page-header {
@@ -1142,11 +1302,15 @@ button,
   }
 
   .settings-page-header-host .settings-page-header {
-    padding: 12px 16px;
+    padding: 16px calc(var(--page-pad) + 4px) 4px;
   }
 
   .app-shell.embedded .settings-page-header-host .settings-page-header {
-    padding-right: 56px;
+    padding-right: calc(var(--page-pad) + 4px);
+  }
+
+  .settings-save-bar {
+    bottom: 12px;
   }
 }
 
@@ -1158,7 +1322,7 @@ button,
   flex: 1 1 200px;
 }
 
-/* 页头只保留粗体标题，图标交给左侧导航表达。 */
+/* 页头只保留大标题，图标交给左侧导航表达。 */
 .settings-page-icon-pill {
   display: none;
 }
@@ -1168,7 +1332,7 @@ button,
   flex-direction: column;
   justify-content: center;
   min-width: 0;
-  gap: 2px;
+  gap: 1px;
 }
 
 .settings-page-title-row {
@@ -1182,9 +1346,9 @@ button,
   margin: 0;
   color: var(--codey-text);
   font-size: 21px;
-  font-weight: 600;
+  font-weight: 700;
   line-height: 1.25;
-  letter-spacing: -0.022em;
+  letter-spacing: -0.02em;
   overflow-wrap: anywhere;
 }
 
@@ -1192,7 +1356,7 @@ button,
 .settings-page-heading p {
   margin: 0;
   color: var(--codey-muted);
-  font-size: 13px;
+  font-size: 12.5px;
   line-height: 1.45;
 }
 
@@ -1207,6 +1371,16 @@ button,
   max-width: 100%;
 }
 
+/* 页头里的次要操作落在画布上，改用玻璃胶囊。 */
+.settings-page-actions .button--outline,
+.settings-page-actions .button--secondary,
+.settings-page-actions .button--tertiary {
+  --button-bg: var(--codey-glass-strong);
+  --button-bg-hover: var(--codey-surface-elevated);
+  --button-bg-pressed: var(--codey-surface-sunken);
+  box-shadow: var(--codey-glass-edge), 0 1px 4px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.07);
+}
+
 @media (max-width: 760px) {
   .settings-page-actions {
     justify-content: flex-start;
@@ -1216,10 +1390,10 @@ button,
 .settings-section-heading {
   margin: 0;
   color: var(--codey-text);
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
   line-height: 1.35;
-  letter-spacing: -0.012em;
+  letter-spacing: -0.008em;
 }
 
 /* ---------- Cards & Segmented Controls ---------- */
@@ -1228,7 +1402,7 @@ button,
   border: 0;
   border-radius: 0;
   background: transparent;
-  box-shadow: var(--codey-card-shadow, none);
+  box-shadow: none;
   overflow: hidden;
   transition:
     border-color 140ms ease,
@@ -1237,7 +1411,7 @@ button,
 
 /*
  * 平铺列表行：悬停时在行外侧铺一块圆角浅灰底，盖住上下发丝线，
- * 让整行像 Apple 设置列表一样被轻轻托起；选中、拖放等状态复用同一层底色。
+ * 让整行被轻轻托起；选中、拖放等状态复用同一层底色。
  */
 .extension-feed > .extension-feed-item,
 .provider-model-group,
@@ -1274,16 +1448,16 @@ button,
   border-top-color: transparent;
 }
 
-/* HeroUI 标签页统一为 Apple 分段控件：浅灰轨道，选中项为白色浮起胶囊。 */
+/* HeroUI 标签页统一为胶囊分段控件：半透明轨道内滑动的浮起滑块。 */
 .tabs__list-container {
   border: 0;
-  border-radius: 9px;
-  background: rgba(var(--codey-ink-rgb), 0.06);
+  border-radius: var(--codey-pill);
+  background: var(--codey-segment-track);
 }
 
 .tabs__list {
   gap: 0;
-  padding: 2px;
+  padding: 3px;
 }
 
 .tabs__separator {
@@ -1292,9 +1466,9 @@ button,
 
 .tabs__tab {
   height: 26px;
-  border-radius: 7px;
+  border-radius: var(--codey-pill);
   padding-inline: 13px;
-  color: var(--codey-text-soft);
+  color: var(--codey-muted);
   font-size: 13px;
   font-weight: 500;
 }
@@ -1307,23 +1481,22 @@ button,
 
 .tabs__tab[data-selected="true"] {
   color: var(--codey-text);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .tabs__indicator {
-  border-radius: 7px;
-  background: var(--codey-surface);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  border-radius: var(--codey-pill);
+  background: var(--codey-segment-thumb);
+  box-shadow: var(--codey-segment-thumb-shadow);
 }
 
-[data-theme="dark"] .tabs__indicator {
-  background: #5a5a62;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
-}
-
-/* 关闭态开关轨道在白底上需要足够对比度。 */
+/* 开关：胶囊轨道里的宽滑块；关闭态轨道保持足够对比度。 */
 .switch {
-  --switch-control-bg: var(--codey-border-strong);
+  --switch-control-bg: rgba(120, 120, 128, 0.32);
+}
+
+.switch__thumb {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
 }
 
 .toast-region {
@@ -1449,8 +1622,8 @@ button,
 .textarea:focus,
 .textarea[data-focused="true"] {
   border-color: var(--field-border-focus, var(--codey-blue));
-  background-color: var(--field-background, var(--codey-surface));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--field-border-focus, var(--codey-blue)) 16%, transparent);
+  background-color: var(--codey-surface);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--field-border-focus, var(--codey-blue)) 24%, transparent);
 }
 
 .input[data-invalid="true"],
@@ -1566,8 +1739,8 @@ button,
 [data-slot="checkbox"][data-selected="true"] [data-slot="checkbox-control"],
 [data-slot="checkbox"][aria-checked="true"] [data-slot="checkbox-control"],
 [data-slot="checkbox"][data-indeterminate="true"] [data-slot="checkbox-control"] {
-  border-color: var(--codey-blue, #007aff);
-  background-color: var(--codey-blue, #007aff);
+  border-color: var(--codey-accent);
+  background-color: var(--codey-accent);
   box-shadow: none;
 }
 
@@ -1577,7 +1750,7 @@ button,
 [data-slot="checkbox"][data-selected="true"] [data-slot="checkbox-control"]::before,
 [data-slot="checkbox"][aria-checked="true"] [data-slot="checkbox-control"]::before,
 [data-slot="checkbox"][data-indeterminate="true"] [data-slot="checkbox-control"]::before {
-  background-color: var(--codey-blue, #007aff);
+  background-color: var(--codey-accent);
   opacity: 1;
   transform: scale(1);
 }
@@ -1586,8 +1759,8 @@ button,
 .checkbox[aria-checked="true"]:hover .checkbox__control,
 [data-slot="checkbox"][data-selected="true"]:hover [data-slot="checkbox-control"],
 [data-slot="checkbox"][aria-checked="true"]:hover [data-slot="checkbox-control"] {
-  border-color: var(--codey-blue-hover, #0071eb);
-  background-color: var(--codey-blue-hover, #0071eb);
+  border-color: var(--codey-accent-hover);
+  background-color: var(--codey-accent-hover);
 }
 
 .checkbox__indicator,
@@ -1603,7 +1776,7 @@ button,
 .checkbox:focus-visible .checkbox__control,
 .checkbox [data-slot="checkbox-content"][data-focus-visible="true"] .checkbox__control,
 [data-slot="checkbox"]:focus-visible [data-slot="checkbox-control"] {
-  outline: 2px solid var(--codey-blue, #007aff);
+  outline: 2px solid var(--codey-blue);
   outline-offset: 2px;
 }
 
@@ -1617,15 +1790,14 @@ button,
 @media (prefers-reduced-motion: reduce) {
   .settings-modal-shell,
   .settings-page:not([hidden]),
-  .sidebar-dirty-hint,
-  .sidebar-dirty-hint > span {
+  .settings-save-bar,
+  .codex-status-card.is-pending .codex-status-dot {
     animation: none !important;
   }
 
   .button,
   .settings-nav-item,
   .settings-nav-item svg,
-  .sidebar-save-button,
   .codey-card {
     transition: none !important;
   }

@@ -53,7 +53,7 @@ function layoutHarness() {
     }, []);
     return jsx("page-probe", { id, active, instance, draft, edit, expanded, expand, result, complete });
   }
-  function render(hidden = false, active = true) {
+  function render(hidden = false, active = true, extra = {}) {
     const seen = new Set();
     const cleanup = fiber => { fiber.mounted = false; fiber.hooks.forEach(hook => hook?.cleanup?.()); };
     function visit(node, path) {
@@ -74,7 +74,7 @@ function layoutHarness() {
     const sections = Object.fromEntries(pages.map(id => [id, ["models", "mcp", "skills"].includes(id)
       ? active => { callbacks.push({ id, active }); return jsx(Page, { id, active }); }
       : jsx(Page, { id })]));
-    tree = visit(jsx(exports.SettingsLayout, { sections, hidden, active }), "root");
+    tree = visit(jsx(exports.SettingsLayout, { sections, hidden, active, ...extra }), "root");
     for (const [address, fiber] of fibers) if (!seen.has(address)) { cleanup(fiber); fibers.delete(address); }
     for (const fiber of fibers.values()) for (const effect of fiber.effects.splice(0)) effect();
   }
@@ -216,4 +216,23 @@ test("sidebar keyboard navigation follows grouped menu order", () => {
   assert.equal(focused, "settings-menu-skills");
   assert.equal(isActive("skills"), true);
   assert.equal(harness.page("skills").active, true);
+});
+
+test("content footer floats inside the content region and survives page switches", () => {
+  const harness = layoutHarness();
+  const contains = (node, type) => Array.isArray(node) ? node.some(child => contains(child, type))
+    : Boolean(node && typeof node === "object" && (node.type === type || contains(node.props.children, type)));
+  const region = className => harness.find("div").find(node => node.props.className === className);
+  const footer = { type: "save-bar", props: {} };
+
+  assert.equal(harness.find("save-bar").length, 0);
+  harness.render(false, true, { contentFooter: footer });
+  assert.equal(harness.find("save-bar").length, 1);
+  assert.equal(contains(region("settings-content"), "save-bar"), true);
+  assert.equal(contains(harness.find("nav")[0], "save-bar"), false);
+
+  harness.find("button").find(node => node.props.id.endsWith("-menu-models")).props.onClick();
+  harness.render(false, true, { contentFooter: footer });
+  assert.equal(contains(region("settings-content"), "save-bar"), true);
+  assert.deepEqual(harness.unmounts, []);
 });

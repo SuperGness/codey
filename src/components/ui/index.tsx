@@ -108,7 +108,7 @@ const buttonAppearance: Record<Exclude<ButtonVariant, "link" | "filled">, { vari
 };
 function resolveButtonAppearance(variant: ButtonVariant, color: ButtonColor | undefined) {
   if (variant === "link") {
-    return { variant: "ghost" as const, className: cn("px-1.5", color === "danger" ? "text-danger" : "text-accent") };
+    return { variant: "ghost" as const, className: cn("px-1.5", color === "danger" ? "text-danger" : "text-link") };
   }
   if (variant === "filled") return { variant: color === "danger" ? "danger-soft" as const : "secondary" as const };
   return buttonAppearance[variant];

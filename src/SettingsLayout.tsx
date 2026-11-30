@@ -11,13 +11,13 @@ import {
 import { SettingsPageHeaderTarget } from "./SettingsPageHeader";
 
 const SETTINGS_PAGES = [
-  { id: "overview", title: "基础功能", icon: IconLayoutDashboard, group: "核心配置" },
-  { id: "models", title: "线路与模型", icon: IconRoute, group: "核心配置" },
-  { id: "prompt", title: "提示词优化", icon: IconSparkles, group: "核心配置" },
-  { id: "subagents", title: "子代理优化", icon: IconUsersGroup, group: "核心配置" },
-  { id: "plugins", title: "Codey 插件", icon: IconPlugConnected, group: "扩展生态" },
-  { id: "mcp", title: "MCP 管理", icon: IconServer, group: "扩展生态" },
-  { id: "skills", title: "Skill 管理", icon: IconBook2, group: "扩展生态" },
+  { id: "overview", title: "基础功能", icon: IconLayoutDashboard, tone: "graphite", group: "核心配置" },
+  { id: "models", title: "线路与模型", icon: IconRoute, tone: "blue", group: "核心配置" },
+  { id: "prompt", title: "提示词优化", icon: IconSparkles, tone: "purple", group: "核心配置" },
+  { id: "subagents", title: "子代理优化", icon: IconUsersGroup, tone: "orange", group: "核心配置" },
+  { id: "plugins", title: "Codey 插件", icon: IconPlugConnected, tone: "indigo", group: "扩展生态" },
+  { id: "mcp", title: "MCP 管理", icon: IconServer, tone: "teal", group: "扩展生态" },
+  { id: "skills", title: "Skill 管理", icon: IconBook2, tone: "pink", group: "扩展生态" },
 ] as const;
 
 const SETTINGS_GROUPS = ["核心配置", "扩展生态"] as const;
@@ -43,6 +43,8 @@ type SettingsLayoutProps = {
   hidden?: boolean;
   sections: Record<SettingsPageId, SettingsSection>;
   sidebarFooter?: ReactNode;
+  /** 浮在内容区底部的操作条，例如未保存更改提示。 */
+  contentFooter?: ReactNode;
   contentRef?: RefObject<HTMLDivElement | null>;
 };
 
@@ -68,7 +70,7 @@ function SettingsPageContent({ children, contentRef, labelledBy }: {
   );
 }
 
-export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentRef, hidden = false }: SettingsLayoutProps) {
+export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentFooter, contentRef, hidden = false }: SettingsLayoutProps) {
   const [activePage, setActivePage] = useState<SettingsPageId>("overview");
   const [visitedPages, setVisitedPages] = useState<ReadonlySet<SettingsPageId>>(
     () => new Set(["overview"]),
@@ -125,7 +127,9 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
                     aria-controls={`${id}-page-${page.id}`}
                     onClick={() => selectPage(page.id)}
                   >
-                    <Icon size={18} stroke={1.85} aria-hidden="true" />
+                    <span className="settings-nav-icon" data-tone={page.tone} aria-hidden="true">
+                      <Icon size={15} stroke={2} />
+                    </span>
                     <span>{page.title}</span>
                   </button>
                 );
@@ -160,6 +164,7 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
             </section>
           );
         })}
+        {contentFooter}
       </div>
     </div>
   );

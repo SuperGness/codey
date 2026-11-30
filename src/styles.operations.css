@@ -2,10 +2,6 @@
    Runtime Status
    ========================================================================== */
 
-.operations-hub {
-  margin-bottom: 0;
-}
-
 .operations-panel {
   min-width: 0;
 }
@@ -19,88 +15,89 @@
   margin-right: 4px;
 }
 
-/* 运行状态：无边框的三列信息带，仅以发丝竖线分隔，悬停与展开用浅灰填充。 */
+/* 运行状态：三张并排的状态卡片，顶部是语义色图标块与状态胶囊，点击展开对应诊断。 */
 .operations-status-cards {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0;
-  margin: 0 -12px;
+  gap: 10px;
+  margin: 0;
   border: 0;
   background: transparent;
   overflow: visible;
 }
 
 .status-strip-item {
-  --tone: var(--codey-blue);
+  --tone: var(--codey-tint-blue);
+  --tone-text: var(--codey-blue);
+  --tone-soft: var(--codey-blue-soft);
   position: relative;
   display: flex;
   min-width: 0;
   flex-direction: column;
   justify-content: flex-start;
-  gap: 4px;
-  padding: 10px 12px;
+  gap: 2px;
+  padding: 12px 14px 11px;
   border: 0;
-  border-radius: 10px;
-  background: transparent;
+  border-radius: var(--codey-radius-card);
+  background: var(--codey-card);
+  box-shadow: var(--codey-card-shadow);
   color: inherit;
   text-align: left;
   cursor: pointer;
   overflow: hidden;
-  transition: background-color 140ms ease, box-shadow 140ms ease;
+  transition: transform 260ms var(--codey-spring), box-shadow 160ms ease, background-color 160ms ease;
 }
 
-.status-strip-item + .status-strip-item::before {
-  position: absolute;
-  top: 12px;
-  bottom: 12px;
-  left: 0;
-  border-left: 1px solid var(--codey-border-subtle);
-  content: "";
-}
-
-.status-strip-item:hover::before,
-.status-strip-item.is-expanded::before,
-.status-strip-item:hover + .status-strip-item::before,
-.status-strip-item.is-expanded + .status-strip-item::before {
-  opacity: 0;
-}
-
-.status-strip-item.tone-success { --tone: var(--codey-green); }
-.status-strip-item.tone-warning { --tone: var(--codey-amber); }
-.status-strip-item.tone-destructive { --tone: var(--codey-red); }
+.status-strip-item.tone-success { --tone: var(--codey-tint-green); --tone-text: var(--codey-green); --tone-soft: var(--codey-green-soft); }
+.status-strip-item.tone-warning { --tone: var(--codey-tint-orange); --tone-text: var(--codey-amber); --tone-soft: var(--codey-amber-soft); }
+.status-strip-item.tone-destructive { --tone: var(--codey-tint-red); --tone-text: var(--codey-red); --tone-soft: var(--codey-red-soft); }
 
 .status-strip-item:hover {
-  background: var(--codey-hover);
+  box-shadow: var(--codey-card-shadow), 0 10px 26px -12px rgba(0, 0, 0, 0.18);
+  transform: translateY(-1px);
+}
+
+.status-strip-item:active {
+  transform: scale(0.985);
 }
 
 .status-strip-item.is-expanded {
-  background: var(--codey-panel);
+  box-shadow: var(--codey-card-shadow), 0 0 0 2px color-mix(in srgb, var(--tone) 55%, transparent);
 }
 
 .status-strip-item:focus-visible {
   outline: 2px solid var(--codey-blue);
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
 
 .status-strip-head {
   display: flex;
   align-items: center;
-  gap: 7px;
+  justify-content: space-between;
+  gap: 8px;
   min-width: 0;
+  margin-bottom: 7px;
 }
 
 .status-strip-icon {
+  display: grid;
+  width: 28px;
+  height: 28px;
   flex: none;
-  color: var(--codey-muted);
+  place-items: center;
+  border-radius: 8px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 80%, #ffffff), var(--tone));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 2px 6px -1px color-mix(in srgb, var(--tone) 50%, transparent);
+  color: #ffffff;
 }
 
-.status-strip-head strong {
+.status-strip-title {
   min-width: 0;
   overflow: hidden;
   color: var(--codey-text);
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.008em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -110,22 +107,21 @@
   flex: none;
   align-items: center;
   gap: 5px;
-  margin-left: auto;
-  padding: 0;
+  padding: 2px 9px 2px 8px;
   border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--tone);
+  border-radius: var(--codey-pill);
+  background: var(--tone-soft);
+  color: var(--tone-text);
   font-size: 12px;
-  font-weight: 500;
-  line-height: 1.4;
+  font-weight: 600;
+  line-height: 1.5;
 }
 
 .status-strip-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: currentColor;
+  background: var(--tone);
 }
 
 .status-strip-description {
@@ -142,18 +138,16 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  margin-top: auto;
+  padding-top: 6px;
   color: var(--codey-blue);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: 500;
   transition: color 140ms ease;
 }
 
 .status-strip-toggle svg {
   transition: transform 160ms ease;
-}
-
-.status-strip-item.is-expanded .status-strip-toggle svg {
-  transform: translateY(-1px);
 }
 
 .status-strip-item:hover .status-strip-toggle,
@@ -165,9 +159,6 @@
   .operations-status-cards {
     grid-template-columns: minmax(0, 1fr);
   }
-  .status-strip-item + .status-strip-item::before {
-    display: none;
-  }
 }
 
 .operations-panel .disclosure__body {
@@ -175,11 +166,12 @@
 }
 
 .operations-expanded-tray {
-  margin-top: 8px;
-  padding: 14px 16px;
+  margin-top: 10px;
+  padding: 14px 18px;
   border: 0;
-  border-radius: 12px;
-  background: var(--codey-panel);
+  border-radius: var(--codey-radius-card);
+  background: var(--codey-card);
+  box-shadow: var(--codey-card-shadow);
   animation: codey-panel-enter 150ms ease-out;
 }
 

@@ -526,7 +526,7 @@ type ConfirmationDialogProps = {
 function releaseCategoryTone(title: string) {
   if (title === "新增功能") return "text-success";
   if (title === "问题修复") return "text-warning";
-  if (title === "体验优化") return "text-accent";
+  if (title === "体验优化") return "text-link";
   return "text-muted";
 }
 
@@ -575,7 +575,7 @@ function ConfirmationDialogComponent({
                   <h3 className="sticky top-0 z-10 m-0 flex items-center gap-2 bg-[var(--overlay)] px-4 pb-1.5 pt-3 text-sm font-semibold text-foreground">
                     {releaseVersionLabel(section.version)}
                     {sectionIndex === 0 && noteSections.length > 1 && (
-                      <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium leading-none text-accent">最新</span>
+                      <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium leading-none text-link">最新</span>
                     )}
                   </h3>
                 )}

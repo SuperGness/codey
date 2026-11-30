@@ -329,7 +329,7 @@ function PromptOptimizationCardComponent({
                           <Button
                             variant="link"
                             size="xs"
-                            className="reset-instruction-btn h-auto p-0 text-[11.5px] font-medium text-accent hover:underline"
+                            className="reset-instruction-btn h-auto p-0 text-[11.5px] font-medium text-link hover:underline"
                             disabled={isBusy}
                             onClick={() => updateOptimization({ instruction: DEFAULT_OPTIMIZER_INSTRUCTION })}
                           >
@@ -487,7 +487,7 @@ function PromptOptimizationCardComponent({
                           <Button
                             variant="link"
                             size="xs"
-                            className="reset-instruction-btn h-auto p-0 text-[11.5px] font-medium text-accent hover:underline"
+                            className="reset-instruction-btn h-auto p-0 text-[11.5px] font-medium text-link hover:underline"
                             disabled={isBusy}
                             onClick={() => updateOptimization({ instruction: DEFAULT_OPTIMIZER_INSTRUCTION })}
                           >

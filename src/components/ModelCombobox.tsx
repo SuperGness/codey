@@ -123,7 +123,7 @@ function ModelComboboxComponent({
         >
           {(group) => (
             <ListBox.Section id={group.id}>
-              <Header className="flex items-center gap-2 font-bold text-accent">
+              <Header className="flex items-center gap-2 font-bold text-link">
                 <span className="min-w-0 truncate">{group.label}</span>
                 <span className="min-w-4 flex-1 border-t border-current" aria-hidden="true" />
               </Header>

@@ -94,7 +94,7 @@ export function McpJsonImport({
       <div className="overflow-hidden rounded-xl border border-black/[0.12] bg-black/[0.015] transition-colors focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20 dark:border-white/[0.12] dark:bg-black/15">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.08] bg-black/[0.025] px-3.5 py-2 dark:border-white/[0.08] dark:bg-white/[0.03]">
           <div className="flex items-center gap-2">
-            <IconFileCode size={16} className="text-accent" aria-hidden="true" />
+            <IconFileCode size={16} className="text-link" aria-hidden="true" />
             <span className="text-xs font-semibold text-foreground">
               服务配置 JSON
             </span>

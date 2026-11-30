@@ -415,13 +415,15 @@ function OperationsPanelComponent({
                 aria-label={`${item.title}（${item.label}），点击${isExpanded ? "收起" : "展开"}`}
               >
                 <span className="status-strip-head">
-                  <StatusIcon size={15} className="status-strip-icon" aria-hidden="true" />
-                  <strong>{item.title}</strong>
+                  <span className="status-strip-icon" aria-hidden="true">
+                    <StatusIcon size={16} />
+                  </span>
                   <span className="status-strip-state">
                     <span className="status-strip-dot" aria-hidden="true" />
                     {item.label}
                   </span>
                 </span>
+                <strong className="status-strip-title">{item.title}</strong>
                 <span className="status-strip-description">{item.description}</span>
                 <span className="status-strip-toggle">
                   {isExpanded ? "收起诊断" : "查看诊断"}
