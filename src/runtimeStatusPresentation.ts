@@ -6,7 +6,6 @@ import type {
 
 type OptimizationFeatureIcon =
   | "code"
-  | "database"
   | "fastctx"
   | "notifications"
   | "subagent";
@@ -27,8 +26,6 @@ type OptimizationRuntimeStatus = Pick<
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
-  | "traceLogWriteProtectionActive"
-  | "crashpadDiskProtectionActive"
 >;
 
 type InjectionStatusSummary = {
@@ -77,26 +74,6 @@ export function buildEnabledOptimizationFeatures(
       icon: "notifications",
       name: "消息通知",
       detail: `已启用 ${activeNotificationChannelCount} 个通知渠道`,
-      sourceLabel: "Codey",
-    });
-  }
-
-  const traceWriteProtectionActive =
-    status.traceLogWriteProtectionActive === true;
-  const crashpadDiskProtectionActive =
-    status.crashpadDiskProtectionActive === true;
-  if (traceWriteProtectionActive || crashpadDiskProtectionActive) {
-    const protectionDetail =
-      traceWriteProtectionActive && crashpadDiskProtectionActive
-        ? "Codex Trace 日志与 Crashpad 磁盘保护均已生效"
-        : traceWriteProtectionActive
-          ? "Codex Trace 日志写盘保护已生效"
-          : "Codex Crashpad 磁盘保护已生效";
-    appliedFeatures.push({
-      id: "disk-write-protection",
-      icon: "database",
-      name: "写盘保护",
-      detail: protectionDetail,
       sourceLabel: "Codey",
     });
   }

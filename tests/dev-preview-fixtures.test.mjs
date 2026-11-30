@@ -63,14 +63,6 @@ test("development preview follows the current runtime-status contract", () => {
   );
   assert.match(source, /notificationChannelsActive: activeNotificationChannelCount > 0/);
   assert.match(source, /activeNotificationChannelCount,/);
-  assert.match(
-    source,
-    /traceLogWriteProtectionActive: previewConfig\.disableTraceLogWrites/,
-  );
-  assert.match(
-    source,
-    /crashpadDiskProtectionActive:[\s\S]*?previewClientPlatform === "macos"[\s\S]*?previewConfig\.protectCrashpadPending/,
-  );
   assert.doesNotMatch(source, /command === "refresh_injection_status"/);
 });
 

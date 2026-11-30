@@ -15,10 +15,6 @@ import { routeModelAlias, routeProviderId } from "../modelRoutes";
 import { fallbackRouteShortName, validateThirdPartyRouteShortName } from "../routeShortNames";
 import { MAX_ROUTE_NAME_CHARACTERS, validateOfficialRouteSettings } from "../officialRouteSettings";
 import { previewOfficialModels, previewUpstreamModels } from "./previewModels";
-import {
-  previewCrashpadPendingStats,
-  previewTraceLogStats,
-} from "./previewTraceLogStats";
 
 function eligiblePreviewOutputDurationMs(item: {
   outputTokens?: number | null;
@@ -238,8 +234,6 @@ if (import.meta.env.DEV) {
         backup: ["claude-sonnet-4-5", "claude-opus-4-1"],
       },
       defaultModel: "primary/provider-fast-coder",
-      disableTraceLogWrites: true,
-      protectCrashpadPending: true,
       slimCodexPet: true,
       gpuLaunchMode: "off" as const,
       codexLaunchProxy: "",
@@ -434,10 +428,6 @@ if (import.meta.env.DEV) {
       const profile = activePreviewProfile();
       if (profile) previewModelState = previewModelStateForProfile(profile);
     };
-    let previewTraceStats: typeof previewTraceLogStats | undefined;
-    let previewCrashpadStats:
-      | typeof previewCrashpadPendingStats
-      | undefined = previewCrashpadPendingStats;
     const previewRouteRequestLogs = Array.from({ length: 47 }, (_, index) => {
       // 预览里按线路区分官方与第三方请求，官方请求额外带上账号，方便核对
       // 请求日志的账号筛选和分账号统计。
@@ -866,10 +856,6 @@ if (import.meta.env.DEV) {
           subagentOptimizationActive: previewConfig.subagentOptimization,
           notificationChannelsActive: activeNotificationChannelCount > 0,
           activeNotificationChannelCount,
-          traceLogWriteProtectionActive: previewConfig.disableTraceLogWrites,
-          crashpadDiskProtectionActive:
-            previewClientPlatform === "macos" &&
-            previewConfig.protectCrashpadPending,
         };
       }
       if (command === "list_official_accounts") {
@@ -1286,63 +1272,6 @@ if (import.meta.env.DEV) {
           models,
           restartRequired: false,
           modelHotReloaded: true,
-        };
-      }
-      if (command === "clear_diagnostic_storage") {
-        if (args.target !== "trace" && args.target !== "crashpad") {
-          throw new Error("无效的诊断清理目标");
-        }
-        previewTraceStats ??= previewTraceLogStats;
-        previewCrashpadStats ??= previewCrashpadPendingStats;
-        const traceBefore = previewTraceStats;
-        const crashpadBefore = previewCrashpadStats;
-        if (args.target !== "crashpad") previewTraceStats = {
-          ...traceBefore,
-          databaseBytes: 49152,
-        };
-        if (args.target !== "trace") previewCrashpadStats = {
-          ...crashpadBefore,
-          protectionEnabled: previewConfig.protectCrashpadPending,
-          reportsFound: 0,
-          completeReports: 0,
-          filesFound: 0,
-          managedFiles: 0,
-          pendingBytes: 0,
-          managedBytes: 0,
-        };
-        return {
-          status: "ok",
-          traceProtectionEnabled: previewConfig.disableTraceLogWrites,
-          traceLogWriteProtectionActive: previewConfig.disableTraceLogWrites,
-          crashpadProtectionEnabled: previewConfig.protectCrashpadPending,
-          errors: [],
-          traceLogStatsBefore: traceBefore,
-          traceCleanup: {
-            databasesFound: 1,
-            databasesCleaned: 1,
-            rowsDeleted: traceBefore.databaseBytes > previewTraceStats.databaseBytes ? 318757 : 0,
-            bytesBefore: traceBefore.databaseBytes,
-            bytesAfter: previewTraceStats.databaseBytes,
-            bytesReclaimed: Math.max(0, traceBefore.databaseBytes - previewTraceStats.databaseBytes),
-          },
-          crashpadCleanup: {
-            directoriesFound: 2,
-            reportsFound: crashpadBefore.reportsFound,
-            reportsDeleted: crashpadBefore.completeReports - previewCrashpadStats.completeReports,
-            filesFound: crashpadBefore.filesFound,
-            filesDeleted: crashpadBefore.filesFound - previewCrashpadStats.filesFound,
-            orphanFilesDeleted: 0,
-            unmanagedFiles: 0,
-            skippedRecentReports: 0,
-            bytesBefore: crashpadBefore.pendingBytes,
-            bytesAfter: previewCrashpadStats.pendingBytes,
-            bytesReclaimed: Math.max(0, crashpadBefore.pendingBytes - previewCrashpadStats.pendingBytes),
-            limitApplied: false,
-            stillOverLimit: false,
-            errors: [],
-          },
-          traceLogStats: previewTraceStats,
-          crashpadPendingStats: previewCrashpadStats,
         };
       }
       if (command === "save_selected_models") {

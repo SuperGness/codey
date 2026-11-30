@@ -64,16 +64,12 @@ fn runtime_feature_status_value(
     fast_context_tools_active: bool,
     subagent_optimization_active: bool,
     active_notification_channel_count: usize,
-    trace_log_write_protection_active: bool,
-    crashpad_disk_protection_active: bool,
 ) -> Value {
     json!({
         "fastContextToolsActive": fast_context_tools_active,
         "subagentOptimizationActive": subagent_optimization_active,
         "notificationChannelsActive": active_notification_channel_count > 0,
         "activeNotificationChannelCount": active_notification_channel_count,
-        "traceLogWriteProtectionActive": trace_log_write_protection_active,
-        "crashpadDiskProtectionActive": crashpad_disk_protection_active,
     })
 }
 
@@ -87,12 +83,9 @@ pub(super) async fn runtime_status_with_options(
 ) -> Result<Value, String> {
     let runtime = state.runtime.lock().await.clone();
     // 先读取运行时状态，避免持配置读锁跨 await 阻塞后续配置写入。
-    let (subagent_restart_config, crashpad_disk_protection_active) = match runtime.as_ref() {
-        Some(runtime) => tokio::join!(
-            runtime.subagent_restart_config(),
-            runtime.crashpad_pending_protection_active(),
-        ),
-        None => (None, false),
+    let subagent_restart_config = match runtime.as_ref() {
+        Some(runtime) => runtime.subagent_restart_config().await,
+        None => None,
     };
     let config = state.config.read().await;
     let profile = config.active_profile();
@@ -126,9 +119,6 @@ pub(super) async fn runtime_status_with_options(
         &config,
         runtime.as_ref().map(|runtime| &runtime.applied_config),
     );
-    let trace_log_write_protection_active = state
-        .trace_log_write_protection_active
-        .load(Ordering::Acquire);
     drop(config);
     let notification_watcher_active = runtime.is_some()
         && state
@@ -162,8 +152,6 @@ pub(super) async fn runtime_status_with_options(
             fast_context_tools_active,
             subagent_optimization_active,
             active_notification_channel_count,
-            trace_log_write_protection_active,
-            crashpad_disk_protection_active,
         )
         .as_object(),
     ) {
@@ -529,9 +517,6 @@ async fn launch_codey_inner_locked_for_intent(
     let (runtime, codex_exit) = match CodeyRuntime::start(
         &config,
         handler,
-        &state.trace_log_write_protection_active,
-        state.trace_log_guard_state.clone(),
-        state.crashpad_pending_stats.clone(),
         Arc::clone(&state.account_usage_cache),
     )
     .await
@@ -900,18 +885,16 @@ mod tests {
     #[test]
     fn runtime_feature_status_has_a_stable_public_json_contract() {
         assert_eq!(
-            runtime_feature_status_value(true, false, 2, true, false),
+            runtime_feature_status_value(true, false, 2),
             serde_json::json!({
                 "fastContextToolsActive": true,
                 "subagentOptimizationActive": false,
                 "notificationChannelsActive": true,
                 "activeNotificationChannelCount": 2,
-                "traceLogWriteProtectionActive": true,
-                "crashpadDiskProtectionActive": false,
             })
         );
         assert_eq!(
-            runtime_feature_status_value(false, true, 0, false, true)["notificationChannelsActive"],
+            runtime_feature_status_value(false, true, 0)["notificationChannelsActive"],
             serde_json::Value::Bool(false)
         );
     }

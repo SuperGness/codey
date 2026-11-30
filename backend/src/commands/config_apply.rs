@@ -6,7 +6,6 @@ pub(super) struct ApplyQueue {
     revision: u64,
     running: bool,
     reconcile: bool,
-    trace_requested: bool,
     status: Value,
 }
 
@@ -19,28 +18,10 @@ pub(super) fn status(state: &AppState) -> Value {
         .clone()
 }
 
-pub(super) fn request_trace_apply(state: &AppState) {
-    state
-        .config_apply
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .trace_requested = true;
-}
-
 /// Called only after a successful launch while holding runtime_operation.
 pub(super) async fn confirm_launch(state: &AppState, launched_config: &CodeyConfig) {
     let _commit = state.config_write_lock.lock().await;
     if *state.config.read().await != *launched_config {
-        return;
-    }
-    if state
-        .config_apply
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .trace_requested
-        && state.trace_log_guard_state.applied_target()
-            != Some(launched_config.disable_trace_log_writes)
-    {
         return;
     }
     let mut queue = state.config_apply.lock().unwrap_or_else(|e| e.into_inner());
@@ -108,18 +89,9 @@ async fn apply(state: &Arc<AppState>, config: &CodeyConfig, reconcile: bool) -> 
     }
     sync_waiting_webhook_watcher(state).await;
     sync_wechat_claw_service(state).await;
-    schedule_crashpad_pending_refresh(state, config.protect_crashpad_pending);
-    let home = codex_home().to_path_buf();
-    #[cfg(test)]
-    let home = state.slow_apply_test.trace_home.clone().unwrap_or(home);
-    let trace_error = apply_trace_guard(state, config, home).await.err();
     let Some(runtime) = state.runtime.lock().await.clone() else {
-        if let Some(error) = trace_error {
-            return json!({"state":"failed","error":error});
-        }
         return json!({"state":"saved"});
     };
-    runtime.set_crashpad_pending_protection(config.protect_crashpad_pending);
     let models = models::hot_reload_runtime_models_locked(state, true).await;
     if models.error.is_none() {
         let _ = crate::codex_startup_patch::write_runtime_misc_model(
@@ -137,9 +109,9 @@ async fn apply(state: &Arc<AppState>, config: &CodeyConfig, reconcile: bool) -> 
     } else {
         SubagentHotReloadOutcome::default()
     };
-    if let Some(error) = trace_error
+    if let Some(error) = models
+        .error
         .as_deref()
-        .or(models.error.as_deref())
         .or(logs.error())
         .or_else(|| {
             (subagents.status != SubagentHotReloadStatus::PendingRestart)
@@ -168,59 +140,6 @@ async fn apply(state: &Arc<AppState>, config: &CodeyConfig, reconcile: bool) -> 
         return json!({"state":"failed","error":"配置已保存，但当前 Codex 实例尚未完成热更新；可重新应用配置"});
     }
     json!({"state":"applied"})
-}
-
-async fn apply_trace_guard(
-    state: &Arc<AppState>,
-    config: &CodeyConfig,
-    home: PathBuf,
-) -> Result<(), String> {
-    let desired = config.disable_trace_log_writes;
-    let requested = state
-        .config_apply
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .trace_requested;
-    let applied = state.trace_log_guard_state.applied_target();
-    if !requested && applied.is_none_or(|applied| applied == desired) {
-        return Ok(());
-    }
-    let _diagnostic = state.diagnostic_storage_operation.lock().await;
-    // A save may have superseded this snapshot while diagnostic cleanup ran.
-    if state.config.read().await.disable_trace_log_writes != desired {
-        return Ok(());
-    }
-    let result =
-        configure_trace_log_guard(home, desired, state.trace_log_guard_state.clone()).await;
-    match result {
-        Ok(report) => {
-            state
-                .trace_log_write_protection_active
-                .store(report.protection_active(desired), Ordering::Release);
-            let _commit = state.config_write_lock.lock().await;
-            if state.config.read().await.disable_trace_log_writes == desired {
-                state
-                    .config_apply
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .trace_requested = false;
-            }
-            Ok(())
-        }
-        Err(error) => {
-            state
-                .trace_log_write_protection_active
-                .store(false, Ordering::Release);
-            request_trace_apply(state);
-            error_log::record_failure(
-                "patch_failed",
-                "configure_trace_log_guard",
-                error.clone(),
-                json!({"disabled":desired,"source":"config_apply"}),
-            );
-            Err(error)
-        }
-    }
 }
 
 #[cfg(test)]

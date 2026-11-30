@@ -28,7 +28,6 @@ use crate::codex_config::{
 use crate::config::{
     CodeyConfig, GpuLaunchMode, ProviderProfile, RouteRequestLogConfig, RuntimeModelTarget,
 };
-use crate::crashpad_pending_guard::{self, CrashpadPendingStatsHandle};
 use crate::error_log;
 use crate::local_router::{self, LocalRouter, ROUTER_PROVIDER_ID, RuntimeRouterEndpoint};
 use crate::maintenance_lock;
@@ -39,7 +38,6 @@ use crate::pet_slim_patch;
 use crate::route_request_log::{RouteRequestLogClearResult, RouteRequestLogReconfigure};
 use crate::session_index_cleanup::{self, SessionIndexCleanupReport};
 use crate::subagent_policy;
-use crate::trace_log_guard;
 
 mod platform;
 mod process;
@@ -326,9 +324,6 @@ pub struct CodeyRuntime {
     watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     exit_watchdog_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     exit_watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    crashpad_guard_enabled: Arc<AtomicBool>,
-    crashpad_guard_shutdown: Mutex<Option<oneshot::Sender<()>>>,
-    crashpad_guard_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// 运行中 Codex 会话启动时持有的官方账号；会话内的官方额度快照一直按
     /// 这个账号刷新，即使默认账号随后被切换。
     session_official_account_id: Mutex<Option<String>>,
@@ -1148,91 +1143,6 @@ fn startup_router_subagent_runtime_config(
     }
 }
 
-async fn await_initial_storage_guards(
-    initial_trace_guard: tokio::task::JoinHandle<Result<trace_log_guard::TraceLogGuardReport>>,
-    disable_trace_log_writes: bool,
-    trace_log_write_protection_active: &AtomicBool,
-    initial_crashpad_guard: tokio::task::JoinHandle<crashpad_pending_guard::CrashpadGuardRun>,
-    protect_crashpad_pending: bool,
-    crashpad_pending_stats: &CrashpadPendingStatsHandle,
-) -> Result<()> {
-    let (trace_result, crashpad_result) = tokio::join!(initial_trace_guard, initial_crashpad_guard);
-    let trace_result = match trace_result {
-        Ok(Ok(report)) => {
-            trace_log_write_protection_active.store(
-                report.protection_active(disable_trace_log_writes),
-                Ordering::Release,
-            );
-            Ok(())
-        }
-        Ok(Err(error)) => {
-            error_log::record_failure(
-                "patch_failed",
-                "configure_trace_log_guard",
-                format!("{error:#}"),
-                serde_json::json!({
-                    "disabled": disable_trace_log_writes,
-                }),
-            );
-            Err(error)
-        }
-        Err(error) => {
-            let error = anyhow::Error::new(error).context("Trace 日志保护切换任务异常退出");
-            error_log::record_failure(
-                "patch_failed",
-                "configure_trace_log_guard",
-                format!("{error:#}"),
-                serde_json::json!({
-                    "disabled": disable_trace_log_writes,
-                }),
-            );
-            Err(error)
-        }
-    };
-
-    match crashpad_result {
-        Ok(run) => {
-            if !run.cleanup.errors.is_empty() || run.cleanup.still_over_limit {
-                error_log::record_failure(
-                    "cleanup_failed",
-                    "enforce_crashpad_pending_limit_at_startup",
-                    if run.cleanup.still_over_limit {
-                        "Crashpad pending 仍超过安全上限".to_string()
-                    } else {
-                        format!(
-                            "{} 个 Crashpad 待处理文件未能完成收敛",
-                            run.cleanup.errors.len()
-                        )
-                    },
-                    serde_json::json!({
-                        "errorCount": run.cleanup.errors.len(),
-                        "stillOverLimit": run.cleanup.still_over_limit,
-                        "bytesReclaimed": run.cleanup.bytes_reclaimed,
-                    }),
-                );
-            }
-            crashpad_pending_stats.replace(run.snapshot);
-        }
-        Err(error) => {
-            let error = format!("Crashpad 磁盘保护任务异常退出：{error}");
-            error_log::record_failure(
-                "cleanup_failed",
-                "enforce_crashpad_pending_limit_at_startup",
-                error.clone(),
-                serde_json::json!({
-                    "taskJoinFailed": true,
-                }),
-            );
-            let mut snapshot = crashpad_pending_guard::CrashpadPendingStatsSnapshot::idle(
-                protect_crashpad_pending,
-            );
-            snapshot.errors.push(error);
-            crashpad_pending_stats.replace(snapshot);
-        }
-    }
-    trace_result
-}
-
 type PetSlimTaskResult =
     std::result::Result<Result<pet_slim_patch::PetSlimReport>, tokio::task::JoinError>;
 
@@ -1734,11 +1644,6 @@ fn spawn_injection_watchdog(
     }
 }
 
-struct InitialStorageGuards {
-    trace: tokio::task::JoinHandle<Result<trace_log_guard::TraceLogGuardReport>>,
-    crashpad: tokio::task::JoinHandle<crashpad_pending_guard::CrashpadGuardRun>,
-}
-
 struct StartupStorageState {
     app_dir: PathBuf,
     session_maintenance: SessionMaintenanceSummary,
@@ -1761,9 +1666,6 @@ struct RuntimeWatchers {
     injection_websocket_url: Arc<RwLock<Arc<str>>>,
     watchdog_shutdown: oneshot::Sender<()>,
     watchdog_task: tokio::task::JoinHandle<()>,
-    crashpad_guard_enabled: Arc<AtomicBool>,
-    crashpad_guard_shutdown: oneshot::Sender<()>,
-    crashpad_guard_task: tokio::task::JoinHandle<()>,
     exit_watchdog_shutdown: oneshot::Sender<()>,
     exit_watchdog_task: tokio::task::JoinHandle<()>,
     codex_exit: oneshot::Receiver<CodexExit>,
@@ -1778,8 +1680,6 @@ struct RuntimeWatcherInputs {
     process_id: Option<u32>,
     #[cfg(windows)]
     startup_process: Option<WindowsStartupProcess>,
-    protect_crashpad_pending: bool,
-    crashpad_pending_stats: CrashpadPendingStatsHandle,
 }
 
 /// Accumulates per-stage durations for `CodeyRuntime::start` and writes one
@@ -1830,30 +1730,6 @@ impl StartupStageTimings {
     }
 }
 
-fn spawn_initial_storage_guards(
-    home: &std::path::Path,
-    config: &CodeyConfig,
-    trace_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
-) -> InitialStorageGuards {
-    let trace_guard_home = home.to_path_buf();
-    let disable_trace_log_writes = config.disable_trace_log_writes;
-    let trace = tokio::task::spawn_blocking(move || {
-        trace_guard_state.configure(&trace_guard_home, disable_trace_log_writes)
-    });
-    let protect_crashpad_pending = config.protect_crashpad_pending;
-    let crashpad = tokio::task::spawn_blocking(move || {
-        if protect_crashpad_pending {
-            crashpad_pending_guard::enforce_system_limit()
-        } else {
-            crashpad_pending_guard::CrashpadGuardRun {
-                cleanup: crashpad_pending_guard::CrashpadCleanupReport::default(),
-                snapshot: crashpad_pending_guard::snapshot_system(false),
-            }
-        }
-    });
-    InitialStorageGuards { trace, crashpad }
-}
-
 fn resolve_startup_profile(config: &CodeyConfig) -> Result<ProviderProfile> {
     let current_profile = config
         .effective_runtime_default_target()
@@ -1891,9 +1767,6 @@ async fn prepare_startup_storage(
     home: &std::path::Path,
     config: &CodeyConfig,
     current_profile: Option<&ProviderProfile>,
-    guards: InitialStorageGuards,
-    trace_log_write_protection_active: &AtomicBool,
-    crashpad_pending_stats: &CrashpadPendingStatsHandle,
     stage_timings: &mut StartupStageTimings,
 ) -> Result<(StartupStorageState, Option<StartupModelCatalog>)> {
     let started = Instant::now();
@@ -1902,7 +1775,6 @@ async fn prepare_startup_storage(
     let mut session_maintenance_done = None;
     let mut model_catalog_done = None;
     let mut pet_slim_done = None;
-    let mut storage_guards_done = None;
     let preparation = async {
         let app_dir = resolve_configured_codex_app_dir(config).await?;
         app_resolved_done = Some(started.elapsed());
@@ -1942,23 +1814,8 @@ async fn prepare_startup_storage(
             },
             startup_catalog?,
         ))
-    };
-    let storage_guards = async {
-        let result = await_initial_storage_guards(
-            guards.trace,
-            config.disable_trace_log_writes,
-            trace_log_write_protection_active,
-            guards.crashpad,
-            config.protect_crashpad_pending,
-            crashpad_pending_stats,
-        )
-        .await;
-        storage_guards_done = Some(started.elapsed());
-        result
-    };
-    // A failed preparation must still finish the already-started blocking
-    // guards and publish their status before the caller can retry or exit.
-    let (preparation, storage_guards) = tokio::join!(preparation, storage_guards);
+    }
+    .await;
     // Offsets from the stage start: the branches overlap.
     for (stage, done) in [
         ("storage.appResolvedMs", app_resolved_done),
@@ -1966,15 +1823,12 @@ async fn prepare_startup_storage(
         ("storage.sessionMaintenanceDoneMs", session_maintenance_done),
         ("storage.modelCatalogDoneMs", model_catalog_done),
         ("storage.petSlimDoneMs", pet_slim_done),
-        ("storage.guardsDoneMs", storage_guards_done),
     ] {
         if let Some(done) = done {
             stage_timings.branch(stage, done);
         }
     }
-    let prepared = preparation?;
-    storage_guards?;
-    Ok(prepared)
+    preparation
 }
 
 fn native_subagent_runtime_config(config: &CodeyConfig) -> CodeyConfig {
@@ -2214,8 +2068,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
         process_id,
         #[cfg(windows)]
         startup_process,
-        protect_crashpad_pending,
-        crashpad_pending_stats,
     } = inputs;
     #[cfg(not(windows))]
     let _ = process_id;
@@ -2226,9 +2078,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
         task: watchdog_task,
     } = spawn_injection_watchdog(injected_target, debug_port, handler, injection_scripts);
     let codex_exited = Arc::new(AtomicBool::new(false));
-    let crashpad_guard_enabled = Arc::new(AtomicBool::new(protect_crashpad_pending));
-    let (crashpad_guard_shutdown, crashpad_guard_task) =
-        spawn_crashpad_guard_watcher(crashpad_guard_enabled.clone(), crashpad_pending_stats);
     #[cfg(windows)]
     let (exit_watchdog_shutdown, codex_exit, exit_watchdog_task) =
         spawn_codex_exit_watcher(child, process_id, startup_process, codex_exited);
@@ -2240,9 +2089,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
         injection_websocket_url,
         watchdog_shutdown,
         watchdog_task,
-        crashpad_guard_enabled,
-        crashpad_guard_shutdown,
-        crashpad_guard_task,
         exit_watchdog_shutdown,
         exit_watchdog_task,
         codex_exit,
@@ -2428,23 +2274,6 @@ impl CodeyRuntime {
         }
     }
 
-    pub fn set_crashpad_pending_protection(&self, enabled: bool) {
-        self.crashpad_guard_enabled
-            .store(enabled, Ordering::Release);
-    }
-
-    pub async fn crashpad_pending_protection_active(&self) -> bool {
-        if !cfg!(target_os = "macos") || !self.crashpad_guard_enabled.load(Ordering::Acquire) {
-            return false;
-        }
-
-        self.crashpad_guard_task
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-    }
-
     pub async fn refresh_injection_statuses(&self) -> Arc<[cdp::InjectionScriptStatus]> {
         let websocket_url = self.injection_websocket_url.read().await.clone();
         let statuses = cdp::read_injection_statuses(&websocket_url, &self.injection_scripts)
@@ -2463,9 +2292,6 @@ impl CodeyRuntime {
     pub async fn start(
         config: &CodeyConfig,
         handler: codey_runtime_core::bridge::BridgeHandler,
-        trace_log_write_protection_active: &AtomicBool,
-        trace_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
-        crashpad_pending_stats: CrashpadPendingStatsHandle,
         account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     ) -> Result<(Self, oneshot::Receiver<CodexExit>)> {
         let mut stage_timings = StartupStageTimings::default();
@@ -2476,7 +2302,6 @@ impl CodeyRuntime {
         }
         let home = codex_home();
         repair_startup_reserved_providers(home).await;
-        trace_log_write_protection_active.store(false, Ordering::Release);
         let injection_scripts = cdp::prepare_injection_scripts(
             config.local_router_enabled,
             config.slim_codex_pet,
@@ -2494,15 +2319,11 @@ impl CodeyRuntime {
             validate_startup_router_provider(home).await?;
         }
         stage_timings.mark("validateRouterProviderMs");
-        let initial_storage_guards = spawn_initial_storage_guards(home, config, trace_guard_state);
         let (storage_result, local_router_result) = tokio::join!(
             prepare_startup_storage(
                 home,
                 config,
                 startup_profile.as_ref(),
-                initial_storage_guards,
-                trace_log_write_protection_active,
-                &crashpad_pending_stats,
                 &mut stage_timings,
             ),
             async {
@@ -2630,9 +2451,6 @@ impl CodeyRuntime {
             injection_websocket_url,
             watchdog_shutdown,
             watchdog_task,
-            crashpad_guard_enabled,
-            crashpad_guard_shutdown,
-            crashpad_guard_task,
             exit_watchdog_shutdown,
             exit_watchdog_task,
             codex_exit,
@@ -2645,8 +2463,6 @@ impl CodeyRuntime {
             process_id,
             #[cfg(windows)]
             startup_process: spawned.startup_process,
-            protect_crashpad_pending: config.protect_crashpad_pending,
-            crashpad_pending_stats,
         });
         Ok((
             Self {
@@ -2676,9 +2492,6 @@ impl CodeyRuntime {
                 watchdog_task: Mutex::new(Some(watchdog_task)),
                 exit_watchdog_shutdown: Mutex::new(Some(exit_watchdog_shutdown)),
                 exit_watchdog_task: Mutex::new(Some(exit_watchdog_task)),
-                crashpad_guard_enabled,
-                crashpad_guard_shutdown: Mutex::new(Some(crashpad_guard_shutdown)),
-                crashpad_guard_task: Mutex::new(Some(crashpad_guard_task)),
                 session_official_account_id: Mutex::new(session_official_account_id),
                 local_router,
             },
@@ -2748,14 +2561,6 @@ impl CodeyRuntime {
             return Err(error.context("清理 Codex 遗留进程失败"));
         }
         stop_runtime_watcher(
-            &self.crashpad_guard_shutdown,
-            &self.crashpad_guard_task,
-            "cleanup_failed",
-            "stop_crashpad_pending_guard",
-            "Crashpad 磁盘保护任务关闭失败",
-        )
-        .await;
-        stop_runtime_watcher(
             &self.watchdog_shutdown,
             &self.watchdog_task,
             "injection_watchdog_failed",
@@ -2820,67 +2625,6 @@ async fn stop_local_router_after_failed_start(local_router: Option<&LocalRouter>
             serde_json::json!({}),
         );
     }
-}
-
-fn spawn_crashpad_guard_watcher(
-    enabled: Arc<AtomicBool>,
-    stats: CrashpadPendingStatsHandle,
-) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(crashpad_pending_guard::GUARD_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                _ = interval.tick() => {}
-            }
-            if !enabled.load(Ordering::Acquire) {
-                continue;
-            }
-            let result =
-                tokio::task::spawn_blocking(crashpad_pending_guard::enforce_system_limit).await;
-            match result {
-                Ok(run) => {
-                    if !run.cleanup.errors.is_empty() || run.cleanup.still_over_limit {
-                        error_log::record_failure_async(
-                            "cleanup_failed",
-                            "enforce_crashpad_pending_limit",
-                            if run.cleanup.still_over_limit {
-                                "Crashpad pending 仍超过安全上限".to_string()
-                            } else {
-                                format!(
-                                    "{} 个 Crashpad 待处理文件未能完成收敛",
-                                    run.cleanup.errors.len()
-                                )
-                            },
-                            serde_json::json!({
-                                "errorCount": run.cleanup.errors.len(),
-                                "stillOverLimit": run.cleanup.still_over_limit,
-                                "bytesReclaimed": run.cleanup.bytes_reclaimed,
-                            }),
-                        )
-                        .await;
-                    }
-                    let _ = stats.replace_if_idle(run.snapshot);
-                }
-                Err(error) => {
-                    error_log::record_failure_async(
-                        "cleanup_failed",
-                        "enforce_crashpad_pending_limit",
-                        error.to_string(),
-                        serde_json::json!({
-                            "taskJoinFailed": true,
-                        }),
-                    )
-                    .await;
-                }
-            }
-        }
-    });
-    (shutdown_tx, task)
 }
 
 fn watchdog_should_reinject(

@@ -47,7 +47,6 @@ const OPTIMIZATION_FEATURE_ICONS: Record<
   typeof Activity
 > = {
   code: Code,
-  database: IconDatabase,
   fastctx: Zap,
   notifications: PlugZap,
   subagent: Cpu,
@@ -66,8 +65,6 @@ type OperationsRuntimeStatus = Pick<
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
-  | "traceLogWriteProtectionActive"
-  | "crashpadDiskProtectionActive"
 >;
 
 type OperationsPanelProps = {
@@ -165,12 +162,10 @@ function OperationsPanelComponent({
       fastContextToolsStatus.serverId,
       fastContextToolsStatus.userConfigured,
       status.activeNotificationChannelCount,
-      status.crashpadDiskProtectionActive,
       status.fastContextToolsActive,
       status.notificationChannelsActive,
       status.running,
       status.subagentOptimizationActive,
-      status.traceLogWriteProtectionActive,
       injectionScripts,
     ],
   );

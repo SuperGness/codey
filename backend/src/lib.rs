@@ -11,7 +11,6 @@ mod commands;
 mod computer_use;
 mod config;
 mod conversation_stats;
-mod crashpad_pending_guard;
 #[cfg(windows)]
 mod desktop_instance;
 mod error_log;
@@ -58,8 +57,6 @@ mod subagent_policy;
 mod system_proxy_client;
 mod target_prefetch;
 mod task_activity;
-mod trace_log_guard;
-mod trace_log_stats;
 mod update_helper;
 #[cfg(any(windows, test))]
 mod windows_session;

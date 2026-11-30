@@ -1,5 +1,4 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { toast } from "@heroui/react";
 import {
   IconBrandGithub,
   IconCheck,
@@ -29,8 +28,6 @@ import {
 } from "./notifications";
 import type { NotificationChannel } from "./notifications";
 import { errorText, withTimeout } from "./appUtils";
-import type { DiagnosticStorageCleanup, DiagnosticStorageTarget } from "./diagnosticStorage";
-import { DiagnosticCleanupNotice } from "./DiagnosticCleanupNotice";
 import { modelIdsEqual, uniqueModelIds } from "./modelIds";
 import { globalDefaultForRoute, routeProviderId } from "./modelRoutes";
 import { prefixedRouteName } from "./routeShortNames";
@@ -188,8 +185,6 @@ export function App({
   const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
   const popupContainer = modalContainer ?? null;
   const noticeController = useAppNoticeController();
-  // 诊断清理结果用 HeroUI Toast 展示；同一次清理的“进行中 / 结果”共用一条提示，后者替换前者。
-  const cleanupToastKey = useRef<string | null>(null);
   const confirmationController = useConfirmationController();
   const setNotice = noticeController.set;
   const setConfirmation = confirmationController.set;
@@ -262,8 +257,6 @@ export function App({
       subagentOptimizationActive: status.subagentOptimizationActive,
       notificationChannelsActive: status.notificationChannelsActive,
       activeNotificationChannelCount: status.activeNotificationChannelCount,
-      traceLogWriteProtectionActive: status.traceLogWriteProtectionActive,
-      crashpadDiskProtectionActive: status.crashpadDiskProtectionActive,
     }),
     [
       status.running,
@@ -277,8 +270,6 @@ export function App({
       status.subagentOptimizationActive,
       status.notificationChannelsActive,
       status.activeNotificationChannelCount,
-      status.traceLogWriteProtectionActive,
-      status.crashpadDiskProtectionActive,
     ],
   );
   const {
@@ -1253,39 +1244,6 @@ export function App({
     });
   }
 
-  async function analyzeDiagnosticStorage(target: DiagnosticStorageTarget) {
-    await runOperation("clear-diagnostic-storage", async () => {
-      const title = target === "trace" ? "Trace 日志" : "Crashpad";
-      const replaceCleanupToast = (next: () => string) => {
-        if (cleanupToastKey.current) toast.close(cleanupToastKey.current);
-        cleanupToastKey.current = next();
-      };
-      replaceCleanupToast(() => toast(`${title}：正在分析并清理`, {
-        description: "正在统计占用并清理，请稍候…",
-        isLoading: true,
-        timeout: 0,
-      }));
-      try {
-        const result = await invoke<DiagnosticStorageCleanup>("clear_diagnostic_storage", { target });
-        setStatus((current) => ({
-          ...current,
-          traceLogWriteProtectionActive: result.traceLogWriteProtectionActive,
-        }));
-        const incomplete = result.status === "partial" || result.errors.length > 0;
-        replaceCleanupToast(() => toast(`${title}：${incomplete ? "部分项目未完成" : "分析并清理完成"}`, {
-          description: <DiagnosticCleanupNotice result={result} target={target} />,
-          variant: incomplete ? "warning" : "success",
-          timeout: 8_000,
-        }));
-      } catch (error) {
-        replaceCleanupToast(() => toast.danger(`${title}：清理结果未能确认`, {
-          description: `无法确认清理前后占用及清理情况：${errorText(error)}`,
-          timeout: 8_000,
-        }));
-      }
-    });
-  }
-
   const handleCloseSettings = useStableEvent(requestCloseSettings);
   const handleSaveCurrent = useStableEvent(() => void saveCurrent());
   const handleRepairPluginMarketplace = useStableEvent(
@@ -1374,9 +1332,6 @@ export function App({
     (routeId: string, model: string) => {
       void setRouteDefaultModel(routeId, model);
     },
-  );
-  const handleAnalyzeDiagnosticStorage = useStableEvent(
-    (target: DiagnosticStorageTarget) => void analyzeDiagnosticStorage(target),
   );
   const handleRepairCodexConfig = useStableEvent(askRepairCodexConfig);
   const handleChangeUpdatePolicy = useStableEvent(changeUpdatePolicy);
@@ -1703,11 +1658,8 @@ export function App({
               <FeaturePolicyCard
                 config={config}
                 fastContextToolsStatus={fastContextToolsStatus}
-                isMacClient={status.clientPlatform === "macos"}
                 isWindowsClient={status.clientPlatform === "windows"}
                 active={active}
-                cleanupBusy={busy === "clear-diagnostic-storage"}
-                onAnalyzeDiagnosticStorage={handleAnalyzeDiagnosticStorage}
                 popupContainer={popupContainer}
                 isBusy={isBusy}
                 configEditingDisabled={isBusy && busy !== "save"}

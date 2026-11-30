@@ -11,7 +11,6 @@ use std::time::Duration;
 
 mod config_apply;
 mod config_repair;
-mod diagnostics;
 mod extensions;
 mod models;
 mod native_plugins;
@@ -93,9 +92,6 @@ use crate::config::{
     PromptOptimizationConfig, ProviderProfile, SUBAGENT_ROLE_DEFAULT, SUBAGENT_ROLE_IDS,
     SubagentRoleConfig, validate_provider_profiles,
 };
-use crate::crashpad_pending_guard::{
-    self, CrashpadPendingStatsHandle, CrashpadPendingStatsSnapshot,
-};
 use crate::error_log;
 #[cfg(windows)]
 use crate::launcher::{CODEX_APP_NOT_FOUND_ERROR, CODEX_APP_PATH_INVALID_ERROR};
@@ -111,7 +107,6 @@ use crate::route_request_log::RouteRequestLogQuery;
 use crate::route_request_log::RouteRequestLogReconfigure;
 use crate::session_metadata;
 use crate::session_transfer;
-use crate::trace_log_guard;
 
 const STARTUP_PROVIDER_MODEL_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VISIBLE_SESSION_TIMESTAMPS: usize = 200;
@@ -150,12 +145,8 @@ pub struct AppState {
     pub runtime: Mutex<Option<Arc<CodeyRuntime>>>,
     pub(crate) failed_runtime_start: Mutex<Option<Arc<crate::launcher::PendingRuntimeCleanup>>>,
     runtime_operation: Mutex<()>,
-    diagnostic_storage_operation: Mutex<()>,
-    trace_log_write_protection_active: AtomicBool,
-    trace_log_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
     #[cfg(test)]
     slow_apply_test: slow_apply_tests::TestHooks,
-    pub crashpad_pending_stats: CrashpadPendingStatsHandle,
     pub startup_error: RwLock<Option<String>>,
     /// Kept apart from `startup_error`, which each launch overwrites and hot
     /// reloads treat as an untrusted runtime.
@@ -270,7 +261,6 @@ impl Default for AppState {
 impl AppState {
     fn with_store(store: ConfigStore) -> Self {
         let (config, config_load_error) = load_config_or_defaults(&store);
-        let protect_crashpad_pending = config.protect_crashpad_pending;
         let (shutdown_reason, _) = watch::channel(None);
         Self {
             store,
@@ -294,12 +284,8 @@ impl AppState {
             runtime: Mutex::new(None),
             failed_runtime_start: Mutex::new(None),
             runtime_operation: Mutex::new(()),
-            diagnostic_storage_operation: Mutex::new(()),
-            trace_log_write_protection_active: AtomicBool::new(false),
-            trace_log_guard_state: Arc::new(trace_log_guard::TraceLogGuardState::default()),
             #[cfg(test)]
             slow_apply_test: slow_apply_tests::TestHooks::default(),
-            crashpad_pending_stats: CrashpadPendingStatsHandle::idle(protect_crashpad_pending),
             startup_error: RwLock::new(None),
             config_load_error,
             available_update: RwLock::new(None),
@@ -1268,9 +1254,7 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         }
         "clear_route_request_logs" => clear_route_request_logs(state).await,
         "restart_codey" => schedule_restart_codey_runtime(state).await,
-        "clear_diagnostic_storage" | "repair_codex_config" => {
-            diagnostics::invoke(state, command, &args).await
-        }
+        "repair_codex_config" => config_repair::repair_codex_config(state).await,
         "test_notification_channel" => {
             match argument::<NotificationChannelConfig>(&args, "channel") {
                 Ok(channel) => test_notification_channel(state, channel).await,
@@ -1977,8 +1961,6 @@ async fn save_codey_config_locked(
     config.prompt_optimization = config_input.prompt_optimization;
     config.codex_app_path = config_input.codex_app_path;
     config.user_scripts = config_input.user_scripts;
-    config.disable_trace_log_writes = config_input.disable_trace_log_writes;
-    config.protect_crashpad_pending = config_input.protect_crashpad_pending;
     config.slim_codex_pet = config_input.slim_codex_pet;
     config.scope_guard = config_input.scope_guard;
     config.gpu_launch_mode = config_input.gpu_launch_mode;
@@ -2071,14 +2053,10 @@ async fn save_codey_config_locked(
     // disabling still requires a restart to register/unregister tools and hooks.
     let reconcile_subagent_config = should_reconcile_runtime_subagent_config(&previous, &config);
     config.settings_revision = previous.settings_revision.saturating_add(1);
-    let trace_guard_changed = config.disable_trace_log_writes != previous.disable_trace_log_writes;
     let config =
         models::save_config_with_route_speed_changes(state, &previous, config, codex_home())
             .await?;
     *state.config.write().await = config.clone();
-    if trace_guard_changed {
-        config_apply::request_trace_apply(state);
-    }
     if previous.codey_update_policy != config.codey_update_policy {
         *state.available_update.write().await = None;
         if let Ok(mut cache) = state.update_candidate_cache.try_lock() {
@@ -2312,17 +2290,6 @@ fn embedded_fast_context_tools_enabled(requested: bool, status: &FastContextTool
     requested && !status.user_configured && !status.detection_failed
 }
 
-async fn configure_trace_log_guard(
-    home: PathBuf,
-    disable_writes: bool,
-    guard: Arc<trace_log_guard::TraceLogGuardState>,
-) -> Result<trace_log_guard::TraceLogGuardReport, String> {
-    tokio::task::spawn_blocking(move || guard.configure(&home, disable_writes))
-        .await
-        .map_err(|error| format!("Trace 日志保护切换任务异常退出：{error}"))?
-        .map_err(|error| error.to_string())
-}
-
 async fn finish_codey_config_save(
     state: &Arc<AppState>,
     saved: SavedCodeyConfig,
@@ -2506,60 +2473,6 @@ async fn hot_reload_runtime_request_log_locked(
             RouteRequestLogHotReloadOutcome::failed(error)
         }
     }
-}
-
-fn schedule_crashpad_pending_refresh(state: &Arc<AppState>, protection_enabled: bool) {
-    if !state
-        .crashpad_pending_stats
-        .begin_refresh(protection_enabled)
-    {
-        return;
-    }
-    let stats = state.crashpad_pending_stats.clone();
-    tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || {
-            if protection_enabled {
-                crashpad_pending_guard::enforce_system_limit()
-            } else {
-                crashpad_pending_guard::CrashpadGuardRun {
-                    cleanup: crashpad_pending_guard::CrashpadCleanupReport::default(),
-                    snapshot: crashpad_pending_guard::snapshot_system(false),
-                }
-            }
-        })
-        .await;
-        match result {
-            Ok(run) => {
-                if !run.cleanup.errors.is_empty() || run.cleanup.still_over_limit {
-                    error_log::record_failure(
-                        "cleanup_failed",
-                        "refresh_crashpad_pending_protection",
-                        if run.cleanup.still_over_limit {
-                            "Crashpad pending 仍超过安全上限".to_string()
-                        } else {
-                            format!(
-                                "{} 个 Crashpad 待处理文件未能完成收敛",
-                                run.cleanup.errors.len()
-                            )
-                        },
-                        json!({
-                            "errorCount": run.cleanup.errors.len(),
-                            "stillOverLimit": run.cleanup.still_over_limit,
-                            "bytesReclaimed": run.cleanup.bytes_reclaimed,
-                        }),
-                    );
-                }
-                stats.replace(run.snapshot);
-            }
-            Err(error) => {
-                let mut snapshot = CrashpadPendingStatsSnapshot::idle(protection_enabled);
-                snapshot
-                    .errors
-                    .push(format!("Crashpad 磁盘保护任务异常退出：{error}"));
-                stats.replace(snapshot);
-            }
-        }
-    });
 }
 
 fn subagent_hot_reload_commit_is_current(

@@ -136,8 +136,6 @@ export type Config = {
   }>>;
   modelAliasHistory?: Record<string, string>;
   defaultModel: string;
-  disableTraceLogWrites: boolean;
-  protectCrashpadPending: boolean;
   slimCodexPet: boolean;
   gpuLaunchMode: "off" | "disableGpu" | "disableGpuRasterization";
   codexLaunchProxy: string;
@@ -274,8 +272,6 @@ export type RuntimeStatus = {
   subagentOptimizationActive?: boolean;
   notificationChannelsActive?: boolean;
   activeNotificationChannelCount?: number;
-  traceLogWriteProtectionActive?: boolean;
-  crashpadDiskProtectionActive?: boolean;
 };
 
 export type PluginMarketplaceStatus = {
@@ -331,32 +327,6 @@ export type Confirmation = {
   run: () => void;
   /// 用户点"稍后"/关闭对话框时触发，用于记录"本次不再提示"。
   onDismiss?: () => void;
-};
-
-export type TraceLogCleanup = {
-  databasesFound: number;
-  databasesCleaned: number;
-  rowsDeleted: number;
-  bytesBefore: number;
-  bytesAfter: number;
-  bytesReclaimed: number;
-};
-
-export type CrashpadCleanup = {
-  directoriesFound: number;
-  reportsFound: number;
-  reportsDeleted: number;
-  filesFound: number;
-  filesDeleted: number;
-  orphanFilesDeleted: number;
-  unmanagedFiles: number;
-  skippedRecentReports: number;
-  bytesBefore: number;
-  bytesAfter: number;
-  bytesReclaimed: number;
-  limitApplied: boolean;
-  stillOverLimit: boolean;
-  errors: string[];
 };
 
 export type RollbackDirective = { id: string; sourceVersion: string; targetVersion: string; reason: string };

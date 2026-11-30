@@ -1063,8 +1063,6 @@ fn live_config_changes_do_not_require_restart() {
         url: "https://example.test/webhook".into(),
         ..NotificationChannelConfig::default()
     });
-    current.disable_trace_log_writes = !current.disable_trace_log_writes;
-    current.protect_crashpad_pending = !current.protect_crashpad_pending;
 
     assert!(!config_requires_restart(&applied, &current));
 }

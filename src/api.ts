@@ -32,7 +32,6 @@ export const CODEY_API_COMMANDS = [
   "remove_official_account_siwc",
   "clear_route_request_logs",
   "restart_codey",
-  "clear_diagnostic_storage",
   "test_notification_channel",
   "start_wechat_claw_login",
   "poll_wechat_claw_login",

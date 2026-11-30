@@ -9,7 +9,6 @@ import coreStyles from "./styles.css?inline";
 import operationsStyles from "./styles.operations.css?inline";
 import modelStyles from "./styles.models.css?inline";
 import featureStyles from "./styles.features.css?inline";
-import diagnosticStyles from "./styles.diagnostics.css?inline";
 import usageAnalysisStyles from "./styles.usage-analysis.css?inline";
 import responsiveStyles from "./styles.responsive.css?inline";
 import { codeyApiPath } from "./api";
@@ -70,7 +69,6 @@ if (!window.__codeySettingsOverlay) {
       operationsStyles,
       modelStyles,
       featureStyles,
-      diagnosticStyles,
       usageAnalysisStyles,
       responsiveStyles,
     ),

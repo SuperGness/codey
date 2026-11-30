@@ -32,7 +32,6 @@ import {
 } from "./subagentModels";
 import { SettingsPageHeader } from "./SettingsPageHeader";
 import { validateCodexLaunchProxy } from "./urlValidation";
-import type { DiagnosticStorageTarget } from "./diagnosticStorage";
 import { NotificationChannelsCard } from "./notifications/NotificationChannelsCard";
 import type { NotificationChannel } from "./notifications/types";
 
@@ -422,10 +421,7 @@ type FeaturePolicyCardProps = {
   active?: boolean;
   config: Config;
   fastContextToolsStatus: FastContextToolsStatus;
-  isMacClient: boolean;
   isWindowsClient: boolean;
-  cleanupBusy: boolean;
-  onAnalyzeDiagnosticStorage: (target: DiagnosticStorageTarget) => void;
   popupContainer: HTMLElement | null;
   isBusy: boolean;
   configEditingDisabled: boolean;
@@ -464,10 +460,7 @@ const LAUNCH_PROXY_TOOLTIP_CONTENT = (
 function FeaturePolicyCardComponent({
   config,
   fastContextToolsStatus,
-  isMacClient,
   isWindowsClient,
-  cleanupBusy,
-  onAnalyzeDiagnosticStorage,
   popupContainer,
   isBusy,
   configEditingDisabled,
@@ -744,79 +737,6 @@ function FeaturePolicyCardComponent({
             </div>
 
             <div
-              className={`feature-card ${config.disableTraceLogWrites ? "active" : ""}`}
-            >
-              <div className="feature-card-header">
-                <strong>Trace 日志写盘保护</strong>
-                <div className="feature-card-actions">
-                  <Button
-                    className="feature-action-btn"
-                    size="xs"
-                    disabled={isBusy}
-                    loading={cleanupBusy}
-                    onClick={() => onAnalyzeDiagnosticStorage("trace")}
-                    aria-label="分析并清理 Trace 日志"
-                  >
-                    分析并清理
-                  </Button>
-                  <Switch
-                    checked={config.disableTraceLogWrites}
-                    disabled={configEditingDisabled}
-                    onCheckedChange={(checked) =>
-                      onConfigChange({
-                        ...config,
-                        disableTraceLogWrites: checked,
-                      })
-                    }
-                    aria-label="启用 Codex Trace 日志写盘保护"
-                  />
-                </div>
-              </div>
-              <div className="feature-card-body">
-                <small>阻止 Trace 日志持续写入数据库影响硬盘寿命</small>
-              </div>
-            </div>
-
-            {isMacClient && (
-              <div
-                className={`feature-card ${config.protectCrashpadPending ? "active" : ""}`}
-              >
-                <div className="feature-card-header">
-                  <strong>Crashpad 磁盘保护</strong>
-                  <div className="feature-card-actions">
-                    <Button
-                      className="feature-action-btn"
-                      size="xs"
-                      disabled={isBusy}
-                      loading={cleanupBusy}
-                      onClick={() => onAnalyzeDiagnosticStorage("crashpad")}
-                      aria-label="分析并清理 Crashpad 报告"
-                    >
-                      分析并清理
-                    </Button>
-                    <Switch
-                      checked={config.protectCrashpadPending}
-                      disabled={configEditingDisabled}
-                      onCheckedChange={(checked) =>
-                        onConfigChange({
-                          ...config,
-                          protectCrashpadPending: checked,
-                        })}
-                      aria-label="启用 Codex Crashpad 磁盘保护"
-                    />
-                  </div>
-                </div>
-                <div className="feature-card-body">
-                  <small>
-                    {config.protectCrashpadPending
-                      ? "待处理崩溃报告超过安全上限时自动收敛，并保留最近写入"
-                      : "仅显示占用和提供手动清理，不执行自动容量保护"}
-                  </small>
-                </div>
-              </div>
-            )}
-
-            <div
               className={`feature-card ${config.hideFullAccessWarning ? "active" : ""}`}
             >
               <div className="feature-card-header">
@@ -865,10 +785,7 @@ export const FeaturePolicyCard = memo(FeaturePolicyCardComponent, (prev, next) =
   return (
     prev.config === next.config &&
     prev.fastContextToolsStatus === next.fastContextToolsStatus &&
-    prev.isMacClient === next.isMacClient &&
     prev.isWindowsClient === next.isWindowsClient &&
-    prev.cleanupBusy === next.cleanupBusy &&
-    prev.onAnalyzeDiagnosticStorage === next.onAnalyzeDiagnosticStorage &&
     prev.popupContainer === next.popupContainer &&
     prev.isBusy === next.isBusy &&
     prev.configEditingDisabled === next.configEditingDisabled &&

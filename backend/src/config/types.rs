@@ -691,12 +691,6 @@ pub struct CodeyConfig {
     #[serde(default)]
     pub default_model: String,
     #[serde(default = "default_true")]
-    pub disable_trace_log_writes: bool,
-    /// Keeps Codex/ChatGPT Crashpad pending reports below a bounded disk
-    /// budget. The guard only manages validated report files on macOS.
-    #[serde(default = "default_true")]
-    pub protect_crashpad_pending: bool,
-    #[serde(default = "default_true")]
     pub slim_codex_pet: bool,
     /// Selects at most one Chromium GPU diagnostic argument for the next
     /// Codey-managed Codex launch. Disabled by default and ignored on macOS.
@@ -856,8 +850,6 @@ impl Default for CodeyConfig {
             model_ultrafast_by_provider: BTreeMap::new(),
             model_alias_history: BTreeMap::new(),
             default_model: String::new(),
-            disable_trace_log_writes: true,
-            protect_crashpad_pending: true,
             slim_codex_pet: true,
             gpu_launch_mode: GpuLaunchMode::Off,
             codex_launch_proxy: String::new(),
