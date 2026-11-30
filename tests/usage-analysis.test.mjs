@@ -431,3 +431,55 @@ test("鼠标悬停临时预览，点击固定时段，离开图表恢复固定�
   assert.match(textContent(tree), /已知用量为零/);
   assert.doesNotMatch(textContent(tree), /预览时段/);
 });
+
+test("模型用量可按请求数排序，展开后展示单个模型的明细且其他组不可展开", () => {
+  const graph = createModuleGraph(new URL("../src/UsageModelBreakdown.tsx", import.meta.url), {
+    autoStub: true,
+    stubs: { "./components/ui": uiStubs },
+  });
+  const summary = (key, tokens, total) => ({ ...panelStats, key, totalTokensSum: tokens, total, totalTokensKnownCount: total, succeededCount: total, successRate: 100, inputTokensSum: tokens, outputTokensSum: 0, cachedTokensSum: null });
+  const stats = { ...panelStats, total: 9, totalTokensSum: 300, groups: [summary("big", 200, 1), summary("busy", 100, 8)] };
+  const render = () => { graph.restart(); return graph.exports.UsageModelBreakdown({ stats }); };
+  const rowNames = (tree) => collectElements(tree, (element) => elementType(element) === "tr" && /usage-model-row/.test(elementProps(element).className ?? ""))
+    .map((row) => textContent(row));
+  let tree = render();
+  assert.match(rowNames(tree)[0], /^big/);
+  const [byRequests] = collectElements(tree, (element) => elementType(element) === uiStubs.Button && textContent(element) === "按请求数");
+  elementProps(byRequests).onPress();
+  tree = render();
+  assert.match(rowNames(tree)[0], /^busy/);
+  const [toggle] = collectElements(tree, (element) => elementType(element) === "button" && elementProps(element)["aria-expanded"] === false);
+  elementProps(toggle).onClick();
+  tree = render();
+  assert.match(textContent(tree), /成功率/);
+  assert.match(textContent(tree), /8 \/ 8 次成功/);
+});
+
+test("热力图选中有请求的日期后可跳转到直方图对应时段", () => {
+  const heatmapGraph = createModuleGraph(new URL("../src/UsageHeatmap.tsx", import.meta.url), {
+    autoStub: true,
+    stubs: { "./components/ui": uiStubs },
+  });
+  const day = 86_400_000;
+  const inspected = [];
+  const stats = { fromUnixMs: 0, toUnixMs: 2 * day, dailyTrend: [{ timestampUnixMs: day, total: 1, totalTokensSum: 5, totalTokensKnownCount: 1 }] };
+  const render = () => { heatmapGraph.restart(); return heatmapGraph.exports.UsageHeatmap({ stats, onInspect: (timestamp) => inspected.push(timestamp) }); };
+  const cells = (node) => collectElements(node, (element) => elementType(element) === "button" && /\busage-heatmap-cell\b/.test(elementProps(element).className ?? ""));
+  const inspectLinks = (node) => collectElements(node, (element) => elementType(element) === "button" && /在直方图中查看/.test(textContent(element)));
+  let tree = render();
+  elementProps(cells(tree)[0]).onClick();
+  tree = render();
+  assert.equal(inspectLinks(tree).length, 0, "无请求的日期不提供跳转");
+  elementProps(cells(tree)[1]).onClick();
+  tree = render();
+  elementProps(inspectLinks(tree)[0]).onClick();
+  assert.deepEqual(inspected, [day]);
+});
+
+test("时间图可从指定时间点开始定位", () => {
+  const graph = createModuleGraph(new URL("../src/UsageTimeline.tsx", import.meta.url), { autoStub: true, stubs: { "./components/ui": autoStubModule("ui") } });
+  const stats = { fromUnixMs: 0, toUnixMs: 1000, bucketMs: 100, trend: [bucket(200, 7), bucket(900, 3)] };
+  const tree = graph.exports.UsageTimeline({ stats, focusTimestamp: 250 });
+  const [pressed] = collectElements(tree, (element) => elementType(element) === "button" && elementProps(element)["aria-pressed"] === true);
+  assert.equal(elementProps(pressed)["data-bucket-index"], 2);
+});

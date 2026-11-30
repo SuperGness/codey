@@ -63,8 +63,8 @@ export function usageCoverage(total: number, known: number) {
 
 export function usageSlices(stats: Pick<LogAnalytics, "groups" | "groupsTruncated" | "totalTokensSum" | "total">) {
   const sorted = [...stats.groups].sort((a, b) => (b.totalTokensSum ?? -1) - (a.totalTokensSum ?? -1) || a.key.localeCompare(b.key));
-  const top = sorted.slice(0, 12).map((group) => ({
-    key: group.key, tokens: group.totalTokensSum, requests: group.total, other: false,
+  const top: Array<{ key: string; tokens: number | null; requests: number; other: boolean; summary: LogSummary | null }> = sorted.slice(0, 12).map((group) => ({
+    key: group.key, tokens: group.totalTokensSum, requests: group.total, other: false, summary: group,
   }));
   if (sorted.length > 12 || stats.groupsTruncated) {
     const topSum = top.reduce((sum, group) => sum + (group.tokens ?? 0), 0);
@@ -72,7 +72,7 @@ export function usageSlices(stats: Pick<LogAnalytics, "groups" | "groupsTruncate
     // 剩余组可能全部未上报；有请求但没有已知值时不能把它画成零。
     const knownRemainder = sorted.slice(12).some((group) => group.totalTokensSum != null);
     top.push({ key: "其他", tokens: remainder === 0 && !knownRemainder ? null : remainder,
-      requests: Math.max(0, stats.total - top.reduce((sum, group) => sum + group.requests, 0)), other: true });
+      requests: Math.max(0, stats.total - top.reduce((sum, group) => sum + group.requests, 0)), other: true, summary: null });
   }
   return top;
 }

@@ -27,5 +27,5 @@ export function usageTimelineView(stats: TimelineStats) {
     const offset = Math.max(0, Math.min(count - length, Math.floor(start)));
     return { offset, length, buckets: Array.from({ length }, (_, index) => ({ ...bucketAt(offset + index), index: offset + index })) };
   };
-  return { count, origin, spansYears, peak, peakIndex: peakBuckets.length ? indexOf(peakBuckets[0].timestampUnixMs) : null, peakCount: peakBuckets.length, latestIndex, focusLength, bucketAt, windowAt };
+  return { count, origin, spansYears, indexOf, peak, peakIndex: peakBuckets.length ? indexOf(peakBuckets[0].timestampUnixMs) : null, peakCount: peakBuckets.length, latestIndex, focusLength, bucketAt, windowAt };
 }

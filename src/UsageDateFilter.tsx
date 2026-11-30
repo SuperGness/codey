@@ -169,8 +169,11 @@ export function UsageDateFilter({ value, onChange }: { value: UsageDates; onChan
   })?.value;
 
   return <div className="usage-date-filter">
+    <div className="usage-date-presets usage-segmented" role="group" aria-label="常用时间段">
+      {presets.map(({ label, value: preset }) => <Button key={preset} size="xs" variant="ghost" aria-pressed={selectedPreset === preset} onPress={() => selectRange(usagePresetDates(preset, maxDate))}>{label}</Button>)}
+    </div>
     <div className="usage-date-field">
-      <span className="usage-filter-label" id="usage-date-label">统计日期</span>
+      <span className="sr-only" id="usage-date-label">统计日期</span>
       <div
         className={`usage-date-inputs${error ? " is-invalid" : ""}`}
         role="group"
@@ -199,10 +202,7 @@ export function UsageDateFilter({ value, onChange }: { value: UsageDates; onChan
           onChange={(event) => handleEndChange(event.currentTarget.value)}
         />
       </div>
-      {error && <p className="usage-date-error" id="usage-date-error" role="alert">{error}</p>}
     </div>
-    <div className="usage-date-presets" role="group" aria-label="常用时间段">
-      {presets.map(({ label, value: preset }) => <Button key={preset} size="xs" variant="ghost" aria-pressed={selectedPreset === preset} onPress={() => selectRange(usagePresetDates(preset, maxDate))}>{label}</Button>)}
-    </div>
+    {error && <p className="usage-date-error" id="usage-date-error" role="alert">{error}</p>}
   </div>;
 }
