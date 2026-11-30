@@ -1,23 +1,38 @@
+<p align="center">
+  <img src="docs/assets/logo.png" width="88" height="88" alt="Codey 图标" />
+</p>
+
 <h1 align="center">Codey</h1>
 
-<p align="center"><strong>Codex 桌面客户端的增强启动器</strong><br />集中管理模型线路、账号、会话和扩展，查看用量并接收任务通知。</p>
+<p align="center">
+  <strong>Codex 桌面客户端的增强启动器</strong><br />
+  集中管理模型线路、账号、会话和扩展，查看用量并接收任务通知。
+</p>
 
 <p align="center">
-  <a href="https://github.com/SuperGness/codey/releases/latest"><img src="https://img.shields.io/github/v/release/SuperGness/codey?style=flat-square&amp;color=2563eb" alt="最新稳定版" /></a>
+  <a href="https://github.com/SuperGness/codey/releases/latest"><img src="https://img.shields.io/github/v/release/SuperGness/codey?style=flat-square&amp;color=0071e3&amp;label=release" alt="最新稳定版" /></a>
+  <a href="https://github.com/SuperGness/codey/releases"><img src="https://img.shields.io/github/downloads/SuperGness/codey/total?style=flat-square&amp;color=0071e3&amp;label=downloads" alt="累计下载量" /></a>
+  <a href="https://github.com/SuperGness/codey/stargazers"><img src="https://img.shields.io/github/stars/SuperGness/codey?style=flat-square&amp;color=0071e3&amp;label=stars" alt="GitHub Star 数" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-475569?style=flat-square" alt="支持 macOS 和 Windows" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-475569?style=flat-square" alt="AGPL-3.0-only 许可证" /></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/SuperGness/codey/releases/latest">下载稳定版</a> ·
-  <a href="#主要功能">主要功能</a> ·
-  <a href="#开始使用">开始使用</a> ·
+  <a href="https://github.com/SuperGness/codey/releases/latest"><strong>下载稳定版</strong></a> ·
+  <a href="#功能">功能</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#使用须知">使用须知</a> ·
   <a href="https://github.com/SuperGness/codey/issues">问题反馈</a>
 </p>
 
-![Codey 功能概览：模型与账号、会话与协作、工具与反馈](docs/assets/readme-overview.svg)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-dark.png" />
+    <img src="docs/assets/screenshot-light.png" width="860" alt="Codey 控制台的线路与模型页：悬浮侧栏导航、供应商线路列表与模型目录" />
+  </picture>
+</p>
 
-## 主要功能
+## 功能
 
 ### 在控制台集中管理
 
@@ -33,33 +48,46 @@
 
 ### 在 Codex 中继续工作
 
-- **远程压缩**：使用上游压缩或网关摘要，在满足历史完整性和容量条件时跨线路交接。
-- **会话统计**：常驻查看轮数、Token 用量、缓存命中和最近一轮的平均输出速度。
-- **模型分工**：按需将检索、开发和复核交给专用子代理，并调整各角色的模型与思考深度。
-- **提示词优化**：一键优化输入内容，结果可继续编辑。
-- **编程规则**：通过可选提示规则，减少不必要的兼容层、兜底代码和重复检查。
-- **文件工具**：可选启用 FastCtx，读取、搜索文件并批量替换内容。
-- **桌面操作**：通过可选的 Codey Computer Use 插件读取应用状态并执行点击、输入和滚动。
+| 功能 | 可以做什么 |
+| :--- | :--- |
+| **远程压缩** | 使用上游压缩或网关摘要，在满足历史完整性和容量条件时跨线路交接。 |
+| **会话统计** | 常驻查看轮数、Token 用量、缓存命中和最近一轮的平均输出速度。 |
+| **模型分工** | 按需将检索、开发和复核交给专用子代理，并调整各角色的模型与思考深度。 |
+| **提示词优化** | 一键优化输入内容，结果可继续编辑。 |
+| **编程规则** | 通过可选提示规则，减少不必要的兼容层、兜底代码和重复检查。 |
+| **文件工具** | 可选启用 FastCtx，读取、搜索文件并批量替换内容。 |
+| **桌面操作** | 通过可选的 Codey Computer Use 插件读取应用状态并执行点击、输入和滚动。 |
 
 <details>
 <summary><strong>扩展集成与维护能力</strong></summary>
 
-- **插件线路**：通过可信插件扩展线路、密钥轮换和账号接入方式。
-- **任务查询**：通过授权接口查询正在运行和失败的任务数量。
-- **发布管理**：独立控制台支持正式版与实验版发布、定向推送和历史正式版回滚。
+<br />
+
+| 功能 | 可以做什么 |
+| :--- | :--- |
+| **插件线路** | 通过可信插件扩展线路、密钥轮换和账号接入方式。 |
+| **任务查询** | 通过授权接口查询正在运行和失败的任务数量。 |
+| **发布管理** | 独立控制台支持正式版与实验版发布、定向推送和历史正式版回滚。 |
 
 </details>
 
-## 开始使用
+## 快速开始
 
-**[下载稳定版](https://github.com/SuperGness/codey/releases/latest) → 打开 Codey → 在 Codex 中进入 Codey 控制台**
+1. 安装 Codex 桌面客户端。
+2. [下载 Codey 稳定版](https://github.com/SuperGness/codey/releases/latest)并安装，支持 macOS 和 Windows。
+3. 打开 Codey，它会自动启动 Codex，并在支持的版本中显示开场动画。
+4. 在 Codex 中点击 Codey 按钮进入控制台；设置保存后在后台应用，生效结果和重启要求以界面提示为准。
 
-请先安装 Codex 桌面客户端。Codey 支持 macOS 和 Windows，打开后会自动启动 Codex，并在支持的版本中显示开场动画。通过 Codex 内的 Codey 按钮进入控制台，设置保存后在后台应用，生效结果和重启要求以界面提示为准。
+macOS 安装后需要运行以下命令屏蔽签名校验：
+
+```bash
+sudo xattr -dr com.apple.quarantine /Applications/Codey.app
+```
 
 > [!IMPORTANT]
 > 启动可能重启所选 Codex，请先结束正在运行的任务；仅支持可明确识别的客户端，多版本共存时需明确选择。
-> macos安装后需要运行`sudo xattr -dr com.apple.quarantine /Applications/Codey.app`屏蔽签名校验
-## 使用边界
+
+## 使用须知
 
 > [!WARNING]
 > 账号导出文件含登录凭据，第三方密钥及部分通知凭据以明文保存在本机配置和备份中，请妥善保管。安装包和原生插件仅使用可信来源；原生插件拥有与 Codey 相同的系统权限。
@@ -74,9 +102,15 @@
 | **编程规则** | 规则属于可选提示，已有会话在下次压缩后生效。 |
 | **更新策略** | 关闭自动检查后仍可手动检查稳定版；实验版可能存在功能或数据兼容问题，启用前请备份重要数据。 |
 
+## 反馈与联系
+
+- 问题与建议请提交 [Issue](https://github.com/SuperGness/codey/issues)。
+- 集成、再分发或合作请联系 [kimzane9991@gmail.com](mailto:kimzane9991@gmail.com)。
+- 实现说明见[开发文档](INTERNAL_DEVELOPMENT.md)。
+
 ## 许可与第三方声明
 
-Codey 使用 [AGPL-3.0-only](LICENSE) 许可证，实现说明见 [开发文档](INTERNAL_DEVELOPMENT.md)。
+Codey 使用 [AGPL-3.0-only](LICENSE) 许可证，完整的第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 <details>
 <summary><strong>FastCtx 第三方声明</strong></summary>
@@ -94,8 +128,6 @@ Codey 使用 [AGPL-3.0-only](LICENSE) 许可证，实现说明见 [开发文档]
 
 </details>
 
-## 联系与致谢
+## 致谢
 
-由 [SuperGness](https://github.com/SuperGness) 创建和维护。问题与建议请提交 [Issue](https://github.com/SuperGness/codey/issues)；集成、再分发或合作请联系 [kimzane9991@gmail.com](mailto:kimzane9991@gmail.com)。
-
-感谢 [linuxdo](https://linux.do/) 社区的讨论、分享与反馈。
+由 [SuperGness](https://github.com/SuperGness) 创建和维护，感谢 [linuxdo](https://linux.do/) 社区的讨论、分享与反馈。
