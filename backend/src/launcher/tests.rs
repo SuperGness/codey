@@ -1322,9 +1322,6 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         watchdog_task: Mutex::new(Some(watchdog_task)),
         exit_watchdog_shutdown: Mutex::new(Some(exit_shutdown)),
         exit_watchdog_task: Mutex::new(Some(exit_task)),
-        crashpad_guard_enabled: Arc::new(AtomicBool::new(false)),
-        crashpad_guard_shutdown: Mutex::new(None),
-        crashpad_guard_task: Mutex::new(None),
         session_official_account_id: Mutex::new(None),
         local_router: Some(router),
     };
