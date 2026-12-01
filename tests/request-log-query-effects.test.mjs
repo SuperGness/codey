@@ -13,8 +13,12 @@ const catalog = (changes = {}) => ({
 });
 const source = await readFile(new URL("../src/RequestLogDialog.tsx", import.meta.url), "utf8");
 const tree = ts.createSourceFile("RequestLogDialog.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+let shouldLoadModelsSource;
 const effects = [];
 const visit = (node) => {
+  if (ts.isVariableStatement(node) && node.getText(tree).includes("const shouldLoadModels =")) {
+    shouldLoadModelsSource = node.getText(tree);
+  }
   if (ts.isCallExpression(node) && node.expression.getText(tree) === "useEffect") {
     const text = node.getText(tree);
     if (text.includes("loadRequestLogModels") || text.includes('"query_route_request_log_stats"')) effects.push(text);
@@ -22,70 +26,131 @@ const visit = (node) => {
   ts.forEachChild(node, visit);
 };
 visit(tree);
+assert.ok(shouldLoadModelsSource);
 assert.equal(effects.length, 2);
+const compiledEffects = ts.transpileModule([shouldLoadModelsSource, ...effects].join(";\n"), {}).outputText;
+
+function createEffectsHarness(invoke, initial = {}) {
+  const state = {
+    opened: true, validRange: true, fromUnixMs: 1, toUnixMs: 2000,
+    provider: "provider-a", officialAccount: "account-a", refreshRevision: 0,
+    modelsCatalogNeeded: false, model: "all",
+    filters: { fromUnixMs: 1, toUnixMs: 2000 }, groupBy: "model",
+    candidates: undefined, candidatesWrites: [], statistics: undefined, statsScopeKey: null,
+    ...initial,
+  };
+  const modelsTask = { current: Promise.resolve() };
+  const statsTask = { current: Promise.resolve() };
+  const hookSlots = [];
+  const render = (changes = {}) => {
+    Object.assign(state, changes);
+    let slot = 0;
+    const requestScopeKey = `${JSON.stringify(state.filters)}:${state.refreshRevision}`;
+    const context = {
+      opened: state.opened, validRange: state.validRange,
+      fromUnixMs: state.fromUnixMs, toUnixMs: state.toUnixMs,
+      provider: state.provider, officialAccount: state.officialAccount,
+      refreshRevision: state.refreshRevision,
+      modelsCatalogNeeded: state.modelsCatalogNeeded, model: state.model,
+      filters: state.filters, requestScopeKey, groupBy: state.groupBy,
+      modelsTask, statsTask,
+      useEffect: (callback, deps) => {
+        const index = slot++;
+        const prev = hookSlots[index];
+        if (prev && deps.every((value, depIndex) => Object.is(value, prev.deps[depIndex]))) return;
+        prev?.cleanup?.();
+        hookSlots[index] = { deps, cleanup: callback() };
+      },
+      optionalFilter: (value) => value !== "all",
+      loadRequestLogModels,
+      setUsedModels: (value) => {
+        state.candidates = value;
+        state.candidatesWrites.push(value);
+      },
+      setStats: (value) => { state.statistics = value; },
+      setStatsScopeKey: (value) => { state.statsScopeKey = value; },
+      setStatsLoading: () => {}, setStatsError: () => {},
+      setError: (error) => assert.fail(error), errorText: String,
+      invoke,
+    };
+    new Function(...Object.keys(context), compiledEffects)(...Object.values(context));
+    return Promise.all([modelsTask.current, statsTask.current]);
+  };
+  return { state, render };
+}
 
 test("model and statistics effects load all candidates with only one statistics request", async () => {
   const calls = [];
-  let candidates;
-  let statistics;
-  const context = {
-    opened: true, validRange: true, fromUnixMs: 1, toUnixMs: 2000,
-    provider: "provider-a", officialAccount: "account-a", refreshRevision: 0,
-    modelsCatalogNeeded: true, model: "all",
-    filters: { fromUnixMs: 1, toUnixMs: 2000 }, groupBy: "model",
-    modelsTask: { current: Promise.resolve() }, statsTask: { current: Promise.resolve() },
-    useEffect: (callback) => callback(),
-    optionalFilter: (value) => value !== "all",
-    loadRequestLogModels,
-    setUsedModels: (value) => { candidates = value; },
-    setStats: (value) => { statistics = value; },
-    setStatsLoading: () => {}, setStatsError: () => {},
-    setError: (error) => assert.fail(error), errorText: String,
-    invoke: async (command, args) => {
-      calls.push({ command, args });
-      if (command === "query_route_request_log_stats") return { queryable: true, total: 123, groups: [] };
-      assert.equal(command, "query_route_request_log_models");
-      assert.equal(args.provider, "provider-a");
-      assert.equal(args.officialAccountId, "account-a");
-      return args.afterModel
-        ? { queryable: true, models: ["model-z"], nextCursor: null }
-        : { queryable: true, models: ["model-a"], nextCursor: "model-a" };
-    },
-  };
-  const compiled = ts.transpileModule(effects.join(";\n"), {}).outputText;
-  new Function(...Object.keys(context), compiled)(...Object.values(context));
-  await Promise.all([context.modelsTask.current, context.statsTask.current]);
+  const harness = createEffectsHarness(async (command, args) => {
+    calls.push({ command, args });
+    if (command === "query_route_request_log_stats") return { queryable: true, total: 123, groups: [] };
+    assert.equal(command, "query_route_request_log_models");
+    assert.equal(args.provider, "provider-a");
+    assert.equal(args.officialAccountId, "account-a");
+    return args.afterModel
+      ? { queryable: true, models: ["model-z"], nextCursor: null }
+      : { queryable: true, models: ["model-a"], nextCursor: "model-a" };
+  }, { modelsCatalogNeeded: true, model: "all" });
+  await harness.render();
   assert.equal(calls.filter(({ command }) => command === "query_route_request_log_stats").length, 1);
   assert.equal(calls.filter(({ command }) => command === "query_route_request_log_models").length, 2);
-  assert.deepEqual(candidates, ["model-a", "model-z"]);
-  assert.equal(statistics.total, 123);
+  assert.deepEqual(harness.state.candidates, ["model-a", "model-z"]);
+  assert.equal(harness.state.statistics.total, 123);
 });
 
 test("model catalog stays idle until the model filter is opened", async () => {
   const calls = [];
-  const context = {
-    opened: true, validRange: true, fromUnixMs: 1, toUnixMs: 2000,
-    provider: "all", officialAccount: "all", refreshRevision: 0,
-    modelsCatalogNeeded: false, model: "all",
-    filters: { fromUnixMs: 1, toUnixMs: 2000 }, groupBy: "model",
-    modelsTask: { current: Promise.resolve() }, statsTask: { current: Promise.resolve() },
-    useEffect: (callback) => callback(),
-    optionalFilter: (value) => value !== "all",
-    loadRequestLogModels,
-    setUsedModels: () => assert.fail("should not load models"),
-    setStats: () => {},
-    setStatsLoading: () => {}, setStatsError: () => {},
-    setError: (error) => assert.fail(error), errorText: String,
-    invoke: async (command) => {
-      calls.push(command);
-      if (command === "query_route_request_log_stats") return { queryable: true, total: 1, groups: [] };
-      assert.fail(`unexpected command ${command}`);
-    },
-  };
-  const compiled = ts.transpileModule(effects.join(";\n"), {}).outputText;
-  new Function(...Object.keys(context), compiled)(...Object.values(context));
-  await Promise.all([context.modelsTask.current, context.statsTask.current]);
+  const harness = createEffectsHarness(async (command) => {
+    calls.push(command);
+    if (command === "query_route_request_log_stats") return { queryable: true, total: 1, groups: [] };
+    assert.fail(`unexpected command ${command}`);
+  }, { provider: "all", officialAccount: "all", modelsCatalogNeeded: false, model: "all" });
+  await harness.render();
   assert.deepEqual(calls, ["query_route_request_log_stats"]);
+  assert.equal(harness.state.candidatesWrites.length, 0);
+});
+
+test("switching model filter values does not clear or re-fetch model candidates, while scope changes reload", async () => {
+  const modelCalls = [];
+  const harness = createEffectsHarness(async (command, args) => {
+    if (command === "query_route_request_log_stats") return { queryable: true, total: 5, groups: [] };
+    assert.equal(command, "query_route_request_log_models");
+    modelCalls.push(args);
+    return { queryable: true, models: ["model-a", "model-b"], nextCursor: null };
+  }, { provider: "provider-a", officialAccount: "account-a", modelsCatalogNeeded: false, model: "all" });
+
+  // 初始懒加载未触发。
+  await harness.render();
+  assert.equal(modelCalls.length, 0);
+
+  // all -> model-a（即便下拉未先打开）触发一次候选加载。
+  await harness.render({ model: "model-a", filters: { fromUnixMs: 1, toUnixMs: 2000, model: "model-a" } });
+  assert.equal(modelCalls.length, 1);
+  assert.deepEqual(harness.state.candidates, ["model-a", "model-b"]);
+  const writesAfterInitialLoad = harness.state.candidatesWrites.length;
+
+  // model-a -> model-b 以及打开下拉后切回 all 均保持 shouldLoadModels === true，不清空或重拉。
+  await harness.render({ modelsCatalogNeeded: true, model: "model-b", filters: { fromUnixMs: 1, toUnixMs: 2000, model: "model-b" } });
+  await harness.render({ modelsCatalogNeeded: true, model: "all", filters: { fromUnixMs: 1, toUnixMs: 2000 } });
+  assert.equal(modelCalls.length, 1);
+  assert.equal(harness.state.candidatesWrites.length, writesAfterInitialLoad);
+  assert.deepEqual(harness.state.candidates, ["model-a", "model-b"]);
+
+  // 变更供应商、账号、时间范围或刷新修订时仍会重新加载模型候选。
+  await harness.render({ provider: "provider-b" });
+  assert.equal(modelCalls.length, 2);
+  assert.equal(modelCalls.at(-1).provider, "provider-b");
+
+  await harness.render({ officialAccount: "account-b" });
+  assert.equal(modelCalls.length, 3);
+  assert.equal(modelCalls.at(-1).officialAccountId, "account-b");
+
+  await harness.render({ fromUnixMs: 500, toUnixMs: 3000 });
+  assert.equal(modelCalls.length, 4);
+  assert.equal(modelCalls.at(-1).fromUnixMs, 500);
+
+  await harness.render({ refreshRevision: 1 });
+  assert.equal(modelCalls.length, 5);
 });
 
 test("model candidates include low-frequency models beyond the statistics and page limits", async () => {

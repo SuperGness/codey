@@ -1604,6 +1604,132 @@ fn clear_only_removes_exact_request_log_artifacts() {
 }
 
 #[test]
+fn cursor_traversal_and_direct_page_jump_apply_identical_filters() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(SQLITE_FILE_NAME);
+    let mut sink = SqliteSink::open(&path, 30).unwrap();
+    let mut entries = (0..61)
+        .map(|index| {
+            let mut entry = sample_entry(&format!("provider-a-{index:02}"));
+            entry.timestamp_unix_ms = 1_000 + index;
+            entry.provider = Some("A".into());
+            entry.provider_name = Some("Provider A".into());
+            entry.requested_model = "alias/model-a".into();
+            entry.model = Some("model-a".into());
+            queued(entry)
+        })
+        .collect::<Vec<_>>();
+    let mut display_collision = sample_entry("provider-b-named-a");
+    display_collision.timestamp_unix_ms = 2_000;
+    display_collision.provider = Some("B".into());
+    display_collision.provider_name = Some("A".into());
+    display_collision.requested_model = "alias/model-a".into();
+    display_collision.model = Some("model-a".into());
+    entries.push(queued(display_collision));
+    sink.write_batch(&entries).unwrap();
+
+    let base_query = RouteRequestLogQuery {
+        page_size: 20,
+        from_unix_ms: Some(1_000),
+        to_unix_ms: Some(3_000),
+        provider: Some("A".into()),
+        ..RouteRequestLogQuery::default()
+    };
+    let page_1 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 1,
+            cursor_mode: true,
+            ..base_query.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(page_1.items.len(), 20);
+    assert!(page_1.has_more);
+    let page_2 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 2,
+            cursor_mode: true,
+            cursor: page_1.next_cursor,
+            ..base_query.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(page_2.items.len(), 20);
+    assert!(page_2.has_more);
+    let cursor_page_3 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 3,
+            cursor_mode: true,
+            cursor: page_2.next_cursor,
+            ..base_query.clone()
+        },
+    )
+    .unwrap();
+    let direct_page_3 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 3,
+            cursor_mode: false,
+            cursor: None,
+            ..base_query.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(direct_page_3.total, 61);
+    assert_eq!(direct_page_3.total_pages, 4);
+    assert!(cursor_page_3.has_more);
+    assert!(direct_page_3.has_more);
+    assert_eq!(direct_page_3.next_cursor, cursor_page_3.next_cursor);
+    let cursor_ids = cursor_page_3
+        .items
+        .iter()
+        .map(|item| item.request_id.as_str())
+        .collect::<Vec<_>>();
+    let direct_ids = direct_page_3
+        .items
+        .iter()
+        .map(|item| item.request_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(direct_ids.len(), 20);
+    assert_eq!(direct_ids, cursor_ids);
+
+    // 模型已解析为其他型号时，直接按页码跳转也只按 COALESCE(model, requested_model) 匹配。
+    let mut redirected_model = sample_entry("redirected-model");
+    redirected_model.timestamp_unix_ms = 2_500;
+    redirected_model.provider = Some("A".into());
+    redirected_model.requested_model = "model-a".into();
+    redirected_model.model = Some("model-b".into());
+    sink.write_batch(&[queued(redirected_model)]).unwrap();
+    sink.finish().unwrap();
+
+    let model_direct_page_3 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 3,
+            cursor_mode: false,
+            model: Some("model-a".into()),
+            ..base_query
+        },
+    )
+    .unwrap();
+    assert_eq!(model_direct_page_3.total, 61);
+    let model_direct_ids = model_direct_page_3
+        .items
+        .iter()
+        .map(|item| item.request_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(model_direct_ids, cursor_ids);
+}
+
+#[test]
 fn clear_missing_or_empty_directory_is_idempotent() {
     let directory = tempfile::tempdir().unwrap();
     let missing = directory.path().join("missing");

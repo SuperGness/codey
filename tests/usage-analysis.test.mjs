@@ -55,11 +55,8 @@ test("全历史按年限制最多366天，UTC跨年与无每日合同不伪造�
 });
 
 test("各时间范围固定按模型与Token排序；全部历史不传时间或游标限制", () => {
-  const now = 2_000_000_000_000;
-  assert.deepEqual(usageQuery("7d", now), { groupBy: "model", groupSort: "tokens", includeDailyTrend: true, fromUnixMs: now - 7 * 86400000, toUnixMs: now });
-  assert.deepEqual(usageQuery("30d", now), { groupBy: "model", groupSort: "tokens", includeDailyTrend: true, fromUnixMs: now - 30 * 86400000, toUnixMs: now });
-  assert.deepEqual(usageQuery("all", now), { groupBy: "model", groupSort: "tokens", includeDailyTrend: true, allTime: true });
-  assert.deepEqual(usageQuery({ fromUnixMs: 123, toUnixMs: 456 }, now), { groupBy: "model", groupSort: "tokens", includeDailyTrend: true, fromUnixMs: 123, toUnixMs: 456 });
+  assert.deepEqual(usageQuery("all"), { groupBy: "model", groupSort: "tokens", includeDailyTrend: true, allTime: true });
+  assert.deepEqual(usageQuery({ fromUnixMs: 123, toUnixMs: 456 }), { groupBy: "model", groupSort: "tokens", includeDailyTrend: true, fromUnixMs: 123, toUnixMs: 456 });
 });
 
 test("前12组按Token排序，其他包含后端截断残量且不改变输入", () => {

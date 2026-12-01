@@ -10,9 +10,9 @@ use rusqlite::Connection;
 
 use super::super::test_support::{queued, sample_entry};
 use super::super::{
-    RequestInputState, RouteRequestLogQuery, RouteRequestLogStats, SQLITE_FILE_NAME,
-    output_tokens_per_second, query_route_request_log_stats, query_route_request_logs,
-    unix_timestamp_ms,
+    RequestInputState, RouteRequestLogModelQuery, RouteRequestLogQuery, RouteRequestLogStats,
+    SQLITE_FILE_NAME, output_tokens_per_second, query_route_request_log_models,
+    query_route_request_log_stats, query_route_request_logs, unix_timestamp_ms,
 };
 use super::{BatchSink, NdjsonSink, SqliteSink, flush_batch, prune_sqlite_logs, rotated_path};
 use crate::config::RouteRequestLogBackend;
@@ -327,15 +327,26 @@ fn official_account_id_migrates_history_and_filters_one_account() {
         .unwrap();
     drop(sink);
 
-    // 旧库还没有账号列时查询照常返回，账号筛选被忽略而不是让查询失败。
+    // 旧库还没有账号列时，未按账号筛选的查询照常返回，显式按账号筛选时统一返回空结果。
     let page = query_route_request_logs(
         directory.path(),
         RouteRequestLogBackend::Sqlite,
         RouteRequestLogQuery::default(),
     )
     .unwrap();
+    assert_eq!(page.total, 1);
     assert_eq!(page.items.len(), 1);
     assert!(page.items[0].official_account_id.is_none());
+    let unfiltered_stats = query_route_request_log_stats(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            all_time: true,
+            ..RouteRequestLogQuery::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(unfiltered_stats.summary.total, 1);
     let filtered = query_route_request_logs(
         directory.path(),
         RouteRequestLogBackend::Sqlite,
@@ -345,7 +356,33 @@ fn official_account_id_migrates_history_and_filters_one_account() {
         },
     )
     .unwrap();
-    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.total, 0);
+    assert!(filtered.items.is_empty());
+    let filtered_stats = query_route_request_log_stats(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            official_account_id: Some("account-b".into()),
+            ..RouteRequestLogQuery::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(filtered_stats.summary.total, 0);
+    assert!(filtered_stats.groups.is_empty());
+    assert!(filtered_stats.trend.is_empty());
+    let filtered_models = query_route_request_log_models(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogModelQuery {
+            from_unix_ms: None,
+            to_unix_ms: None,
+            provider: None,
+            official_account_id: Some("account-b".into()),
+            after_model: None,
+        },
+    )
+    .unwrap();
+    assert!(filtered_models.models.is_empty());
 
     let mut sink = SqliteSink::open(&path, 30).unwrap();
     for (request_id, account_id) in [("first", "account-a"), ("second", "account-b")] {

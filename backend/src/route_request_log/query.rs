@@ -405,6 +405,9 @@ fn query_sqlite_route_request_logs(
     let mut connection = open_query_connection(path)?;
     let transaction = connection.transaction()?;
     let optional_columns = sqlite_optional_columns(&transaction, path)?;
+    if query.official_account_id.is_some() && !optional_columns.official_account {
+        return Ok(empty_query_page(query.page, query.page_size));
+    }
     let (mut where_clause, mut filter_params) =
         sqlite_query_filters(query, optional_columns.official_account);
     // Legacy page-number callers still receive a precise count. The UI uses cursors.
@@ -548,9 +551,9 @@ fn empty_query_page(page: u64, page_size: u64) -> RouteRequestLogQueryPage {
     }
 }
 
-/// `has_official_account_column` keeps queries working against a database the
-/// writer has not migrated yet; the account filter and search fall back to the
-/// columns every version ships.
+/// `has_official_account_column` keeps unfiltered queries and search working
+/// against a database the writer has not migrated yet; an explicit official
+/// account filter matches no legacy rows.
 fn sqlite_query_filters(
     query: &RouteRequestLogQuery,
     has_official_account_column: bool,
@@ -601,22 +604,11 @@ fn sqlite_query_filters(
         clauses.push(search_clause);
     }
     if let Some(provider) = &query.provider {
-        if query.cursor_mode {
-            clauses.push("provider = ? COLLATE NOCASE".into());
-        } else {
-            clauses
-                .push("(provider = ? COLLATE NOCASE OR provider_name = ? COLLATE NOCASE)".into());
-            values.push(SqlValue::Text(provider.clone()));
-        }
+        clauses.push("provider = ? COLLATE NOCASE".into());
         values.push(SqlValue::Text(provider.clone()));
     }
     if let Some(model) = &query.model {
-        if query.cursor_mode {
-            clauses.push("COALESCE(model, requested_model) = ? COLLATE NOCASE".into());
-        } else {
-            clauses.push("(model = ? COLLATE NOCASE OR requested_model = ? COLLATE NOCASE)".into());
-            values.push(SqlValue::Text(model.clone()));
-        }
+        clauses.push("COALESCE(model, requested_model) = ? COLLATE NOCASE".into());
         values.push(SqlValue::Text(model.clone()));
     }
     if let Some(status) = &query.status {
@@ -627,11 +619,13 @@ fn sqlite_query_filters(
         clauses.push("upstream_transport = ?".into());
         values.push(SqlValue::Text(protocol.clone()));
     }
-    if let Some(account_id) = &query.official_account_id
-        && has_official_account_column
-    {
-        clauses.push("official_account_id = ?".into());
-        values.push(SqlValue::Text(account_id.clone()));
+    if let Some(account_id) = &query.official_account_id {
+        if has_official_account_column {
+            clauses.push("official_account_id = ?".into());
+            values.push(SqlValue::Text(account_id.clone()));
+        } else {
+            clauses.push("1 = 0".into());
+        }
     }
     if clauses.is_empty() {
         (String::new(), values)
@@ -859,10 +853,10 @@ pub(crate) fn query_route_request_log_models(
     let mut connection = open_query_connection(&path)?;
     let transaction = connection.transaction()?;
     let columns = sqlite_optional_columns(&transaction, &path)?;
-    let (mut filter, mut values) = sqlite_query_filters(&query, columns.official_account);
     if query.official_account_id.is_some() && !columns.official_account {
         return Ok(result);
     }
+    let (mut filter, mut values) = sqlite_query_filters(&query, columns.official_account);
     filter.push_str(if filter.is_empty() {
         " WHERE "
     } else {
@@ -953,6 +947,9 @@ pub(crate) fn query_route_request_log_stats_with_model_aliases(
     }
     let transaction = connection.transaction()?;
     let optional_columns = sqlite_optional_columns(&transaction, &path)?;
+    if query.official_account_id.is_some() && !optional_columns.official_account {
+        return Ok(result);
+    }
     if query.all_time {
         // Use the same filters and snapshot as the aggregates, excluding future timestamps.
         query.cursor_mode = true;

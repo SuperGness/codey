@@ -41,15 +41,12 @@ export type LogAnalytics = LogSummary & {
   } | null;
 };
 
-export type UsageRange = "7d" | "30d" | "all" | { fromUnixMs: number; toUnixMs: number };
+export type UsageRange = "all" | { fromUnixMs: number; toUnixMs: number };
 
-export function usageQuery(range: UsageRange, now = Date.now()) {
+export function usageQuery(range: UsageRange) {
   return {
     groupBy: "model", groupSort: "tokens", includeDailyTrend: true,
-    ...(typeof range === "object" ? range : range === "all" ? { allTime: true } : {
-      fromUnixMs: now - (range === "7d" ? 7 : 30) * 86_400_000,
-      toUnixMs: now,
-    }),
+    ...(range === "all" ? { allTime: true } : range),
   };
 }
 

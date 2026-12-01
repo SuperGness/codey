@@ -251,6 +251,122 @@ function paginationItems(current: number, total: number): PaginationEntry[] {
   return entries;
 }
 
+type RequestLogPaginationInput = {
+  page: number;
+  pageSize: number;
+  loading: boolean;
+  cursors: Record<number, LogCursor>;
+  requestScopeKey: string;
+  result: Pick<RouteRequestLogQueryPage, "status" | "queryable" | "total" | "items" | "hasMore"> | null;
+  resultScopeKey: string | null;
+  resultHasExactTotal: boolean;
+  stats: Pick<LogAnalytics, "total"> | null;
+  statsScopeKey: string | null;
+  statsLoading: boolean;
+  pageJumpInput: string;
+};
+
+function resolveRequestLogPagination({
+  page,
+  pageSize,
+  loading,
+  cursors,
+  requestScopeKey,
+  result,
+  resultScopeKey,
+  resultHasExactTotal,
+  stats,
+  statsScopeKey,
+  statsLoading,
+  pageJumpInput,
+}: RequestLogPaginationInput) {
+  const statsMatchesCurrentFilters = stats != null && statsScopeKey === requestScopeKey;
+  const resultMatchesCurrentFilters = result != null && resultScopeKey === requestScopeKey;
+  const exactResultTotal = resultMatchesCurrentFilters && resultHasExactTotal ? result.total : null;
+  const knownTotal: number | null = (statsMatchesCurrentFilters ? stats.total : null) ?? exactResultTotal;
+  const visibleCount = result?.items.length ?? 0;
+  const firstVisible = visibleCount > 0 ? (page - 1) * pageSize + 1 : 0;
+  const lastVisible = visibleCount > 0 ? firstVisible + visibleCount - 1 : 0;
+  const genuinelyEmpty = !loading
+    && resultMatchesCurrentFilters
+    && result?.status === "ok"
+    && result.queryable
+    && visibleCount === 0
+    && page === 1;
+  const hasCursorNext = Boolean(resultMatchesCurrentFilters && result?.hasMore && cursors[page + 1]);
+
+  if (knownTotal !== null) {
+    const totalPages = Math.max(1, Math.ceil(knownTotal / pageSize));
+    const jumpPage = Number(pageJumpInput);
+    const validJumpPage = /^\d+$/.test(pageJumpInput)
+      && Number.isSafeInteger(jumpPage)
+      && jumpPage >= 1
+      && jumpPage <= totalPages;
+    return {
+      knownTotal,
+      genuinelyEmpty,
+      totalPages,
+      firstVisible,
+      lastVisible,
+      summaryText: `共 ${knownTotal.toLocaleString()} 条 · 当前显示 ${firstVisible.toLocaleString()}–${lastVisible.toLocaleString()} 条 · 第 ${page} / ${totalPages} 页`,
+      canGoPrevious: !loading && page > 1,
+      canGoNext: !loading && page < totalPages && Boolean(resultMatchesCurrentFilters && result?.hasMore),
+      pageEntries: paginationItems(page, totalPages),
+      canJumpToArbitraryPage: true,
+      jumpPage,
+      validJumpPage,
+      canNavigateToPage: (nextPage: number) =>
+        !loading && Number.isSafeInteger(nextPage) && nextPage >= 1 && nextPage <= totalPages,
+    };
+  }
+
+  // 总数尚未完成统计或统计失败时：保留已知游标页翻页，禁用需要精确总页数与 OFFSET 的任意页跳转。
+  const knownCursorPages = Object.keys(cursors)
+    .map(Number)
+    .filter((candidate) => Number.isSafeInteger(candidate) && candidate > 1 && Boolean(cursors[candidate]));
+  const maxCursorPage = hasCursorNext
+    ? Math.max(page + 1, ...knownCursorPages)
+    : page;
+  const reachablePages = paginationItems(page, maxCursorPage).filter(
+    (entry): entry is number => typeof entry === "number" && (entry === 1 || entry === page || Boolean(cursors[entry])),
+  );
+  const pageEntries: PaginationEntry[] = [];
+  reachablePages.forEach((entry, index) => {
+    if (index > 0 && entry - reachablePages[index - 1] > 1) pageEntries.push("ellipsis");
+    pageEntries.push(entry);
+  });
+  const totalStatusText = statsLoading ? "统计中…" : "总数暂不可用";
+  const summaryText = genuinelyEmpty
+    ? "共 0 条"
+    : visibleCount > 0
+      ? `当前显示 ${firstVisible.toLocaleString()}–${lastVisible.toLocaleString()} 条 · 第 ${page} 页 · ${totalStatusText}`
+      : loading
+        ? `第 ${page} 页 · ${statsLoading ? "统计中…" : "正在加载…"}`
+        : `当前页暂无记录 · 第 ${page} 页 · ${totalStatusText}`;
+
+  return {
+    knownTotal: null,
+    genuinelyEmpty,
+    totalPages: null,
+    firstVisible,
+    lastVisible,
+    summaryText,
+    canGoPrevious: !loading && page > 1,
+    canGoNext: !loading && hasCursorNext,
+    pageEntries,
+    canJumpToArbitraryPage: false,
+    jumpPage: Number.NaN,
+    validJumpPage: false,
+    canNavigateToPage: (nextPage: number) => {
+      if (loading || !Number.isSafeInteger(nextPage) || nextPage < 1) return false;
+      if (nextPage === page || nextPage === 1) return true;
+      if (nextPage === page - 1 && page > 1) return true;
+      if (nextPage === page + 1 && hasCursorNext) return true;
+      return nextPage <= maxCursorPage && Boolean(cursors[nextPage]);
+    },
+  };
+}
+
 // 列宽模板写在 .request-log-th-{id} 上（table-layout:fixed 取首行宽度）；
 // chevron 是无标题的展开指示列。
 const REQUEST_LOG_STREAM_COLUMNS = [
@@ -1161,10 +1277,15 @@ export function RequestLogDialog({
   const [requestKind, setRequestKind] = useState("all");
   const [groupBy, setGroupBy] = useState("model");
   const [stats, setStats] = useState<LogAnalytics | null>(null);
+  const [statsScopeKey, setStatsScopeKey] = useState<string | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
   const [statsError, setStatsError] = useState("");
   const [refreshRevision, setRefreshRevision] = useState(0);
   const [result, setResult] = useState<RouteRequestLogQueryPage | null>(null);
+  const [resultMeta, setResultMeta] = useState<{ scopeKey: string | null; exactTotal: boolean }>({
+    scopeKey: null,
+    exactTotal: false,
+  });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [clearConfirmationOpened, setClearConfirmationOpened] = useState(false);
@@ -1249,6 +1370,7 @@ export function RequestLogDialog({
     ...(optionalFilter(protocol) ? { protocol } : {}),
     ...(optionalFilter(requestKind) ? { requestKind } : {}),
   }), [fromUnixMs, toUnixMs, search, searchMode, provider, officialAccount, model, status, protocol, requestKind]);
+  const requestScopeKey = useMemo(() => `${JSON.stringify(filters)}:${refreshRevision}`, [filters, refreshRevision]);
   const cursor = page === 1 ? null : cursors[page] ?? null;
   const health = stats?.recordingHealth;
   const dropped = health ? health.droppedFull + health.droppedClosed + health.writeDropped : 0;
@@ -1323,9 +1445,10 @@ export function RequestLogDialog({
     ];
   }, [usedModels, result?.items, model, modelLabels]);
 
+  const shouldLoadModels = modelsCatalogNeeded || model !== "all";
+
   useEffect(() => {
-    if (!opened || !validRange) return;
-    if (!modelsCatalogNeeded && model === "all") return;
+    if (!opened || !validRange || !shouldLoadModels) return;
     let active = true;
     setUsedModels([]);
     modelsTask.current = modelsTask.current.then(async () => {
@@ -1346,7 +1469,7 @@ export function RequestLogDialog({
     return () => {
       active = false;
     };
-  }, [opened, fromUnixMs, toUnixMs, provider, officialAccount, validRange, refreshRevision, modelsCatalogNeeded, model]);
+  }, [opened, fromUnixMs, toUnixMs, provider, officialAccount, validRange, refreshRevision, shouldLoadModels]);
 
   // 搜索内容未变时保留分页，避免挂载时清空首页查询刚写入的下一页游标。
   useEffect(() => {
@@ -1366,6 +1489,7 @@ export function RequestLogDialog({
     if (!validRange) {
       setError("请选择有效的开始与结束时间，范围不能超过 366 天。");
       setResult(null);
+      setResultMeta({ scopeKey: null, exactTotal: false });
       setLoading(false);
       return;
     }
@@ -1375,17 +1499,24 @@ export function RequestLogDialog({
     listTask.current = listTask.current.then(async () => {
       if (!active || revision !== requestRevision.current) return;
       try {
+        const useCursorMode = page === 1 || cursor !== null;
         const nextResult = await invoke<RouteRequestLogQueryPage>("query_route_request_logs", {
           ...filters, page, pageSize, cursor,
           // 已知游标时继续使用游标分页，其余页直接按页码查询。
-          cursorMode: page === 1 || cursor !== null,
+          cursorMode: useCursorMode,
         });
         if (active && revision === requestRevision.current) {
           setResult(nextResult);
+          setResultMeta({ scopeKey: requestScopeKey, exactTotal: !useCursorMode });
           setCursors((prev) => {
             const next = { ...prev };
-            if (nextResult.nextCursor) next[page + 1] = nextResult.nextCursor;
-            else delete next[page + 1];
+            if (nextResult.nextCursor) {
+              next[page + 1] = nextResult.nextCursor;
+            } else {
+              for (const key of Object.keys(next)) {
+                if (Number(key) > page) delete next[Number(key)];
+              }
+            }
             return next;
           });
         }
@@ -1396,7 +1527,7 @@ export function RequestLogDialog({
       }
     });
     return () => { active = false; };
-  }, [opened, filters, page, pageSize, cursor, validRange, refreshRevision]);
+  }, [opened, filters, requestScopeKey, page, pageSize, cursor, validRange, refreshRevision]);
 
   useEffect(() => {
     if (!opened) return;
@@ -1406,16 +1537,26 @@ export function RequestLogDialog({
     setStatsLoading(validRange);
     if (!validRange) {
       setStats(null);
+      setStatsScopeKey(null);
       return;
     }
     statsTask.current = statsTask.current.then(async () => {
       if (!active) return;
       try {
         const nextStats = await invoke<LogAnalytics>("query_route_request_log_stats", { ...filters, groupBy });
-        if (active) setStats(nextStats.queryable ? nextStats : null);
+        if (active) {
+          if (nextStats.queryable) {
+            setStats(nextStats);
+            setStatsScopeKey(requestScopeKey);
+          } else {
+            setStats(null);
+            setStatsScopeKey(null);
+          }
+        }
       } catch (nextError) {
         if (active) {
           setStats(null);
+          setStatsScopeKey(null);
           setStatsError(errorText(nextError));
         }
       } finally {
@@ -1423,7 +1564,7 @@ export function RequestLogDialog({
       }
     });
     return () => { active = false; };
-  }, [opened, filters, groupBy, validRange, refreshRevision]);
+  }, [opened, filters, requestScopeKey, groupBy, validRange, refreshRevision]);
 
   const clearRequestLogs = async () => {
     if (clearInFlight.current) return;
@@ -1441,7 +1582,10 @@ export function RequestLogDialog({
       requestRevision.current += 1;
       setLoading(false);
       resetPagination();
-            setRefreshRevision((value) => value + 1);
+      setStats(null);
+      setStatsScopeKey(null);
+      setRefreshRevision((value) => value + 1);
+      setResultMeta({ scopeKey: null, exactTotal: false });
       setResult((current) => current
         ? {
             ...current,
@@ -1449,6 +1593,8 @@ export function RequestLogDialog({
             total: 0,
             totalPages: 0,
             items: [],
+            nextCursor: null,
+            hasMore: false,
           }
         : current);
       setClearConfirmationOpened(false);
@@ -1493,15 +1639,23 @@ export function RequestLogDialog({
     () => (result?.items ?? []).map((item) => ({ id: `${item.timestampUnixMs}:${item.requestId}`, item })),
     [result?.items],
   );
-  const firstVisible = result?.items.length ? (page - 1) * pageSize + 1 : 0;
-  const lastVisible = result?.items.length ? firstVisible + result.items.length - 1 : 0;
-  const totalCount = stats?.total ?? result?.total ?? 0;
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const jumpPage = Number(pageJumpInput);
-  const validJumpPage = /^\d+$/.test(pageJumpInput) && Number.isSafeInteger(jumpPage)
-    && jumpPage >= 1 && jumpPage <= totalPages;
+  const pagination = resolveRequestLogPagination({
+    page,
+    pageSize,
+    loading,
+    cursors,
+    requestScopeKey,
+    result,
+    resultScopeKey: resultMeta.scopeKey,
+    resultHasExactTotal: resultMeta.exactTotal,
+    stats,
+    statsScopeKey,
+    statsLoading,
+    pageJumpInput,
+  });
+  const statsStale = Boolean(stats && (statsLoading || statsScopeKey !== requestScopeKey));
   const goToPage = (nextPage: number) => {
-    if (loading || !Number.isSafeInteger(nextPage) || nextPage < 1 || nextPage > totalPages) return;
+    if (!pagination.canNavigateToPage(nextPage)) return;
     setPageJumpInput(String(nextPage));
     setPage(nextPage);
   };
@@ -1632,7 +1786,7 @@ export function RequestLogDialog({
           </Alert>
         ) : null}
 
-        <section className={`request-log-summary${statsLoading && stats ? " is-stale" : ""}`} aria-label="范围概览" aria-busy={statsLoading}>
+        <section className={`request-log-summary${statsStale ? " is-stale" : ""}`} aria-label="范围概览" aria-busy={statsLoading}>
           <Card>
             <div className="request-log-stat">
               <span className="request-log-stat-icon"><IconActivity aria-hidden="true" /></span>
@@ -1729,7 +1883,7 @@ export function RequestLogDialog({
         </section>
 
         {stats ? (
-          <Card className={statsLoading ? "request-log-stale" : undefined} aria-busy={statsLoading}>
+          <Card className={statsStale ? "request-log-stale" : undefined} aria-busy={statsLoading}>
             <div className="request-log-card-head">
               <Card.Header>
                 <Card.Title>趋势与分组统计</Card.Title>
@@ -1881,9 +2035,17 @@ export function RequestLogDialog({
               <Card.Title>请求明细</Card.Title>
               <Card.Description>点击任意一行查看耗时分解、Token 用量、请求头与路由诊断。</Card.Description>
             </Card.Header>
-            {stats || result ? (
+            {pagination.knownTotal !== null ? (
               <span className="request-log-total" title="当前筛选范围内的请求记录数">
-                共 <strong>{totalCount.toLocaleString()}</strong> 条
+                共 <strong>{pagination.knownTotal.toLocaleString()}</strong> 条
+              </span>
+            ) : pagination.genuinelyEmpty ? (
+              <span className="request-log-total" title="当前筛选范围内的请求记录数">
+                共 <strong>0</strong> 条
+              </span>
+            ) : statsLoading || result ? (
+              <span className="request-log-total" title="当前筛选范围内的请求记录数">
+                {statsLoading ? "统计中…" : "总数暂不可用"}
               </span>
             ) : null}
           </div>
@@ -2097,7 +2259,7 @@ export function RequestLogDialog({
               {result?.queryable && result.status === "ok" ? (
                 <div className="request-log-pagination">
                   <span className="request-log-pagination-summary">
-                    共 {totalCount.toLocaleString()} 条 · 当前显示 {firstVisible.toLocaleString()}–{lastVisible.toLocaleString()} 条 · 第 {page} / {totalPages} 页
+                    {pagination.summaryText}
                   </span>
                   <div className="request-log-pagination-controls">
                     <Select
@@ -2117,14 +2279,14 @@ export function RequestLogDialog({
                       <Pagination.Content>
                         <Pagination.Item>
                           <Pagination.Previous
-                            isDisabled={loading || page <= 1}
+                            isDisabled={!pagination.canGoPrevious}
                             aria-label="上一页"
                             onPress={() => goToPage(page - 1)}
                           >
                             <Pagination.PreviousIcon />
                           </Pagination.Previous>
                         </Pagination.Item>
-                        {paginationItems(page, totalPages).map((entry, index) =>
+                        {pagination.pageEntries.map((entry, index) =>
                           entry === "ellipsis" ? (
                             <Pagination.Item key={`ellipsis-${index}`}>
                               <Pagination.Ellipsis />
@@ -2144,7 +2306,7 @@ export function RequestLogDialog({
                         )}
                         <Pagination.Item>
                           <Pagination.Next
-                            isDisabled={loading || page >= totalPages || !result?.hasMore}
+                            isDisabled={!pagination.canGoNext}
                             aria-label="下一页"
                             onPress={() => goToPage(page + 1)}
                           >
@@ -2158,7 +2320,7 @@ export function RequestLogDialog({
                       aria-label="跳转页码"
                       onSubmit={(event) => {
                         event.preventDefault();
-                        if (validJumpPage) goToPage(jumpPage);
+                        if (pagination.validJumpPage) goToPage(pagination.jumpPage);
                       }}
                     >
                       <span>前往</span>
@@ -2168,14 +2330,25 @@ export function RequestLogDialog({
                         type="text"
                         inputMode="numeric"
                         pattern="[0-9]+"
-                        title={`请输入 1 到 ${totalPages} 之间的整数页码`}
+                        title={
+                          pagination.totalPages !== null
+                            ? `请输入 1 到 ${pagination.totalPages} 之间的整数页码`
+                            : statsLoading
+                              ? "正在统计总页数，暂不可跳转指定页"
+                              : "总数暂不可用，请使用上一页或下一页翻页"
+                        }
                         value={pageJumpInput}
-                        disabled={loading}
-                        aria-invalid={pageJumpInput !== "" && !validJumpPage}
+                        disabled={loading || !pagination.canJumpToArbitraryPage}
+                        aria-invalid={pagination.canJumpToArbitraryPage && pageJumpInput !== "" && !pagination.validJumpPage}
                         onChange={(event) => setPageJumpInput(event.target.value)}
                       />
                       <span>页</span>
-                      <Button type="submit" variant="outline" size="sm" disabled={loading || !validJumpPage}>
+                      <Button
+                        type="submit"
+                        variant="outline"
+                        size="sm"
+                        disabled={loading || !pagination.canJumpToArbitraryPage || !pagination.validJumpPage}
+                      >
                         跳转
                       </Button>
                     </form>
