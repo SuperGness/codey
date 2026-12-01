@@ -201,6 +201,7 @@
       #${accountUsageId} .codey-usage-details-heading { position: relative; z-index: 1; display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 11px; }
       #${accountUsageId} .codey-usage-details-title { font-size: 12px; font-weight: 650; letter-spacing: -.01em; }
       #${accountUsageId} .codey-usage-details-updated { margin-inline-start: auto; color: var(--codey-usage-muted); font-size: 9.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+      #${accountUsageId} .codey-usage-details-notice { position: relative; z-index: 1; margin-bottom: 11px; border-radius: 8px; padding: 6px 8.5px; background: var(--codey-usage-accent-bg); color: var(--codey-usage-accent); font-size: 10.5px; font-weight: 550; line-height: 1.4; overflow-wrap: anywhere; }
       #${accountUsageId} .codey-usage-details-list { position: relative; z-index: 1; display: grid; min-width: 0; gap: 12px; }
       #${accountUsageId} .codey-usage-detail-row { position: relative; padding-block-start: 11px; border-block-start: 1px solid var(--codey-usage-line); }
       #${accountUsageId} .codey-usage-detail-main, #${accountUsageId} .codey-usage-detail-meta { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; }
@@ -828,6 +829,27 @@
     `;
   };
 
+  const defaultAccountUsageStaleMessage = "官方账号额度暂时无法更新，当前显示上次获取结果";
+  const credentialRejectedAccountUsageStaleMessage = "官方账号凭据可能已失效，当前显示上次获取结果";
+
+  const isAccountUsageCredentialRejected = (reason) => (
+    reason === "credential_rejected"
+    || reason === "official_account_credential_rejected"
+    || reason === "official_account_invalid"
+  );
+
+  const accountUsageStaleMessage = (result) => {
+    if (!result?.stale) return "";
+    const raw = String(result?.message || "").trim();
+    if (isAccountUsageCredentialRejected(result?.reason)) {
+      if (!raw) return credentialRejectedAccountUsageStaleMessage;
+      return /凭据|登录|失效|授权/.test(raw)
+        ? raw
+        : `官方账号凭据可能已失效；${raw}`;
+    }
+    return raw || defaultAccountUsageStaleMessage;
+  };
+
   const accountUsageFetchedLabel = (fetchedAt) => {
     const timestamp = Number(fetchedAt);
     if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
@@ -848,13 +870,16 @@
       accountUsageResetCreditsDetail(result?.resetCredits),
     ].filter(Boolean);
     const fetched = accountUsageFetchedLabel(result?.fetchedAt);
-    if (!rows.length && !fetched) return "";
+    const staleNotice = accountUsageStaleMessage(result);
+    if (!rows.length && !fetched && !staleNotice) return "";
+    const staleTone = isAccountUsageCredentialRejected(result?.reason) ? "critical" : "warning";
     return `
       <div id="codey-account-usage-details" class="codey-usage-details" role="tooltip">
         <div class="codey-usage-details-heading">
           <span class="codey-usage-details-title">额度详情</span>
           ${fetched ? `<span class="codey-usage-details-updated">${escapeAccountUsageText(fetched)}</span>` : ""}
         </div>
+        ${staleNotice ? `<div class="codey-usage-details-notice" data-tone="${staleTone}">${escapeAccountUsageText(staleNotice)}</div>` : ""}
         <div class="codey-usage-details-list">${rows.join("")}</div>
       </div>
     `;
@@ -911,23 +936,37 @@
     }
     accountUsagePollingEnabled = true;
     if (result.status === "error") {
-      const usage = accountUsageMount();
-      if (!usage) return;
       if (accountUsageLastResult?.status === "ok") {
-        usage.dataset.codeyState = "stale";
-        usage.title = "官方账号额度暂时无法更新，当前显示上次获取结果";
+        const { reason: _previousReason, ...previousSnapshot } = accountUsageLastResult;
+        const rawMessage = String(result.message || "").trim();
+        result = {
+          ...previousSnapshot,
+          stale: true,
+          message: rawMessage || (
+            isAccountUsageCredentialRejected(result.reason)
+              ? credentialRejectedAccountUsageStaleMessage
+              : defaultAccountUsageStaleMessage
+          ),
+          ...(result.reason ? { reason: result.reason } : {}),
+        };
+      } else {
+        const usage = accountUsageMount();
+        if (!usage) return;
+        usage.dataset.codeyState = "error";
+        delete usage.dataset.creditExpiring;
+        usage.setAttribute("aria-label", "官方账号额度暂不可用");
+        usage.removeAttribute?.("aria-describedby");
+        const errorTitle = String(result.message || "官方账号额度暂不可用");
+        usage.title = errorTitle;
+        usage.setAttribute?.("title", errorTitle);
+        usage.__codeyLastUsageHtml = "";
+        usage.textContent = "额度暂不可用";
         return;
       }
-      usage.dataset.codeyState = "error";
-      delete usage.dataset.creditExpiring;
-      usage.setAttribute("aria-label", "官方账号额度暂不可用");
-      usage.title = String(result.message || "官方账号额度暂不可用");
-      usage.__codeyLastUsageHtml = "";
-      usage.textContent = "额度暂不可用";
-      return;
     }
     if (result.status !== "ok") return;
 
+    const isStale = Boolean(result.stale);
     const creditExpiring = accountUsageResetExpiring(result?.resetCredits);
     const segments = accountUsageSegments(result, creditExpiring);
     accountUsageLastResult = result;
@@ -937,16 +976,29 @@
     }
     const usage = accountUsageMount();
     if (!usage) return;
+    const staleAriaSuffix = isStale
+      ? (isAccountUsageCredentialRejected(result.reason)
+        ? "；账号凭据可能已失效，显示上次结果"
+        : "；刷新失败，显示上次结果")
+      : "";
     const aria = segments.map((segment) => segment.aria).join("；")
-      + (creditExpiring ? "；重置次数即将过期" : "");
-    usage.dataset.codeyState = "ready";
+      + (creditExpiring ? "；重置次数即将过期" : "")
+      + staleAriaSuffix;
+    usage.dataset.codeyState = isStale ? "stale" : "ready";
     usage.dataset.windowCount = String(segments.length);
     if (creditExpiring) usage.dataset.creditExpiring = "true";
     else delete usage.dataset.creditExpiring;
     delete usage.dataset.plan;
     usage.setAttribute("aria-label", aria);
     usage.setAttribute("aria-describedby", "codey-account-usage-details");
-    usage.removeAttribute?.("title");
+    if (isStale) {
+      const staleTitle = accountUsageStaleMessage(result);
+      usage.title = staleTitle;
+      usage.setAttribute?.("title", staleTitle);
+    } else {
+      usage.title = "";
+      usage.removeAttribute?.("title");
+    }
     const nextHtml = `
       <div class="codey-usage-list">
         ${segments.map((segment) => segment.html).join("")}
@@ -1017,7 +1069,9 @@
     } catch (error) {
       renderAccountUsage({
         status: "error",
-        message: error instanceof Error ? error.message : String(error),
+        message: typeof error?.message === "string" && error.message
+          ? error.message
+          : String(error),
       });
       return null;
     } finally {

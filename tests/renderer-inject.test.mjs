@@ -427,3 +427,293 @@ test("harvests pre-patched open-within classes from :root metadata without walki
   assert.equal(btnHost.getAttribute("data-codey-open-within"), "");
 });
 
+const mountAccountUsageSidebar = (runtime) => {
+  const sidebarRoot = runtime.documentElement.appendChild(new FakeElement("div"));
+  const sidebarNav = sidebarRoot.appendChild(new FakeElement("nav"));
+  const sidebarScroll = sidebarNav.appendChild(new FakeElement("div", {
+    attributes: { "data-app-action-sidebar-scroll": "" },
+  }));
+  const footerHost = sidebarRoot.appendChild(new FakeElement("div"));
+  const nativeProfileFooter = footerHost.appendChild(new FakeElement("div"));
+  nativeProfileFooter.appendChild(new FakeElement("button"));
+  return { sidebarRoot, sidebarNav, sidebarScroll, footerHost, nativeProfileFooter };
+};
+
+const formatExpectedFetchedTime = (timestampSeconds) => new Date(timestampSeconds * 1000)
+  .toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+
+test("stale ok account usage preserves fetchedAt and surfaces stale message when AppServer fallback fails, then recovers", async () => {
+  const runtime = createRuntime();
+  mountAccountUsageSidebar(runtime);
+
+  const staleFetchedAt = Math.floor(new Date(2026, 4, 10, 9, 7).getTime() / 1000);
+  const freshFetchedAt = Math.floor(new Date(2026, 4, 10, 10, 23).getTime() / 1000);
+  const resetsAt = Math.floor(Date.now() / 1000) + 3 * 24 * 3600;
+  let appServerCalls = 0;
+  let accountUsageResponse = {
+    status: "ok",
+    stale: true,
+    planType: "plus",
+    fetchedAt: staleFetchedAt,
+    message: "额度刷新失败，正在使用本周上次成功获取的数据，统计截止时间保持不变。",
+    primary: { usedPercent: 35, windowMinutes: 10080, resetsAt },
+  };
+
+  runtime.window.__codeyReadAccountRateLimits = async () => {
+    appServerCalls += 1;
+    throw new Error("AppServer rateLimits unavailable");
+  };
+  runtime.window.__codexSessionDeleteBridge = async (path) => {
+    if (path === "/account/usage") return accountUsageResponse;
+    return { status: "ok" };
+  };
+
+  await runtime.window.__codeyRefreshAccountUsage();
+
+  const usage = runtime.document.getElementById("codey-account-usage");
+  assert.ok(usage, "account usage widget should mount");
+  assert.equal(appServerCalls, 1, "stale backend snapshot should attempt AppServer fallback first");
+  assert.equal(usage.dataset.codeyState, "stale");
+  assert.equal(
+    usage.title,
+    "额度刷新失败，正在使用本周上次成功获取的数据，统计截止时间保持不变。",
+  );
+  assert.equal(
+    usage.getAttribute("title"),
+    "额度刷新失败，正在使用本周上次成功获取的数据，统计截止时间保持不变。",
+  );
+  assert.match(usage.getAttribute("aria-label"), /周额度剩余 65%/);
+  assert.match(usage.getAttribute("aria-label"), /；刷新失败，显示上次结果$/);
+  assert.ok(
+    usage.innerHTML.includes(
+      `<span class="codey-usage-details-updated">更新于 ${formatExpectedFetchedTime(staleFetchedAt)}</span>`,
+    ),
+    "fetchedAt label should be preserved in tooltip heading",
+  );
+  assert.match(
+    usage.innerHTML,
+    /<div id="codey-account-usage-details"[\s\S]*?<div class="codey-usage-details-notice" data-tone="warning">额度刷新失败，正在使用本周上次成功获取的数据，统计截止时间保持不变。<\/div>/,
+  );
+
+  accountUsageResponse = {
+    status: "ok",
+    stale: true,
+    planType: "plus",
+    fetchedAt: staleFetchedAt,
+    primary: { usedPercent: 35, windowMinutes: 10080, resetsAt },
+  };
+  await runtime.window.__codeyRefreshAccountUsage();
+  assert.equal(usage.dataset.codeyState, "stale");
+  assert.equal(usage.title, "官方账号额度暂时无法更新，当前显示上次获取结果");
+  assert.match(
+    usage.innerHTML,
+    /<div class="codey-usage-details-notice" data-tone="warning">官方账号额度暂时无法更新，当前显示上次获取结果<\/div>/,
+  );
+
+  accountUsageResponse = {
+    status: "ok",
+    planType: "plus",
+    fetchedAt: freshFetchedAt,
+    primary: { usedPercent: 20, windowMinutes: 10080, resetsAt },
+  };
+  await runtime.window.__codeyRefreshAccountUsage();
+
+  assert.equal(usage.dataset.codeyState, "ready");
+  assert.equal(usage.title, "");
+  assert.equal(usage.hasAttribute("title"), false);
+  assert.match(usage.getAttribute("aria-label"), /周额度剩余 80%/);
+  assert.doesNotMatch(usage.getAttribute("aria-label"), /刷新失败|上次结果|凭据/);
+  assert.doesNotMatch(usage.innerHTML, /codey-usage-details-notice|刷新失败|暂时无法更新/);
+  assert.ok(
+    usage.innerHTML.includes(
+      `<span class="codey-usage-details-updated">更新于 ${formatExpectedFetchedTime(freshFetchedAt)}</span>`,
+    ),
+  );
+});
+
+test("stale account usage with credential_rejected reason surfaces credential warning and clears on recovery", async () => {
+  const runtime = createRuntime();
+  mountAccountUsageSidebar(runtime);
+
+  const fetchedAt = Math.floor(new Date(2026, 4, 10, 14, 5).getTime() / 1000);
+  const resetsAt = Math.floor(Date.now() / 1000) + 2 * 24 * 3600;
+  let accountUsageResponse = {
+    status: "ok",
+    stale: true,
+    reason: "credential_rejected",
+    planType: "pro",
+    fetchedAt,
+    primary: { usedPercent: 50, windowMinutes: 10080, resetsAt },
+  };
+
+  runtime.window.__codeyReadAccountRateLimits = async () => ({ status: "unavailable" });
+  runtime.window.__codexSessionDeleteBridge = async (path) => {
+    if (path === "/account/usage") return accountUsageResponse;
+    return { status: "ok" };
+  };
+
+  await runtime.window.__codeyRefreshAccountUsage();
+
+  const usage = runtime.document.getElementById("codey-account-usage");
+  assert.ok(usage);
+  assert.equal(usage.dataset.codeyState, "stale");
+  assert.match(usage.title, /凭据.*失效/);
+  assert.match(usage.getAttribute("aria-label"), /；账号凭据可能已失效，显示上次结果$/);
+  assert.match(
+    usage.innerHTML,
+    /<div class="codey-usage-details-notice" data-tone="critical">[^<]*凭据[^<]*失效[^<]*<\/div>/,
+  );
+  assert.ok(
+    usage.innerHTML.includes(
+      `<span class="codey-usage-details-updated">更新于 ${formatExpectedFetchedTime(fetchedAt)}</span>`,
+    ),
+  );
+
+  accountUsageResponse = {
+    status: "ok",
+    stale: true,
+    reason: "official_account_credential_rejected",
+    message: "额度刷新失败，正在使用本周上次成功获取的数据，统计截止时间保持不变。",
+    planType: "pro",
+    fetchedAt,
+    primary: { usedPercent: 50, windowMinutes: 10080, resetsAt },
+  };
+  await runtime.window.__codeyRefreshAccountUsage();
+  assert.equal(usage.dataset.codeyState, "stale");
+  assert.match(usage.title, /凭据.*失效/);
+  assert.match(usage.title, /额度刷新失败/);
+  assert.match(usage.getAttribute("aria-label"), /；账号凭据可能已失效，显示上次结果$/);
+  assert.match(
+    usage.innerHTML,
+    /<div class="codey-usage-details-notice" data-tone="critical">官方账号凭据可能已失效；额度刷新失败，正在使用本周上次成功获取的数据，统计截止时间保持不变。<\/div>/,
+  );
+
+  accountUsageResponse = {
+    status: "ok",
+    planType: "pro",
+    fetchedAt: fetchedAt + 120,
+    primary: { usedPercent: 48, windowMinutes: 10080, resetsAt },
+  };
+  await runtime.window.__codeyRefreshAccountUsage();
+  assert.equal(usage.dataset.codeyState, "ready");
+  assert.equal(usage.title, "");
+  assert.equal(usage.hasAttribute("title"), false);
+  assert.doesNotMatch(usage.getAttribute("aria-label"), /凭据|失效|上次结果/);
+  assert.doesNotMatch(usage.innerHTML, /codey-usage-details-notice|凭据/);
+});
+
+test("error after fresh ok keeps stale state across sidebar DOM removal and syncAccountUsageMount remounts", async () => {
+  const runtime = createRuntime();
+  const firstSidebar = mountAccountUsageSidebar(runtime);
+
+  const initialFetchedAt = Math.floor(new Date(2026, 4, 10, 16, 30).getTime() / 1000);
+  const recoveredFetchedAt = Math.floor(new Date(2026, 4, 10, 16, 45).getTime() / 1000);
+  const resetsAt = Math.floor(Date.now() / 1000) + 5 * 3600;
+  let accountUsageResponse = {
+    status: "ok",
+    planType: "plus",
+    fetchedAt: initialFetchedAt,
+    primary: { usedPercent: 30, windowMinutes: 10080, resetsAt },
+    secondary: { usedPercent: 10, windowMinutes: 300, resetsAt },
+  };
+
+  runtime.window.__codeyReadAccountRateLimits = async () => ({ status: "unavailable" });
+  runtime.window.__codexSessionDeleteBridge = async (path) => {
+    if (path === "/account/usage") {
+      if (accountUsageResponse instanceof Error) throw accountUsageResponse;
+      return accountUsageResponse;
+    }
+    return { status: "ok" };
+  };
+
+  await runtime.window.__codeyRefreshAccountUsage();
+  const initialUsage = runtime.document.getElementById("codey-account-usage");
+  assert.ok(initialUsage);
+  assert.equal(initialUsage.dataset.codeyState, "ready");
+  assert.equal(initialUsage.hasAttribute("title"), false);
+
+  accountUsageResponse = { status: "error", message: "network down" };
+  await runtime.window.__codeyRefreshAccountUsage();
+  assert.equal(initialUsage.dataset.codeyState, "stale");
+  assert.equal(initialUsage.title, "network down");
+  assert.equal(initialUsage.getAttribute("title"), "network down");
+  assert.match(initialUsage.getAttribute("aria-label"), /；刷新失败，显示上次结果$/);
+  assert.match(
+    initialUsage.innerHTML,
+    /<div class="codey-usage-details-notice" data-tone="warning">network down<\/div>/,
+  );
+
+  runtime.timers.clear();
+  firstSidebar.sidebarRoot.remove();
+  assert.equal(runtime.document.getElementById("codey-account-usage"), null);
+
+  const secondSidebar = mountAccountUsageSidebar(runtime);
+  runtime.bootstrap.handler([
+    childListMutation(
+      runtime.documentElement,
+      [secondSidebar.sidebarRoot],
+      [firstSidebar.sidebarRoot],
+    ),
+  ]);
+  const scanTimer = [...runtime.timers.values()].find(({ delay }) => delay === 60);
+  assert.ok(scanTimer, "sidebar replacement should schedule scan -> syncAccountUsageMount");
+  runtime.timers.clear();
+  scanTimer.callback();
+
+  const remountedUsage = runtime.document.getElementById("codey-account-usage");
+  assert.ok(remountedUsage, "syncAccountUsageMount should remount usage widget");
+  assert.notEqual(remountedUsage, initialUsage);
+  assert.equal(remountedUsage.parentElement, secondSidebar.footerHost);
+  assert.equal(remountedUsage.dataset.codeyState, "stale");
+  assert.equal(remountedUsage.title, "network down");
+  assert.equal(remountedUsage.getAttribute("title"), "network down");
+  assert.match(remountedUsage.getAttribute("aria-label"), /；刷新失败，显示上次结果$/);
+  assert.match(
+    remountedUsage.innerHTML,
+    /<div class="codey-usage-details-notice" data-tone="warning">network down<\/div>/,
+  );
+  assert.ok(
+    remountedUsage.innerHTML.includes(
+      `<span class="codey-usage-details-updated">更新于 ${formatExpectedFetchedTime(initialFetchedAt)}</span>`,
+    ),
+  );
+
+  secondSidebar.sidebarRoot.remove();
+  accountUsageResponse = new Error("bridge timeout while unmounted");
+  await runtime.window.__codeyRefreshAccountUsage();
+  const thirdSidebar = mountAccountUsageSidebar(runtime);
+  runtime.window.__codeyRendererScan();
+  const thirdUsage = runtime.document.getElementById("codey-account-usage");
+  assert.ok(thirdUsage);
+  assert.equal(thirdUsage.parentElement, thirdSidebar.footerHost);
+  assert.equal(thirdUsage.dataset.codeyState, "stale");
+  assert.equal(thirdUsage.title, "bridge timeout while unmounted");
+
+  accountUsageResponse = {
+    status: "ok",
+    planType: "plus",
+    fetchedAt: recoveredFetchedAt,
+    primary: { usedPercent: 25, windowMinutes: 10080, resetsAt },
+  };
+  await runtime.window.__codeyRefreshAccountUsage();
+  assert.equal(thirdUsage.dataset.codeyState, "ready");
+  assert.equal(thirdUsage.title, "");
+  assert.equal(thirdUsage.hasAttribute("title"), false);
+  assert.doesNotMatch(thirdUsage.getAttribute("aria-label"), /刷新失败|上次结果/);
+  assert.doesNotMatch(thirdUsage.innerHTML, /codey-usage-details-notice|network down|bridge timeout/);
+
+  thirdSidebar.sidebarRoot.remove();
+  const fourthSidebar = mountAccountUsageSidebar(runtime);
+  runtime.window.__codeyRendererScan();
+  const fourthUsage = runtime.document.getElementById("codey-account-usage");
+  assert.ok(fourthUsage);
+  assert.equal(fourthUsage.parentElement, fourthSidebar.footerHost);
+  assert.equal(fourthUsage.dataset.codeyState, "ready");
+  assert.equal(fourthUsage.hasAttribute("title"), false);
+});
+
+
