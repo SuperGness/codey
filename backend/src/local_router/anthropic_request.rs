@@ -15,7 +15,10 @@ pub(crate) fn responses_to_anthropic_messages_request(
         body: chat,
         tool_bridge,
         chat_reasoning_summaries: _,
-    } = responses_to_chat_completions_request(body)?;
+    } = responses_to_chat_completions_request_with_tool_image_mode(
+        body,
+        ToolOutputImageMode::InlineContentBlocks,
+    )?;
     let mut chat = match chat {
         Value::Object(chat) => chat,
         _ => anyhow::bail!("Responses 请求无法归一化为消息对象"),
@@ -245,7 +248,12 @@ pub(crate) fn append_anthropic_message_from_chat(
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow::anyhow!("tool 消息缺少 tool_call_id"))?;
-        let content = json_value_as_chat_string(message.get("content")).unwrap_or_default();
+        let content = match message.get("content") {
+            Some(content @ Value::Array(_)) => {
+                Value::Array(chat_content_to_anthropic_blocks(content, true)?)
+            }
+            other => Value::String(json_value_as_chat_string(other).unwrap_or_default()),
+        };
         return push_anthropic_message(
             messages,
             "user",

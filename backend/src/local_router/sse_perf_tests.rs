@@ -47,24 +47,33 @@ fn native_sse_terminal_microbenchmark() {
             "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{}\"}}\n\n",
             "x".repeat(payload_bytes)
         );
-        let input = frame.repeat(frames_per_chunk).into_bytes();
+        let input = Bytes::from(frame.repeat(frames_per_chunk).into_bytes());
         let mut elapsed_us = Vec::new();
         for _ in 0..7 {
-            let mut terminal = NativeSseTerminal::default();
-            assert!(!terminal.observe(&input).unwrap());
+            let mut rewriter =
+                ResponsesSseRewriter::new(None, false, None).with_terminal_validation();
+            assert_eq!(rewriter.push_bytes(input.clone()).unwrap().unwrap(), input);
+            assert!(!rewriter.terminal());
             let start = Instant::now();
+            let mut bytes = 0;
             for _ in 0..iterations {
-                assert!(!std::hint::black_box(
-                    terminal.observe(std::hint::black_box(&input)).unwrap()
-                ));
+                let forwarded = rewriter
+                    .push_bytes(std::hint::black_box(input.clone()))
+                    .unwrap()
+                    .unwrap();
+                bytes += std::hint::black_box(forwarded).len();
+                assert!(!rewriter.terminal());
             }
             elapsed_us.push(start.elapsed().as_secs_f64() * 1_000_000.0);
-            assert!(
-                terminal
-                    .observe(b"data: {\"type\":\"response.completed\"}\n\n")
-                    .unwrap()
+            assert_eq!(bytes, input.len() * iterations);
+            let completed = Bytes::from_static(b"data: {\"type\":\"response.completed\"}\n\n");
+            assert_eq!(
+                rewriter.push_bytes(completed.clone()).unwrap().unwrap(),
+                completed
             );
-            terminal.finish().unwrap();
+            assert!(rewriter.finish_tail().unwrap().is_empty());
+            rewriter.ensure_terminal().unwrap();
+            assert!(rewriter.terminal());
         }
         elapsed_us.sort_by(f64::total_cmp);
         println!(

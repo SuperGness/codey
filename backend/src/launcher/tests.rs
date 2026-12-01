@@ -1135,7 +1135,11 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
         let config_path = temp.path().join("config.toml");
         std::fs::write(&config_path, "runtime config").unwrap();
         let router = LocalRouter::start(&CodeyConfig::default()).await.unwrap();
-        let router_url = router.endpoint().base_url;
+        let router_endpoint = router.endpoint();
+        let router_health_url = format!(
+            "{}/codey/concurrency",
+            router_endpoint.base_url.trim_end_matches("/v1")
+        );
         let child = Command::new("sleep")
             .arg("30")
             .process_group(0)
@@ -1192,7 +1196,19 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
                 std::fs::read_to_string(&config_path).unwrap(),
                 "runtime config"
             );
-            assert!(client.get(&router_url).send().await.is_ok());
+            assert_eq!(
+                client
+                    .get(&router_health_url)
+                    .header(
+                        crate::local_router::ROUTER_AUTH_HEADER,
+                        &router_endpoint.token
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::OK
+            );
             // 生产 stop 的保留与重试分支继续使用同一清理对象。
             let failed =
                 crate::commands::cleanup_pending_runtime_start_with(&state, |pending| async move {
@@ -1213,7 +1229,19 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
                 std::fs::read_to_string(&config_path).unwrap(),
                 "runtime config"
             );
-            assert!(client.get(&router_url).send().await.is_ok());
+            assert_eq!(
+                client
+                    .get(&router_health_url)
+                    .header(
+                        crate::local_router::ROUTER_AUTH_HEADER,
+                        &router_endpoint.token
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::OK
+            );
         }
         let cleaned =
             crate::commands::cleanup_pending_runtime_start_with(&state, |pending| async move {
@@ -1238,7 +1266,17 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
             std::fs::read_to_string(&config_path).unwrap(),
             "restored config"
         );
-        assert!(client.get(&router_url).send().await.is_err());
+        assert!(
+            client
+                .get(&router_health_url)
+                .header(
+                    crate::local_router::ROUTER_AUTH_HEADER,
+                    &router_endpoint.token
+                )
+                .send()
+                .await
+                .is_err()
+        );
     }
 }
 
@@ -1277,7 +1315,11 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
     std::fs::write(&config_path, "runtime config").unwrap();
     let config = CodeyConfig::default();
     let router = LocalRouter::start(&config).await.unwrap();
-    let router_url = router.endpoint().base_url;
+    let router_endpoint = router.endpoint();
+    let router_health_url = format!(
+        "{}/codey/concurrency",
+        router_endpoint.base_url.trim_end_matches("/v1")
+    );
     let child = Command::new("sleep")
         .arg("30")
         .kill_on_drop(true)
@@ -1363,7 +1405,19 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
             .is_finished()
     );
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    assert!(client.get(&router_url).send().await.is_ok());
+    assert_eq!(
+        client
+            .get(&router_health_url)
+            .header(
+                crate::local_router::ROUTER_AUTH_HEADER,
+                &router_endpoint.token
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
 
     // 最终退出的精确回收必须从 watcher 取回 Child，不能终止无关进程，
     // 也不能将局部回收视为整个进程树清理成功而恢复配置或关闭路由。
@@ -1380,7 +1434,19 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         std::fs::read_to_string(&config_path).unwrap(),
         "runtime config"
     );
-    assert!(client.get(&router_url).send().await.is_ok());
+    assert_eq!(
+        client
+            .get(&router_health_url)
+            .header(
+                crate::local_router::ROUTER_AUTH_HEADER,
+                &router_endpoint.token
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
     unrelated_child.kill().await.unwrap();
 
     // 配置恢复失败后仍保留路由，后续完整清理成功才将它关闭。
@@ -1403,7 +1469,19 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         .await
         .unwrap();
     assert!(runtime.child.lock().await.is_none());
-    assert!(client.get(&router_url).send().await.is_ok());
+    assert_eq!(
+        client
+            .get(&router_health_url)
+            .header(
+                crate::local_router::ROUTER_AUTH_HEADER,
+                &router_endpoint.token
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
     runtime
         .stop_with_cleanup(async { Ok(()) }, restore())
         .await
@@ -1412,7 +1490,17 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         std::fs::read_to_string(&config_path).unwrap(),
         "restored config"
     );
-    assert!(client.get(&router_url).send().await.is_err());
+    assert!(
+        client
+            .get(&router_health_url)
+            .header(
+                crate::local_router::ROUTER_AUTH_HEADER,
+                &router_endpoint.token
+            )
+            .send()
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

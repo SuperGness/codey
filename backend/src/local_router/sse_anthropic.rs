@@ -23,6 +23,16 @@ pub(crate) fn anthropic_message_to_responses_body_with_tool_bridge(
     )
 }
 
+pub(crate) fn anthropic_incomplete_reason(stop_reason: Option<&str>) -> Option<&'static str> {
+    match stop_reason {
+        Some("max_tokens" | "model_context_window_exceeded" | "pause_turn") => {
+            Some("max_output_tokens")
+        }
+        Some("refusal") => Some("content_filter"),
+        _ => None,
+    }
+}
+
 /// 转换上游消息，并按该线路已观察到的用量口径换算输入 Token。
 pub(crate) fn anthropic_message_to_route_responses_body(
     message: &Value,
@@ -32,9 +42,22 @@ pub(crate) fn anthropic_message_to_route_responses_body(
 ) -> Result<Value> {
     let input_tokens = message
         .get("usage")
+        .filter(|usage| anthropic_usage_has_token_counts(usage))
         .map(|usage| observe_anthropic_input_tokens(route, usage))
         .unwrap_or(AnthropicInputTokens::Uncached);
     convert_anthropic_message(message, fallback_model, tool_bridge, input_tokens)
+}
+
+fn flush_anthropic_message_content(message_content: &mut Vec<Value>, output: &mut Vec<Value>) {
+    if !message_content.is_empty() {
+        output.push(json!({
+            "id":format!("msg_codey_{}", Uuid::new_v4()),
+            "type":"message",
+            "status":"completed",
+            "role":"assistant",
+            "content":std::mem::take(message_content),
+        }));
+    }
 }
 
 fn convert_anthropic_message(
@@ -86,6 +109,7 @@ fn convert_anthropic_message(
                 message_content.push(json!({"type":"refusal","refusal":refusal}));
             }
             "tool_use" => {
+                flush_anthropic_message_content(&mut message_content, &mut output);
                 let call_id = block
                     .get("id")
                     .and_then(Value::as_str)
@@ -120,18 +144,7 @@ fn convert_anthropic_message(
             }
         }
     }
-    if !message_content.is_empty() {
-        output.insert(
-            0,
-            json!({
-                "id":format!("msg_codey_{}", Uuid::new_v4()),
-                "type":"message",
-                "status":"completed",
-                "role":"assistant",
-                "content":message_content,
-            }),
-        );
-    }
+    flush_anthropic_message_content(&mut message_content, &mut output);
     if output.is_empty() {
         output.push(json!({
             "id":format!("msg_codey_{}", Uuid::new_v4()),
@@ -142,11 +155,7 @@ fn convert_anthropic_message(
         }));
     }
     let stop_reason = message.get("stop_reason").and_then(Value::as_str);
-    let incomplete_reason = match stop_reason {
-        Some("max_tokens") => Some("max_output_tokens"),
-        Some("refusal") => Some("content_filter"),
-        _ => None,
-    };
+    let incomplete_reason = anthropic_incomplete_reason(stop_reason);
     let status = if incomplete_reason.is_some() {
         "incomplete"
     } else {
@@ -168,14 +177,14 @@ fn convert_anthropic_message(
         "error":Value::Null,
         "incomplete_details":incomplete_reason.map(|reason| json!({"reason":reason})),
     });
-    if let Some(usage) = message.get("usage") {
+    if let Some(usage) = message
+        .get("usage")
+        .and_then(|usage| anthropic_usage_to_responses_usage(usage, input_tokens))
+    {
         responses
             .as_object_mut()
             .expect("Responses wrapper must be an object")
-            .insert(
-                "usage".to_string(),
-                anthropic_usage_to_responses_usage(usage, input_tokens),
-            );
+            .insert("usage".to_string(), usage);
     }
     Ok(responses)
 }
@@ -265,10 +274,27 @@ fn next_anthropic_input_tokens_evidence(
     }
 }
 
+fn anthropic_usage_has_token_counts(usage: &Value) -> bool {
+    let Some(object) = usage.as_object() else {
+        return false;
+    };
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .any(|field| object.get(*field).and_then(Value::as_u64).is_some())
+}
+
 pub(crate) fn anthropic_usage_to_responses_usage(
     usage: &Value,
     semantics: AnthropicInputTokens,
-) -> Value {
+) -> Option<Value> {
+    if !anthropic_usage_has_token_counts(usage) {
+        return None;
+    }
     let reported_input_tokens = anthropic_usage_count(usage, "input_tokens");
     let cache_creation_tokens = usage
         .get("cache_creation_input_tokens")
@@ -288,13 +314,13 @@ pub(crate) fn anthropic_usage_to_responses_usage(
     if let Some(writes) = cache_creation_tokens {
         input_details["cache_write_tokens"] = json!(writes);
     }
-    json!({
+    Some(json!({
         "input_tokens":input_tokens,
         "input_tokens_details":input_details,
         "output_tokens":output_tokens,
         "output_tokens_details":{"reasoning_tokens":0},
         "total_tokens":input_tokens.saturating_add(output_tokens),
-    })
+    }))
 }
 
 #[derive(Debug, Default)]
@@ -366,7 +392,11 @@ impl AnthropicSseAccumulator {
                     self.model = model.to_string();
                 }
                 if let Some(usage) = message.get("usage").and_then(Value::as_object) {
-                    self.usage.extend(usage.clone());
+                    for (key, value) in usage {
+                        if !value.is_null() {
+                            self.usage.insert(key.clone(), value.clone());
+                        }
+                    }
                 }
                 if let Some(content) = message.get("content").and_then(Value::as_array) {
                     for (index, block) in content.iter().enumerate() {
@@ -450,7 +480,11 @@ impl AnthropicSseAccumulator {
                     self.stop_reason = Some(stop_reason.to_string());
                 }
                 if let Some(usage) = event.get("usage").and_then(Value::as_object) {
-                    self.usage.extend(usage.clone());
+                    for (key, value) in usage {
+                        if !value.is_null() {
+                            self.usage.insert(key.clone(), value.clone());
+                        }
+                    }
                 }
             }
             "message_stop" => self.stopped = true,
@@ -463,7 +497,7 @@ impl AnthropicSseAccumulator {
         self,
         route: &RouteTarget,
         tool_bridge: &ResponsesToolBridge,
-    ) -> Result<(String, Value, Option<&'static str>)> {
+    ) -> Result<(String, Option<Value>, Option<&'static str>)> {
         if !self.stopped
             && self
                 .stop_reason
@@ -497,14 +531,13 @@ impl AnthropicSseAccumulator {
                 other => anyhow::bail!("不支持的 Anthropic content block 类型 {other}"),
             }
         }
-        let incomplete_reason = match self.stop_reason.as_deref() {
-            Some("max_tokens") => Some("max_output_tokens"),
-            Some("refusal") => Some("content_filter"),
-            _ => None,
-        };
+        let incomplete_reason = anthropic_incomplete_reason(self.stop_reason.as_deref());
         let raw_usage = Value::Object(self.usage);
-        let input_tokens = observe_anthropic_input_tokens(route, &raw_usage);
-        let usage = anthropic_usage_to_responses_usage(&raw_usage, input_tokens);
+        let usage = anthropic_usage_has_token_counts(&raw_usage).then(|| {
+            let input_tokens = observe_anthropic_input_tokens(route, &raw_usage);
+            anthropic_usage_to_responses_usage(&raw_usage, input_tokens)
+                .expect("token count presence already checked")
+        });
         Ok((self.model, usage, incomplete_reason))
     }
 
@@ -686,12 +719,10 @@ where
             probe.observe_upstream_response_model(&upstream_model);
         }
         if output.output_order.is_empty() && output.tools.is_empty() {
-            let events = output.ensure_message();
+            let events = output.ensure_message()?;
             output.write_events(downstream, events).await?;
         }
-        output
-            .finish(downstream, Some(usage), incomplete_reason)
-            .await
+        output.finish(downstream, usage, incomplete_reason).await
     }
     .await;
     if let Err(error) = result {
@@ -770,6 +801,7 @@ where
                             None,
                             delta.get("partial_json").and_then(Value::as_str),
                             None,
+                            false,
                         )
                         .await?
                 }
@@ -778,7 +810,12 @@ where
                 None => anyhow::bail!("Anthropic content delta 缺少 type"),
             }
         }
-        "ping" | "content_block_stop" | "message_delta" | "message_stop" => {}
+        "content_block_stop" => {
+            if let Ok(index) = anthropic_sse_index(event) {
+                output.finish_tool_block(downstream, index).await?;
+            }
+        }
+        "ping" | "message_delta" | "message_stop" => {}
         other => anyhow::bail!("不支持的 Anthropic SSE 事件类型 {other}"),
     }
     Ok(())
@@ -827,14 +864,16 @@ where
                 .map(serde_json::to_string)
                 .transpose()
                 .context("序列化 Anthropic tool_use.input 失败")?;
+            let name = block.get("name").and_then(Value::as_str);
             output
                 .emit_tool_delta(
                     downstream,
                     index,
                     block.get("id").and_then(Value::as_str),
-                    block.get("name").and_then(Value::as_str),
+                    name,
                     None,
                     fallback_arguments,
+                    name.is_some_and(|value| !value.is_empty()),
                 )
                 .await
         }
@@ -999,7 +1038,8 @@ mod input_tokens_semantics_tests {
         let converted = anthropic_usage_to_responses_usage(
             &usage(112_079, 110_000),
             AnthropicInputTokens::IncludesCache,
-        );
+        )
+        .unwrap();
         assert_eq!(converted["input_tokens"], 112_079);
         assert_eq!(converted["input_tokens_details"]["cached_tokens"], 110_000);
         assert_eq!(converted["total_tokens"], 112_080);
@@ -1022,7 +1062,8 @@ mod input_tokens_semantics_tests {
             );
         }
         let converted =
-            anthropic_usage_to_responses_usage(&usage(800, 40_000), AnthropicInputTokens::Uncached);
+            anthropic_usage_to_responses_usage(&usage(800, 40_000), AnthropicInputTokens::Uncached)
+                .unwrap();
         assert_eq!(converted["input_tokens"], 40_800);
     }
 

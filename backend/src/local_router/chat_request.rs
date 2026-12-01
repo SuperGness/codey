@@ -8,6 +8,16 @@ pub(crate) fn responses_to_chat_completions_body(body: &Value) -> Result<Value> 
 pub(crate) fn responses_to_chat_completions_request(
     body: &Value,
 ) -> Result<ConvertedResponsesRequest> {
+    responses_to_chat_completions_request_with_tool_image_mode(
+        body,
+        ToolOutputImageMode::SplitImagesToUserMessage,
+    )
+}
+
+pub(crate) fn responses_to_chat_completions_request_with_tool_image_mode(
+    body: &Value,
+    tool_image_mode: ToolOutputImageMode,
+) -> Result<ConvertedResponsesRequest> {
     validate_portable_context(body)?;
     validate_adapted_agent_payloads(body)?;
     let object = body
@@ -37,10 +47,11 @@ pub(crate) fn responses_to_chat_completions_request(
         .as_deref()
         .map(|tools| responses_tools_slice_to_chat_tools_with_bridge(tools, &mut tool_bridge))
         .transpose()?;
-    let mut chat_reasoning_summaries = append_chat_messages_from_normalized_input(
+    let mut chat_reasoning_summaries = append_chat_messages_from_normalized_input_with_mode(
         normalized_input,
         &mut messages,
         &mut tool_bridge,
+        tool_image_mode,
     )?;
     // 尾部 assistant 消息会被部分上游当成续写前缀（OpenRouter 会把结尾的
     // assistant 映射为 DeepSeek prefix），而 prefix 与函数调用互斥。只在

@@ -241,6 +241,14 @@ impl LocalRouter {
         request_log: Arc<RouteRequestLogController>,
         account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     ) -> Result<Self> {
+        #[cfg(test)]
+        let listener = TcpListener::bind(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ))
+        .await
+        .context("启动 Codey 本地路由失败")?;
+        #[cfg(not(test))]
         let listener = bind_router_listener().await?;
         Self::start_with_bound_listener(config, request_log, account_usage_cache, listener).await
     }

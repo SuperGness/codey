@@ -7,10 +7,17 @@ pub(crate) enum NormalizedResponsesInput<'a> {
     Items(Vec<&'a Value>),
 }
 
-pub(crate) fn append_chat_messages_from_normalized_input(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolOutputImageMode {
+    SplitImagesToUserMessage,
+    InlineContentBlocks,
+}
+
+pub(crate) fn append_chat_messages_from_normalized_input_with_mode(
     input: NormalizedResponsesInput<'_>,
     messages: &mut Vec<Value>,
     tool_bridge: &mut ResponsesToolBridge,
+    tool_image_mode: ToolOutputImageMode,
 ) -> Result<Vec<Option<String>>> {
     let mut replay = ChatReasoningReplay::default();
     match input {
@@ -27,7 +34,7 @@ pub(crate) fn append_chat_messages_from_normalized_input(
             let mut deferred_tool_user_indices = HashSet::new();
             for item in items {
                 let start = messages.len();
-                append_chat_message_item(item, messages, tool_bridge)?;
+                append_chat_message_item_with_mode(item, messages, tool_bridge, tool_image_mode)?;
                 if is_responses_tool_output_item(item) {
                     for (index, message) in messages.iter().enumerate().skip(start) {
                         if message.get("role").and_then(Value::as_str) == Some("user") {
@@ -42,7 +49,7 @@ pub(crate) fn append_chat_messages_from_normalized_input(
         }
         NormalizedResponsesInput::Single(item) => {
             let start = messages.len();
-            append_chat_message_item(item, messages, tool_bridge)?;
+            append_chat_message_item_with_mode(item, messages, tool_bridge, tool_image_mode)?;
             replay.observe(Some(item), messages, start);
             Ok(replay.missing)
         }
@@ -422,13 +429,19 @@ fn is_responses_tool_output_item(item: &Value) -> bool {
         .is_some_and(|role| role.trim() == "tool")
 }
 
-pub(crate) fn append_chat_message_item(
+pub(crate) fn append_chat_message_item_with_mode(
     item: &Value,
     messages: &mut Vec<Value>,
     tool_bridge: &mut ResponsesToolBridge,
+    tool_image_mode: ToolOutputImageMode,
 ) -> Result<()> {
     if let Some(message) = codey_summary_message(item)? {
-        return append_chat_message_item(&message, messages, tool_bridge);
+        return append_chat_message_item_with_mode(
+            &message,
+            messages,
+            tool_bridge,
+            tool_image_mode,
+        );
     }
     match item {
         Value::String(text) => push_chat_text_message(messages, "user", text),
@@ -436,7 +449,12 @@ pub(crate) fn append_chat_message_item(
             Some("compaction" | "compaction_trigger") => anyhow::bail!(
                 "context_not_portable: compaction 历史不能转换到当前线路；请回到原线路完成本地摘要后再切换"
             ),
-            Some("message") => append_responses_message_object(object, messages, tool_bridge),
+            Some("message") => append_responses_message_object_with_mode(
+                object,
+                messages,
+                tool_bridge,
+                tool_image_mode,
+            ),
             Some("reasoning") => {
                 // 只回放 content 里的 reasoning_text。summary 和供应商密文不在这里展开，
                 // 否则所有 Chat 上游都会收到摘要。需要摘要的上游须在转换前写回明文。
@@ -463,26 +481,31 @@ pub(crate) fn append_chat_message_item(
             Some("agent_message") => {
                 append_responses_agent_message_object(object, messages, tool_bridge)
             }
-            None if looks_like_message_object(object) => {
-                append_responses_message_object(object, messages, tool_bridge)
-            }
+            None if looks_like_message_object(object) => append_responses_message_object_with_mode(
+                object,
+                messages,
+                tool_bridge,
+                tool_image_mode,
+            ),
             Some("function_call") => {
                 append_responses_function_call_item(object, messages, tool_bridge)
             }
-            Some("function_call_output") => append_responses_tool_call_output_item(
+            Some("function_call_output") => append_responses_tool_call_output_item_with_mode(
                 object,
                 messages,
                 "function_call_output",
                 true,
+                tool_image_mode,
             ),
             Some("custom_tool_call") => {
                 append_responses_custom_tool_call_item(object, messages, tool_bridge)
             }
-            Some("custom_tool_call_output") => append_responses_tool_call_output_item(
+            Some("custom_tool_call_output") => append_responses_tool_call_output_item_with_mode(
                 object,
                 messages,
                 "custom_tool_call_output",
                 true,
+                tool_image_mode,
             ),
             Some("tool_search_call") => {
                 append_responses_tool_search_call_item(object, messages, tool_bridge)
@@ -707,6 +730,20 @@ pub(crate) fn append_responses_message_object(
     messages: &mut Vec<Value>,
     tool_bridge: &mut ResponsesToolBridge,
 ) -> Result<()> {
+    append_responses_message_object_with_mode(
+        object,
+        messages,
+        tool_bridge,
+        ToolOutputImageMode::SplitImagesToUserMessage,
+    )
+}
+
+pub(crate) fn append_responses_message_object_with_mode(
+    object: &serde_json::Map<String, Value>,
+    messages: &mut Vec<Value>,
+    tool_bridge: &mut ResponsesToolBridge,
+    tool_image_mode: ToolOutputImageMode,
+) -> Result<()> {
     let role = object
         .get("role")
         .and_then(Value::as_str)
@@ -714,7 +751,13 @@ pub(crate) fn append_responses_message_object(
         .transpose()?
         .unwrap_or("user");
     if role == "tool" {
-        return append_responses_tool_call_output_item(object, messages, "tool message", false);
+        return append_responses_tool_call_output_item_with_mode(
+            object,
+            messages,
+            "tool message",
+            false,
+            tool_image_mode,
+        );
     }
     let mut message = serde_json::Map::new();
     message.insert("role".to_string(), Value::String(role.to_string()));
@@ -1095,43 +1138,92 @@ pub(crate) fn append_chat_assistant_tool_call(
     Ok(())
 }
 
-pub(crate) fn append_responses_tool_call_output_item(
+pub(crate) fn append_responses_tool_call_output_item_with_mode(
     object: &serde_json::Map<String, Value>,
     messages: &mut Vec<Value>,
     context: &str,
     allow_missing_call_id: bool,
+    tool_image_mode: ToolOutputImageMode,
 ) -> Result<()> {
     let call_id = optional_tool_call_id(object, context)?;
     let output = object
         .get("output")
         .or_else(|| object.get("content"))
         .ok_or_else(|| anyhow::anyhow!("{context} 缺少 output"))?;
-    let (content, images) = responses_tool_output_content(output)?.unwrap_or_else(|| {
-        (
-            json_value_as_chat_string(Some(output)).unwrap_or_default(),
-            Vec::new(),
-        )
-    });
     let Some(call_id) = call_id else {
         if !allow_missing_call_id {
             anyhow::bail!("{context} 缺少 call_id");
         }
+        let (content, images) = responses_tool_output_content(output)?.unwrap_or_else(|| {
+            (
+                json_value_as_chat_string(Some(output)).unwrap_or_default(),
+                Vec::new(),
+            )
+        });
         // Codex 客户端会主动注入不带 call_id 的工具输出（如 Companion Page 快照或
         // send_message_to_thread），历史上没有对应的模型调用。Chat Completions 与
         // Anthropic Messages 都要求 tool 结果绑定已有调用，因此转为 user 消息保留内容。
         append_unpaired_client_tool_output_message(object, content, images, messages);
         return Ok(());
     };
-    messages.push(json!({
-        "role": "tool",
-        "tool_call_id": call_id,
-        "content": content,
-    }));
-    if !images.is_empty() {
-        messages.push(json!({
-            "role": "user",
-            "content": images,
-        }));
+    match tool_image_mode {
+        ToolOutputImageMode::SplitImagesToUserMessage => {
+            let (content, images) = responses_tool_output_content(output)?.unwrap_or_else(|| {
+                (
+                    json_value_as_chat_string(Some(output)).unwrap_or_default(),
+                    Vec::new(),
+                )
+            });
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": content,
+            }));
+            if !images.is_empty() {
+                messages.push(json!({
+                    "role": "user",
+                    "content": images,
+                }));
+            }
+        }
+        ToolOutputImageMode::InlineContentBlocks => {
+            let content = match responses_tool_output_blocks(output)? {
+                Some(blocks)
+                    if blocks.iter().any(|block| {
+                        block.get("type").and_then(Value::as_str) == Some("image_url")
+                    }) =>
+                {
+                    let non_empty_blocks: Vec<Value> = blocks
+                        .into_iter()
+                        .filter(|block| {
+                            block.get("type").and_then(Value::as_str) != Some("text")
+                                || block
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|text| !text.is_empty())
+                        })
+                        .collect();
+                    if non_empty_blocks.is_empty() {
+                        Value::String(String::new())
+                    } else {
+                        Value::Array(non_empty_blocks)
+                    }
+                }
+                Some(blocks) => Value::String(
+                    blocks
+                        .iter()
+                        .filter_map(|block| block.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                None => Value::String(json_value_as_chat_string(Some(output)).unwrap_or_default()),
+            };
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": content,
+            }));
+        }
     }
     Ok(())
 }
@@ -1213,9 +1305,7 @@ fn append_unpaired_client_tool_output_message(
     }
 }
 
-pub(crate) fn responses_tool_output_content(
-    output: &Value,
-) -> Result<Option<(String, Vec<Value>)>> {
+pub(crate) fn responses_tool_output_blocks(output: &Value) -> Result<Option<Vec<Value>>> {
     let parts = match output {
         Value::Array(parts) => parts.as_slice(),
         Value::Object(_) => std::slice::from_ref(output),
@@ -1237,8 +1327,7 @@ pub(crate) fn responses_tool_output_content(
     if !typed {
         return Ok(None);
     }
-    let mut text = Vec::new();
-    let mut images = Vec::new();
+    let mut blocks = Vec::new();
     for part in parts {
         let Some(part) = part.as_object() else {
             anyhow::bail!("工具结构化内容不能混合未识别的条目");
@@ -1248,18 +1337,41 @@ pub(crate) fn responses_tool_output_content(
                 anyhow::bail!("context_not_portable: 工具输出包含无法转换的 compaction 内容")
             }
             Some("input_text" | "output_text" | "text" | "refusal") => {
-                text.push(
-                    first_visible_content_part_text(part)
-                        .ok_or_else(|| anyhow::anyhow!("工具文本输出缺少 text"))?
-                        .to_string(),
-                );
+                let text = first_visible_content_part_text(part)
+                    .ok_or_else(|| anyhow::anyhow!("工具文本输出缺少 text"))?;
+                blocks.push(json!({
+                    "type": "text",
+                    "text": text,
+                }));
             }
-            Some("input_image" | "image_url") => images.push(json!({
+            Some("input_image" | "image_url") => blocks.push(json!({
                 "type": "image_url",
                 "image_url": responses_image_url_to_chat_image_url(part)?,
             })),
             Some(part_type) if is_opaque_responses_content_part_type(part_type) => {}
             _ => anyhow::bail!("工具结构化内容包含无法转换的类型"),
+        }
+    }
+    Ok(Some(blocks))
+}
+
+pub(crate) fn responses_tool_output_content(
+    output: &Value,
+) -> Result<Option<(String, Vec<Value>)>> {
+    let Some(blocks) = responses_tool_output_blocks(output)? else {
+        return Ok(None);
+    };
+    let mut text = Vec::new();
+    let mut images = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(part_text) = block.get("text").and_then(Value::as_str) {
+                    text.push(part_text.to_string());
+                }
+            }
+            Some("image_url") => images.push(block),
+            _ => {}
         }
     }
     Ok(Some((text.join("\n"), images)))
@@ -3860,14 +3972,25 @@ mod tests {
         );
         assert_eq!(messages[7]["content"], "now summarize");
 
-        // Anthropic Messages：同一 user 回合中两个 tool_result 必须紧邻排在辅助图片和提示之前。
+        // Anthropic Messages：同一 user 回合中两个 tool_result 紧邻排列，且各自保留归属该调用的图片块。
         let anthropic = responses_to_anthropic_messages_body(&responses_body).unwrap();
         let blocks = anthropic["messages"][2]["content"].as_array().unwrap();
         assert_eq!(blocks[0]["type"], "tool_result");
         assert_eq!(blocks[0]["tool_use_id"], "call_img");
+        assert_eq!(blocks[0]["content"][0]["type"], "text");
+        assert_eq!(blocks[0]["content"][0]["text"], "loaded image");
+        assert_eq!(blocks[0]["content"][1]["type"], "image");
+        assert_eq!(blocks[0]["content"][1]["source"]["data"], "aGVsbG8=");
         assert_eq!(blocks[1]["type"], "tool_result");
         assert_eq!(blocks[1]["tool_use_id"], "call_cmd");
-        assert_eq!(blocks[2]["type"], "image");
+        assert_eq!(blocks[1]["content"], "/workspace");
+        assert_eq!(blocks[2]["type"], "text");
+        assert_eq!(
+            blocks[2]["text"],
+            "<system-reminder>mid-batch</system-reminder>"
+        );
+        assert_eq!(blocks[3]["type"], "text");
+        assert_eq!(blocks[3]["text"], "now summarize");
 
         // 第三方原生 Responses（compaction 准备路径）同样推迟穿插项，官方账号保持原样。
         let mut third_party_native = responses_body.clone();

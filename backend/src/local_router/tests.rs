@@ -6780,12 +6780,19 @@ fn responses_tool_output_images_remain_visible_in_fallback_protocols() {
         "tool_result"
     );
     assert_eq!(
-        anthropic["messages"][1]["content"][0]["content"],
-        "rendered image:"
+        anthropic["messages"][1]["content"][0]["tool_use_id"],
+        "call-1"
     );
-    assert_eq!(anthropic["messages"][1]["content"][1]["type"], "image");
     assert_eq!(
-        anthropic["messages"][1]["content"][1]["source"]["data"],
+        anthropic["messages"][1]["content"][0]["content"][0],
+        json!({"type":"text","text":"rendered image:"})
+    );
+    assert_eq!(
+        anthropic["messages"][1]["content"][0]["content"][1]["type"],
+        "image"
+    );
+    assert_eq!(
+        anthropic["messages"][1]["content"][0]["content"][1]["source"]["data"],
         "aGVsbG8="
     );
 }
@@ -6912,14 +6919,25 @@ fn parallel_tool_output_images_do_not_split_tool_result_groups() {
     let messages = anthropic["messages"].as_array().unwrap();
     assert_eq!(messages[0]["content"][0]["type"], "tool_use");
     let result = messages[1]["content"].as_array().unwrap();
+    assert_eq!(result.len(), 3);
     assert_eq!(result[0]["type"], "tool_result");
     assert_eq!(result[0]["tool_use_id"], "call-1");
+    assert_eq!(
+        result[0]["content"][0],
+        json!({"type":"text","text":"first"})
+    );
+    assert_eq!(result[0]["content"][1]["type"], "image");
+    assert_eq!(result[0]["content"][1]["source"]["data"], "aGVsbG8=");
     assert_eq!(result[1]["type"], "tool_result");
     assert_eq!(result[1]["tool_use_id"], "call-2");
-    assert_eq!(result[2]["type"], "image");
-    assert_eq!(result[3]["type"], "image");
-    assert_eq!(result[4]["type"], "text");
-    assert_eq!(result[4]["text"], "continue");
+    assert_eq!(
+        result[1]["content"][0],
+        json!({"type":"text","text":"second"})
+    );
+    assert_eq!(result[1]["content"][1]["type"], "image");
+    assert_eq!(result[1]["content"][1]["source"]["data"], "d29ybGQ=");
+    assert_eq!(result[2]["type"], "text");
+    assert_eq!(result[2]["text"], "continue");
     assert_eq!(messages.len(), 2);
 }
 
@@ -9482,11 +9500,11 @@ fn request_log_adapters_preserve_cache_write_usage_and_missing_values() {
     ] {
         let mut usage = json!({"input_tokens":20,"output_tokens":2});
         usage[field] = json!(7);
-        let converted = sse_chat::chat_usage_to_responses_usage(&usage);
+        let converted = sse_chat::chat_usage_to_responses_usage(&usage).unwrap();
         assert_eq!(converted["input_tokens_details"]["cache_write_tokens"], 7);
         usage["input_tokens_details"] = json!({"cache_write_tokens":0});
         assert_eq!(
-            sse_chat::chat_usage_to_responses_usage(&usage)["input_tokens_details"]["cache_write_tokens"],
+            sse_chat::chat_usage_to_responses_usage(&usage).unwrap()["input_tokens_details"]["cache_write_tokens"],
             0
         );
     }
@@ -16038,4 +16056,906 @@ async fn terminalless_empty_chat_sse_is_rejected_while_legitimate_empty_stop_suc
     let converted = chat_completion_to_responses_body(parsed, "m").unwrap();
     assert_eq!(converted["status"], "completed");
     assert_eq!(converted["output"][0]["content"][0]["text"], "");
+}
+
+#[tokio::test]
+async fn anthropic_incomplete_reason_maps_truncation_and_refusal_on_json_and_sse() {
+    for (stop_reason, expected_reason) in [
+        (Some("max_tokens"), Some("max_output_tokens")),
+        (
+            Some("model_context_window_exceeded"),
+            Some("max_output_tokens"),
+        ),
+        (Some("pause_turn"), Some("max_output_tokens")),
+        (Some("refusal"), Some("content_filter")),
+        (Some("end_turn"), None),
+        (Some("tool_use"), None),
+        (None, None),
+    ] {
+        assert_eq!(anthropic_incomplete_reason(stop_reason), expected_reason);
+        let json_msg = json!({
+            "id":"msg_inc",
+            "type":"message",
+            "role":"assistant",
+            "model":"claude-test",
+            "content":[{"type":"text","text":"partial"}],
+            "stop_reason":stop_reason,
+            "usage":{"input_tokens":5,"output_tokens":3}
+        });
+        let converted = anthropic_message_to_responses_body(&json_msg, "fallback").unwrap();
+        assert_eq!(
+            converted["status"],
+            if expected_reason.is_some() {
+                "incomplete"
+            } else {
+                "completed"
+            }
+        );
+        assert_eq!(
+            converted["incomplete_details"],
+            expected_reason
+                .map(|reason| json!({"reason":reason}))
+                .unwrap_or(Value::Null)
+        );
+
+        let sse_stop = stop_reason.unwrap_or("end_turn");
+        let expected_sse_reason = anthropic_incomplete_reason(Some(sse_stop));
+        let sse = format!(
+            concat!(
+                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_sse\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"usage\":{{\"input_tokens\":5}}}}}}\n\n",
+                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"partial\"}}}}\n\n",
+                "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{sse_stop}\"}},\"usage\":{{\"output_tokens\":3}}}}\n\n",
+                "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            ),
+            sse_stop = sse_stop
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await.unwrap();
+            write_static_response(&mut socket, "text/event-stream", sse.as_bytes())
+                .await
+                .unwrap();
+        });
+        let (mut config, provider, model) = router_config(format!("http://{addr}/v1"));
+        config.profiles[0].upstream_protocol =
+            crate::config::UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES.into();
+        config.profiles[0].normalize();
+        let router = LocalRouter::start(&config).await.unwrap();
+        let endpoint = router.endpoint();
+        let raw_sse = test_http_client()
+            .post(format!("{}/responses", endpoint.base_url))
+            .bearer_auth(&endpoint.token)
+            .json(&json!({"model": model_alias(&provider, &model), "input": "hi", "stream": true}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let events = parse_responses_websocket_sse_events(&raw_sse).unwrap();
+        let terminal = events.last().unwrap();
+        assert_eq!(
+            terminal["type"],
+            if expected_sse_reason.is_some() {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            }
+        );
+        assert_eq!(
+            terminal["response"]["incomplete_details"],
+            expected_sse_reason
+                .map(|reason| json!({"reason":reason}))
+                .unwrap_or(Value::Null)
+        );
+        upstream_task.await.unwrap();
+        router.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn chat_explicit_null_tool_fields_match_omission_while_wrong_types_error_across_json_and_sse()
+{
+    for message in [
+        json!({"role":"assistant","content":"ok"}),
+        json!({"role":"assistant","content":"ok","tool_calls":null,"function_call":null}),
+    ] {
+        let converted = chat_completion_to_responses_body(
+            json!({
+                "id":"chat-null-ok",
+                "choices":[{"index":0,"message":message,"finish_reason":"stop"}]
+            }),
+            "provider-model",
+        )
+        .unwrap();
+        assert_eq!(converted["output_text"], "ok");
+        assert_eq!(converted["output"].as_array().unwrap().len(), 1);
+    }
+
+    let valid_legacy = chat_completion_to_responses_body(
+        json!({
+            "id":"chat-legacy-ok",
+            "choices":[{
+                "index":0,
+                "message":{
+                    "role":"assistant",
+                    "content":null,
+                    "tool_calls":null,
+                    "function_call":{"name":"lookup","arguments":"{\"q\":1}"}
+                },
+                "finish_reason":"function_call"
+            }]
+        }),
+        "provider-model",
+    )
+    .unwrap();
+    assert_eq!(valid_legacy["output"][0]["type"], "function_call");
+    assert_eq!(valid_legacy["output"][0]["name"], "lookup");
+
+    let stream_null_chunks = vec![
+        json!({"id":"c-null","choices":[{"index":0,"delta":{"role":"assistant","content":"ok","tool_calls":null,"function_call":null}}]}),
+        json!({"id":"c-null","choices":[{"index":0,"delta":{"tool_calls":null,"function_call":null},"finish_reason":"stop"}]}),
+    ];
+    let events = collect_responses_events_from_chat_stream(&stream_null_chunks).await;
+    let output = response_output(&events);
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["content"][0]["text"], "ok");
+
+    let sse_text = concat!(
+        "data: {\"id\":\"c-null\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\",\"tool_calls\":null,\"function_call\":null}}]}\n\n",
+        "data: {\"id\":\"c-null\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":null,\"function_call\":null},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let collected = parse_chat_completion_sse_bytes(sse_text.as_bytes(), "provider-model").unwrap();
+    let converted = chat_completion_to_responses_body(collected, "provider-model").unwrap();
+    assert_eq!(converted["output_text"], "ok");
+
+    for bad_tool_calls in [json!("bad"), json!(123), json!(true), json!({})] {
+        assert!(
+            chat_completion_to_responses_body(
+                json!({
+                    "choices":[{"index":0,"message":{"role":"assistant","tool_calls":bad_tool_calls.clone()},"finish_reason":"stop"}]
+                }),
+                "provider-model",
+            )
+            .is_err()
+        );
+        let mut acc = ChatSseAccumulator::new("provider-model");
+        assert!(
+            acc.ingest(
+                &json!({"choices":[{"index":0,"delta":{"tool_calls":bad_tool_calls.clone()}}]})
+            )
+            .is_err()
+        );
+        let tool_bridge = ResponsesToolBridge::default();
+        let mut state = ResponsesSseState::new("provider-model", &tool_bridge);
+        let mut sink = BufferedTestDownstream::default();
+        assert!(
+            emit_chat_stream_event(
+                &mut state,
+                &mut sink,
+                &json!({"choices":[{"index":0,"delta":{"tool_calls":bad_tool_calls}}]}),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    for bad_function_call in [json!("bad"), json!(123), json!(true), json!([])] {
+        assert!(
+            chat_completion_to_responses_body(
+                json!({
+                    "choices":[{"index":0,"message":{"role":"assistant","function_call":bad_function_call.clone()},"finish_reason":"stop"}]
+                }),
+                "provider-model",
+            )
+            .is_err()
+        );
+        let mut acc = ChatSseAccumulator::new("provider-model");
+        assert!(
+            acc.ingest(&json!({"choices":[{"index":0,"delta":{"function_call":bad_function_call.clone()}}]}))
+                .is_err()
+        );
+        let tool_bridge = ResponsesToolBridge::default();
+        let mut state = ResponsesSseState::new("provider-model", &tool_bridge);
+        let mut sink = BufferedTestDownstream::default();
+        assert!(
+            emit_chat_stream_event(
+                &mut state,
+                &mut sink,
+                &json!({"choices":[{"index":0,"delta":{"function_call":bad_function_call}}]}),
+            )
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[derive(Default)]
+struct BufferedTestDownstream {
+    events: Vec<Value>,
+}
+
+impl ResponsesDownstream for BufferedTestDownstream {
+    async fn write_json(&mut self, _status: u16, _value: &Value) -> Result<()> {
+        Ok(())
+    }
+    async fn start_event_stream(&mut self) -> Result<()> {
+        Ok(())
+    }
+    async fn write_event(&mut self, event: &Value) -> Result<()> {
+        self.events.push(event.clone());
+        Ok(())
+    }
+    async fn finish_event_stream(&mut self) -> Result<()> {
+        Ok(())
+    }
+    async fn proxy_response_with_probe(
+        &mut self,
+        _response: reqwest::Response,
+        _probe: Option<&RouteRequestLogProbe>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn write_error(
+        &mut self,
+        _status: u16,
+        _code: &str,
+        _message: String,
+        _route: Option<&RouteTarget>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn anthropic_and_responses_sse_preserve_interleaved_text_and_tool_call_ordering() {
+    let declared_tools = json!([
+        {"type":"function","name":"look","parameters":{"type":"object"}},
+        {"type":"function","name":"lookup","parameters":{"type":"object"}},
+        {"type":"function","name":"first","parameters":{"type":"object"}},
+        {"type":"function","name":"second","parameters":{"type":"object"}},
+        {
+            "type":"namespace",
+            "name":"fs",
+            "description":"Filesystem tools",
+            "tools":[
+                {"type":"function","name":"read","parameters":{"type":"object"}},
+                {"type":"function","name":"read_all","parameters":{"type":"object"}}
+            ]
+        }
+    ]);
+    let anthropic_converted = responses_to_anthropic_messages_request(&json!({
+        "model": "claude-test",
+        "input": "hi",
+        "tools": declared_tools,
+    }))
+    .unwrap();
+    let ns_read_upstream = anthropic_converted.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|tool| {
+            let name = tool["name"].as_str().unwrap();
+            (name.starts_with(NAMESPACE_UPSTREAM_TOOL_PREFIX) && !name.ends_with("read_all"))
+                .then(|| name.to_string())
+        })
+        .unwrap();
+
+    let cases = [
+        (
+            "interleaved_prefix_tool",
+            vec![
+                json!({"type":"text","text":"A"}),
+                json!({"type":"tool_use","id":"call-1","name":"look","input":{"q":1}}),
+                json!({"type":"text","text":"B"}),
+            ],
+            vec![
+                ("message", "A", None),
+                ("function_call", "look", None),
+                ("message", "B", None),
+            ],
+            "AB",
+        ),
+        (
+            "interleaved_namespace_prefix_tool",
+            vec![
+                json!({"type":"text","text":"A"}),
+                json!({"type":"tool_use","id":"call-ns","name":ns_read_upstream,"input":{"p":"x"}}),
+                json!({"type":"text","text":"B"}),
+            ],
+            vec![
+                ("message", "A", None),
+                ("function_call", "read", Some("fs")),
+                ("message", "B", None),
+            ],
+            "AB",
+        ),
+        (
+            "tool_then_text_prefix_tool",
+            vec![
+                json!({"type":"tool_use","id":"call-1","name":"look","input":{"q":1}}),
+                json!({"type":"text","text":"B"}),
+            ],
+            vec![("function_call", "look", None), ("message", "B", None)],
+            "B",
+        ),
+        (
+            "consecutive_tools",
+            vec![
+                json!({"type":"tool_use","id":"call-1","name":"first","input":{"a":1}}),
+                json!({"type":"tool_use","id":"call-2","name":"second","input":{"b":2}}),
+            ],
+            vec![
+                ("function_call", "first", None),
+                ("function_call", "second", None),
+            ],
+            "",
+        ),
+        (
+            "pure_text",
+            vec![json!({"type":"text","text":"hello world"})],
+            vec![("message", "hello world", None)],
+            "hello world",
+        ),
+    ];
+
+    for (label, blocks, expected_items, expected_output_text) in cases {
+        let json_response = anthropic_message_to_responses_body_with_tool_bridge(
+            &json!({
+                "id": format!("msg-{label}"),
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-test",
+                "content": blocks,
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 4}
+            }),
+            "claude-test",
+            &anthropic_converted.tool_bridge,
+        )
+        .unwrap();
+        assert_eq!(
+            json_response["output_text"], expected_output_text,
+            "{label} json"
+        );
+        let json_output = json_response["output"].as_array().unwrap();
+        assert_eq!(json_output.len(), expected_items.len(), "{label} json len");
+        for (item, (expected_type, expected_val, expected_ns)) in
+            json_output.iter().zip(&expected_items)
+        {
+            assert_eq!(item["type"], *expected_type, "{label} json item type");
+            if *expected_type == "message" {
+                assert_eq!(
+                    item["content"][0]["text"], *expected_val,
+                    "{label} json text"
+                );
+            } else {
+                assert_eq!(item["name"], *expected_val, "{label} json tool");
+                assert_eq!(item["namespace"].as_str(), *expected_ns, "{label} json ns");
+            }
+        }
+
+        let mut sse = String::from(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sse\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"usage\":{\"input_tokens\":3}}}\n\n",
+        );
+        for (index, block) in blocks.iter().enumerate() {
+            if block["type"] == "text" {
+                let text = block["text"].as_str().unwrap();
+                sse.push_str(&format!(
+                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
+                ));
+                sse.push_str(&format!(
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}\n\n",
+                    serde_json::to_string(text).unwrap()
+                ));
+                sse.push_str(&format!(
+                    "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{index}}}\n\n"
+                ));
+            } else {
+                let id = block["id"].as_str().unwrap();
+                let name = block["name"].as_str().unwrap();
+                let partial = serde_json::to_string(&block["input"]).unwrap();
+                sse.push_str(&format!(
+                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"{name}\",\"input\":{{}}}}}}\n\n"
+                ));
+                sse.push_str(&format!(
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}\n\n",
+                    serde_json::to_string(&partial).unwrap()
+                ));
+                sse.push_str(&format!(
+                    "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{index}}}\n\n"
+                ));
+            }
+        }
+        sse.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n");
+        sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await.unwrap();
+            write_static_response(&mut socket, "text/event-stream", sse.as_bytes())
+                .await
+                .unwrap();
+        });
+        let (mut config, provider, model) = router_config(format!("http://{addr}/v1"));
+        config.profiles[0].upstream_protocol =
+            crate::config::UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES.into();
+        config.profiles[0].normalize();
+        let router = LocalRouter::start(&config).await.unwrap();
+        let endpoint = router.endpoint();
+        let raw_sse = test_http_client()
+            .post(format!("{}/responses", endpoint.base_url))
+            .bearer_auth(&endpoint.token)
+            .json(&json!({
+                "model": model_alias(&provider, &model),
+                "input": "hi",
+                "tools": declared_tools,
+                "stream": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let events = parse_responses_websocket_sse_events(&raw_sse).unwrap();
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap()["response"]
+            .clone();
+        assert_eq!(
+            completed["output_text"], expected_output_text,
+            "{label} sse"
+        );
+        let sse_output = completed["output"].as_array().unwrap();
+        assert_eq!(sse_output.len(), expected_items.len(), "{label} sse len");
+        for (idx, (item, (expected_type, expected_val, expected_ns))) in
+            sse_output.iter().zip(&expected_items).enumerate()
+        {
+            assert_eq!(item["type"], *expected_type, "{label} sse item {idx}");
+            if *expected_type == "message" {
+                assert_eq!(
+                    item["content"][0]["text"], *expected_val,
+                    "{label} sse text {idx}"
+                );
+            } else {
+                assert_eq!(item["name"], *expected_val, "{label} sse tool {idx}");
+                assert_eq!(
+                    item["namespace"].as_str(),
+                    *expected_ns,
+                    "{label} sse ns {idx}"
+                );
+            }
+        }
+        let added_indices: Vec<u64> = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.added")
+            .map(|event| event["output_index"].as_u64().unwrap())
+            .collect();
+        let expected_indices: Vec<u64> = (0..expected_items.len() as u64).collect();
+        assert_eq!(added_indices, expected_indices, "{label} added indices");
+        let done_indices: Vec<u64> = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| event["output_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(done_indices, expected_indices, "{label} done indices");
+        if label.starts_with("interleaved") {
+            let first_done = events
+                .iter()
+                .position(|event| {
+                    event["type"] == "response.output_item.done" && event["output_index"] == 0
+                })
+                .unwrap();
+            let second_message_added = events
+                .iter()
+                .position(|event| {
+                    event["type"] == "response.output_item.added" && event["output_index"] == 2
+                })
+                .unwrap();
+            assert!(
+                first_done < second_message_added,
+                "first message must finalize before second message opens: {events:?}"
+            );
+        }
+        upstream_task.await.unwrap();
+        router.stop().await.unwrap();
+    }
+
+    // Chat SSE: buffered prefix-sharing tool (`look` vs `lookup`) followed by trailing text `B`
+    // flushes the pending tool before opening the second message item.
+    let chat_sse = concat!(
+        "data: {\"id\":\"c-int\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"A\"}}]}\n\n",
+        "data: {\"id\":\"c-int\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-chat-look\",\"type\":\"function\",\"function\":{\"name\":\"look\",\"arguments\":\"{\\\"q\\\":1}\"}}]}}]}\n\n",
+        "data: {\"id\":\"c-int\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"B\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chat_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut socket).await.unwrap();
+        write_static_response(&mut socket, "text/event-stream", chat_sse.as_bytes())
+            .await
+            .unwrap();
+    });
+    let (mut config, provider, model) = router_config(format!("http://{addr}/v1"));
+    config.profiles[0].upstream_protocol =
+        crate::config::UPSTREAM_PROTOCOL_OPENAI_CHAT_COMPLETIONS.into();
+    config.profiles[0].normalize();
+    let router = LocalRouter::start(&config).await.unwrap();
+    let endpoint = router.endpoint();
+    let raw_chat_sse = test_http_client()
+        .post(format!("{}/responses", endpoint.base_url))
+        .bearer_auth(&endpoint.token)
+        .json(&json!({
+            "model": model_alias(&provider, &model),
+            "input": "hi",
+            "tools": declared_tools,
+            "stream": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let chat_events = parse_responses_websocket_sse_events(&raw_chat_sse).unwrap();
+    let chat_completed = chat_events
+        .iter()
+        .find(|event| event["type"] == "response.completed")
+        .unwrap()["response"]
+        .clone();
+    assert_eq!(chat_completed["output_text"], "AB");
+    let chat_output = chat_completed["output"].as_array().unwrap();
+    assert_eq!(chat_output.len(), 3);
+    assert_eq!(chat_output[0]["type"], "message");
+    assert_eq!(chat_output[0]["content"][0]["text"], "A");
+    assert_eq!(chat_output[1]["type"], "function_call");
+    assert_eq!(chat_output[1]["name"], "look");
+    assert_eq!(chat_output[2]["type"], "message");
+    assert_eq!(chat_output[2]["content"][0]["text"], "B");
+    chat_task.await.unwrap();
+    router.stop().await.unwrap();
+}
+
+#[test]
+fn anthropic_tool_result_preserves_interleaved_text_image_text_block_order() {
+    let body = json!({
+        "model": "claude-sonnet-4-6",
+        "input": [
+            {"type": "function_call", "call_id": "call-seq", "name": "inspect", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call-seq", "output": [
+                {"type": "input_text", "text": "before"},
+                {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+                {"type": "input_text", "text": "after"}
+            ]}
+        ],
+        "tools": [{"type": "function", "name": "inspect", "parameters": {"type": "object"}}]
+    });
+    let anthropic = responses_to_anthropic_messages_body(&body).unwrap();
+    let tool_result = &anthropic["messages"][1]["content"][0];
+    assert_eq!(tool_result["type"], "tool_result");
+    assert_eq!(tool_result["tool_use_id"], "call-seq");
+    let content = tool_result["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3);
+    assert_eq!(content[0], json!({"type": "text", "text": "before"}));
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["source"]["data"], "aGVsbG8=");
+    assert_eq!(content[2], json!({"type": "text", "text": "after"}));
+}
+
+#[tokio::test]
+async fn adapted_unknown_usage_is_omitted_while_zero_usage_is_preserved_in_request_logs() {
+    assert!(sse_chat::chat_usage_to_responses_usage(&Value::Null).is_none());
+    assert!(sse_chat::chat_usage_to_responses_usage(&json!({})).is_none());
+    assert!(sse_chat::chat_usage_to_responses_usage(&json!("bad")).is_none());
+    assert_eq!(
+        sse_chat::chat_usage_to_responses_usage(
+            &json!({"prompt_tokens": 0, "completion_tokens": 0})
+        )
+        .unwrap()["total_tokens"],
+        0
+    );
+
+    assert!(
+        anthropic_usage_to_responses_usage(&Value::Null, AnthropicInputTokens::Uncached).is_none()
+    );
+    assert!(
+        anthropic_usage_to_responses_usage(&json!({}), AnthropicInputTokens::Uncached).is_none()
+    );
+    assert!(
+        anthropic_usage_to_responses_usage(&json!("bad"), AnthropicInputTokens::Uncached).is_none()
+    );
+    assert_eq!(
+        anthropic_usage_to_responses_usage(
+            &json!({"input_tokens": 0, "output_tokens": 0}),
+            AnthropicInputTokens::Uncached
+        )
+        .unwrap()["total_tokens"],
+        0
+    );
+
+    let logs = tempfile::tempdir().unwrap();
+    let chat_upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let chat_addr = chat_upstream.local_addr().unwrap();
+    let anthropic_upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let anthropic_addr = anthropic_upstream.local_addr().unwrap();
+
+    let chat_cases: Vec<(&str, bool, String, bool)> = vec![
+        (
+            "chat-json-omitted",
+            false,
+            json!({"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}).to_string(),
+            false,
+        ),
+        (
+            "chat-json-null",
+            false,
+            json!({"id":"c2","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":null}).to_string(),
+            false,
+        ),
+        (
+            "chat-json-empty",
+            false,
+            json!({"id":"c3","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{}}).to_string(),
+            false,
+        ),
+        (
+            "chat-json-zero",
+            false,
+            json!({"id":"c4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}}).to_string(),
+            true,
+        ),
+        (
+            "chat-sse-omitted",
+            true,
+            "data: {\"id\":\"c5\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+            false,
+        ),
+        (
+            "chat-sse-null",
+            true,
+            "data: {\"id\":\"c6\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: [DONE]\n\n".to_string(),
+            false,
+        ),
+        (
+            "chat-sse-empty",
+            true,
+            "data: {\"id\":\"c7\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{}}\n\ndata: [DONE]\n\n".to_string(),
+            false,
+        ),
+        (
+            "chat-sse-zero",
+            true,
+            "data: {\"id\":\"c8\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n".to_string(),
+            true,
+        ),
+    ];
+
+    let anthropic_cases: Vec<(&str, bool, String, bool)> = vec![
+        (
+            "anth-json-omitted",
+            false,
+            json!({"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}).to_string(),
+            false,
+        ),
+        (
+            "anth-json-null",
+            false,
+            json!({"id":"m2","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":null}).to_string(),
+            false,
+        ),
+        (
+            "anth-json-empty",
+            false,
+            json!({"id":"m3","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{}}).to_string(),
+            false,
+        ),
+        (
+            "anth-json-zero",
+            false,
+            json!({"id":"m4","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}).to_string(),
+            true,
+        ),
+        (
+            "anth-sse-omitted",
+            true,
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m5\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[]}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            ).to_string(),
+            false,
+        ),
+        (
+            "anth-sse-null",
+            true,
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m6\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"usage\":null}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":null}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            ).to_string(),
+            false,
+        ),
+        (
+            "anth-sse-empty",
+            true,
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m7\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"usage\":{}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            ).to_string(),
+            false,
+        ),
+        (
+            "anth-sse-zero",
+            true,
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m8\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"usage\":{\"input_tokens\":0}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            ).to_string(),
+            true,
+        ),
+    ];
+
+    let chat_payloads: Vec<(bool, String)> = chat_cases
+        .iter()
+        .map(|(_, is_sse, payload, _)| (*is_sse, payload.clone()))
+        .collect();
+    let chat_task = tokio::spawn(async move {
+        for (is_sse, payload) in chat_payloads {
+            let (mut socket, _) = chat_upstream.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await.unwrap();
+            let content_type = if is_sse {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            write_static_response(&mut socket, content_type, payload.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let anth_payloads: Vec<(bool, String)> = anthropic_cases
+        .iter()
+        .map(|(_, is_sse, payload, _)| (*is_sse, payload.clone()))
+        .collect();
+    let anth_task = tokio::spawn(async move {
+        for (is_sse, payload) in anth_payloads {
+            let (mut socket, _) = anthropic_upstream.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await.unwrap();
+            let content_type = if is_sse {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            write_static_response(&mut socket, content_type, payload.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let (mut config, chat_provider, model) = router_config(format!("http://{chat_addr}/v1"));
+    config.profiles[0].upstream_protocol =
+        crate::config::UPSTREAM_PROTOCOL_OPENAI_CHAT_COMPLETIONS.into();
+    config.profiles[0].normalize();
+    let mut anth_profile = config.profiles[0].clone();
+    anth_profile.id = "anth-route".into();
+    anth_profile.name = "Anthropic Relay".into();
+    anth_profile.base_url = format!("http://{anthropic_addr}/v1");
+    anth_profile.upstream_protocol = crate::config::UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES.into();
+    anth_profile.normalize();
+    let anth_provider = anth_profile.provider_id().to_string();
+    config.profiles.push(anth_profile);
+    config
+        .selected_models_by_provider
+        .insert(anth_provider.clone(), vec![model.clone()]);
+    config.route_request_log.enabled = true;
+    config.route_request_log.backend = RouteRequestLogBackend::Sqlite;
+    config.route_request_log.batch_size = 1;
+
+    let router = LocalRouter::start_with_logger(
+        &config,
+        Arc::new(RouteRequestLogController::with_root(
+            logs.path().to_path_buf(),
+        )),
+    )
+    .await
+    .unwrap();
+    let endpoint = router.endpoint();
+    let client = test_http_client();
+
+    let mut expected_by_session = HashMap::new();
+    for (provider_id, cases) in [
+        (chat_provider.as_str(), &chat_cases),
+        (anth_provider.as_str(), &anthropic_cases),
+    ] {
+        for (session, stream, _, expected_reported) in cases {
+            expected_by_session.insert((*session).to_string(), *expected_reported);
+            let response = client
+                .post(format!("{}/responses", endpoint.base_url))
+                .bearer_auth(&endpoint.token)
+                .header("thread-id", *session)
+                .json(&json!({
+                    "model": model_alias(provider_id, &model),
+                    "input": "hi",
+                    "stream": *stream,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{session}");
+            let text = response.text().await.unwrap();
+            let final_response = if *stream {
+                let events = parse_responses_websocket_sse_events(&text).unwrap();
+                events
+                    .into_iter()
+                    .find(|event| event["type"] == "response.completed")
+                    .unwrap()["response"]
+                    .clone()
+            } else {
+                serde_json::from_str::<Value>(&text).unwrap()
+            };
+            assert_eq!(
+                final_response.get("usage").is_some(),
+                *expected_reported,
+                "{session}: {final_response}"
+            );
+            if *expected_reported {
+                assert_eq!(final_response["usage"]["total_tokens"], 0, "{session}");
+            }
+        }
+    }
+
+    chat_task.await.unwrap();
+    anth_task.await.unwrap();
+    router.stop().await.unwrap();
+
+    let page = crate::route_request_log::query_route_request_logs(
+        logs.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page_size: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(page.total, 16);
+    for item in &page.items {
+        let session = item.codex_session_id.as_deref().unwrap();
+        let expected_reported = expected_by_session[session];
+        assert_eq!(item.usage_reported, expected_reported, "{session}");
+        assert_eq!(
+            item.total_tokens,
+            expected_reported.then_some(0),
+            "{session}"
+        );
+    }
+
+    let stats = crate::route_request_log::query_route_request_log_stats(
+        logs.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            all_time: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stats.summary.total, 16);
+    assert_eq!(stats.summary.usage_reported_count, 4);
+    assert_eq!(stats.summary.total_tokens_known_count, 4);
 }

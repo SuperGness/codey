@@ -552,22 +552,44 @@ async fn tcp_pair() -> (TcpStream, TcpStream) {
 #[test]
 fn native_sse_completion_handles_fragmentation_and_rejects_false_completion() {
     for size in 1..=TERMINAL.len() {
-        let mut tracker = NativeSseTerminal::default();
+        let mut rewriter = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+        let mut forwarded = Vec::new();
         for chunk in TERMINAL.chunks(size) {
-            tracker.observe(chunk).unwrap();
+            if let Some(bytes) = rewriter.push_bytes(Bytes::copy_from_slice(chunk)).unwrap() {
+                forwarded.extend_from_slice(&bytes);
+            }
         }
-        tracker.finish().unwrap();
+        forwarded.extend_from_slice(&rewriter.finish_tail().unwrap());
+        rewriter.ensure_terminal().unwrap();
+        assert!(rewriter.terminal());
+        assert_eq!(forwarded, TERMINAL);
     }
-    for incomplete in [
-        b"data: {\"type\":\"response.created\"}\n\n".as_slice(),
-        b"data: [DONE]\n\n",
+    for (incomplete, expected_error) in [
+        (
+            b"data: {\"type\":\"response.created\"}\n\n".as_slice(),
+            "终态事件前断开",
+        ),
+        (b"data: [DONE]\n\n".as_slice(), "终态事件前结束"),
     ] {
-        let mut tracker = NativeSseTerminal::default();
-        assert!(tracker.observe(incomplete).is_err() || tracker.finish().is_err());
+        let mut rewriter = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+        let outcome = rewriter
+            .push_bytes(Bytes::copy_from_slice(incomplete))
+            .and_then(|_| rewriter.finish_tail())
+            .and_then(|_| rewriter.ensure_terminal());
+        let error = outcome.unwrap_err();
+        assert!(format!("{error:#}").contains(expected_error), "{error:#}");
     }
-    let mut tracker = NativeSseTerminal::default();
-    tracker.observe(&TERMINAL[..TERMINAL.len() - 2]).unwrap();
-    tracker.finish().unwrap();
+    let trimmed = &TERMINAL[..TERMINAL.len() - 2];
+    let mut rewriter = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+    assert!(
+        rewriter
+            .push_bytes(Bytes::copy_from_slice(trimmed))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(rewriter.finish_tail().unwrap(), trimmed);
+    rewriter.ensure_terminal().unwrap();
+    assert!(rewriter.terminal());
 
     // Native completed events can include the full response, larger than the
     // adapted stream's per-frame limit. Fragmentation must remain linear.
@@ -575,11 +597,23 @@ fn native_sse_completion_handles_fragmentation_and_rejects_false_completion() {
         "data: {{\"type\":\"response.completed\",\"payload\":\"{}\"}}\n\n",
         "x".repeat(MAX_UPSTREAM_SSE_BUFFER_BYTES + 1)
     );
-    let mut tracker = NativeSseTerminal::default();
+    let mut rewriter = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+    let mut forwarded = Vec::new();
     for chunk in large.as_bytes().chunks(4096) {
-        tracker.observe(chunk).unwrap();
+        if let Some(bytes) = rewriter.push_bytes(Bytes::copy_from_slice(chunk)).unwrap() {
+            forwarded.extend_from_slice(&bytes);
+        }
     }
-    tracker.finish().unwrap();
+    forwarded.extend_from_slice(&rewriter.finish_tail().unwrap());
+    rewriter.ensure_terminal().unwrap();
+    assert!(rewriter.terminal());
+    assert_eq!(forwarded, large.as_bytes());
+
+    let mut oversized = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+    let error = oversized
+        .push(&vec![b'x'; MAX_UPSTREAM_RESPONSE_BYTES + 1])
+        .unwrap_err();
+    assert!(error.to_string().contains("单帧超过上限"), "{error:#}");
 }
 
 #[tokio::test]

@@ -581,6 +581,14 @@ async fn gateway_compaction_rejects_truncated_summaries_on_all_protocols() {
             json!({"id":"msg","type":"message","role":"assistant","content":[{"type":"text","text":"partial summary"}],"stop_reason":"max_tokens","usage":{"input_tokens":100000,"output_tokens":1}}),
         ),
         (
+            crate::config::UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES,
+            json!({"id":"msg","type":"message","role":"assistant","content":[{"type":"text","text":"partial summary"}],"stop_reason":"model_context_window_exceeded","usage":{"input_tokens":100000,"output_tokens":1}}),
+        ),
+        (
+            crate::config::UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES,
+            json!({"id":"msg","type":"message","role":"assistant","content":[{"type":"text","text":"partial summary"}],"stop_reason":"pause_turn","usage":{"input_tokens":100000,"output_tokens":1}}),
+        ),
+        (
             crate::config::UPSTREAM_PROTOCOL_OPENAI_RESPONSES,
             json!({"id":"resp","status":"incomplete","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial summary"}]}]}),
         ),
@@ -616,6 +624,82 @@ async fn gateway_compaction_rejects_truncated_summaries_on_all_protocols() {
         );
         mock.await.unwrap();
         router.stop().await.unwrap();
+    }
+
+    for (stop_reason, expected_status) in [
+        ("model_context_window_exceeded", 502),
+        ("pause_turn", 502),
+        ("end_turn", 200),
+    ] {
+        for upstream_sse in [false, true] {
+            let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (mut config, provider, model) =
+                router_config(format!("http://{}/v1", upstream.local_addr().unwrap()));
+            config.profiles[0].upstream_protocol =
+                crate::config::UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES.into();
+            config.profiles[0].supports_remote_compaction = false;
+            config.profiles[0].normalize();
+            let router = LocalRouter::start(&config).await.unwrap();
+            let endpoint = router.endpoint();
+            let mock = tokio::spawn(async move {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let _ = read_http_request(&mut socket).await.unwrap();
+                if upstream_sse {
+                    let sse = format!(
+                        concat!(
+                            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"usage\":{{\"input_tokens\":10}}}}}}\n\n",
+                            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                            "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"summary text\"}}}}\n\n",
+                            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"}},\"usage\":{{\"output_tokens\":4}}}}\n\n",
+                            "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                        ),
+                        stop_reason = stop_reason,
+                    );
+                    write_static_response(&mut socket, "text/event-stream", sse.as_bytes())
+                        .await
+                        .unwrap();
+                } else {
+                    write_json_response(
+                        &mut socket,
+                        200,
+                        &json!({
+                            "id":"msg",
+                            "type":"message",
+                            "role":"assistant",
+                            "content":[{"type":"text","text":"summary text"}],
+                            "stop_reason":stop_reason,
+                            "usage":{"input_tokens":10,"output_tokens":4}
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                }
+            });
+            let response = test_http_client()
+                .post(format!("{}/responses", endpoint.base_url))
+                .bearer_auth(&endpoint.token)
+                .json(&json!({
+                    "model":model_alias(&provider, &model),
+                    "max_output_tokens":128,
+                    "input":[{"role":"user","content":"preserve this"},{"type":"compaction_trigger"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                expected_status,
+                "stop_reason={stop_reason} upstream_sse={upstream_sse}"
+            );
+            let payload = response.json::<Value>().await.unwrap();
+            if expected_status == 502 {
+                assert_eq!(payload["error"]["code"], "invalid_compaction_response");
+            } else {
+                validate_compaction_result(&payload, true).unwrap();
+            }
+            mock.await.unwrap();
+            router.stop().await.unwrap();
+        }
     }
 }
 

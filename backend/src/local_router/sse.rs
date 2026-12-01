@@ -125,77 +125,6 @@ struct ResponsesEventKind<'a> {
     kind: Cow<'a, str>,
 }
 
-/// Validate native SSE completion while forwarding the original bytes. Only
-/// one event is retained; unknown JSON fields are skipped without building a tree.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct NativeSseTerminal {
-    buffer: Vec<u8>,
-    cursor: SseCursor,
-    terminal: bool,
-    budget: RetainedMemoryBudget,
-}
-
-#[cfg(test)]
-impl NativeSseTerminal {
-    fn ingest(&mut self, frame: &[u8]) -> Result<()> {
-        if let Some(data) = sse_frame_data(frame)? {
-            if data.trim() == "[DONE]" {
-                if !self.terminal {
-                    anyhow::bail!("Responses SSE 在终态事件前结束");
-                }
-                return Ok(());
-            }
-            let event: ResponsesEventKind<'_> =
-                serde_json::from_str(&data).context("Responses SSE data 无效")?;
-            self.terminal |= matches!(
-                event.kind.as_ref(),
-                "response.completed" | "response.failed" | "response.incomplete" | "error"
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn observe(&mut self, bytes: &[u8]) -> Result<bool> {
-        compact_sse_buffer(&mut self.buffer, &mut self.cursor);
-        let size = self.buffer.len().saturating_add(bytes.len());
-        if size > MAX_UPSTREAM_RESPONSE_BYTES {
-            anyhow::bail!("Responses SSE 单帧超过上限");
-        }
-        // Clearing consumed bytes does not release Vec capacity.
-        self.budget.resize(size.max(self.buffer.capacity()))?;
-        self.buffer.extend_from_slice(bytes);
-        // Split borrows: the frame is borrowed from the buffer, while ingest
-        // only needs the terminal flag. Move the bounded buffer temporarily.
-        let buffer = std::mem::take(&mut self.buffer);
-        let result: Result<bool> = (|| {
-            while let Some(frame) = take_next_sse_frame(&buffer, &mut self.cursor) {
-                self.ingest(frame)?;
-                if self.terminal {
-                    break;
-                }
-            }
-            Ok(self.terminal)
-        })();
-        self.buffer = buffer;
-        result
-    }
-
-    pub(crate) fn finish(&mut self) -> Result<()> {
-        if !self.terminal {
-            let buffer = std::mem::take(&mut self.buffer);
-            let tail = &buffer[self.cursor.consumed..];
-            if !tail.iter().all(u8::is_ascii_whitespace) {
-                self.ingest(tail)?;
-            }
-        }
-        if !self.terminal {
-            anyhow::bail!("Responses SSE 在终态事件前断开");
-        }
-        Ok(())
-    }
-}
-
 pub(crate) struct ResponsesSseRewriter<'a> {
     response_fix: Option<&'a NativeResponseFix>,
     normalize_failures: bool,
@@ -621,15 +550,43 @@ mod tests {
         assert!(matches!(escaped.kind, Cow::Owned(ref kind) if kind == "response.completed"));
     }
 
+    fn rewrite_validated_chunks(
+        input: &[u8],
+        chunk_size: usize,
+        normalize: bool,
+    ) -> Result<Vec<u8>> {
+        let mut rewriter =
+            ResponsesSseRewriter::new(None, normalize, None).with_terminal_validation();
+        let mut output = Vec::new();
+        for chunk in input.chunks(chunk_size) {
+            if let Some(forwarded) = rewriter.push_bytes(Bytes::copy_from_slice(chunk))? {
+                output.extend_from_slice(&forwarded);
+            }
+        }
+        output.extend_from_slice(&rewriter.finish_tail()?);
+        rewriter.ensure_terminal()?;
+        assert!(rewriter.terminal());
+        Ok(output)
+    }
+
     #[test]
     fn native_terminal_accepts_escaped_event_types_across_chunk_boundaries() {
         let input = b"data: {\"type\":\"response.output_text.\\u0064elta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.\\u0063ompleted\"}\n\n";
         for chunk_size in 1..=input.len() {
-            let mut terminal = NativeSseTerminal::default();
+            assert_eq!(
+                rewrite_validated_chunks(input, chunk_size, true).unwrap(),
+                input
+            );
+            let mut rewriter =
+                ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+            let mut pushed = Vec::new();
             for chunk in input.chunks(chunk_size) {
-                terminal.observe(chunk).unwrap();
+                pushed.extend_from_slice(&rewriter.push(chunk).unwrap());
             }
-            terminal.finish().unwrap();
+            pushed.extend_from_slice(&rewriter.finish_tail().unwrap());
+            rewriter.ensure_terminal().unwrap();
+            assert!(rewriter.terminal());
+            assert_eq!(pushed, input);
         }
         for data in [
             r#"{}"#,
@@ -637,12 +594,17 @@ mod tests {
             r#"{"type":1}"#,
             r#"{"type":[]}"#,
         ] {
-            let mut terminal = NativeSseTerminal::default();
+            let frame = format!("data: {data}\n\n");
+            let mut rewriter =
+                ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
             assert!(
-                terminal
-                    .observe(format!("data: {data}\n\n").as_bytes())
+                rewriter
+                    .push_bytes(Bytes::copy_from_slice(frame.as_bytes()))
                     .is_err()
             );
+            let mut rewriter =
+                ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+            assert!(rewriter.push(frame.as_bytes()).is_err());
         }
     }
 
@@ -700,23 +662,22 @@ mod tests {
                 "authentication_error"
             );
             assert_eq!(event["response"]["error"]["message"], "bad key");
-            let mut terminal = NativeSseTerminal::default();
-            assert!(terminal.observe(&output).unwrap());
-            terminal.finish().unwrap();
+            assert_eq!(
+                rewrite_validated_chunks(&output, chunk_size.min(output.len()), false).unwrap(),
+                output
+            );
         }
     }
 
     #[test]
     fn responses_rewriter_normalizes_failure_tail_and_preserves_response_fields() {
         let input = b"event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":3,\"response\":{\"id\":\"resp_upstream\",\"status\":\"failed\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"no credit\"}}}";
-        let output = rewrite_chunks(input, 1, true);
+        let output = rewrite_validated_chunks(input, 1, true).unwrap();
         let event = rewritten_event(&output);
         assert_eq!(event["sequence_number"], 3);
         assert_eq!(event["response"]["id"], "resp_upstream");
         assert_eq!(event["response"]["error"]["code"], "insufficient_quota");
-        let mut terminal = NativeSseTerminal::default();
-        assert!(terminal.observe(&output).unwrap());
-        terminal.finish().unwrap();
+        assert_eq!(rewrite_validated_chunks(&output, 1, false).unwrap(), output);
     }
 
     #[test]
@@ -769,19 +730,21 @@ mod tests {
 
     #[test]
     fn responses_rewriter_does_not_hide_missing_or_invalid_terminal_events() {
-        for input in [
-            b"data: {\"type\":\"response.created\"}\n\n".as_slice(),
-            b"data: [DONE]\n\n".as_slice(),
-            b"data: malformed\n\n".as_slice(),
+        for (input, expected_error) in [
+            (
+                b"data: {\"type\":\"response.created\"}\n\n".as_slice(),
+                "终态事件前断开",
+            ),
+            (b"data: [DONE]\n\n".as_slice(), "终态事件前结束"),
+            (b"data: malformed\n\n".as_slice(), "Responses SSE data 无效"),
         ] {
             let output = rewrite_chunks(input, 1, true);
             assert_eq!(output, input);
-            let mut terminal = NativeSseTerminal::default();
+            let error = rewrite_validated_chunks(&output, 1, true).unwrap_err();
             assert!(
-                terminal
-                    .observe(&output)
-                    .and_then(|_| terminal.finish())
-                    .is_err()
+                format!("{error:#}").contains(expected_error),
+                "unexpected error for {:?}: {error:#}",
+                std::str::from_utf8(input)
             );
         }
     }

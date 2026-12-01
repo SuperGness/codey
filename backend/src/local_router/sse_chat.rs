@@ -70,10 +70,16 @@ pub(crate) fn chat_completion_to_responses_body_with_tool_bridge(
             "content": content,
         }));
     }
-    if let Some(tool_calls) = message.get("tool_calls") {
+    if let Some(tool_calls) = message
+        .get("tool_calls")
+        .filter(|tool_calls| !tool_calls.is_null())
+    {
         append_chat_tool_calls_to_responses_output(tool_calls, &mut output, tool_bridge)?;
     }
-    if let Some(function_call) = message.get("function_call") {
+    if let Some(function_call) = message
+        .get("function_call")
+        .filter(|function_call| !function_call.is_null())
+    {
         append_legacy_chat_function_call_to_responses_output(
             function_call,
             &mut output,
@@ -118,11 +124,12 @@ pub(crate) fn chat_completion_to_responses_body_with_tool_bridge(
     if let Some(usage) = chat
         .as_object_mut()
         .and_then(|object| object.remove("usage"))
+        .and_then(|usage| chat_usage_to_responses_usage(&usage))
     {
         response
             .as_object_mut()
             .expect("Responses wrapper must be an object")
-            .insert("usage".to_string(), chat_usage_to_responses_usage(&usage));
+            .insert("usage".to_string(), usage);
     }
     Ok(response)
 }
@@ -139,6 +146,9 @@ pub(crate) fn append_chat_tool_calls_to_responses_output(
     output: &mut Vec<Value>,
     tool_bridge: &ResponsesToolBridge,
 ) -> Result<()> {
+    if tool_calls.is_null() {
+        return Ok(());
+    }
     let tool_calls = tool_calls
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("Chat message.tool_calls 必须是数组"))?;
@@ -187,6 +197,9 @@ pub(crate) fn append_legacy_chat_function_call_to_responses_output(
     output: &mut Vec<Value>,
     tool_bridge: &ResponsesToolBridge,
 ) -> Result<()> {
+    if function_call.is_null() {
+        return Ok(());
+    }
     let function = function_call
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("Chat message.function_call 必须是对象"))?;
@@ -206,7 +219,38 @@ pub(crate) fn append_legacy_chat_function_call_to_responses_output(
     Ok(())
 }
 
-pub(crate) fn chat_usage_to_responses_usage(usage: &Value) -> Value {
+fn chat_usage_has_token_counts(usage: &Value) -> bool {
+    let Some(object) = usage.as_object() else {
+        return false;
+    };
+    [
+        "prompt_tokens",
+        "input_tokens",
+        "completion_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cache_creation_input_tokens",
+        "cache_creation_tokens",
+        "cache_write_input_tokens",
+    ]
+    .iter()
+    .any(|field| object.get(*field).and_then(Value::as_u64).is_some())
+        || [
+            "/prompt_tokens_details/cached_tokens",
+            "/input_tokens_details/cached_tokens",
+            "/completion_tokens_details/reasoning_tokens",
+            "/output_tokens_details/reasoning_tokens",
+            "/input_tokens_details/cache_write_tokens",
+            "/prompt_tokens_details/cache_write_tokens",
+        ]
+        .iter()
+        .any(|path| usage.pointer(path).and_then(Value::as_u64).is_some())
+}
+
+pub(crate) fn chat_usage_to_responses_usage(usage: &Value) -> Option<Value> {
+    if !chat_usage_has_token_counts(usage) {
+        return None;
+    }
     let input_tokens = usage
         .get("prompt_tokens")
         .or_else(|| usage.get("input_tokens"))
@@ -246,13 +290,13 @@ pub(crate) fn chat_usage_to_responses_usage(usage: &Value) -> Value {
     {
         input_details["cache_write_tokens"] = json!(writes);
     }
-    json!({
+    Some(json!({
         "input_tokens": input_tokens,
         "input_tokens_details": input_details,
         "output_tokens": output_tokens,
         "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
         "total_tokens": total_tokens,
-    })
+    }))
 }
 
 #[derive(Debug, Default)]
@@ -325,7 +369,10 @@ impl ChatSseAccumulator {
         {
             self.model = model.to_string();
         }
-        if let Some(usage) = chunk.get("usage").filter(|usage| !usage.is_null()) {
+        if let Some(usage) = chunk
+            .get("usage")
+            .filter(|usage| chat_usage_has_token_counts(usage))
+        {
             self.usage = Some(usage.clone());
         }
         let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
@@ -390,7 +437,10 @@ impl ChatSseAccumulator {
             {
                 self.ingest_tool_calls(tool_calls)?;
             }
-            if let Some(function_call) = delta.get("function_call") {
+            if let Some(function_call) = delta
+                .get("function_call")
+                .filter(|function_call| !function_call.is_null())
+            {
                 self.ingest_legacy_function_call(function_call)?;
             }
         }
@@ -398,6 +448,9 @@ impl ChatSseAccumulator {
     }
 
     pub(crate) fn ingest_tool_calls(&mut self, tool_calls: &Value) -> Result<()> {
+        if tool_calls.is_null() {
+            return Ok(());
+        }
         let tool_calls = tool_calls
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("Chat stream delta.tool_calls 必须是数组"))?;
@@ -430,6 +483,9 @@ impl ChatSseAccumulator {
     }
 
     pub(crate) fn ingest_legacy_function_call(&mut self, function_call: &Value) -> Result<()> {
+        if function_call.is_null() {
+            return Ok(());
+        }
         let function = function_call
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("Chat stream function_call delta 必须是对象"))?;
@@ -506,7 +562,7 @@ impl ChatSseAccumulator {
             Some("content_filter") => Some("content_filter"),
             _ => None,
         };
-        let usage = self.usage.as_ref().map(chat_usage_to_responses_usage);
+        let usage = self.usage.as_ref().and_then(chat_usage_to_responses_usage);
         Ok((self.model, usage, incomplete_reason))
     }
 
@@ -687,7 +743,7 @@ where
             probe.observe_upstream_response_model(&upstream_model);
         }
         if output.output_order.is_empty() && output.tools.is_empty() {
-            let events = output.ensure_message();
+            let events = output.ensure_message()?;
             output.write_events(downstream, events).await?;
         }
         output.finish(downstream, usage, incomplete_reason).await
@@ -800,7 +856,7 @@ where
             continue;
         };
         if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
-            let events = output.reasoning_delta(reasoning);
+            let events = output.reasoning_delta(reasoning)?;
             output.write_events(downstream, events).await?;
         }
         if let Some(content) = delta.get("content") {
@@ -821,9 +877,9 @@ where
                 .filter_map(normalize_chat_annotation)
                 .collect::<Vec<_>>();
             if !normalized.is_empty() {
-                let added = output.ensure_message();
+                let added = output.ensure_message()?;
                 output.write_events(downstream, added).await?;
-                if let Some(message) = output.message.as_mut() {
+                if let Some(message) = output.active_message_mut() {
                     message.annotations.extend(normalized);
                 }
             }
@@ -855,11 +911,15 @@ where
                             .and_then(Value::as_str),
                         arguments_delta.as_deref(),
                         None,
+                        false,
                     )
                     .await?;
             }
         }
-        if let Some(function_call) = delta.get("function_call") {
+        if let Some(function_call) = delta
+            .get("function_call")
+            .filter(|function_call| !function_call.is_null())
+        {
             let function_call = function_call
                 .as_object()
                 .ok_or_else(|| anyhow::anyhow!("Chat stream function_call delta 必须是对象"))?;
@@ -874,6 +934,7 @@ where
                     function_call.get("name").and_then(Value::as_str),
                     arguments_delta.as_deref(),
                     None,
+                    false,
                 )
                 .await?;
         }
