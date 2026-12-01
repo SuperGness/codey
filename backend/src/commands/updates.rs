@@ -20,6 +20,7 @@ const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(30);
 const UPDATE_DOWNLOAD_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_UPDATE_MANIFEST_BYTES: usize = 1024 * 1024;
 static DEVICE_IDENTITY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static INSTALL_REPORT_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // 被服务端拒绝登记的服务地址在本进程内不再重试，按地址区分避免并行测试互相影响。
 static REJECTED_REGISTRATIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -215,7 +216,14 @@ pub(super) async fn invoke(
         }
         "get_device_machine_no" => get_device_machine_no(state).await,
         "download_update" => download_update(state, args).await,
-        "update_install_report" => update_install_report(state).await,
+        "update_install_report" => {
+            let consume = match args.get("consume") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(consume)) => *consume,
+                Some(_) => return Err("参数 consume 必须是布尔值".to_string()),
+            };
+            update_install_report(state, consume).await
+        }
         "install_downloaded_update" => {
             install_downloaded_update(state, super::string_argument(args, "filePath")?).await
         }
@@ -275,17 +283,27 @@ pub async fn download_update(state: &Arc<AppState>, args: &Value) -> Result<Valu
     serde_json::to_value(download).map_err(|error| error.to_string())
 }
 
-/// 读取上一次更新安装留给本次启动的结果，读完即清除，保证只提示一次。
-pub async fn update_install_report(state: &Arc<AppState>) -> Result<Value, String> {
+/// 读取上一次更新安装留给本次启动的结果；`consume=false` 时只读取不清除，由前端
+/// 在可见状态下实际处理后再显式消费，避免设置面板提前关闭导致提示丢失。
+pub async fn update_install_report(state: &Arc<AppState>, consume: bool) -> Result<Value, String> {
     let config_path = state.store.path().to_path_buf();
-    let Some(report) = crate::update_helper::read_update_install_report(&config_path) else {
-        return Ok(Value::Null);
+    let report = {
+        let _guard = INSTALL_REPORT_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(report) = crate::update_helper::read_update_install_report(&config_path) else {
+            return Ok(Value::Null);
+        };
+        if report.is_stale(crate::update_helper::current_unix_timestamp()) {
+            crate::update_helper::clear_update_install_report(&config_path);
+            return Ok(Value::Null);
+        }
+        if consume {
+            crate::update_helper::clear_update_install_report(&config_path);
+        }
+        report
     };
-    if report.is_stale(crate::update_helper::current_unix_timestamp()) {
-        crate::update_helper::clear_update_install_report(&config_path);
-        return Ok(Value::Null);
-    }
-    if let Some(pending) = read_pending_device_update(state).await {
+    if consume && let Some(pending) = read_pending_device_update(state).await {
         let final_status = match report.status.as_str() {
             "installed" => Some("installed"),
             "failed" | "unverified" => Some("failed"),
@@ -308,7 +326,6 @@ pub async fn update_install_report(state: &Arc<AppState>) -> Result<Value, Strin
             }
         }
     }
-    crate::update_helper::clear_update_install_report(&config_path);
     serde_json::to_value(report).map_err(|error| error.to_string())
 }
 
@@ -2812,5 +2829,72 @@ mod tests {
                 .unwrap_err()
                 .contains("下载缓存")
         );
+    }
+
+    #[tokio::test]
+    async fn update_install_report_supports_non_destructive_peek_and_single_consume() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        let state = Arc::new(AppState {
+            store: ConfigStore::new(config_path.clone()),
+            ..AppState::default()
+        });
+        state.config.write().await.release_admin_url.clear();
+
+        write_pending_device_update(
+            &state,
+            &PendingDeviceUpdate {
+                publish_id: "publish-1".to_string(),
+                version: "1.2.0".to_string(),
+                status: None,
+                message: None,
+            },
+        )
+        .await
+        .unwrap();
+        let report = crate::update_helper::UpdateInstallReport {
+            version: "1.2.0".to_string(),
+            status: "failed".to_string(),
+            message: "磁盘空间不足".to_string(),
+            written_at: crate::update_helper::current_unix_timestamp(),
+        };
+        crate::update_helper::write_update_install_report(&config_path, &report);
+
+        // 非破坏读取：保留磁盘文件，且不提前消费或清理挂起的设备回报记录。
+        for _ in 0..2 {
+            let peeked = invoke(
+                &state,
+                "update_install_report",
+                &json!({ "consume": false }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(peeked["version"], "1.2.0");
+            assert_eq!(peeked["status"], "failed");
+            assert_eq!(peeked["message"], "磁盘空间不足");
+        }
+        assert!(crate::update_helper::update_install_report_path(&config_path).is_file());
+        assert!(read_pending_device_update(&state).await.is_some());
+
+        // 显式消费（及默认空参数兼容语义）：清除磁盘报告并结清挂起状态。
+        let consumed = invoke(&state, "update_install_report", &json!({ "consume": true }))
+            .await
+            .unwrap();
+        assert_eq!(consumed["version"], "1.2.0");
+        assert!(!crate::update_helper::update_install_report_path(&config_path).is_file());
+        assert!(read_pending_device_update(&state).await.is_none());
+
+        let after_consume = invoke(&state, "update_install_report", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(after_consume, Value::Null);
+
+        // 默认未传 consume 时同样按一次性消费语义清理。
+        crate::update_helper::write_update_install_report(&config_path, &report);
+        let default_consumed = invoke(&state, "update_install_report", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(default_consumed["version"], "1.2.0");
+        assert!(!crate::update_helper::update_install_report_path(&config_path).is_file());
     }
 }

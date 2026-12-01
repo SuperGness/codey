@@ -524,17 +524,10 @@ test("切换频道丢弃进行中的旧请求并清除已发现的更新", async
 
 test("不可见预加载阶段延迟读取更新安装报告，首次可见后只提示一次", async () => {
   const notices = [];
-  const h = harness(false, {
-    version: "1.2.0",
-    status: "failed",
-    message: "安装失败",
-    writtenAt: 100,
-  });
-  h.options.active = false;
-  h.options.setNotice = (notice) => notices.push(notice);
+  const reportArgs = [];
   // 单独构造初始 active=false 的用例，确保初始挂载不发请求。
   const hooks = [], effects = [];
-  let cursor = 0, reportCalls = 0;
+  let cursor = 0;
   const options = {
     active: false, embedded: true, configLoaded: true, codeyUpdatePolicy: "stable",
     isBusy: false, setBusy() {}, setNotice(notice) { notices.push(notice); }, setConfirmation() {}, beforeInstall: async () => {},
@@ -560,7 +553,17 @@ test("不可见预加载阶段延迟读取更新安装报告，首次可见后�
   const exports = {};
   new Function("require", "exports", "window", compiled)(name => {
     if (name === "react") return react;
-    if (name === "./api") return { invoke: (command) => { if (command === "update_install_report") { reportCalls += 1; return Promise.resolve({ version: "1.2.0", status: "failed", message: "安装失败", writtenAt: 100 }); } return Promise.resolve({}); } };
+    if (name === "./api") {
+      return {
+        invoke: (command, args) => {
+          if (command === "update_install_report") {
+            reportArgs.push(args);
+            return Promise.resolve({ version: "1.2.0", status: "failed", message: "安装失败", writtenAt: 100 });
+          }
+          return Promise.resolve({});
+        },
+      };
+    }
     if (name === "./appUtils") return { withTimeout: p => p, errorText: String };
     if (name === "./formatters") return { formatBytes: String };
     throw new Error(`Unexpected import ${name}`);
@@ -568,17 +571,119 @@ test("不可见预加载阶段延迟读取更新安装报告，首次可见后�
   const render = () => { cursor = 0; exports.useAppUpdates(options); effects.splice(0).forEach(fn => fn()); };
   render();
   await settle();
-  assert.equal(reportCalls, 0);
+  assert.equal(reportArgs.length, 0);
   assert.equal(notices.length, 0);
   options.active = true;
   render();
   await settle();
-  assert.equal(reportCalls, 1);
+  assert.deepEqual(reportArgs, [{ consume: false }, { consume: true }]);
   assert.equal(notices.length, 1);
   options.active = false;
   render();
   options.active = true;
   render();
   await settle();
-  assert.equal(reportCalls, 1, "再次打开设置页不重复读取安装报告");
+  assert.equal(reportArgs.length, 2, "再次打开设置页不重复读取安装报告");
+  assert.equal(notices.length, 1);
 });
+
+for (const reopenBeforeResolve of [false, true]) {
+  test(`设置面板在安装报告返回前关闭并重新打开（${reopenBeforeResolve ? "返回前重开" : "返回后重开"}）不丢提示且只请求一次`, async () => {
+    const notices = [];
+    const peekRequests = [];
+    const consumeCalls = [];
+    const hooks = [], effects = [];
+    let cursor = 0;
+    const options = {
+      active: true, embedded: true, configLoaded: true, codeyUpdatePolicy: "stable",
+      isBusy: false, setBusy() {}, setNotice(notice) { notices.push(notice); }, setConfirmation() {}, beforeInstall: async () => {},
+    };
+    const react = {
+      useState(initial) {
+        const index = cursor++;
+        if (!(index in hooks)) hooks[index] = initial;
+        return [hooks[index], next => { hooks[index] = typeof next === "function" ? next(hooks[index]) : next; }];
+      },
+      useRef(initial) { return react.useState({ current: initial })[0]; },
+      useCallback(callback) { return react.useState(callback)[0]; },
+      useEffect(effect, deps) {
+        const index = cursor++, previous = hooks[index];
+        if (previous && deps.every((value, i) => Object.is(value, previous.deps[i]))) return;
+        effects.push(() => { previous?.cleanup?.(); hooks[index] = { deps, cleanup: effect() }; });
+      },
+    };
+    const win = Object.assign(new EventTarget(), {
+      setTimeout: () => 1, clearTimeout() {},
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    });
+    const exports = {};
+    new Function("require", "exports", "window", compiled)(name => {
+      if (name === "react") return react;
+      if (name === "./api") {
+        return {
+          invoke: (command, args) => {
+            if (command !== "update_install_report") return Promise.resolve({});
+            if (args?.consume === true) {
+              consumeCalls.push(args);
+              return Promise.resolve(null);
+            }
+            return new Promise((resolve) => peekRequests.push({ args, resolve }));
+          },
+        };
+      }
+      if (name === "./appUtils") return { withTimeout: p => p, errorText: String };
+      if (name === "./formatters") return { formatBytes: String };
+      throw new Error(`Unexpected import ${name}`);
+    }, exports, win);
+    const render = () => { cursor = 0; exports.useAppUpdates(options); effects.splice(0).forEach(fn => fn()); };
+
+    // 1. 打开面板发起非破坏读取，尚未返回即关闭面板。
+    render();
+    assert.equal(peekRequests.length, 1);
+    assert.deepEqual(peekRequests[0].args, { consume: false });
+    options.active = false;
+    render();
+
+    const failureReport = {
+      version: "1.2.0",
+      status: "failed",
+      message: "文件被占用",
+      writtenAt: 200,
+    };
+
+    if (reopenBeforeResolve) {
+      // 2a. 请求仍在途时重新打开面板，应复用同一个 in-flight Promise，不发第二次请求。
+      options.active = true;
+      render();
+      assert.equal(peekRequests.length, 1);
+      peekRequests[0].resolve(failureReport);
+      await settle();
+    } else {
+      // 2b. 面板关闭期间请求返回，暂存报告但暂不消费、不弹窗；重新打开后立即展示并消费。
+      peekRequests[0].resolve(failureReport);
+      await settle();
+      assert.equal(notices.length, 0);
+      assert.equal(consumeCalls.length, 0);
+      options.active = true;
+      render();
+      await settle();
+    }
+
+    assert.equal(peekRequests.length, 1, "并发或重复开关面板不重复发起非破坏读取");
+    assert.deepEqual(consumeCalls, [{ consume: true }]);
+    assert.deepEqual(notices, [{
+      tone: "error",
+      text: "v1.2.0 更新未完成：文件被占用",
+    }]);
+
+    // 3. 再次关闭并打开设置面板，不会重复提示也不会再次消费。
+    options.active = false;
+    render();
+    options.active = true;
+    render();
+    await settle();
+    assert.equal(peekRequests.length, 1);
+    assert.equal(consumeCalls.length, 1);
+    assert.equal(notices.length, 1);
+  });
+}

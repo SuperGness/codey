@@ -1949,3 +1949,93 @@ test("resolves ProseMirror view on a child .ProseMirror inside a textbox wrapper
   assert.deepEqual(dispatched, [{ text: "子级回写成功", from: 0, to: 12 }]);
 });
 
+test("refreshButton reads composer text at most once without pending optimizations and skips edited drafts", async () => {
+  let resolveOptimization;
+  const optimizeResult = new Promise((resolve) => {
+    resolveOptimization = resolve;
+  });
+  const env = createEnvironment({
+    enabled: false,
+    apiKeyConfigured: true,
+    initialText: "原始草稿",
+    optimizeResult,
+  });
+  await flush();
+
+  let currentText = "原始草稿";
+  let reads = 0;
+  let writes = 0;
+  Object.defineProperty(env.textarea, "innerText", {
+    configurable: true,
+    get() {
+      reads += 1;
+      return currentText;
+    },
+    set(value) {
+      writes += 1;
+      currentText = value;
+    },
+  });
+
+  env.setConfig({
+    promptOptimization: { enabled: true, apiKeyConfigured: true },
+  });
+  env.emitConfigChanged();
+  await flush();
+  assert.equal(
+    reads,
+    1,
+    "首次绑定输入框时无待恢复结果，refreshButton 仅在 updateButtonState 读取一次文本",
+  );
+
+  // 同一输入框的重新扫描在无 pending 结果时不得触发额外的草稿读取。
+  reads = 0;
+  const extraControl = new FakeElement("button");
+  env.toolbar.appendChild(extraControl);
+  env.emitMutation([
+    {
+      type: "childList",
+      target: env.toolbar,
+      addedNodes: [extraControl],
+      removedNodes: [],
+    },
+  ]);
+  await flush(280);
+  assert.equal(reads, 0, "无 pending 优化时重扫同一输入框不得重复读取文本");
+
+  const button = env.getElementById("codey-prompt-optimize-button");
+  button.dispatchEvent({
+    type: "click",
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  env.anchor.setAttribute(
+    "data-above-composer-conversation-id",
+    "conversation-2",
+  );
+  resolveOptimization({ optimized: "优化后的草稿" });
+  await flush();
+  assert.equal(writes, 0, "切到其他会话时不得覆盖当前输入框");
+
+  // 返回原会话前草稿已被修改：命中 pending 时只读取一次校验文本，且不得覆盖新草稿。
+  currentText = "用户已编辑的新草稿";
+  reads = 0;
+  env.anchor.setAttribute(
+    "data-above-composer-conversation-id",
+    "conversation-1",
+  );
+  env.emitMutation([
+    {
+      type: "attributes",
+      target: env.anchor,
+      attributeName: "data-above-composer-conversation-id",
+    },
+  ]);
+  await flush(280);
+  assert.equal(reads, 1, "命中 pending 优化时只读取一次草稿做一致性校验");
+  assert.equal(writes, 0);
+  assert.equal(currentText, "用户已编辑的新草稿");
+});
+
+

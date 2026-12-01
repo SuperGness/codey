@@ -555,10 +555,11 @@
     }
     button.style.top = "";
     button.style.left = "";
+    const shouldSyncState = buttonHiddenWithoutTarget;
     buttonHiddenWithoutTarget = false;
     button.style.display = "inline-flex";
     button.dataset.codeyPromptOptimizeLayout = "access-picker";
-    updateButtonState();
+    if (shouldSyncState) updateButtonState();
   };
 
   const extractProseMirrorView = (node) => {
@@ -745,11 +746,14 @@
   };
 
   const applyPendingOptimization = (element) => {
-    if (!element) return false;
-    const context = captureComposerContext(element);
-    const pending = pendingOptimizations.get(context.key);
+    if (!element || pendingOptimizations.size === 0) return false;
+    const key = composerContextKey(
+      findComposerConversationId(element),
+      currentLocationKey(),
+    );
+    const pending = pendingOptimizations.get(key);
     if (!pending) return false;
-    pendingOptimizations.delete(context.key);
+    pendingOptimizations.delete(key);
     if (readComposerText(element) !== pending.text) return false;
     replaceComposerText(pending.optimized, element);
     return true;
@@ -841,7 +845,10 @@
     if (!button) {
       button = createButton();
     }
-    if (inputChanged) updateButtonState();
+    if (inputChanged) {
+      buttonHiddenWithoutTarget = false;
+      updateButtonState();
+    }
     updateButtonPosition(geometryCache);
     syncScopedComposerObserver();
   };

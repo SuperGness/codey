@@ -126,6 +126,8 @@ export function useAppUpdates({
   const updateCheckRef = useRef<UpdateCheck | null>(null);
   const promptedVersionRef = useRef<string | null>(null);
   const installReportCheckedRef = useRef(false);
+  const installReportInFlightRef = useRef<Promise<UpdateInstallReport | null> | null>(null);
+  const pendingInstallReportRef = useRef<UpdateInstallReport | null>(null);
   const [automaticallyChecking, setAutomaticallyChecking] = useState(false);
   const [pendingPrompt, setPendingPrompt] = useState<UpdateCheck | null>(null);
   const manualCheckVersion = useRef(0);
@@ -167,21 +169,28 @@ export function useAppUpdates({
     updateCheckRef.current = updateCheck;
   }, [updateCheck]);
 
-  // 上一次"安装并重启"的真实结果。助手把结论写在配置目录里，这里在页面可见后
-  // 读一次并展示，避免预加载阶段触发无效请求或静默丢弃提示。
+  // 上一次"安装并重启"的真实结果。先以非破坏方式读取并在面板关闭时暂存，仅在页面可见
+  // 且实际处理后再通知后端清除，避免预加载无效请求、中途关闭丢失提示或重复请求。
   useEffect(() => {
     if (!configLoaded || !active || installReportCheckedRef.current) return;
     let cancelled = false;
-    void (async () => {
-      let report: UpdateInstallReport | null = null;
-      try {
-        report = await invoke<UpdateInstallReport | null>("update_install_report");
-      } catch {
+    const deliverReport = (report: UpdateInstallReport | null) => {
+      if (installReportCheckedRef.current) return;
+      if (!report) {
+        installReportCheckedRef.current = true;
+        pendingInstallReportRef.current = null;
         return;
       }
-      if (cancelled) return;
+      if (cancelled) {
+        pendingInstallReportRef.current = report;
+        return;
+      }
       installReportCheckedRef.current = true;
-      if (!report || report.status === "installed") return;
+      pendingInstallReportRef.current = null;
+      void invoke("update_install_report", { consume: true }).catch(
+        () => undefined,
+      );
+      if (report.status === "installed") return;
       if (report.status === "started") {
         setNotice({
           tone: "info",
@@ -190,7 +199,28 @@ export function useAppUpdates({
         return;
       }
       setNotice({ tone: "error", text: updateInstallReportText(report) });
-    })();
+    };
+
+    if (pendingInstallReportRef.current) {
+      deliverReport(pendingInstallReportRef.current);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    let request = installReportInFlightRef.current;
+    if (!request) {
+      request = invoke<UpdateInstallReport | null>("update_install_report", {
+        consume: false,
+      }).finally(() => {
+        if (installReportInFlightRef.current === request) {
+          installReportInFlightRef.current = null;
+        }
+      });
+      installReportInFlightRef.current = request;
+    }
+
+    void request.then(deliverReport, () => undefined);
     return () => {
       cancelled = true;
     };
