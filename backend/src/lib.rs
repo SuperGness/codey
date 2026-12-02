@@ -49,6 +49,7 @@ mod session_model;
 mod session_transfer;
 mod sqlite_util;
 mod startup_update;
+mod storage_cleanup;
 mod subagent;
 mod subagent_gate;
 mod subagent_orchestrator;

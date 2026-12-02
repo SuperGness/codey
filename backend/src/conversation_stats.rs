@@ -17,7 +17,7 @@ mod activity;
 mod history;
 #[path = "conversation_stats_turn.rs"]
 mod turn;
-pub(crate) use history::snapshot_with_history;
+pub(crate) use history::{clear_turn_cache, snapshot_with_history};
 pub(crate) use turn::{LastTurnStatsSnapshot, TurnRequestTotals, TurnWindow};
 
 /// 单会话状态条口径只统计正式生成请求（Responses create）；压缩等其他请求

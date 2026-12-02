@@ -586,6 +586,355 @@ fn split_line_ending(segment: &str) -> (&str, &str) {
     }
 }
 
+fn uuids_in_name(name: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index + 36 <= name.len() {
+        match name.get(index..index + 36) {
+            Some(candidate)
+                if candidate.bytes().enumerate().all(|(i, b)| match i {
+                    8 | 13 | 18 | 23 => b == b'-',
+                    _ => b.is_ascii_hexdigit(),
+                }) =>
+            {
+                found.push(candidate.to_ascii_lowercase());
+                index += 36;
+            }
+            _ => index += 1,
+        }
+    }
+    found
+}
+
+/// 头部会话 ID 不在文件名中时单独核对是否已登记（会话索引或任一会话表）。
+fn header_registered(home: &Path, id: &str, index_ids: &HashSet<String>) -> bool {
+    if index_ids.contains(id) {
+        return true;
+    }
+    let wanted = HashSet::from([id.to_string()]);
+    sqlite_paths(home).is_ok_and(|paths| {
+        paths
+            .iter()
+            .any(|db| sqlite_thread_ids(db, &wanted).is_ok_and(|scan| !scan.ids.is_empty()))
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OrphanRolloutRecord {
+    pub session_id: String,
+    pub project: Option<String>,
+    pub last_active_ms: Option<u64>,
+    pub file_path: PathBuf,
+    pub archived: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReadonlySessionAudit {
+    pub orphan_rollouts: Vec<OrphanRolloutRecord>,
+    pub missing_rollout_index_entries: usize,
+    pub linked_session_paths: Vec<PathBuf>,
+}
+
+fn collect_rollout_files_safe(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    linked: &mut Vec<PathBuf>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if crate::fs_util::is_symlink_or_reparse_point(&root_meta) {
+        linked.push(root.to_path_buf());
+        return Ok(());
+    }
+    if !root_meta.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(root)? {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&meta) {
+            linked.push(path);
+            continue;
+        }
+        if meta.is_dir() {
+            collect_rollout_files_safe(&path, files, linked, cancelled)?;
+        } else if meta.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+        {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn read_rollout_header_meta(path: &Path) -> (Option<String>, Option<String>) {
+    use std::io::{BufRead, BufReader, Read};
+
+    const MAX_HEADER_BYTES: u64 = 64 * 1024;
+    const MAX_HEADER_LINES: usize = 16;
+
+    let Ok(file) = fs::File::open(path) else {
+        return (None, None);
+    };
+    let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES));
+    let mut line = String::new();
+    for _ in 0..MAX_HEADER_LINES {
+        line.clear();
+        let Ok(read) = reader.read_line(&mut line) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if record.get("type").and_then(Value::as_str) != Some("session_meta") {
+            continue;
+        }
+        let payload = record.get("payload").and_then(Value::as_object);
+        let id = payload
+            .and_then(|map| map.get("id").or_else(|| map.get("session_id")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        let cwd = payload
+            .and_then(|map| map.get("cwd"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        return (id, cwd);
+    }
+    (None, None)
+}
+
+/// 纯只读核对会话目录与索引，绝不写入锁文件、清理标记或备份。
+pub(crate) fn inspect_sessions_readonly(
+    home: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<ReadonlySessionAudit> {
+    use std::sync::atomic::Ordering;
+
+    if !home.exists() {
+        return Ok(ReadonlySessionAudit::default());
+    }
+    let mut audit = ReadonlySessionAudit::default();
+    let mut rollout_entries = Vec::<(PathBuf, bool)>::new();
+    for dirname in SESSION_DIRS {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(audit);
+        }
+        let archived = dirname == "archived_sessions";
+        let mut dir_files = Vec::new();
+        collect_rollout_files_safe(
+            &home.join(dirname),
+            &mut dir_files,
+            &mut audit.linked_session_paths,
+            cancelled,
+        )
+        .with_context(|| format!("扫描会话目录失败：{}", home.join(dirname).display()))?;
+        dir_files.sort();
+        for path in dir_files {
+            rollout_entries.push((path, archived));
+        }
+    }
+
+    let mut jsonl_all_ids = HashSet::<String>::new();
+    let mut jsonl_index_ids = Vec::<String>::new();
+    let index_path = home.join("session_index.jsonl");
+    if let Ok(meta) = fs::symlink_metadata(&index_path) {
+        if crate::fs_util::is_symlink_or_reparse_point(&meta) {
+            audit.linked_session_paths.push(index_path);
+        } else if meta.is_file() {
+            let bytes = fs::read(&index_path)
+                .with_context(|| format!("读取会话索引失败：{}", index_path.display()))?;
+            if let Ok(text) = String::from_utf8(bytes) {
+                for (line_idx, segment) in text.split_inclusive('\n').enumerate() {
+                    let (line, _) = split_line_ending(segment);
+                    if let Some(candidate) = known_candidate(line, line_idx) {
+                        jsonl_all_ids.insert(candidate.id.clone());
+                        jsonl_index_ids.push(candidate.id);
+                        continue;
+                    }
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line)
+                        && let Some(id) = map
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                    {
+                        jsonl_all_ids.insert(id.to_string());
+                        jsonl_index_ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    struct ResolvedRollout {
+        path: PathBuf,
+        archived: bool,
+        session_id: Option<String>,
+        cached_cwd: Option<String>,
+        /// 文件名中的全部会话 ID 与头部记录的会话 ID。Codex 分页历史会把同一会话续写到
+        /// `<会话ID>_<分段ID>` 命名的新文件里，这些分段属于文件名第一个 ID 对应的会话。
+        related_ids: Vec<String>,
+    }
+
+    let mut rollout_ids = HashSet::<String>::new();
+    let mut resolved_rollouts = Vec::<ResolvedRollout>::with_capacity(rollout_entries.len());
+    for (path, archived) in rollout_entries {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(audit);
+        }
+        let filename_id = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(rollout_thread_id_from_filename);
+        let (session_id, cached_cwd) = match filename_id {
+            Some(id) => (Some(id), None),
+            None => read_rollout_header_meta(&path),
+        };
+        if let Some(id) = &session_id {
+            rollout_ids.insert(id.clone());
+        }
+        let mut related_ids = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(uuids_in_name)
+            .unwrap_or_default();
+        if let Some(id) = &session_id
+            && !related_ids.contains(id)
+        {
+            related_ids.push(id.clone());
+        }
+        resolved_rollouts.push(ResolvedRollout {
+            path,
+            archived,
+            session_id,
+            cached_cwd,
+            related_ids,
+        });
+    }
+
+    // 只对「不在 session_index.jsonl 中的 rollout ID」与「找不到 rollout 的索引 ID」合并查询 SQLite。
+    let mut ids_to_check_in_sqlite = HashSet::<String>::new();
+    for item in &resolved_rollouts {
+        if item.related_ids.iter().any(|id| jsonl_all_ids.contains(id)) {
+            continue;
+        }
+        ids_to_check_in_sqlite.extend(item.related_ids.iter().cloned());
+    }
+    for id in &jsonl_index_ids {
+        if !rollout_ids.contains(id) {
+            ids_to_check_in_sqlite.insert(id.clone());
+        }
+    }
+
+    let mut sqlite_known_ids = HashSet::<String>::new();
+    if !ids_to_check_in_sqlite.is_empty()
+        && let Ok(db_paths) = sqlite_paths(home)
+    {
+        for db_path in db_paths {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(audit);
+            }
+            if let Ok(meta) = fs::symlink_metadata(&db_path)
+                && crate::fs_util::is_symlink_or_reparse_point(&meta)
+            {
+                audit.linked_session_paths.push(db_path);
+                continue;
+            }
+            let remaining = ids_to_check_in_sqlite
+                .difference(&sqlite_known_ids)
+                .cloned()
+                .collect::<HashSet<_>>();
+            if remaining.is_empty() {
+                break;
+            }
+            if let Ok(scan) = sqlite_thread_ids(&db_path, &remaining) {
+                sqlite_known_ids.extend(scan.ids);
+            }
+        }
+    }
+
+    for item in resolved_rollouts {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(audit);
+        }
+        let is_indexed = item
+            .related_ids
+            .iter()
+            .any(|id| jsonl_all_ids.contains(id) || sqlite_known_ids.contains(id));
+        if is_indexed {
+            continue;
+        }
+        // 头部记录的会话已登记时，该文件是现存会话的历史分段，不是孤立正文。
+        let (header_id, header_cwd) = if item.cached_cwd.is_some() {
+            (item.session_id.clone(), item.cached_cwd.clone())
+        } else {
+            read_rollout_header_meta(&item.path)
+        };
+        if header_id
+            .as_ref()
+            .is_some_and(|id| !item.related_ids.contains(id) && header_registered(home, id, &jsonl_all_ids))
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&item.path) else {
+            continue;
+        };
+        let session_id = item
+            .session_id
+            .or(header_id)
+            .unwrap_or_else(|| "未知会话标识".to_string());
+        let last_active_ms = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+        audit.orphan_rollouts.push(OrphanRolloutRecord {
+            session_id,
+            project: header_cwd,
+            last_active_ms,
+            file_path: item.path,
+            archived: item.archived,
+            size_bytes: meta.len(),
+        });
+    }
+
+    audit.missing_rollout_index_entries = jsonl_index_ids
+        .into_iter()
+        .filter(|id| !rollout_ids.contains(id) && !sqlite_known_ids.contains(id))
+        .count();
+
+    Ok(audit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

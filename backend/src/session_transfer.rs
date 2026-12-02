@@ -34,6 +34,70 @@ pub const SESSION_TRANSFER_CHUNK_BYTES: usize = 256 * 1024;
 static IMPORT_TRANSFER_LOCKS: OnceLock<Mutex<HashMap<Uuid, Weak<Mutex<()>>>>> = OnceLock::new();
 static TRANSFER_DIRECTORY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static IMPORT_COMMIT_LOCK: Mutex<()> = Mutex::new(());
+static ACTIVE_TRANSFERS: OnceLock<Mutex<HashMap<PathBuf, ActiveTransferState>>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveTransferState {
+    last_activity: SystemTime,
+    in_flight_ops: usize,
+}
+
+fn active_transfers() -> &'static Mutex<HashMap<PathBuf, ActiveTransferState>> {
+    ACTIVE_TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_active_transfer(path: &Path) {
+    let mut guard = active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(
+        path.to_path_buf(),
+        ActiveTransferState {
+            last_activity: SystemTime::now(),
+            in_flight_ops: 0,
+        },
+    );
+}
+
+fn unregister_active_transfer(path: &Path) {
+    let mut guard = active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(path);
+}
+
+struct ActiveTransferOpGuard {
+    path: PathBuf,
+}
+
+impl ActiveTransferOpGuard {
+    fn enter(path: &Path) -> Self {
+        let mut guard = active_transfers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(path.to_path_buf()).or_insert(ActiveTransferState {
+            last_activity: SystemTime::now(),
+            in_flight_ops: 0,
+        });
+        entry.last_activity = SystemTime::now();
+        entry.in_flight_ops = entry.in_flight_ops.saturating_add(1);
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for ActiveTransferOpGuard {
+    fn drop(&mut self) {
+        let mut guard = active_transfers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(&self.path) {
+            entry.in_flight_ops = entry.in_flight_ops.saturating_sub(1);
+            entry.last_activity = SystemTime::now();
+        }
+    }
+}
 
 struct LimitedWriter<W> {
     inner: W,
@@ -174,6 +238,7 @@ pub fn start_export_transfer(home: &Path, session_id: &str) -> Result<SessionExp
         }
     };
 
+    register_active_transfer(&path);
     Ok(SessionExportStartResult {
         status: "ready",
         transfer_id,
@@ -190,6 +255,7 @@ pub fn read_export_transfer_chunk(
     offset: u64,
 ) -> Result<SessionTransferChunkResult> {
     let path = transfer_path(home, TransferKind::Export, transfer_id)?;
+    let _op_guard = ActiveTransferOpGuard::enter(&path);
     let mut file =
         File::open(&path).with_context(|| format!("找不到会话导出传输：{}", path.display()))?;
     let size = file.metadata()?.len();
@@ -213,6 +279,8 @@ pub fn read_export_transfer_chunk(
 }
 
 pub fn finish_export_transfer(home: &Path, transfer_id: &str) -> Result<()> {
+    let path = transfer_path(home, TransferKind::Export, transfer_id)?;
+    unregister_active_transfer(&path);
     remove_transfer_file(home, TransferKind::Export, transfer_id)
 }
 
@@ -225,6 +293,7 @@ pub fn start_import_transfer(home: &Path) -> Result<SessionImportStartResult> {
     let path = transfer_path(home, TransferKind::Import, &transfer_id)?;
     create_transfer_file(&path)
         .with_context(|| format!("创建会话导入临时文件失败：{}", path.display()))?;
+    register_active_transfer(&path);
     Ok(SessionImportStartResult {
         status: "ready",
         transfer_id,
@@ -268,6 +337,7 @@ pub fn append_import_transfer_chunk(
     let directory = prepare_transfer_directory(home)?;
     ensure_transfer_capacity(transfer_directory_usage(&directory)?, 0, bytes.len() as u64)?;
     let path = transfer_path(home, TransferKind::Import, transfer_id)?;
+    let _op_guard = ActiveTransferOpGuard::enter(&path);
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -296,26 +366,30 @@ pub fn finish_import_transfer(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = transfer_path(home, TransferKind::Import, transfer_id)?;
-    let result = (|| -> Result<SessionImportResult> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("找不到会话导入传输：{}", path.display()))?;
-        let size = file.metadata()?.len();
-        if size == 0 {
-            anyhow::bail!("会话导入文件为空");
-        }
-        if size > SESSION_TRANSFER_MAX_BYTES {
-            anyhow::bail!("会话导入文件超过大小限制");
-        }
-        file.sync_all()
-            .with_context(|| format!("保存会话导入临时文件失败：{}", path.display()))?;
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let bundle = read_session_bundle_metadata(&mut reader)
-            .context("数据文件不是有效的 Codey 会话 JSON")?;
-        import_session_bundle(home, project_path, bundle, JsonStringReader::new(reader))
-    })();
+    let result = {
+        let _op_guard = ActiveTransferOpGuard::enter(&path);
+        (|| -> Result<SessionImportResult> {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("找不到会话导入传输：{}", path.display()))?;
+            let size = file.metadata()?.len();
+            if size == 0 {
+                anyhow::bail!("会话导入文件为空");
+            }
+            if size > SESSION_TRANSFER_MAX_BYTES {
+                anyhow::bail!("会话导入文件超过大小限制");
+            }
+            file.sync_all()
+                .with_context(|| format!("保存会话导入临时文件失败：{}", path.display()))?;
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let bundle = read_session_bundle_metadata(&mut reader)
+                .context("数据文件不是有效的 Codey 会话 JSON")?;
+            import_session_bundle(home, project_path, bundle, JsonStringReader::new(reader))
+        })()
+    };
+    unregister_active_transfer(&path);
     let _ = fs::remove_file(&path);
     result
 }
@@ -325,6 +399,8 @@ pub fn abort_import_transfer(home: &Path, transfer_id: &str) -> Result<()> {
     let _transfer_guard = transfer_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = transfer_path(home, TransferKind::Import, transfer_id)?;
+    unregister_active_transfer(&path);
     remove_transfer_file(home, TransferKind::Import, transfer_id)
 }
 
@@ -1280,6 +1356,288 @@ fn remove_transfer_file(home: &Path, kind: TransferKind, transfer_id: &str) -> R
     let path = transfer_path(home, kind, transfer_id)?;
     crate::fs_util::remove_file_if_exists(&path)
         .with_context(|| format!("清理会话传输临时文件失败：{}", path.display()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SessionTransferFileStatus {
+    CleanableStale {
+        kind_label: &'static str,
+        fingerprint: crate::fs_util::FileFingerprint,
+        size_bytes: u64,
+    },
+    ProtectedInUse {
+        reason: String,
+        size_bytes: u64,
+    },
+    ProtectedUnverified {
+        reason: String,
+        size_bytes: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionTransferScannedEntry {
+    pub path: PathBuf,
+    pub status: SessionTransferFileStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteTransferOutcome {
+    Cleaned(u64),
+    Skipped(String),
+}
+
+fn parse_known_transfer_part_name(file_name: &str) -> Option<(TransferKind, Uuid)> {
+    let stem = file_name.strip_suffix(".part")?;
+    if let Some(rest) = stem.strip_prefix("export-") {
+        Some((TransferKind::Export, Uuid::parse_str(rest).ok()?))
+    } else if let Some(rest) = stem.strip_prefix("import-") {
+        Some((TransferKind::Import, Uuid::parse_str(rest).ok()?))
+    } else {
+        None
+    }
+}
+
+fn transfer_file_lock_contended(path: &Path) -> bool {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(false);
+    match options.open(path) {
+        Ok(file) => match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                let _ = fs2::FileExt::unlock(&file);
+                false
+            }
+            Err(_) => true,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        // 只读或权限受限时不在扫描期误判为锁占用，交由年龄与活动表继续判断；Windows 独占句柄打开会在此报错并视为占用。
+        Err(error) => {
+            #[cfg(windows)]
+            {
+                const ERROR_SHARING_VIOLATION: i32 = 32;
+                const ERROR_LOCK_VIOLATION: i32 = 33;
+                matches!(
+                    error.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = error;
+                false
+            }
+        }
+    }
+}
+
+fn active_transfer_busy_reason(path: &Path, now: SystemTime) -> Option<&'static str> {
+    let guard = active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state = guard.get(path)?;
+    if state.in_flight_ops > 0 {
+        return Some("会话导入/导出分块读写正在进行中");
+    }
+    let active_recently = now
+        .duration_since(state.last_activity)
+        .map_or(true, |age| age < SESSION_TRANSFER_MAX_AGE);
+    if active_recently {
+        return Some("会话导入/导出任务尚未结束（未满 6 小时保留时限）");
+    }
+    None
+}
+
+/// 纯只读扫描会话传输目录，绝不创建目录或触发 `prepare_transfer_directory` 的自动清理。
+pub(crate) fn inspect_transfer_files_readonly(
+    home: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<SessionTransferScannedEntry>> {
+    use std::sync::atomic::Ordering;
+
+    let directory = home.join(SESSION_TRANSFER_DIR);
+    match fs::symlink_metadata(&directory) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) => {
+            return Ok(vec![SessionTransferScannedEntry {
+                path: directory,
+                status: SessionTransferFileStatus::ProtectedUnverified {
+                    reason: "会话传输目录为符号链接，已拒绝跟随".to_string(),
+                    size_bytes: 0,
+                },
+            }]);
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Ok(vec![SessionTransferScannedEntry {
+                path: directory,
+                status: SessionTransferFileStatus::ProtectedUnverified {
+                    reason: "会话传输路径不是普通目录".to_string(),
+                    size_bytes: meta.len(),
+                },
+            }]);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+
+    let now = SystemTime::now();
+    let mut results = Vec::new();
+    for entry in fs::read_dir(&directory)? {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedUnverified {
+                    reason: "非普通暂存文件或包含链接，保留原状".to_string(),
+                    size_bytes: 0,
+                },
+            });
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some((kind, _uuid)) = file_name
+            .to_str()
+            .and_then(parse_known_transfer_part_name)
+        else {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedUnverified {
+                    reason: "文件名不属于已知会话导入/导出 .part 暂存格式".to_string(),
+                    size_bytes: meta.len(),
+                },
+            });
+            continue;
+        };
+        let kind_label = match kind {
+            TransferKind::Export => "会话导出暂存",
+            TransferKind::Import => "会话导入暂存",
+        };
+        if let Some(reason) = active_transfer_busy_reason(&path, now) {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedInUse {
+                    reason: reason.to_string(),
+                    size_bytes: meta.len(),
+                },
+            });
+            continue;
+        }
+        if transfer_file_lock_contended(&path) {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedInUse {
+                    reason: "暂存文件正被进程持锁占用".to_string(),
+                    size_bytes: meta.len(),
+                },
+            });
+            continue;
+        }
+        let age_ok = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= SESSION_TRANSFER_MAX_AGE);
+        if !age_ok {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedInUse {
+                    reason: "距最后修改未满 6 小时保留时限，可能仍有传输续接".to_string(),
+                    size_bytes: meta.len(),
+                },
+            });
+            continue;
+        }
+        results.push(SessionTransferScannedEntry {
+            path,
+            status: SessionTransferFileStatus::CleanableStale {
+                kind_label,
+                fingerprint: crate::fs_util::FileFingerprint::from_metadata(&meta),
+                size_bytes: meta.len(),
+            },
+        });
+    }
+    results.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(results)
+}
+
+/// 在目录互斥与导入锁保护下重新核对归属、指纹、年龄与占用后永久删除单个 `.part` 文件。
+pub(crate) fn delete_verified_transfer_file(
+    home: &Path,
+    target_path: &Path,
+    expected: &crate::fs_util::FileFingerprint,
+) -> std::io::Result<DeleteTransferOutcome> {
+    let Some((kind, transfer_id)) = target_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_known_transfer_part_name)
+    else {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "目标不是已知会话传输 .part 文件".to_string(),
+        ));
+    };
+    let import_lock = if matches!(kind, TransferKind::Import) {
+        import_transfer_lock(&transfer_id.to_string()).ok()
+    } else {
+        None
+    };
+    let _import_guard = import_lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let _directory_guard = transfer_directory_lock();
+
+    let meta = match crate::fs_util::ensure_managed_non_symlink_path(home, target_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            unregister_active_transfer(target_path);
+            return Ok(DeleteTransferOutcome::Skipped("暂存文件已不存在".to_string()));
+        }
+        Err(error) => {
+            return Ok(DeleteTransferOutcome::Skipped(format!(
+                "路径核验未通过：{error}"
+            )));
+        }
+    };
+    if !meta.is_file() {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "目标已不再是普通文件".to_string(),
+        ));
+    }
+    let current_fp = crate::fs_util::FileFingerprint::from_metadata(&meta);
+    if &current_fp != expected {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "扫描后暂存文件已被修改或替换".to_string(),
+        ));
+    }
+    let now = SystemTime::now();
+    if let Some(reason) = active_transfer_busy_reason(target_path, now) {
+        return Ok(DeleteTransferOutcome::Skipped(reason.to_string()));
+    }
+    if transfer_file_lock_contended(target_path) {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "暂存文件已被重新占用".to_string(),
+        ));
+    }
+    let age_ok = meta
+        .modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= SESSION_TRANSFER_MAX_AGE);
+    if !age_ok {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "暂存文件最后修改时间已更新，未满 6 小时".to_string(),
+        ));
+    }
+    fs::remove_file(target_path)?;
+    unregister_active_transfer(target_path);
+    Ok(DeleteTransferOutcome::Cleaned(meta.len()))
 }
 
 pub(crate) fn checked_rollout_path(home: &Path, rollout_path: &Path) -> Result<PathBuf> {

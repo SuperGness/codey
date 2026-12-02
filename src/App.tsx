@@ -23,6 +23,7 @@ import { UsageAnalysisHeader, UsageAnalysisPanel } from "./UsageAnalysisPanel";
 import { OperationsPanel } from "./OperationsPanel";
 import { CodeyPluginsSection } from "./CodeyPluginsSection";
 import { CodexExtensionsPage, type ExtensionTransport } from "./features/codex-extensions";
+import { StorageCleanupPage } from "./features/storage-cleanup";
 import {
   getNotificationChannelDefinition,
 } from "./notifications";
@@ -35,7 +36,7 @@ import { customContextRestoredNote, subagentUpdateNote, type ModelRuntimeUpdate 
 import { PromptOptimizationCard } from "./PromptOptimizationCard";
 import { CodeyBrandMark, SettingsModalShell, ToastContainerReadyContext } from "./SettingsModalShell";
 import { SettingsPageHeader } from "./SettingsPageHeader";
-import { SettingsLayout } from "./SettingsLayout";
+import { SettingsLayout, type SettingsPageId } from "./SettingsLayout";
 import { useModelSelection } from "./useModelSelection";
 import { useRuntimeStatus } from "./useRuntimeStatus";
 import { configApplyNotice } from "./configApply";
@@ -181,6 +182,12 @@ export function App({
   const [loadFailed, setLoadFailed] = useState(false);
   const [configRepairNotice, setConfigRepairNotice] = useState<{ tone: "info" | "success" | "error"; text: string } | null>(null);
   const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
+  const [navRequest, setNavRequest] = useState<{ page: SettingsPageId; seq: number } | null>(null);
+  const handleOpenStorageCleanup = useCallback(() => {
+    setSystemSettingsOpen(false);
+    setUsageAnalysisOpen(false);
+    setNavRequest((prev) => ({ page: "storageCleanup", seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
   const popupContainer = modalContainer ?? null;
   const noticeController = useAppNoticeController();
   const confirmationController = useConfirmationController();
@@ -1615,6 +1622,7 @@ export function App({
         contentRef={settingsScroll}
         contentFooter={saveBar}
         sidebarFooter={sidebarFooter}
+        navigationRequest={navRequest}
         sections={{
           overview: (active) => (
             <>
@@ -1712,6 +1720,9 @@ export function App({
           skills: (active) => (
             <CodexExtensionsPage kind="skill" active={active} request={extensionRequest} container={popupContainer} />
           ),
+          storageCleanup: (active) => (
+            <StorageCleanupPage active={active} container={popupContainer} />
+          ),
         }}
       />
 
@@ -1775,6 +1786,7 @@ export function App({
         configRepairNotice={configRepairNotice}
         codeyUpdatePolicy={config.codeyUpdatePolicy}
         onCodeyUpdatePolicyChange={handleChangeUpdatePolicy}
+        onOpenStorageCleanup={handleOpenStorageCleanup}
       />
     </main>
   );

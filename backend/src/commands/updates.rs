@@ -1291,6 +1291,58 @@ fn update_download_dir(store: &ConfigStore) -> Result<PathBuf, String> {
     Ok(parent.join("updates"))
 }
 
+static ACTIVE_UPDATE_DOWNLOADS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::OnceLock::new();
+
+fn active_update_downloads_set() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    ACTIVE_UPDATE_DOWNLOADS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+struct ActiveUpdateDownloadGuard {
+    temp_path: PathBuf,
+    dir_path: PathBuf,
+}
+
+impl ActiveUpdateDownloadGuard {
+    fn enter(dir_path: &Path, temp_path: &Path) -> Self {
+        let mut set = active_update_downloads_set()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.insert(dir_path.to_path_buf());
+        set.insert(temp_path.to_path_buf());
+        Self {
+            temp_path: temp_path.to_path_buf(),
+            dir_path: dir_path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for ActiveUpdateDownloadGuard {
+    fn drop(&mut self) {
+        let mut set = active_update_downloads_set()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.temp_path);
+        set.remove(&self.dir_path);
+    }
+}
+
+pub(crate) fn is_update_path_actively_downloading(path: &Path) -> bool {
+    let set = active_update_downloads_set()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set.contains(path)
+}
+
+#[cfg(test)]
+pub(crate) fn mark_update_downloading_for_test(
+    dir_path: &Path,
+    temp_path: &Path,
+) -> impl Drop + use<> {
+    ActiveUpdateDownloadGuard::enter(dir_path, temp_path)
+}
+
 async fn download_update_asset(
     client: &reqwest::Client,
     store: &ConfigStore,
@@ -1306,6 +1358,7 @@ async fn download_update_asset(
         .map_err(|error| format!("创建更新缓存目录失败：{error}"))?;
     let destination = directory.join(&asset.file_name);
     let temporary = directory.join(format!(".{}.download", asset.file_name));
+    let _active_download_guard = ActiveUpdateDownloadGuard::enter(&directory, &temporary);
     let _ = tokio::fs::remove_file(&temporary).await;
 
     let response = client
@@ -1325,9 +1378,10 @@ async fn download_update_asset(
     }
 
     let verified_download = async {
-        let mut file = tokio::fs::File::create(&temporary)
-            .await
+        let std_file = std::fs::File::create(&temporary)
             .map_err(|error| format!("创建更新缓存文件失败：{error}"))?;
+        let _ = fs2::FileExt::try_lock_exclusive(&std_file);
+        let mut file = tokio::fs::File::from_std(std_file);
         let mut stream = response.bytes_stream();
         let mut hasher = Sha256::new();
         let mut bytes_written = 0u64;

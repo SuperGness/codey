@@ -5,6 +5,8 @@ mod provider;
 pub(crate) mod transport;
 pub(crate) mod turn_state;
 
+pub(crate) use logs::{PluginLogClearOutcome, PluginLogScanState};
+
 #[allow(unused_imports)]
 pub(crate) use provider::{PluginRouteSpec, RouteChange, set_route_handler};
 mod native;
@@ -229,6 +231,112 @@ pub fn clear_logs(id: &str) -> Result<PluginList, String> {
     let manager = manager()?;
     logs::clear(&manager.plugin_directory(id)?)?;
     Ok(manager.list())
+}
+
+pub(crate) struct PluginStorageLogEntry {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_dir: PathBuf,
+    pub scan: Result<logs::PluginLogScanState, String>,
+}
+
+pub(crate) fn inspect_logs_for_cleanup(
+    plugins_root: &Path,
+) -> Result<Vec<PluginStorageLogEntry>, String> {
+    let root_meta = match fs::symlink_metadata(plugins_root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("读取插件根目录失败：{error}")),
+    };
+    if crate::fs_util::is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return Err("插件根目录必须是普通目录，不能是符号链接".into());
+    }
+    let mut known_names = BTreeMap::<String, String>::new();
+    if let Some(lock) = MANAGER.get()
+        && let Ok(guard) = lock.lock()
+        && let Ok(checked) = checked_directory(plugins_root)
+        && guard.root == checked
+    {
+        for (id, record) in &guard.state.plugins {
+            known_names.insert(id.clone(), record.manifest.name.clone());
+        }
+    } else {
+        let state_path = plugins_root.join("state.json");
+        if let Ok(meta) = fs::symlink_metadata(&state_path)
+            && meta.is_file()
+            && !crate::fs_util::is_symlink_or_reparse_point(&meta)
+            && meta.len() <= MAX_STATE_BYTES
+            && let Ok(bytes) = fs::read(&state_path)
+            && let Ok(state) = serde_json::from_slice::<State>(&bytes)
+        {
+            for (id, record) in state.plugins {
+                if package::valid_id(&id) {
+                    known_names.insert(id, record.manifest.name);
+                }
+            }
+        }
+    }
+
+    let installed_dir = plugins_root.join("installed");
+    match fs::symlink_metadata(&installed_dir) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_dir() => {
+            return Err("插件安装目录必须是普通目录，不能是符号链接".into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("读取插件安装目录失败：{error}")),
+    }
+
+    let mut entries = Vec::new();
+    let dir_iter =
+        fs::read_dir(&installed_dir).map_err(|error| format!("遍历插件安装目录失败：{error}"))?;
+    for entry in dir_iter {
+        let entry = entry.map_err(|error| format!("读取插件目录项失败：{error}"))?;
+        let raw_id = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        // 系统生成的隐藏文件（如 .DS_Store、desktop.ini）不是插件目录。
+        if raw_id.starts_with('.') || raw_id.eq_ignore_ascii_case("desktop.ini") {
+            continue;
+        }
+        if !package::valid_id(&raw_id) {
+            entries.push(PluginStorageLogEntry {
+                plugin_id: raw_id.clone(),
+                plugin_name: raw_id,
+                plugin_dir: path,
+                scan: Err("插件目录名不符合已知插件 ID 规范".into()),
+            });
+            continue;
+        }
+        let plugin_name = known_names
+            .get(&raw_id)
+            .cloned()
+            .unwrap_or_else(|| raw_id.clone());
+        let scan = logs::inspect(&path);
+        if matches!(scan, Ok(logs::PluginLogScanState::Empty)) {
+            continue;
+        }
+        entries.push(PluginStorageLogEntry {
+            plugin_id: raw_id,
+            plugin_name,
+            plugin_dir: path,
+            scan,
+        });
+    }
+    entries.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+    Ok(entries)
+}
+
+pub(crate) fn clear_logs_for_cleanup(
+    plugins_root: &Path,
+    plugin_id: &str,
+) -> Result<logs::PluginLogClearOutcome, String> {
+    if !package::valid_id(plugin_id) {
+        return Err("插件 ID 无效".into());
+    }
+    let root = checked_directory(plugins_root)?;
+    let installed = checked_child_directory(&root, "installed", false)?;
+    let plugin_dir = checked_child_directory(&installed, plugin_id, false)?;
+    logs::clear_measuring_bytes(&plugin_dir)
 }
 /// 停止接受新调用；已取得实例引用的请求完成后销毁实例。库映射保留至进程退出。
 pub fn shutdown() {

@@ -1,6 +1,7 @@
-import { useId, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useState, type ReactNode, type RefObject } from "react";
 import {
   IconBook2,
+  IconDatabaseExport,
   IconLayoutDashboard,
   IconPlugConnected,
   IconRoute,
@@ -18,9 +19,10 @@ const SETTINGS_PAGES = [
   { id: "plugins", title: "Codey 插件", icon: IconPlugConnected, group: "扩展生态" },
   { id: "mcp", title: "MCP 管理", icon: IconServer, group: "扩展生态" },
   { id: "skills", title: "Skill 管理", icon: IconBook2, group: "扩展生态" },
+  { id: "storageCleanup", title: "存储清理", icon: IconDatabaseExport, group: "系统维护" },
 ] as const;
 
-const SETTINGS_GROUPS = ["核心配置", "扩展生态"] as const;
+const SETTINGS_GROUPS = ["核心配置", "扩展生态", "系统维护"] as const;
 const SETTINGS_GROUP_ENTRIES = SETTINGS_GROUPS.map(
   (group) => [group, SETTINGS_PAGES.filter((page) => page.group === group)] as const,
 );
@@ -34,7 +36,7 @@ const MENU_NAVIGATION_KEYS = new Set([
   "End",
 ]);
 
-type SettingsPageId = (typeof SETTINGS_PAGES)[number]["id"];
+export type SettingsPageId = (typeof SETTINGS_PAGES)[number]["id"];
 type SettingsSection = ReactNode | ((active: boolean) => ReactNode);
 
 type SettingsLayoutProps = {
@@ -46,6 +48,7 @@ type SettingsLayoutProps = {
   /** 浮在内容区底部的操作条，例如未保存更改提示。 */
   contentFooter?: ReactNode;
   contentRef?: RefObject<HTMLDivElement | null>;
+  navigationRequest?: { page: SettingsPageId; seq: number } | null;
 };
 
 function SettingsPageContent({ children, contentRef, labelledBy }: {
@@ -70,7 +73,7 @@ function SettingsPageContent({ children, contentRef, labelledBy }: {
   );
 }
 
-export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentFooter, contentRef, hidden = false }: SettingsLayoutProps) {
+export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentFooter, contentRef, hidden = false, navigationRequest }: SettingsLayoutProps) {
   const [activePage, setActivePage] = useState<SettingsPageId>("overview");
   const [visitedPages, setVisitedPages] = useState<ReadonlySet<SettingsPageId>>(
     () => new Set(["overview"]),
@@ -81,6 +84,11 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
     setVisitedPages((visited) => visited.has(page) ? visited : new Set([...visited, page]));
     setActivePage(page);
   }
+
+  useEffect(() => {
+    if (!navigationRequest) return;
+    selectPage(navigationRequest.page);
+  }, [navigationRequest]);
 
   function handleMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     if (!MENU_NAVIGATION_KEYS.has(event.key)) return;

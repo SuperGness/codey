@@ -199,6 +199,36 @@ impl PatchCache {
         self.prune_to(MAX_CACHE_BYTES, MAX_CACHE_ENTRIES);
     }
 
+    pub(super) fn acquire_cleanup_guard(&self) -> Option<PatchCacheCleanupGuard<'_>> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if self
+                .pruning
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(PatchCacheCleanupGuard { cache: self });
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(super) fn remove_unchanged_keys(&self, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .unchanged_entries
+            .write()
+            .expect("unchanged cache index poisoned");
+        for key in keys {
+            guard.remove(key);
+        }
+    }
+
     /// 删掉其他补丁版本的条目，并按最近使用时间把总量和条目数压到上限以内。
     pub(super) fn prune_to(&self, max_bytes: u64, max_entries: usize) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -317,4 +347,52 @@ pub(super) fn store_entry(dir: &Path, name: &str, patch: Option<StoredPatch>) ->
 
 fn write_atomically(path: &Path, contents: &[u8]) -> Result<()> {
     crate::fs_util::atomic_write(path, contents).map_err(anyhow::Error::msg)
+}
+
+pub(super) struct PatchCacheCleanupGuard<'a> {
+    cache: &'a PatchCache,
+}
+
+impl Drop for PatchCacheCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.cache.pruning.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn is_known_tag_prefix(name: &str) -> Option<(&str, &str)> {
+    let (tag, rest) = name.split_once('-')?;
+    if tag.len() == 16
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && !rest.is_empty()
+    {
+        Some((tag, rest))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn recognized_patch_cache_entry_base(file_name: &str) -> Option<String> {
+    if let Some((tag, rest)) = is_known_tag_prefix(file_name) {
+        if rest == "asset-scan.json" {
+            return Some(file_name.to_string());
+        }
+        if let Some(asset) = rest.strip_suffix(".meta.json")
+            && cacheable_asset_name(asset)
+        {
+            return Some(format!("{tag}-{asset}"));
+        }
+        if cacheable_asset_name(rest) {
+            return Some(file_name.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn is_recognized_patch_cache_temp(file_name: &str) -> bool {
+    let Some(stripped) = file_name.strip_prefix('.') else {
+        return false;
+    };
+    file_name.ends_with(".tmp") && is_known_tag_prefix(stripped).is_some()
 }

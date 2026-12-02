@@ -23,9 +23,9 @@ pub(crate) use collector::{
 #[cfg(test)]
 pub(crate) use query::query_route_request_log_stats;
 pub(crate) use query::{
-    RouteRequestLogModelAliases, clear_route_request_log_files, last_turn_recorded_stats,
-    query_route_request_log_models, query_route_request_log_stats_with_model_aliases,
-    query_route_request_logs,
+    RouteRequestLogModelAliases, clear_route_request_log_files, inspect_route_request_log_files,
+    last_turn_recorded_stats, query_route_request_log_models,
+    query_route_request_log_stats_with_model_aliases, query_route_request_logs,
 };
 
 const SCHEMA_VERSION: u8 = 14;
@@ -526,6 +526,7 @@ pub(crate) struct RouteRequestLogClearResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub removed_file_count: usize,
+    pub removed_bytes: u64,
     pub removed_files: Vec<String>,
     pub recording_enabled: bool,
     pub recording_active: bool,
@@ -542,6 +543,7 @@ impl RouteRequestLogClearResult {
             status: "ok",
             message: None,
             removed_file_count: 0,
+            removed_bytes: 0,
             removed_files: Vec::new(),
             recording_enabled,
             recording_active: false,

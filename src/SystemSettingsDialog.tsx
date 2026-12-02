@@ -3,6 +3,7 @@ import { Tabs } from "@heroui/react";
 import {
   IconCheck,
   IconCopy,
+  IconDatabaseExport,
   IconFolder,
   IconHelpCircle,
   IconLoader2 as LoaderCircle,
@@ -37,6 +38,7 @@ export type SystemSettingsDialogProps = {
   configRepairNotice?: { tone: "info" | "success" | "error"; text: string } | null;
   codeyUpdatePolicy: Config["codeyUpdatePolicy"];
   onCodeyUpdatePolicyChange: (policy: Config["codeyUpdatePolicy"]) => void;
+  onOpenStorageCleanup?: () => void;
 };
 
 function SystemSettingsDialogComponent({
@@ -52,6 +54,7 @@ function SystemSettingsDialogComponent({
   configRepairNotice,
   codeyUpdatePolicy,
   onCodeyUpdatePolicyChange,
+  onOpenStorageCleanup,
 }: SystemSettingsDialogProps) {
   const [copied, setCopied] = useState(false);
   const [machineNo, setMachineNo] = useState<string | null>(null);
@@ -295,6 +298,28 @@ function SystemSettingsDialogComponent({
                 }`}
               >
                 {configRepairNotice.text}
+              </div>
+            )}
+            {onOpenStorageCleanup && (
+              <div className="flex items-center justify-between gap-3 border-t border-[var(--codey-border-subtle)] pt-2.5 mt-0.5">
+                <div className="flex flex-col min-w-0">
+                  <span className="text-xs font-semibold text-[var(--codey-text)]">
+                    存储清理
+                  </span>
+                  <span className="text-[11px] text-[var(--codey-muted)] truncate">
+                    查看并永久清理受管缓存、旧更新包、暂存文件与日志
+                  </span>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={isBusy}
+                  onClick={onOpenStorageCleanup}
+                  className="shrink-0 whitespace-nowrap"
+                >
+                  <IconDatabaseExport size={14} aria-hidden="true" />
+                  <span>打开</span>
+                </Button>
               </div>
             )}
           </div>

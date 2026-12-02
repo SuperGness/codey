@@ -18,6 +18,7 @@ mod official_accounts;
 mod plugins;
 mod prompt_optimization;
 mod runtime;
+mod storage_cleanup;
 mod updates;
 mod webhooks;
 mod wechat_claw;
@@ -64,10 +65,10 @@ pub use runtime::{
 };
 use updates::current_update_platform;
 #[cfg(test)]
-pub(crate) use updates::{UpdateAssetInfo, UpdateCheck};
+pub(crate) use updates::{UpdateAssetInfo, UpdateCheck, mark_update_downloading_for_test};
 pub(crate) use updates::{
     UpdateCandidate, UpdateDownload, check_for_update_candidate, download_update_candidate,
-    start_downloaded_update,
+    is_update_path_actively_downloading, start_downloaded_update,
 };
 #[cfg(test)]
 use updates::{UpdateManifest, assess_update_manifest, current_update_arch};
@@ -183,6 +184,8 @@ pub struct AppState {
     #[cfg(test)]
     restart_operation_pending: Notify,
     shutdown_reason: watch::Sender<Option<AppShutdownReason>>,
+    storage_cleanup_scan: Mutex<Option<storage_cleanup::ActiveStorageScan>>,
+    storage_cleanup_snapshot: Mutex<Option<crate::storage_cleanup::ScanSnapshot>>,
 }
 
 struct OfficialAccountProbePrewarm {
@@ -324,6 +327,8 @@ impl AppState {
             #[cfg(test)]
             restart_operation_pending: Notify::new(),
             shutdown_reason,
+            storage_cleanup_scan: Mutex::new(None),
+            storage_cleanup_snapshot: Mutex::new(None),
         }
     }
 
@@ -1285,6 +1290,11 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "open_codey_plugin_logs"
         | "clear_codey_plugin_logs"
         | "invoke_codey_plugin" => native_plugins::invoke(command, &args).await,
+        "scan_storage_cleanup"
+        | "cancel_storage_cleanup_scan"
+        | "get_storage_cleanup_scan_progress"
+        | "execute_storage_cleanup"
+        | "reveal_storage_cleanup_path" => storage_cleanup::invoke(state, command, &args).await,
         _ => Err(format!("未知 Codey API 命令：{command}")),
     };
     result.unwrap_or_else(api_error_message)
@@ -1454,7 +1464,9 @@ async fn query_route_request_log_stats(
     Ok(value)
 }
 
-pub async fn clear_route_request_logs(state: &Arc<AppState>) -> Result<Value, String> {
+pub(crate) async fn clear_route_request_logs_raw(
+    state: &Arc<AppState>,
+) -> crate::route_request_log::RouteRequestLogClearResult {
     // Keep the runtime decision stable while the controller serializes the
     // writer shutdown/delete/restart sequence. This does not stop or lock the
     // request forwarding task itself.
@@ -1484,6 +1496,14 @@ pub async fn clear_route_request_logs(state: &Arc<AppState>) -> Result<Value, St
             ),
         }
     };
+    if result.error.is_none() {
+        crate::conversation_stats::clear_turn_cache();
+    }
+    result
+}
+
+pub async fn clear_route_request_logs(state: &Arc<AppState>) -> Result<Value, String> {
+    let result = clear_route_request_logs_raw(state).await;
     serde_json::to_value(result).map_err(|error| format!("请求日志清理结果序列化失败：{error}"))
 }
 

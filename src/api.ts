@@ -61,6 +61,11 @@ export const CODEY_API_COMMANDS = [
   "clear_codey_plugin_logs",
   "invoke_codey_plugin",
   "codex_extensions",
+  "scan_storage_cleanup",
+  "cancel_storage_cleanup_scan",
+  "get_storage_cleanup_scan_progress",
+  "execute_storage_cleanup",
+  "reveal_storage_cleanup_path",
 ] as const;
 
 export type CodeyApiCommand = (typeof CODEY_API_COMMANDS)[number];

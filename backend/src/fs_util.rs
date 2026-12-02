@@ -237,6 +237,126 @@ pub(crate) fn atomic_write_preserving_permissions(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileFingerprint {
+    pub len: u64,
+    pub modified_ns: Option<u128>,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(windows)]
+    pub creation_time: u64,
+    #[cfg(windows)]
+    pub file_attributes: u32,
+}
+
+impl FileFingerprint {
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Self {
+        let modified_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified_ns,
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(windows)]
+            creation_time: metadata.creation_time(),
+            #[cfg(windows)]
+            file_attributes: metadata.file_attributes(),
+        }
+    }
+
+    /// 只比较文件身份（设备与 inode / 创建时间），忽略大小与修改时间，用于持续写入的数据库文件。
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(windows)]
+        {
+            self.creation_time == other.creation_time
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            true
+        }
+    }
+}
+
+/// 检查元数据是否为符号链接或 Windows 重解析点（含目录 Junction）。
+pub(crate) fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 逐级校验 `target` 位于受管理根目录 `root` 内，且从 `root` 本身到目标的每一级组件均非符号链接或重解析点。
+pub(crate) fn ensure_managed_non_symlink_path(
+    root: &Path,
+    target: &Path,
+) -> std::io::Result<fs::Metadata> {
+    use std::path::Component;
+
+    let rel = target.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("路径超出受管理根目录：{}", target.display()),
+        )
+    })?;
+    let root_meta = fs::symlink_metadata(root)?;
+    if is_symlink_or_reparse_point(&root_meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("受管理根目录不能是链接：{}", root.display()),
+        ));
+    }
+    let mut current = root.to_path_buf();
+    let mut last_meta = root_meta;
+    for component in rel.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                current.push(part);
+                let meta = fs::symlink_metadata(&current)?;
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("拒绝跟随受管理目录内的链接：{}", current.display()),
+                    ));
+                }
+                last_meta = meta;
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("路径包含不允许的相对跳转组件：{}", target.display()),
+                ));
+            }
+        }
+    }
+    Ok(last_meta)
+}
+
 pub(crate) fn read_bounded(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     anyhow::ensure!(

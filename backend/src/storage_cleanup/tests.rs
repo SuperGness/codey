@@ -1,0 +1,1367 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde_json::json;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+use super::*;
+use crate::config::RouteRequestLogConfig;
+use crate::route_request_log::{
+    RouteRequestLogClearResult, RouteRequestLogController, clear_route_request_log_files,
+};
+use crate::session_transfer::start_import_transfer;
+
+struct DirectRequestLogBackend {
+    recording_enabled: bool,
+}
+
+impl RequestLogClearBackend for DirectRequestLogBackend {
+    fn clear_all_request_logs(&self, roots: &StorageCleanupRoots) -> RouteRequestLogClearResult {
+        clear_route_request_log_files(&roots.codey_state_dir, self.recording_enabled)
+    }
+}
+
+struct PrecomputedBackend(RouteRequestLogClearResult);
+
+impl RequestLogClearBackend for PrecomputedBackend {
+    fn clear_all_request_logs(&self, _roots: &StorageCleanupRoots) -> RouteRequestLogClearResult {
+        self.0.clone()
+    }
+}
+
+struct TestSandbox {
+    _temp: TempDir,
+    roots: StorageCleanupRoots,
+    user_project_dir: PathBuf,
+}
+
+impl TestSandbox {
+    fn new(current_version: &str) -> Self {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let codex_home = temp.path().join("codex-home");
+        let codey_config_dir = temp.path().join("codey-config");
+        let codey_state_dir = temp.path().join("codey-state");
+        let user_project_dir = temp.path().join("user-workspace");
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::create_dir_all(&codey_config_dir).unwrap();
+        fs::create_dir_all(&codey_state_dir).unwrap();
+        fs::create_dir_all(&user_project_dir).unwrap();
+        Self {
+            _temp: temp,
+            roots: StorageCleanupRoots {
+                codex_home,
+                codey_config_dir,
+                codey_state_dir,
+                codex_app_data_dir: None,
+                codex_app_logs_dir: None,
+                current_version: current_version.to_string(),
+                available_update_version: None,
+                shutting_down_for_update: false,
+            },
+            user_project_dir,
+        }
+    }
+}
+
+fn snapshot_tree_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if meta.file_type().is_symlink() {
+                out.insert(format!("symlink:{rel}"), Vec::new());
+            } else if meta.is_dir() {
+                out.insert(format!("dir:{rel}"), Vec::new());
+                walk(base, &path, out);
+            } else if meta.is_file() {
+                out.insert(format!("file:{rel}"), fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut map = BTreeMap::new();
+    walk(root, root, &mut map);
+    map
+}
+
+fn set_file_age(path: &Path, age: Duration) {
+    let target_time = SystemTime::now().checked_sub(age).unwrap();
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(target_time).unwrap();
+}
+
+// 场景 1：只扫描、取消扫描或在预览页返回 -> 测试文件内容均保留，实际删除次数为零，不触发已有自动清理函数
+#[test]
+fn scenario_1_scan_cancel_and_preview_return_have_zero_side_effects() {
+    let sb = TestSandbox::new("0.5.0");
+
+    // 1) 超 6 小时的传输残片（若误调 prepare_transfer_directory 会被静默删掉）
+    let transfer_dir = sb.roots.codex_home.join("tmp/codey-session-transfers");
+    fs::create_dir_all(&transfer_dir).unwrap();
+    let stale_part = transfer_dir.join(format!("export-{}.part", Uuid::new_v4()));
+    fs::write(&stale_part, b"partial-export-payload").unwrap();
+    set_file_age(&stale_part, Duration::from_secs(8 * 3600));
+
+    // 2) 缺失正文的会话索引（若误调 session_index_cleanup::cleanup 会写锁、建备份或写 marker）
+    fs::write(
+        sb.roots.codex_home.join("session_index.jsonl"),
+        "{\"id\":\"01900000-0000-7000-8000-000000000001\",\"thread_name\":\"Ghost\",\"updated_at\":\"2026-12-01T00:00:00Z\"}\n",
+    )
+    .unwrap();
+
+    // 3) 无 .lock 文件的插件日志目录（若误以 create(true) 探测会多创建 .lock 文件）
+    let plugin_logs = sb
+        .roots
+        .codey_state_dir
+        .join("codey-plugins/installed/demo-plugin/logs");
+    fs::create_dir_all(&plugin_logs).unwrap();
+    fs::write(plugin_logs.join("host.log"), b"plugin diagnostic line\n").unwrap();
+
+    // 4) 旧更新安装包与页面补丁缓存
+    let old_update_dir = sb.roots.codey_config_dir.join("updates/v0.4.0");
+    fs::create_dir_all(&old_update_dir).unwrap();
+    fs::write(old_update_dir.join("Codey-0.4.0-macos.zip"), b"zip-bytes").unwrap();
+
+    let patch_dir = sb.roots.codey_state_dir.join("renderer-patch-cache");
+    fs::create_dir_all(&patch_dir).unwrap();
+    let tag = "0123456789abcdef";
+    fs::write(
+        patch_dir.join(format!("{tag}-24191.589dcc9878.js")),
+        b"patched",
+    )
+    .unwrap();
+    fs::write(
+        patch_dir.join(format!("{tag}-24191.589dcc9878.js.meta.json")),
+        b"{\"unchanged\":false,\"length\":7}",
+    )
+    .unwrap();
+
+    let before = snapshot_tree_bytes(sb._temp.path());
+
+    // 完整扫描并在预览阶段放弃（丢弃 snapshot）
+    let cancel = CancelFlag::new();
+    let (report, snapshot) =
+        scan_storage_cleanup("scan-1".to_string(), sb.roots.clone(), &cancel).expect("scan ok");
+    assert_eq!(report.recommended.len(), 3);
+    assert_eq!(report.manual.len(), 1);
+    assert!(
+        report
+            .protected
+            .iter()
+            .any(|item| item.category == CleanupCategory::MissingRolloutIndex && item.count == 1)
+    );
+    drop(snapshot);
+
+    // 取消中的扫描立即中断返回 None
+    let cancelled = CancelFlag::new();
+    cancelled.cancel();
+    assert!(
+        scan_storage_cleanup("scan-cancelled".to_string(), sb.roots.clone(), &cancelled).is_none()
+    );
+
+    let after = snapshot_tree_bytes(sb._temp.path());
+    assert_eq!(
+        before, after,
+        "只扫描、取消扫描或预览返回不得删除、修改或新增任何文件（含 .lock / marker / backup）"
+    );
+}
+
+// 场景 2：中断导出与活跃传输同时存在，且保留原会话与用户项目文件
+#[test]
+fn scenario_2_interrupted_and_active_transfers_preserve_sessions_and_user_files() {
+    let sb = TestSandbox::new("0.5.0");
+    let transfer_dir = sb.roots.codex_home.join("tmp/codey-session-transfers");
+    fs::create_dir_all(&transfer_dir).unwrap();
+
+    // 活跃导入传输（刚通过 start_import_transfer 注册）
+    let live_import = start_import_transfer(&sb.roots.codex_home).unwrap();
+    let live_import_path = transfer_dir.join(format!("import-{}.part", live_import.transfer_id));
+    fs::write(&live_import_path, b"in-progress-import").unwrap();
+
+    // 未满 6 小时的近期导出文件
+    let recent_export_path = transfer_dir.join(format!("export-{}.part", Uuid::new_v4()));
+    fs::write(&recent_export_path, b"recent-export").unwrap();
+
+    // 超过 6 小时且无活跃传输的中断导出文件（必须在 start_import_transfer 之后创建，因为 start_import_transfer 自身会清理旧文件）
+    let stale_export_path = transfer_dir.join(format!("export-{}.part", Uuid::new_v4()));
+    let stale_payload = b"abandoned-export-over-6-hours-ago";
+    fs::write(&stale_export_path, stale_payload).unwrap();
+    set_file_age(&stale_export_path, Duration::from_secs(7 * 3600));
+
+    // 原始会话正文与索引
+    let session_id = "01900000-0000-7000-8000-000000000022";
+    let sessions_dir = sb.roots.codex_home.join("sessions/2026/12/02");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let rollout_path = sessions_dir.join(format!("rollout-2026-12-02-{session_id}.jsonl"));
+    let rollout_bytes = format!(
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session_id}\",\"cwd\":\"{}\"}}}}\n",
+        sb.user_project_dir.display()
+    );
+    fs::write(&rollout_path, rollout_bytes.as_bytes()).unwrap();
+    fs::write(
+        sb.roots.codex_home.join("session_index.jsonl"),
+        format!("{{\"id\":\"{session_id}\",\"thread_name\":\"Work\",\"updated_at\":\"2026-12-02T00:00:00Z\"}}\n"),
+    )
+    .unwrap();
+
+    // 用户项目内的 .bak、backup/ 与手动导出文件
+    let user_bak = sb.user_project_dir.join("important.bak");
+    let user_exported = sb.user_project_dir.join("session-export.json");
+    fs::write(&user_bak, b"keep-user-bak").unwrap();
+    fs::write(&user_exported, b"keep-user-export").unwrap();
+
+    let (report, snapshot) =
+        scan_storage_cleanup("scan-2".to_string(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+
+    let rec_transfer = report
+        .recommended
+        .iter()
+        .find(|item| item.id == "session-transfers")
+        .expect("stale transfer recommended");
+    assert!(rec_transfer.default_selected);
+    assert_eq!(rec_transfer.count, 1);
+    assert_eq!(rec_transfer.size_bytes, stale_payload.len() as u64);
+
+    let prot_transfer = report
+        .protected
+        .iter()
+        .find(|item| item.id == "protected:session-transfers")
+        .expect("active transfers protected");
+    assert_eq!(prot_transfer.count, 2);
+    assert!(!prot_transfer.selectable);
+
+    let exec = execute_storage_cleanup(
+        snapshot,
+        &["session-transfers".to_string()],
+        &DirectRequestLogBackend {
+            recording_enabled: false,
+        },
+    );
+    assert_eq!(exec.actual_freed_bytes, stale_payload.len() as u64);
+    assert_eq!(exec.cleaned.len(), 1);
+    assert!(exec.skipped.is_empty());
+    assert!(exec.failed.is_empty());
+
+    assert!(!stale_export_path.exists());
+    assert!(live_import_path.exists());
+    assert!(recent_export_path.exists());
+    assert_eq!(fs::read(&rollout_path).unwrap(), rollout_bytes.as_bytes());
+    assert_eq!(fs::read(&user_bak).unwrap(), b"keep-user-bak");
+    assert_eq!(fs::read(&user_exported).unwrap(), b"keep-user-export");
+}
+
+// 场景 3：旧安装包、待安装包（含授权回退）与可重建页面补丁缓存并存
+#[tokio::test]
+async fn scenario_3_updates_and_patch_cache_protect_pending_and_allow_rebuild() {
+    let mut sb = TestSandbox::new("0.5.0");
+    // 模拟管理员授权回退到 v0.3.0：尽管 0.3.0 < 0.5.0，它也必须作为待安装包受保护！
+    sb.roots.available_update_version = Some("0.3.0".to_string());
+
+    let v040 = sb.roots.codey_config_dir.join("updates/v0.4.0");
+    let v050 = sb.roots.codey_config_dir.join("updates/v0.5.0");
+    let v060 = sb.roots.codey_config_dir.join("updates/v0.6.0");
+    let v030_rollback = sb.roots.codey_config_dir.join("updates/v0.3.0");
+    for dir in [&v040, &v050, &v060, &v030_rollback] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let old_pkg = v040.join("Codey-0.4.0-x64-setup.exe");
+    let old_approval = v040.join("Codey-0.4.0-x64-setup.approval.json");
+    let dead_download = v050.join(".Codey-0.5.0.zip.download");
+    let live_download = v050.join(".Codey-0.5.0-active.zip.download");
+    let future_pkg = v060.join("Codey-0.6.0.zip");
+    let rollback_pkg = v030_rollback.join("Codey-0.3.0.zip");
+
+    fs::write(&old_pkg, b"old-installer-binary-040").unwrap();
+    fs::write(&old_approval, b"{\"latestVersion\":\"0.4.0\"}").unwrap();
+    fs::write(&dead_download, b"interrupted-download").unwrap();
+    fs::write(&live_download, b"currently-downloading").unwrap();
+    fs::write(&future_pkg, b"pending-upgrade-060").unwrap();
+    fs::write(&rollback_pkg, b"pending-rollback-030").unwrap();
+
+    let _dl_guard = crate::commands::mark_update_downloading_for_test(
+        &PathBuf::from("/unused"),
+        &live_download,
+    );
+
+    let patch_dir = sb.roots.codey_state_dir.join("renderer-patch-cache");
+    fs::create_dir_all(&patch_dir).unwrap();
+    let tag = "fedcba9876543210";
+    let cached_js = patch_dir.join(format!("{tag}-1024.aabbccdd.js"));
+    let cached_meta = patch_dir.join(format!("{tag}-1024.aabbccdd.js.meta.json"));
+    let cached_scan = patch_dir.join(format!("{tag}-asset-scan.json"));
+    let inflight_tmp = patch_dir.join(format!(".{tag}-2048.aabbccdd.js.codey-1.tmp"));
+    fs::write(&cached_js, b"YmFzZTY0").unwrap();
+    fs::write(&cached_meta, b"{\"unchanged\":false,\"length\":8}").unwrap();
+    fs::write(&cached_scan, b"{\"candidates\":[]}").unwrap();
+    fs::write(&inflight_tmp, b"writing-now").unwrap();
+
+    let (report, snapshot) =
+        scan_storage_cleanup("scan-3".to_string(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+
+    // 验证组内按大小从大到小排序
+    assert_eq!(report.recommended.len(), 2);
+    assert!(report.recommended[0].size_bytes >= report.recommended[1].size_bytes);
+    assert!(report.recommended.iter().all(|item| item.default_selected));
+
+    let expected_update_bytes = (b"old-installer-binary-040".len()
+        + b"{\"latestVersion\":\"0.4.0\"}".len()
+        + b"interrupted-download".len()) as u64;
+    let expected_cache_bytes = (b"YmFzZTY0".len()
+        + b"{\"unchanged\":false,\"length\":8}".len()
+        + b"{\"candidates\":[]}".len()) as u64;
+
+    let exec = execute_storage_cleanup(
+        snapshot,
+        &["updates".to_string(), "patch-cache".to_string()],
+        &DirectRequestLogBackend {
+            recording_enabled: false,
+        },
+    );
+    assert_eq!(
+        exec.actual_freed_bytes,
+        expected_update_bytes + expected_cache_bytes
+    );
+    assert!(!old_pkg.exists());
+    assert!(!old_approval.exists());
+    assert!(!v040.exists(), "空的旧版本目录应一并清理");
+    assert!(!dead_download.exists());
+
+    // 待安装包、正在下载包、授权回退包与在途 .tmp 均受保护保留
+    assert!(live_download.exists());
+    assert!(future_pkg.exists());
+    assert!(rollback_pkg.exists());
+    assert!(inflight_tmp.exists());
+
+    // 清理后补丁缓存目录可正常重建与读取
+    let rebuilt_meta = patch_dir.join(format!("{tag}-9999.11223344.js.meta.json"));
+    fs::write(
+        &rebuilt_meta,
+        b"{\"unchanged\":true,\"status\":0,\"headers\":[],\"length\":0}",
+    )
+    .unwrap();
+    assert!(rebuilt_meta.exists());
+}
+
+// 场景 4：同时存在过期启动备份、被引用的启动备份、Codey 滚动备份、孤立会话正文和缺失正文的索引
+#[test]
+fn scenario_4_startup_backups_lease_reference_and_session_protections() {
+    let sb = TestSandbox::new("0.5.0");
+
+    // Codey 自身配置与三份滚动配置备份（绝不能进入清理范围）
+    fs::write(sb.roots.codey_config_dir.join("config.json"), b"{}").unwrap();
+    for idx in 1..=3 {
+        fs::write(
+            sb.roots
+                .codey_config_dir
+                .join(format!("config.json.bak.{idx}")),
+            b"{\"rolling\":true}",
+        )
+        .unwrap();
+    }
+
+    // 创建 7 份启动配置备份：1000-1（最旧，但被 codex-lease.json 引用！）、2000-1（第 6 新，唯一可手动清理！）、3000-1..7000-1（最近 5 份保留）
+    let backups_root = sb.roots.codey_config_dir.join("codex-backups");
+    for ts in [1000u64, 2000, 3000, 4000, 5000, 6000, 7000] {
+        let dir = backups_root.join(format!("{ts}-100"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), format!("ts = {ts}\n")).unwrap();
+    }
+    let referenced_oldest = backups_root.join("1000-100");
+    fs::write(
+        sb.roots.codey_config_dir.join("codex-lease.json"),
+        serde_json::to_vec(&json!({
+            "backupDir": referenced_oldest,
+            "runtimeHome": sb.roots.codex_home,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 磁盘有会话正文（普通 + 归档），索引中没有条目
+    let orphan_normal_id = "01900000-0000-7000-8000-000000000041";
+    let orphan_archived_id = "01900000-0000-7000-8000-000000000042";
+    let normal_dir = sb.roots.codex_home.join("sessions/2026/12/02");
+    let archived_dir = sb.roots.codex_home.join("archived_sessions/2026/11/01");
+    fs::create_dir_all(&normal_dir).unwrap();
+    fs::create_dir_all(&archived_dir).unwrap();
+    let orphan_normal_path =
+        normal_dir.join(format!("rollout-2026-12-02-{orphan_normal_id}.jsonl"));
+    let orphan_archived_path =
+        archived_dir.join(format!("rollout-2026-11-01-{orphan_archived_id}.jsonl"));
+    fs::write(
+        &orphan_normal_path,
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{orphan_normal_id}\",\"cwd\":\"/Users/demo/proj-a\"}}}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        &orphan_archived_path,
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{orphan_archived_id}\",\"cwd\":\"/Users/demo/proj-b\"}}}}\n"),
+    )
+    .unwrap();
+
+    // 索引中有 2 条记录找不到正文
+    fs::write(
+        sb.roots.codex_home.join("session_index.jsonl"),
+        concat!(
+            "{\"id\":\"01900000-0000-7000-8000-000000000091\",\"thread_name\":\"Missing1\",\"updated_at\":\"2026-12-01T00:00:00Z\"}\n",
+            "{\"id\":\"01900000-0000-7000-8000-000000000092\",\"thread_name\":\"Missing2\",\"updated_at\":\"2026-12-01T00:00:00Z\"}\n"
+        ),
+    )
+    .unwrap();
+
+    let (report, snapshot) =
+        scan_storage_cleanup("scan-4".to_string(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+
+    // 只有 2000-100 进入需手动选择
+    assert_eq!(report.manual.len(), 1);
+    let backup_item = &report.manual[0];
+    assert_eq!(backup_item.id, "startup-backups");
+    assert!(!backup_item.default_selected);
+    assert_eq!(backup_item.count, 1);
+    assert_eq!(backup_item.children.len(), 1);
+    assert_eq!(backup_item.children[0].id, "startup-backup:2000-100");
+
+    // 孤立正文（普通 + 归档）均在 Protected 且提取出项目与会话标识，可查看位置
+    let orphans: Vec<_> = report
+        .protected
+        .iter()
+        .filter(|item| item.category == CleanupCategory::OrphanSessionRollout)
+        .collect();
+    assert_eq!(orphans.len(), 2);
+    assert!(orphans.iter().all(|item| !item.selectable));
+    assert!(orphans.iter().any(|item| {
+        item.session_meta.as_ref().is_some_and(|m| {
+            m.session_id == orphan_normal_id
+                && m.project.as_deref() == Some("/Users/demo/proj-a")
+                && !m.archived
+        })
+    }));
+    assert!(orphans.iter().any(|item| {
+        item.session_meta.as_ref().is_some_and(|m| {
+            m.session_id == orphan_archived_id
+                && m.project.as_deref() == Some("/Users/demo/proj-b")
+                && m.archived
+        })
+    }));
+    assert!(snapshot.revealable_paths.contains_key(&orphan_normal_path));
+    assert!(
+        snapshot
+            .revealable_paths
+            .contains_key(&orphan_archived_path)
+    );
+
+    // 索引缺失正文按条目数显示且不折算成可释放空间
+    let idx_item = report
+        .protected
+        .iter()
+        .find(|item| item.category == CleanupCategory::MissingRolloutIndex)
+        .expect("missing rollout index item");
+    assert_eq!(idx_item.count, 2);
+    assert_eq!(idx_item.size_bytes, 0);
+    assert!(!idx_item.show_size);
+
+    // 即使调用方恶意把受保护 ID 塞进 selected_item_ids，也绝不会执行删除
+    let exec = execute_storage_cleanup(
+        snapshot,
+        &[
+            "startup-backup:2000-100".to_string(),
+            "protected:startup-backups".to_string(),
+            orphans[0].id.clone(),
+        ],
+        &DirectRequestLogBackend {
+            recording_enabled: false,
+        },
+    );
+    assert_eq!(exec.cleaned.len(), 1);
+    assert_eq!(exec.cleaned[0].id, "startup-backup:2000-100");
+    assert!(!backups_root.join("2000-100").exists());
+    // 恢复引用的 1000-100、最近 5 份 3000..7000、Codey 三份滚动备份及两份孤立会话正文全部完好
+    assert!(referenced_oldest.join("config.toml").exists());
+    for ts in [3000u64, 4000, 5000, 6000, 7000] {
+        assert!(backups_root.join(format!("{ts}-100/config.toml")).exists());
+    }
+    for idx in 1..=3 {
+        assert!(
+            sb.roots
+                .codey_config_dir
+                .join(format!("config.json.bak.{idx}"))
+                .exists()
+        );
+    }
+    assert!(orphan_normal_path.exists());
+    assert!(orphan_archived_path.exists());
+}
+
+// 场景 5：单独清空某插件日志或全部本地请求日志，清理后插件可继续写日志、请求日志采集开关保持一致
+#[tokio::test]
+async fn scenario_5_plugin_logs_and_all_request_logs_preserve_recording_state() {
+    let sb = TestSandbox::new("0.5.0");
+
+    // 准备两个原生插件 alpha 与 beta
+    let plugins_root = sb.roots.codey_state_dir.join("codey-plugins");
+    fs::create_dir_all(plugins_root.join("installed")).unwrap();
+    fs::write(
+        plugins_root.join("state.json"),
+        serde_json::to_vec(&json!({
+            "plugins": {
+                "alpha": {
+                    "manifest": {
+                        "id": "alpha",
+                        "name": "Alpha 插件",
+                        "version": "1.0.0",
+                        "sdkVersion": "0.1.0",
+                        "capabilities": [],
+                        "artifacts": {}
+                    },
+                    "enabled": true,
+                    "directory": "versions/1.0.0"
+                },
+                "beta": {
+                    "manifest": {
+                        "id": "beta",
+                        "name": "Beta 插件",
+                        "version": "1.0.0",
+                        "sdkVersion": "0.1.0",
+                        "capabilities": [],
+                        "artifacts": {}
+                    },
+                    "enabled": true,
+                    "directory": "versions/1.0.0"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    for (id, text) in [
+        ("alpha", &b"alpha-log-entry\n"[..]),
+        ("beta", &b"beta-longer-log-entry\n"[..]),
+    ] {
+        let pdir = plugins_root.join("installed").join(id);
+        fs::create_dir_all(pdir.join("logs")).unwrap();
+        fs::create_dir_all(pdir.join("data")).unwrap();
+        fs::write(pdir.join("config.json"), b"{\"keep\":true}").unwrap();
+        fs::write(pdir.join("data/state.db"), b"plugin-data").unwrap();
+        fs::write(pdir.join("logs/host.log"), text).unwrap();
+        fs::write(pdir.join("logs/plugin.log.1"), text).unwrap();
+    }
+
+    // 启动真实的请求日志采集器（开启状态）并写入初始文件
+    let controller = RouteRequestLogController::with_root(sb.roots.codey_state_dir.clone());
+    let log_cfg = RouteRequestLogConfig {
+        enabled: true,
+        sample_rate_per_million: 1_000_000,
+        ..RouteRequestLogConfig::default()
+    };
+    controller.reconfigure(&log_cfg).await.unwrap();
+    assert!(controller.health().await.active);
+    fs::write(
+        sb.roots.codey_state_dir.join("route-requests.ndjson"),
+        b"{\"requestId\":\"req-1\"}\n",
+    )
+    .unwrap();
+
+    // 第 1 步：只清空 Alpha 插件日志
+    let (report1, snapshot1) =
+        scan_storage_cleanup("scan-5a".to_string(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+    let req_item = report1
+        .manual
+        .iter()
+        .find(|item| item.id == "request-logs")
+        .expect("request logs item present");
+    assert_eq!(req_item.title, "全部本地请求日志");
+    assert!(req_item.impact.contains("历史用量、速度和错误统计一并清空"));
+
+    let exec1 = execute_storage_cleanup(
+        snapshot1,
+        &["plugin-logs:alpha".to_string()],
+        &DirectRequestLogBackend {
+            recording_enabled: true,
+        },
+    );
+    assert_eq!(exec1.cleaned.len(), 1);
+    assert_eq!(
+        exec1.actual_freed_bytes,
+        (b"alpha-log-entry\n".len() * 2) as u64
+    );
+
+    // Alpha 配置与数据保留，且可继续追加新日志；Beta 与请求日志未受影响
+    let alpha_dir = plugins_root.join("installed/alpha");
+    assert_eq!(
+        fs::read(alpha_dir.join("config.json")).unwrap(),
+        b"{\"keep\":true}"
+    );
+    assert_eq!(
+        fs::read(alpha_dir.join("data/state.db")).unwrap(),
+        b"plugin-data"
+    );
+    assert_eq!(
+        fs::metadata(alpha_dir.join("logs/host.log")).unwrap().len(),
+        0
+    );
+    codey_plugin_sdk::append_log(
+        &alpha_dir.join("logs"),
+        "plugin.log",
+        "fresh line after clear",
+    )
+    .unwrap();
+    assert!(
+        fs::metadata(alpha_dir.join("logs/plugin.log"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert!(
+        fs::metadata(plugins_root.join("installed/beta/logs/host.log"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert!(
+        sb.roots
+            .codey_state_dir
+            .join("route-requests.ndjson")
+            .exists()
+    );
+
+    // 第 2 步：单独清理「全部本地请求日志」，验证采集停止 -> 删除 -> 按原开启设置自动恢复采集
+    let (_report2, snapshot2) =
+        scan_storage_cleanup("scan-5b".to_string(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+    let clear_res = controller.clear().await;
+    assert_eq!(clear_res.status, "ok");
+    assert!(clear_res.recording_enabled);
+    assert!(clear_res.recording_active);
+    assert!(clear_res.recording_restarted);
+
+    let exec2 = execute_storage_cleanup(
+        snapshot2,
+        &["request-logs".to_string()],
+        &PrecomputedBackend(clear_res),
+    );
+    assert_eq!(exec2.cleaned.len(), 1);
+    assert!(exec2.actual_freed_bytes > 0);
+    assert_eq!(
+        fs::metadata(sb.roots.codey_state_dir.join("route-requests.ndjson"))
+            .map(|meta| meta.len())
+            .unwrap_or(0),
+        0,
+        "恢复采集后新建的调试日志文件应为空，旧请求记录已彻底清空"
+    );
+    let health_after = controller.health().await;
+    assert!(health_after.enabled);
+    assert!(
+        health_after.active,
+        "清理前采集开启时，清理后采集开关与运行态必须保持一致"
+    );
+
+    // 紧接着重新扫描：空的已重启采集库不应重复出现在待清理列表中
+    let (report3, _) =
+        scan_storage_cleanup("scan-5c".to_string(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+    assert!(
+        report3.manual.iter().all(|item| item.id != "request-logs"),
+        "刚清空且无新记录的活跃请求日志库不应重复展示为待清理"
+    );
+
+    controller.stop().await;
+}
+
+// 场景 6：扫描后文件被替换、重新占用、替换为外部符号链接，核对跳过与再次扫描幂等性
+#[test]
+fn scenario_6_toctou_replacement_relock_symlink_escape_and_rescan_idempotency() {
+    let sb = TestSandbox::new("0.5.0");
+    let outside = tempfile::tempdir().unwrap();
+    let outside_secret = outside.path().join("secret.txt");
+    fs::write(&outside_secret, b"MUST_NEVER_BE_DELETED").unwrap();
+
+    let patch_dir = sb.roots.codey_state_dir.join("renderer-patch-cache");
+    fs::create_dir_all(&patch_dir).unwrap();
+    let tag = "abcdef0123456789";
+    let file_keep_unchanged = patch_dir.join(format!("{tag}-100.11111111.js"));
+    let file_replaced = patch_dir.join(format!("{tag}-200.22222222.js"));
+    let file_turned_symlink = patch_dir.join(format!("{tag}-300.33333333.js"));
+
+    let clean_bytes = b"unchanged-cache-entry";
+    fs::write(&file_keep_unchanged, clean_bytes).unwrap();
+    fs::write(&file_replaced, b"original-before-scan").unwrap();
+    fs::write(&file_turned_symlink, b"original-before-symlink").unwrap();
+
+    // 插件 gamma 日志在扫描时空闲，在执行前被加锁占用
+    let gamma_logs = sb
+        .roots
+        .codey_state_dir
+        .join("codey-plugins/installed/gamma/logs");
+    fs::create_dir_all(&gamma_logs).unwrap();
+    fs::write(gamma_logs.join("plugin.log"), b"gamma-history").unwrap();
+
+    let (_report, snapshot) =
+        scan_storage_cleanup("scan-6".to_string(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+
+    // 扫描完成后模拟并发变化：
+    // (a) 文件内容被替换
+    fs::write(&file_replaced, b"modified-after-scan-longer-payload").unwrap();
+
+    // (b) 缓存文件被替换为指向受管理目录外部的符号链接（Unix）
+    #[cfg(unix)]
+    {
+        fs::remove_file(&file_turned_symlink).unwrap();
+        std::os::unix::fs::symlink(&outside_secret, &file_turned_symlink).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&file_turned_symlink, b"changed-on-non-unix").unwrap();
+    }
+
+    // (c) 插件日志锁被进程持有
+    let lock_file = File::create(gamma_logs.join("plugin.log.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock_file).unwrap();
+
+    // (d) 扫描后新产生的文件（不在快照内，必须留到下次扫描）
+    let newly_created = patch_dir.join(format!("{tag}-400.44444444.js"));
+    fs::write(&newly_created, b"created-after-scan").unwrap();
+
+    let exec = execute_storage_cleanup(
+        snapshot,
+        &["patch-cache".to_string(), "plugin-logs:gamma".to_string()],
+        &DirectRequestLogBackend {
+            recording_enabled: false,
+        },
+    );
+
+    // 仅 file_keep_unchanged 被清理，实际释放大小精确等于它的大小
+    assert_eq!(exec.actual_freed_bytes, clean_bytes.len() as u64);
+    assert_eq!(exec.cleaned.len(), 1);
+    assert_eq!(exec.cleaned[0].affected_count, 1);
+    assert!(!file_keep_unchanged.exists());
+
+    // 变化项、符号链接项和加锁插件日志全部进入 skipped，外部文件与新文件完好无损
+    assert_eq!(exec.skipped.len(), 2);
+    assert!(exec.failed.is_empty());
+    assert_eq!(fs::read(&outside_secret).unwrap(), b"MUST_NEVER_BE_DELETED");
+    assert!(file_replaced.exists());
+    assert!(newly_created.exists());
+    assert_eq!(
+        fs::read(gamma_logs.join("plugin.log")).unwrap(),
+        b"gamma-history"
+    );
+
+    let _ = fs2::FileExt::unlock(&lock_file);
+    drop(lock_file);
+
+    // 再次扫描不会重复累计已删除的 file_keep_unchanged，但会发现残留与新增的缓存文件
+    let (rescan_report, _) = scan_storage_cleanup(
+        "scan-6-rescan".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    let patch_after = rescan_report
+        .recommended
+        .iter()
+        .find(|item| item.id == "patch-cache")
+        .unwrap();
+    let expected_remaining =
+        (b"modified-after-scan-longer-payload".len() + b"created-after-scan".len()) as u64;
+    #[cfg(unix)]
+    assert_eq!(patch_after.size_bytes, expected_remaining);
+}
+
+#[cfg(unix)]
+#[test]
+fn permission_denied_scope_is_reported_without_blocking_other_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // root 用户下 chmod 000 仍可读目录，仅在普通用户权限下断言权限拒绝提示
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let sb = TestSandbox::new("0.5.0");
+    let updates_dir = sb.roots.codey_config_dir.join("updates");
+    fs::create_dir_all(&updates_dir).unwrap();
+    fs::set_permissions(&updates_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let patch_dir = sb.roots.codey_state_dir.join("renderer-patch-cache");
+    fs::create_dir_all(&patch_dir).unwrap();
+    fs::write(
+        patch_dir.join("0123456789abcdef-100.abcdef12.js"),
+        b"cache-ok",
+    )
+    .unwrap();
+
+    let result = scan_storage_cleanup(
+        "scan-perm".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    );
+    // 先恢复权限以保证 TempDir 正常清理
+    fs::set_permissions(&updates_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (report, _) = result.expect("scan continues despite inaccessible updates dir");
+    assert_eq!(report.unscanned_scopes.len(), 1);
+    assert!(report.unscanned_scopes[0].reason.contains("权限"));
+    assert_eq!(report.recommended.len(), 1);
+    assert_eq!(report.recommended[0].id, "patch-cache");
+}
+
+fn write_aged(path: &Path, bytes: &[u8], age: Duration) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+    set_file_age(path, age);
+}
+
+const LEGACY_AGE: Duration = Duration::from_secs(45 * 24 * 3600);
+
+// 旧版本遗留数据、诊断日志副本与 Codex 缓存：按归属与空闲时长分类，删除时逐文件复核指纹
+#[test]
+fn legacy_residues_rotated_logs_and_codex_caches_are_classified_and_rechecked() {
+    let sb = TestSandbox::new("0.5.0");
+    let config = &sb.roots.codey_config_dir;
+    let codex = &sb.roots.codex_home;
+    let state = &sb.roots.codey_state_dir;
+
+    let session_backups = config.join("session-backups");
+    write_aged(
+        &session_backups.join("1-a.json"),
+        b"old-session-backup",
+        LEGACY_AGE,
+    );
+    write_aged(
+        &session_backups.join("nested/2-b.json"),
+        b"nested-backup",
+        LEGACY_AGE,
+    );
+    let legacy_sync = codex.join("backups_state/provider-sync/20260905055047");
+    write_aged(
+        &legacy_sync.join("metadata.json"),
+        br#"{"version":1,"namespace":"provider-sync","managedBy":"Codey provider sync"}"#,
+        LEGACY_AGE,
+    );
+    write_aged(
+        &legacy_sync.join("db/state_5.sqlite"),
+        b"legacy-db-copy",
+        LEGACY_AGE,
+    );
+    let managed_sync = codex.join("backups_state/provider-sync/1788407633237");
+    write_aged(
+        &managed_sync.join("metadata.json"),
+        br#"{"version":1,"namespace":"codey-provider-sync-session-index-cleanup","managedBy":"Codey session index cleanup"}"#,
+        LEGACY_AGE,
+    );
+    let recent_legacy = codex.join("codey-main/main.cjs");
+    write_aged(&recent_legacy, b"still-written", Duration::from_secs(60));
+    let codex_cache = codex.join("cache/codex_apps_tools/catalog.json");
+    write_aged(&codex_cache, b"remote-catalog", Duration::from_secs(60));
+    write_aged(
+        &state.join("codey.log"),
+        b"current-log",
+        Duration::from_secs(1),
+    );
+    write_aged(
+        &state.join("codey.log.1"),
+        b"rotated-log",
+        Duration::from_secs(3600),
+    );
+
+    let progress = ScanProgress::default();
+    let (report, snapshot) = scan_storage_cleanup_with_progress(
+        "scan-legacy".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+        &progress,
+    )
+    .unwrap();
+    let progress = progress.snapshot();
+    assert_eq!(progress.completed, progress.total);
+    assert!(progress.running.is_empty());
+
+    let legacy = report
+        .recommended
+        .iter()
+        .find(|item| item.id == "legacy-residues")
+        .expect("legacy residues are recommended");
+    assert!(legacy.default_selected);
+    let child_ids: Vec<_> = legacy
+        .children
+        .iter()
+        .map(|child| child.id.as_str())
+        .collect();
+    assert!(child_ids.contains(&"legacy-residues:session-backups"));
+    assert!(child_ids.contains(&"legacy-residues:provider-sync-db"));
+    assert!(
+        !legacy
+            .paths
+            .iter()
+            .any(|detail| detail.path.contains("1788407633237"))
+    );
+    assert!(report.protected.iter().any(|item| {
+        item.id == "protected:legacy-residues"
+            && item
+                .paths
+                .iter()
+                .any(|detail| detail.path.contains("codey-main"))
+    }));
+
+    let rotated = report
+        .manual
+        .iter()
+        .find(|item| item.id == "rotated-logs")
+        .unwrap();
+    assert!(!rotated.default_selected);
+    assert_eq!(rotated.size_bytes, b"rotated-log".len() as u64);
+    assert!(report.manual.iter().any(|item| item.id == "codex-caches"));
+
+    let codex_overview = report
+        .overview
+        .iter()
+        .find(|root| root.id == "codex-home")
+        .unwrap();
+    let backups_entry = codex_overview
+        .entries
+        .iter()
+        .find(|entry| entry.name == "backups_state")
+        .unwrap();
+    assert!(backups_entry.cleanable_bytes > 0);
+    assert!(backups_entry.cleanable_bytes < backups_entry.size_bytes);
+    assert!(
+        snapshot
+            .revealable_paths
+            .contains_key(&PathBuf::from(&backups_entry.path))
+    );
+
+    // 扫描后修改一个文件、新增一个文件：两者都必须保留
+    fs::write(
+        session_backups.join("nested/2-b.json"),
+        b"changed-after-scan",
+    )
+    .unwrap();
+    fs::write(session_backups.join("3-new.json"), b"created-after-scan").unwrap();
+
+    let exec = execute_storage_cleanup(
+        snapshot,
+        &["legacy-residues".to_string(), "rotated-logs".to_string()],
+        &PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused")),
+    );
+    assert!(!session_backups.join("1-a.json").exists());
+    assert!(session_backups.join("nested/2-b.json").exists());
+    assert!(session_backups.join("3-new.json").exists());
+    assert!(!legacy_sync.exists());
+    assert!(managed_sync.join("metadata.json").exists());
+    assert!(recent_legacy.exists());
+    assert!(codex_cache.exists());
+    assert!(state.join("codey.log").exists());
+    assert!(!state.join("codey.log.1").exists());
+    assert!(
+        exec.skipped
+            .iter()
+            .any(|item| item.id == "legacy-residues:session-backups:skipped")
+    );
+    assert!(exec.failed.is_empty());
+    assert!(exec.actual_freed_bytes >= (b"old-session-backup".len() + b"rotated-log".len()) as u64);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_directory_containing_symlink_is_protected_and_never_followed() {
+    let sb = TestSandbox::new("0.5.0");
+    let outside = sb.user_project_dir.join("precious.txt");
+    fs::write(&outside, b"user data").unwrap();
+    let legacy = sb.roots.codey_config_dir.join("session-backups");
+    write_aged(&legacy.join("1-a.json"), b"old", LEGACY_AGE);
+    std::os::unix::fs::symlink(&sb.user_project_dir, legacy.join("escape")).unwrap();
+
+    let (report, _) = scan_storage_cleanup(
+        "scan-link".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    assert!(
+        !report
+            .recommended
+            .iter()
+            .any(|item| item.id == "legacy-residues")
+    );
+    assert!(
+        report
+            .protected
+            .iter()
+            .any(|item| item.id == "protected:legacy-residues")
+    );
+    assert!(outside.exists());
+}
+
+const LIVE_ID: &str = "01a00000-0000-7000-8000-00000000000a";
+const DELETED_ID: &str = "01a00000-0000-7000-8000-00000000000b";
+const ROLLOUT_ONLY_ID: &str = "01a00000-0000-7000-8000-00000000000c";
+const INDEXED_ID: &str = "01a00000-0000-7000-8000-00000000000d";
+
+fn history_rows(db: &Path, id: &str) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM thread_items WHERE thread_id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+// 已删除会话的线程历史与数据库空闲页：只删除任何来源都找不到的会话，回收后数据库完整
+#[test]
+fn deleted_session_history_is_removed_and_database_space_reclaimed() {
+    let sb = TestSandbox::new("0.5.0");
+    let codex = &sb.roots.codex_home;
+    let state = rusqlite::Connection::open(codex.join("state_5.sqlite")).unwrap();
+    state
+        .execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);")
+        .unwrap();
+    state
+        .execute("INSERT INTO threads VALUES (?1, '')", [LIVE_ID])
+        .unwrap();
+    drop(state);
+    let rollout = codex.join(format!(
+        "sessions/2026/01/01/rollout-2026-01-01T00-00-00-{ROLLOUT_ONLY_ID}.jsonl.zst"
+    ));
+    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    fs::write(&rollout, b"zst").unwrap();
+    fs::write(
+        codex.join("session_index.jsonl"),
+        format!("{{\"id\":\"{INDEXED_ID}\",\"thread_name\":\"kept\"}}\n"),
+    )
+    .unwrap();
+
+    let db = codex.join("thread_history_1.sqlite");
+    let history = rusqlite::Connection::open(&db).unwrap();
+    history
+        .execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;\
+             CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, item_json TEXT);\
+             CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT);",
+        )
+        .unwrap();
+    let payload = "x".repeat(4096);
+    let filler = "01a00000-0000-7000-8000-0000000000ff";
+    for id in [LIVE_ID, DELETED_ID, ROLLOUT_ONLY_ID, INDEXED_ID, filler] {
+        let rows = if id == DELETED_ID || id == filler {
+            1500
+        } else {
+            20
+        };
+        for n in 0..rows {
+            history
+                .execute(
+                    "INSERT INTO thread_items VALUES (?1, 't', ?2, ?3)",
+                    rusqlite::params![id, n.to_string(), payload],
+                )
+                .unwrap();
+        }
+        history
+            .execute("INSERT INTO thread_turns VALUES (?1, 't')", [id])
+            .unwrap();
+    }
+    // 先删掉一批记录，制造超过阈值的空闲页
+    history
+        .execute("DELETE FROM thread_items WHERE thread_id = ?1", [filler])
+        .unwrap();
+    history
+        .execute("DELETE FROM thread_turns WHERE thread_id = ?1", [filler])
+        .unwrap();
+    history
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(history);
+
+    let models = codex.join("codey-session-models");
+    write_aged(
+        &models.join(format!("{DELETED_ID}.json")),
+        b"{}",
+        Duration::from_secs(3 * 86400),
+    );
+    write_aged(
+        &models.join(format!("{LIVE_ID}.json")),
+        b"{}",
+        Duration::from_secs(3 * 86400),
+    );
+
+    let before = fs::metadata(&db).unwrap().len();
+    let (report, snapshot) = scan_storage_cleanup(
+        "scan-deleted".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    let deleted = report
+        .recommended
+        .iter()
+        .find(|item| item.id == "deleted-sessions")
+        .expect("deleted session data is recommended");
+    let history_child = deleted
+        .children
+        .iter()
+        .find(|child| child.id == "deleted-sessions:history:thread_history_1.sqlite")
+        .unwrap();
+    assert_eq!(history_child.count, 1);
+    assert!(history_child.size_bytes >= 1500 * 4096);
+    assert!(
+        deleted
+            .children
+            .iter()
+            .any(|child| child.id == "deleted-sessions:session-models" && child.count == 1)
+    );
+    assert!(report.recommended.iter().any(|item| {
+        item.id == "database-space"
+            && item
+                .children
+                .iter()
+                .any(|child| child.id == "database-space:thread_history_1.sqlite")
+    }));
+
+    let exec = execute_storage_cleanup(
+        snapshot,
+        &[
+            "deleted-sessions:history:thread_history_1.sqlite".to_string(),
+            "deleted-sessions:session-models".to_string(),
+            "database-space:thread_history_1.sqlite".to_string(),
+        ],
+        &PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused")),
+    );
+    assert!(exec.failed.is_empty());
+    assert_eq!(history_rows(&db, DELETED_ID), 0);
+    for id in [LIVE_ID, ROLLOUT_ONLY_ID, INDEXED_ID] {
+        assert_eq!(history_rows(&db, id), 20, "现存会话 {id} 的历史必须保留");
+    }
+    assert!(fs::metadata(&db).unwrap().len() < before / 2);
+    let check: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    assert!(!models.join(format!("{DELETED_ID}.json")).exists());
+    assert!(models.join(format!("{LIVE_ID}.json")).exists());
+    assert!(exec.actual_freed_bytes >= 1500 * 4096);
+}
+
+// Codex 命令别名目录：锁仍被占用的保留，已退出进程的目录只删除链接本身
+#[cfg(unix)]
+#[test]
+fn codex_alias_dirs_respect_process_locks_and_never_follow_links() {
+    use fs2::FileExt;
+
+    let sb = TestSandbox::new("0.5.0");
+    let target = sb.user_project_dir.join("codex-binary");
+    fs::write(&target, b"binary").unwrap();
+    let arg0 = sb.roots.codex_home.join("tmp/arg0");
+    let exited = arg0.join("codex-arg0Exited");
+    let running = arg0.join("codex-arg0Running");
+    for dir in [&exited, &running] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(".lock"), b"").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("apply_patch")).unwrap();
+    }
+    let held = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(running.join(".lock"))
+        .unwrap();
+    held.lock_exclusive().unwrap();
+
+    let (report, snapshot) = scan_storage_cleanup(
+        "scan-arg0".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    let temp = report
+        .recommended
+        .iter()
+        .find(|item| item.id == "codex-temp")
+        .unwrap();
+    let alias = temp
+        .children
+        .iter()
+        .find(|child| child.id == "codex-temp:arg0")
+        .unwrap();
+    assert_eq!(alias.count, 1);
+
+    let exec = execute_storage_cleanup(
+        snapshot,
+        &["codex-temp".to_string()],
+        &PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused")),
+    );
+    assert!(exec.failed.is_empty());
+    assert!(!exited.exists());
+    assert!(running.join("apply_patch").exists());
+    assert_eq!(fs::read(&target).unwrap(), b"binary");
+    FileExt::unlock(&held).unwrap();
+}
+
+// 受保护条目的手动删除：未二次确认时忽略；确认后只删除可强制删除的部分，引用中的备份和已登记会话保留
+#[test]
+fn protected_items_can_be_force_deleted_only_with_confirmation() {
+    let sb = TestSandbox::new("0.5.0");
+    let backups_root = sb.roots.codey_config_dir.join("codex-backups");
+    for ts in [1000u64, 3000, 4000, 5000, 6000, 7000] {
+        let dir = backups_root.join(format!("{ts}-100"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), format!("ts = {ts}\n")).unwrap();
+    }
+    let referenced = backups_root.join("1000-100");
+    fs::write(
+        sb.roots.codey_config_dir.join("codex-lease.json"),
+        serde_json::to_vec(&json!({ "backupDir": referenced, "runtimeHome": sb.roots.codex_home }))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let free_id = "01900000-0000-7000-8000-000000000051";
+    let registered_id = "01900000-0000-7000-8000-000000000052";
+    let sessions = sb.roots.codex_home.join("sessions/2026/12/02");
+    fs::create_dir_all(&sessions).unwrap();
+    let free_rollout = sessions.join(format!("rollout-2026-12-02-{free_id}.jsonl"));
+    let registered_rollout = sessions.join(format!("rollout-2026-12-02-{registered_id}.jsonl"));
+    for (path, id) in [
+        (&free_rollout, free_id),
+        (&registered_rollout, registered_id),
+    ] {
+        fs::write(
+            path,
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n"),
+        )
+        .unwrap();
+    }
+    let state = rusqlite::Connection::open(sb.roots.codex_home.join("state_5.sqlite")).unwrap();
+    state
+        .execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY);")
+        .unwrap();
+    state
+        .execute("INSERT INTO threads VALUES (?1)", [registered_id])
+        .unwrap();
+    drop(state);
+
+    let backend = PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused"));
+    let (report, snapshot) = scan_storage_cleanup(
+        "scan-force-1".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    let backups = report
+        .protected
+        .iter()
+        .find(|item| item.id == "protected:startup-backups")
+        .unwrap();
+    assert!(backups.overridable);
+    assert!(
+        backups
+            .paths
+            .iter()
+            .any(|detail| detail.locked && detail.path.contains("1000-100"))
+    );
+    let free_item = report
+        .protected
+        .iter()
+        .find(|item| {
+            item.session_meta
+                .as_ref()
+                .is_some_and(|m| m.session_id == free_id)
+        })
+        .unwrap();
+    assert!(free_item.overridable);
+    // 已登记到 Codex 会话表的正文不是孤立正文，不会出现在可删除范围内
+    assert!(!report.protected.iter().any(|item| {
+        item.session_meta
+            .as_ref()
+            .is_some_and(|m| m.session_id == registered_id)
+    }));
+    let ids = vec![backups.id.clone(), free_item.id.clone()];
+
+    // 未二次确认：受保护条目一律忽略
+    let exec = execute_storage_cleanup(snapshot, &ids, &backend);
+    assert!(exec.cleaned.is_empty());
+    assert!(backups_root.join("7000-100").exists());
+    assert!(free_rollout.exists());
+
+    let (_, snapshot) = scan_storage_cleanup(
+        "scan-force-2".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    let exec = execute_storage_cleanup_with_options(snapshot, &ids, &backend, true);
+    assert!(exec.failed.is_empty());
+    for ts in [3000u64, 4000, 5000, 6000, 7000] {
+        assert!(!backups_root.join(format!("{ts}-100")).exists());
+    }
+    assert!(
+        referenced.join("config.toml").exists(),
+        "恢复流程引用的备份必须保留"
+    );
+    assert!(!free_rollout.exists());
+    assert!(
+        registered_rollout.exists(),
+        "已登记到 Codex 的会话正文必须保留"
+    );
+}
+
+// Codex 分页历史会把同一会话续写到 `<会话ID>_<分段ID>` 文件：所属会话已登记时不是孤立正文
+#[test]
+fn history_segments_of_registered_sessions_are_not_flagged_as_orphans() {
+    let sb = TestSandbox::new("0.5.0");
+    let parent = "01a1cf3e-942e-76f0-962b-1230fbcdb821";
+    let segment = "01a1f7b8-a83f-7462-93c9-d58ac785d38e";
+    let lonely = "01a1f7b8-a83f-7462-93c9-d58ac785d39f";
+    fs::write(
+        sb.roots.codex_home.join("session_index.jsonl"),
+        format!("{{\"id\":\"{parent}\",\"thread_name\":\"kept\"}}\n"),
+    )
+    .unwrap();
+    let dir = sb.roots.codex_home.join("sessions/2026/11/20");
+    fs::create_dir_all(&dir).unwrap();
+    let segment_file = dir.join(format!(
+        "rollout-2026-11-20T14-50-36-{parent}_{segment}.jsonl"
+    ));
+    fs::write(
+        &segment_file,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{parent}\",\"cwd\":\"/p\"}}}}\n"
+        ),
+    )
+    .unwrap();
+    let lonely_file = dir.join(format!("rollout-2026-11-20T15-00-00-{lonely}.jsonl"));
+    fs::write(
+        &lonely_file,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{lonely}\",\"cwd\":\"/p\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"帮我  整理\\n发布日志\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let (report, _) = scan_storage_cleanup(
+        "scan-segments".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    let orphans: Vec<_> = report
+        .protected
+        .iter()
+        .filter(|item| item.category == CleanupCategory::OrphanSessionRollout)
+        .collect();
+    assert_eq!(orphans.len(), 1, "只有真正未登记的会话正文需要核对");
+    let meta = orphans[0].session_meta.as_ref().unwrap();
+    assert_eq!(meta.session_id, lonely);
+    assert_eq!(meta.preview.as_deref(), Some("帮我 整理 发布日志"));
+    assert!(orphans[0].title.contains("帮我 整理 发布日志"));
+}

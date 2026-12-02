@@ -1314,11 +1314,139 @@ fn row_optional_u16(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<O
         .map(|value| value.map(|value| u16::try_from(value).unwrap_or_default()))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RouteRequestLogFileStat {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RouteRequestLogInspection {
+    pub files: Vec<RouteRequestLogFileStat>,
+    pub linked_paths: Vec<PathBuf>,
+    pub has_records: bool,
+}
+
+fn candidate_route_request_log_names(root: &Path) -> Result<Vec<OsString>, String> {
+    let mut targets = vec![
+        OsString::from(SQLITE_FILE_NAME),
+        OsString::from(format!("{SQLITE_FILE_NAME}-wal")),
+        OsString::from(format!("{SQLITE_FILE_NAME}-shm")),
+        OsString::from(format!("{SQLITE_FILE_NAME}-journal")),
+        OsString::from(NDJSON_FILE_NAME),
+    ];
+    match fs::read_dir(root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| format!("读取请求日志目录项失败：{error}"))?;
+                if is_ndjson_rotated_file_name(&entry.file_name()) {
+                    targets.push(entry.file_name());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("读取请求日志目录失败：{error}")),
+    }
+    targets.sort();
+    targets.dedup();
+    Ok(targets)
+}
+
+pub(crate) fn inspect_route_request_log_files(
+    root: &Path,
+) -> Result<RouteRequestLogInspection, String> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) => {
+            return Err("请求日志目录不能是符号链接".to_string());
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err("请求日志根路径不是目录".to_string());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RouteRequestLogInspection::default());
+        }
+        Err(error) => return Err(format!("读取请求日志目录失败：{error}")),
+    }
+    let names = candidate_route_request_log_names(root)?;
+    let mut inspection = RouteRequestLogInspection::default();
+    let mut ndjson_non_empty = false;
+    let mut sqlite_present = false;
+    for name in names {
+        let path = root.join(&name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+                inspection.linked_paths.push(path);
+            }
+            Ok(meta) => {
+                let len = meta.len();
+                let name_lossy = name.to_string_lossy();
+                if (name_lossy == NDJSON_FILE_NAME || is_ndjson_rotated_file_name(&name)) && len > 0
+                {
+                    ndjson_non_empty = true;
+                }
+                if name_lossy == SQLITE_FILE_NAME && len > 0 {
+                    sqlite_present = true;
+                }
+                inspection.files.push(RouteRequestLogFileStat {
+                    path,
+                    size_bytes: len,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "读取请求日志文件 {} 失败：{error}",
+                    name.to_string_lossy()
+                ));
+            }
+        }
+    }
+    inspection.has_records = ndjson_non_empty
+        || (sqlite_present && sqlite_has_any_logged_row(&root.join(SQLITE_FILE_NAME)));
+    Ok(inspection)
+}
+
+fn sqlite_has_any_logged_row(path: &Path) -> bool {
+    let Ok(connection) = open_query_connection(path) else {
+        // 数据库损坏或被独占锁定时保守视为存在待清理内容，不隐藏文件占用。
+        return true;
+    };
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM route_request_logs LIMIT 1)",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)
+        .unwrap_or(false)
+}
+
 pub(crate) fn clear_route_request_log_files(
     root: &Path,
     recording_enabled: bool,
 ) -> RouteRequestLogClearResult {
     let mut result = RouteRequestLogClearResult::empty(recording_enabled);
+    match fs::symlink_metadata(root) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) => {
+            append_clear_error(
+                &mut result.error,
+                "请求日志目录是符号链接，已拒绝删除".to_string(),
+            );
+            result.refresh_status();
+            return result;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            result.refresh_status();
+            return result;
+        }
+        Err(error) => {
+            append_clear_error(&mut result.error, format!("读取请求日志目录失败：{error}"));
+            result.refresh_status();
+            return result;
+        }
+    }
     let mut targets = vec![
         OsString::from(SQLITE_FILE_NAME),
         OsString::from(format!("{SQLITE_FILE_NAME}-wal")),
@@ -1352,9 +1480,34 @@ pub(crate) fn clear_route_request_log_files(
     targets.dedup();
     for file_name in targets {
         let path = root.join(&file_name);
+        let size_before = match fs::symlink_metadata(&path) {
+            Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+                append_clear_error(
+                    &mut result.error,
+                    format!(
+                        "拒绝删除非普通请求日志文件 {}",
+                        file_name.to_string_lossy()
+                    ),
+                );
+                continue;
+            }
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                append_clear_error(
+                    &mut result.error,
+                    format!(
+                        "读取请求日志文件 {} 元数据失败：{error}",
+                        file_name.to_string_lossy()
+                    ),
+                );
+                continue;
+            }
+        };
         match fs::remove_file(&path) {
             Ok(()) => {
                 result.removed_file_count += 1;
+                result.removed_bytes = result.removed_bytes.saturating_add(size_before);
                 result
                     .removed_files
                     .push(file_name.to_string_lossy().into_owned());
@@ -1368,6 +1521,9 @@ pub(crate) fn clear_route_request_log_files(
                 ),
             ),
         }
+    }
+    if result.error.is_none() {
+        crate::conversation_stats::clear_turn_cache();
     }
     result.refresh_status();
     result

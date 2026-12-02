@@ -191,6 +191,12 @@ impl CachedTurn {
 type TurnCache = HashMap<(PathBuf, PathBuf, String), Arc<Mutex<CachedTurn>>>;
 static TURN_CACHE: OnceLock<Mutex<TurnCache>> = OnceLock::new();
 
+pub(crate) fn clear_turn_cache() {
+    if let Some(cache) = TURN_CACHE.get() {
+        lock_unpoisoned(cache).clear();
+    }
+}
+
 fn cached_turn_with_canonical(
     canonical_home: &Path,
     session_id: &str,
