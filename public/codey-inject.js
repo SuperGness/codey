@@ -84,13 +84,7 @@
   const messageLogicalRowsByAnchor = new WeakMap();
   const messageLogicalGroupIdsByKey = new Map();
   const selectedLogicalMessageIdsByKey = new Map();
-  const conversationTurnSelector = [
-    "[data-turn-key]",
-    "[data-message-author-role]",
-    "[data-testid=conversation-turn]",
-    "[data-message-id]",
-  ].join(", ");
-  const canonicalConversationTurnSelector = "[data-turn-key]";
+  const conversationTurnSelector = "[data-turn-key]";
   const sessionIdentityAttributes = [
     "data-above-composer-conversation-id",
     "data-conversation-id",
@@ -953,7 +947,7 @@
   };
   const firstVisibleTurnAnchor = (scroller) => {
     const top = scroller.getBoundingClientRect().top;
-    for (const row of scroller.querySelectorAll(canonicalConversationTurnSelector)) {
+    for (const row of scroller.querySelectorAll(conversationTurnSelector)) {
       const rect = row.getBoundingClientRect();
       if (rect.height > 0 && rect.bottom > top + 1) {
         return { key: row.getAttribute("data-turn-key"), offset: rect.top - top };
@@ -1009,14 +1003,14 @@
         while (performance.now() - startedAt < 2500) {
           await new Promise((resolve) => window.setTimeout(resolve, 50));
           const live = document.querySelector(`.thread-scroll-container:not([${reloadMaskAttribute}])`);
-          if (!live?.querySelector(canonicalConversationTurnSelector)) {
+          if (!live?.querySelector(conversationTurnSelector)) {
             stableReads = 0;
             continue;
           }
           stableReads = live.scrollHeight === lastHeight ? stableReads + 1 : 0;
           lastHeight = live.scrollHeight;
           if (stableReads < 3 || performance.now() - startedAt < 150) continue;
-          const row = anchor && [...live.querySelectorAll(canonicalConversationTurnSelector)]
+          const row = anchor && [...live.querySelectorAll(conversationTurnSelector)]
             .find((candidate) => candidate.getAttribute("data-turn-key") === anchor.key);
           if (row) {
             live.scrollTop += row.getBoundingClientRect().top - live.getBoundingClientRect().top - anchor.offset;
@@ -2532,11 +2526,6 @@
 
   const sessionControllerLooksUsable = (controller, feature = "session") => {
     if (!controller) return false;
-    if (feature === "modelRouting") {
-      const client = controller.manager?.requestClient;
-      return client?.hostId === "local"
-        && ["enqueueRequest", "createRequest", "onResult"].every((method) => declaredMethod(client, method));
-    }
     if (feature === "usage" || feature === "mcpReload") return typeof controller.manager?.sendRequest === "function";
     if (feature === "reconcile") return sessionControllerCanReconcileCompletedConversation(controller);
     const methods = feature === "deleteMessages"
@@ -2547,7 +2536,7 @@
   };
 
   const capabilityProbes = new Map();
-  const capabilityLabels = { usage: "官方额度读取", mcpReload: "MCP 配置刷新", reconcile: "完成状态同步", deleteMessages: "消息删除", modelRouting: "模型请求校验", refresh: "会话列表刷新", session: "会话管理" };
+  const capabilityLabels = { usage: "官方额度读取", mcpReload: "MCP 配置刷新", reconcile: "完成状态同步", deleteMessages: "消息删除", refresh: "会话列表刷新", session: "会话管理" };
   const capabilityMessage = (feature) => `当前 Codex 暂不支持${capabilityLabels[feature] || "此功能"}，请稍后重试`;
   const pageCapabilities = Object.create(null);
   window.__codeyPageCapabilities = pageCapabilities;
@@ -2611,9 +2600,7 @@
     const state = capabilityProbes.get(feature) || { failures: 0, retryAt: 0, pending: null };
     capabilityProbes.set(feature, state);
     if (state.pending) return state.pending;
-    // modelRouting 的调用方只有请求入口校验，重试节奏由宿主注入流程控制；
-    // 这里套用指数退避会让一次早期探测失败冻结后续所有注入尝试。
-    if (feature !== "modelRouting" && Date.now() < state.retryAt) throw unavailableCapability(feature);
+    if (Date.now() < state.retryAt) throw unavailableCapability(feature);
     const discover = () => discoverCodexSessionController(feature);
     // MCP 刷新由宿主 CDP 预算约束；5 秒发现上限会让慢机或尚未 hydrate 的
     // 页面在导入/启停后误报失败，只能重启 Codex。
@@ -3504,26 +3491,27 @@
   const hasCanonicalTurnAncestor = (row) => {
     let parent = row.parentElement;
     while (parent) {
-      if (parent.matches?.(canonicalConversationTurnSelector)) return true;
+      if (parent.matches?.(conversationTurnSelector)) return true;
       parent = parent.parentElement;
     }
     return false;
   };
 
+  const isTopLevelConversationTurn = (row) => (
+    row instanceof HTMLElement
+    && row.matches?.(conversationTurnSelector)
+    && !hasCanonicalTurnAncestor(row)
+    && isRenderedSessionElement(row)
+  );
+
   const messageSelectionRowsWithin = (root) => {
     // A direct canonical boundary is the common streaming path. Keep this fast
     // path, and only select top-level canonical [data-turn-key] turn rows.
-    if (
-      root instanceof HTMLElement
-      && root.matches?.(canonicalConversationTurnSelector)
-    ) {
-      return hasCanonicalTurnAncestor(root) || !isRenderedSessionElement(root) ? [] : [root];
+    if (root instanceof HTMLElement && root.matches?.(conversationTurnSelector)) {
+      return isTopLevelConversationTurn(root) ? [root] : [];
     }
-    return queryWithin(root, canonicalConversationTurnSelector).filter((row) => (
-      row.matches?.(canonicalConversationTurnSelector)
-      && !hasCanonicalTurnAncestor(row)
-      && isRenderedSessionElement(row)
-    ));
+    if (typeof root?.querySelectorAll !== "function") return [];
+    return [...root.querySelectorAll(conversationTurnSelector)].filter(isTopLevelConversationTurn);
   };
 
   const messageSelectionRecord = (row) => {
@@ -3742,27 +3730,13 @@
     return [root];
   };
 
-  const directMessageSelectionRoot = (root) => (
-    root instanceof HTMLElement
-    && root.matches?.(canonicalConversationTurnSelector)
-    && !hasCanonicalTurnAncestor(root)
-    && isRenderedSessionElement(root)
-  );
-
   const installMessageSelection = (root = document) => {
     mountToolbar();
     if (lastSelectedRow?.isConnected === false) lastSelectedRow = null;
-    let rows = directMessageSelectionRoot(root)
-      ? [root]
-      : messageSelectionRowsWithin(root);
+    let rows = messageSelectionRowsWithin(root);
     if (!rows.length) return;
     let installed = false;
-    const directCanonicalRow = (
-      rows.length === 1
-      && rows[0] === root
-      && root instanceof HTMLElement
-      && root.matches?.(canonicalConversationTurnSelector)
-    );
+    const directCanonicalRow = rows.length === 1 && rows[0] === root;
     let sessionId = "";
     if (directCanonicalRow) {
       const record = messageSelectionRecord(root);
@@ -4094,7 +4068,7 @@
     if (root === document.documentElement || root === document.body) return 4;
     if (root.matches?.("header, nav, [data-app-action-sidebar-section]")) return 3;
     if (root.matches?.(sidebarThreadRowSelector)) return 2;
-    if (root.matches?.(canonicalConversationTurnSelector)) return 0;
+    if (root.matches?.(conversationTurnSelector)) return 0;
     return 1;
   };
   const scanRootIdentity = (root) => {
@@ -4659,7 +4633,7 @@
       : mutation.target?.parentElement;
     if (!(target instanceof HTMLElement)) return false;
     if (cache.has(target)) return Boolean(cache.get(target));
-    const conversationTurn = target.closest?.(canonicalConversationTurnSelector) || null;
+    const conversationTurn = target.closest?.(conversationTurnSelector) || null;
     cache.set(target, conversationTurn);
     return Boolean(conversationTurn);
   };
@@ -4828,7 +4802,7 @@
       if (cached) return cached;
       const conversationTurn = turnTargetCache?.has(target)
         ? turnTargetCache.get(target)
-        : (target.closest?.(canonicalConversationTurnSelector) || null);
+        : (target.closest?.(conversationTurnSelector) || null);
       const context = {
         conversationTurn,
         threadRow: target.closest?.(sidebarThreadRowSelector) || null,

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import vm from "node:vm";
 
 import { loadStartupPatchTemplate } from "./helpers/startup-patch.mjs";
 
@@ -458,14 +459,28 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   assert.equal(startup.interactions.supported, false);
   assert.equal(startupPoCalls, 0);
 
-  // 7. Windows Sentry EventLoopBlockRenderer hang detection: skips 500ms IPC heartbeat integration.
-  const hangUrl = "app://-/assets/async/49792.d8d33ace73.js";
-  const hangSource = 'function init(e,added){let n;e.rendererHangDetectionEnabled&&function(i){added.push(i.name)}((n=500,{name:"EventLoopBlockRenderer",setup(){}}))}';
+  // 7. Sentry EventLoopBlockRenderer hang detection: short-circuits 26.1123 if(...) setup while preserving setUser.
+  const hangUrl = "app://-/assets/async/400187.b2bf646938.js";
+  const hangSource = [
+    "function n6(e,ej,eB,eq){var t;",
+    "if(t=null==e.authMethod?null:{id:e.userId??void 0,authMethod:e.authMethod,account_id:e.accountId??void 0},ej().setUser(t),e.rendererHangDetectionEnabled){",
+    'let e,t,n;!function(e){let t=eB();if(!t)return;t.addIntegration(e)}((t=500,n=!0,{name:"EventLoopBlockRenderer",setEnabled(t){n!==t&&(n=t,e?.())},setup(r){let a={pollInterval:t,anrThreshold:1e3,captureStackTrace:!0};eq(r,a)}}))',
+    "}}",
+  ].join("");
   const patchedHang = patch(hangSource, hangUrl);
-  assert.ok(patchedHang?.includes("/*codey-hang-detect-skip*/"));
+  assert.ok(patchedHang?.includes("/*codey-hang-detect-skip*/!1"));
   assert.equal(patch(patchedHang, hangUrl), null);
+  new vm.Script(patchedHang);
+  const hangUsers = [];
   const addedIntegrations = [];
-  Function(`${patchedHang};return init`)()({ rendererHangDetectionEnabled: true }, addedIntegrations);
+  Function(`${patchedHang};return n6`)()(
+    { authMethod: "chatgpt", userId: "u-1", accountId: "a-1", rendererHangDetectionEnabled: true },
+    () => ({ setUser: (u) => hangUsers.push(u) }),
+    () => ({ addIntegration: (integration) => addedIntegrations.push(integration.name) }),
+    () => {},
+  );
+  assert.equal(hangUsers.length, 1);
+  assert.equal(hangUsers[0].id, "u-1");
   assert.deepEqual(addedIntegrations, []);
 
   // 8. Interaction LoAF + longtask observers: ensureObserver returns false cleanly.
@@ -763,9 +778,9 @@ test("hosted composer sends pass through the portable handoff gate", async () =>
   assert.deepEqual(logs, []);
 });
 
-test("rspack 26.1120.50957 patches fix breadcrumb ResizeObserver loop, turn-diff telemetry, customAvatars slimming, paste cap, project sort, Bluetooth dictation, browser sidebar disposal, and question auto-resolve", async () => {
+test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff telemetry, customAvatars slimming, paste cap, project sort, Bluetooth dictation, browser sidebar disposal, and question auto-resolve", async () => {
   const { logs, patch } = await installPatch();
-  const mainChunkUrl = "app://-/assets/async/49792.d8d33ace73.js";
+  const mainChunkUrl = "app://-/assets/async/400187.b2bf646938.js";
 
   // (a) File breadcrumb ResizeObserver subpixel guard + post-recovery showRoot (#62669)
   const breadcrumbSource = [
@@ -858,67 +873,151 @@ test("rspack 26.1120.50957 patches fix breadcrumb ResizeObserver loop, turn-diff
 
   // (f) Sidebar projectGroups updated_at recency sort (#31836)
   const projectSortSource = [
-    "const k='SIDEBAR_PROJECT_THREAD_ORDERS',modeKey='chatgpt-work-flat-project-sidebar-mode-v2';",
-    "function computeGroups(groups,recencyMap,U,x){",
-    "const F=(key)=>recencyMap[key]??0,z=({getRecencyAt,items,sortMode})=>sortMode==='manual'?items.map(i=>i.key):[...items].sort((a,b)=>getRecencyAt(b.key)-getRecencyAt(a.key)).map(i=>i.key),R={vJ:(_old,next)=>next};",
-    "let er=groups,ei=[];",
-    'er=er.map(e=>{let t=z({getRecencyAt:F,items:e.threadKeys.map(k=>({key:k})),manualThreadIds:[],sortMode:U}),n=(0,R.vJ)(e.threadKeys,t);return n===e.threadKeys?e:{...e,threadKeys:n}}),"manual"===x&&(ei=[]);',
-    "return{pinnedProjectThreadKeys:[],projectSortMode:U,projectGroups:er}}",
+    'const U_KEY="chatgpt-work-flat-project-sidebar-mode-v2",ORDER_KEY="SIDEBAR_PROJECT_THREAD_ORDERS";',
+    "function buildSidebar({groups,recencyByKey,chatSortMode:x,projectSortMode:U,mode:K}){",
+    "const F=e=>recencyByKey[e]??0;",
+    "const eu=new Map(Object.keys(recencyByKey).map(k=>[k,{key:k}]));",
+    "const B={},ep=()=>[];",
+    'const z=({getRecencyAt:e,items:t,sortMode:r})=>"manual"===r?t.map(i=>i.key):[...t].sort((a,b)=>e(b.key)-e(a.key)).map(i=>i.key);',
+    "const R={vJ:(prev,next)=>next};",
+    "let ea=groups;",
+    'ea=ea.map(e=>{let t=z({getRecencyAt:F,items:e.threadKeys.flatMap(e=>{let t=eu.get(e);return null==t?[]:[t]}),manualThreadIds:B?.[e.projectId]?.threadIds??ep(e),sortMode:U}),n=(0,R.vJ)(e.threadKeys,t);return n===e.threadKeys?e:{...e,threadKeys:n}});let eh="connection"===K?[]:void 0,eg=ea.slice(0,5).flatMap(e=>e.threadKeys);',
+    "return{chatSortMode:x,projectSortMode:U,connectionGroups:eh,projectGroups:ea,projectThreadKeys:eg}}",
   ].join("");
   const patchedProjectSort = patch(projectSortSource, mainChunkUrl);
   assert.ok(patchedProjectSort?.includes("/*codey-project-groups-updated-sort*/"));
   assert.equal(patch(patchedProjectSort, mainChunkUrl), null);
-  const computeGroups = Function(`${patchedProjectSort};return computeGroups`)();
+  new vm.Script(patchedProjectSort);
+  const buildSidebar = Function(`${patchedProjectSort};return buildSidebar`)();
   const sampleGroups = [
-    { projectId: "old", threadKeys: ["t1"] },
-    { projectId: "empty", threadKeys: [] },
-    { projectId: "newest", threadKeys: ["t2", "t3"] },
+    { projectId: "older", threadKeys: ["t-old"] },
+    { projectId: "empty-a", threadKeys: [] },
+    { projectId: "newest", threadKeys: ["t-mid", "t-latest"] },
+    { projectId: "empty-b", threadKeys: [] },
   ];
+  const recencyByKey = { "t-old": 100, "t-mid": 250, "t-latest": 900 };
+  const updatedSort = buildSidebar({
+    groups: sampleGroups,
+    recencyByKey,
+    chatSortMode: "updated_at",
+    projectSortMode: "updated_at",
+    mode: "project",
+  });
   assert.deepEqual(
-    computeGroups(sampleGroups, { t1: 100, t2: 50, t3: 900 }, "updated_at", "updated_at").projectGroups.map((g) => g.projectId),
-    ["newest", "old", "empty"],
+    updatedSort.projectGroups.map((g) => g.projectId),
+    ["newest", "older", "empty-a", "empty-b"],
   );
+  assert.deepEqual(updatedSort.projectGroups[0].threadKeys, ["t-latest", "t-mid"]);
+  assert.deepEqual(updatedSort.projectThreadKeys, ["t-latest", "t-mid", "t-old"]);
+  const manualSort = buildSidebar({
+    groups: sampleGroups,
+    recencyByKey,
+    chatSortMode: "manual",
+    projectSortMode: "manual",
+    mode: "project",
+  });
   assert.deepEqual(
-    computeGroups(sampleGroups, { t1: 100, t2: 50, t3: 900 }, "manual", "manual").projectGroups.map((g) => g.projectId),
-    ["old", "empty", "newest"],
+    manualSort.projectGroups.map((g) => g.projectId),
+    ["older", "empty-a", "newest", "empty-b"],
   );
 
   // (g.1) AirPods dictation clock=stopped fallback (#63267)
-  const btUrl = "app://-/assets/async/919295.2d97f3afdf.js";
+  const btUrl = "app://-/assets/async/992791.40802be9c4.js";
   const btSource = [
-    'const msg="Microphone input ended";',
-    "async function checkFrame(clockFn,E,e,T,t){",
-    "let R=1,g=2,d=!1,o=clockFn,i,n={y:(p)=>p},p={signal:{}},f=()=>clockFn();",
-    'if(R=g,g=R,d=!1,null!=o){let r=t;if(null==r)t=f(),d=!1;else if(e>=T){let[a,o]=await (0,n.y)(Promise.all([r,f()]),p.signal),s=a===o&&("running"===o||"hands_free"===o);d=s&&E>=3||"number"==typeof a&&"number"==typeof o&&o>a,i="number"==typeof o||"running"===o?o:void 0,t=Promise.resolve(o),s||(E=0),d||(T=e+50)}else d=!1}let A=E>0?"bluetooth_signal_ready":"bluetooth_silence_ready";return{d,E,A}}',
+    'const ENDED_ERR="Microphone input ended";',
+    "async function evalBluetoothFrame(clockFn,E,e,g,t){",
+    "let R=1,A=2,m=!1,o=clockFn,i,f=E>0,O,n={y:p=>p},p={signal:{}},T=()=>clockFn();",
+    'let I=R;if(R=A,A=I,m=!1,null!=o){let r=t;if(null==r)t=T(),m=!1;else if(e>=g){let[a,o]=await (0,n.y)(Promise.all([r,T()]),p.signal),s=a===o&&("running"===o||"hands_free"===o);m=s&&E>=3||"number"==typeof a&&"number"==typeof o&&o>a,i="number"==typeof o||"running"===o?o:void 0,t=Promise.resolve(o),s||(E=0),m||(g=e+50)}else m=!1}O=f?"bluetooth_signal_ready":"bluetooth_silence_ready";',
+    "return{m,E,O,i}}",
   ].join("");
   const patchedBt = patch(btSource, btUrl);
   assert.ok(patchedBt?.includes("/*codey-bluetooth-clock-stopped-guard*/"));
   assert.equal(patch(patchedBt, btUrl), null);
-  const checkFrame = Function(`${patchedBt};return checkFrame`)();
-  assert.equal((await checkFrame(async () => null, 3, 100, 0, Promise.resolve(null))).d, true, "clock=stopped (null) with 3 live signal frames resolves ready");
-  assert.equal((await checkFrame(async () => null, 0, 100, 0, Promise.resolve(null))).d, false, "clock=stopped with pure silence still waits");
-  assert.equal((await checkFrame(null, 3, 100, 0, null)).d, true, "missing native clock helper falls back to live frame streak");
+  new vm.Script(patchedBt);
+  const evalBluetoothFrame = Function(`${patchedBt};return evalBluetoothFrame`)();
+  assert.equal(
+    (await evalBluetoothFrame(async () => null, 3, 100, 0, Promise.resolve(null))).m,
+    true,
+    "stopped CoreAudio clock (null) with 3 live frames resolves ready",
+  );
+  assert.equal(
+    (await evalBluetoothFrame(async () => "unavailable", 3, 100, 0, Promise.resolve("unavailable"))).m,
+    true,
+    "multi-input unavailable status with 3 live frames resolves ready",
+  );
+  assert.equal(
+    (await evalBluetoothFrame(async () => "running", 3, 100, 0, Promise.resolve("running"))).m,
+    true,
+    "native running fallback with 3 live frames resolves ready",
+  );
+  assert.equal(
+    (await evalBluetoothFrame(async () => "hands_free", 3, 100, 0, Promise.resolve("hands_free"))).m,
+    true,
+    "hands_free status with 3 live frames resolves ready",
+  );
+  assert.equal(
+    (await evalBluetoothFrame(async () => null, 0, 100, 0, Promise.resolve(null))).m,
+    false,
+    "stopped clock with silence keeps waiting",
+  );
+  assert.equal(
+    (await evalBluetoothFrame(null, 3, 100, 0, null)).m,
+    true,
+    "missing clock helper falls back to streak >= 3",
+  );
+  assert.equal(
+    (await evalBluetoothFrame(null, 2, 100, 0, null)).m,
+    false,
+    "missing clock helper waits until streak >= 3",
+  );
 
   // (g.2) Browser sidebar disposer export (#61121)
   const disposeSource = [
-    "class Sidebar{constructor(bus){this.removed=[];this.mediaRefreshed=0;bus.subscribe(\"browser-sidebar-destroy-webview\",()=>{})}removeConversationBrowserStateIfEmpty(e){this.ownerRoutePathsByConversation.delete(e)}removeConversationTabs(e){this.removed.push(e)}emitMediaChange(){this.mediaRefreshed+=1}}",
-    'class Evictor{evictConversation(e,t){switch(t.reason){case"archive":case"archive-notification":break;case"delete":break;case"discard":break}}}',
+    "class BrowserSidebarController{",
+    "constructor(s){this.removed=[];this.mediaCount=0;this.ownerRoutePathsByConversation=new Map;",
+    's.O1.subscribe("browser-sidebar-tab-capture-state",()=>{}),s.O1.subscribe("browser-sidebar-destroy-webview",e=>{this.lastDestroyed=e})}',
+    "removeConversationBrowserStateIfEmpty(e){this.ownerRoutePathsByConversation.delete(e)}",
+    "removeConversationTabs(e){this.removed.push(e)}",
+    "emitMediaChange(){this.mediaCount+=1}}",
+    'class DeadRendererEvictor{evictConversation(e,t){switch(t.reason){case"archive":case"archive-notification":return e;default:return null}}}',
   ].join("");
   const patchedDispose = patch(disposeSource, mainChunkUrl);
   assert.ok(patchedDispose?.includes("/*codey-browser-sidebar-dispose*/"));
+  assert.ok(
+    patchedDispose.includes(
+      "globalThis.__codeyDisposeBrowserSidebarConversation=__id=>{try{this.removeConversationTabs(__id),this.emitMediaChange()}catch{}}",
+    ),
+  );
+  assert.ok(
+    !patchedDispose.includes("evictConversation(e,t){/*codey-browser-sidebar-dispose*/"),
+    "dead evictConversation gate must not be injected",
+  );
   assert.equal(patch(patchedDispose, mainChunkUrl), null);
+  new vm.Script(patchedDispose);
   try {
-    const { Sidebar, Evictor } = Function(`${patchedDispose};return{Sidebar,Evictor}`)();
-    const sidebar = new Sidebar({ subscribe() {} });
-    const evictor = new Evictor();
+    const { BrowserSidebarController, DeadRendererEvictor } = Function(
+      `${patchedDispose};return{BrowserSidebarController,DeadRendererEvictor}`,
+    )();
+    const subscriptions = [];
+    const bus = {
+      tag: "host-bus",
+      subscribe(channel, fn) {
+        subscriptions.push({ receiverTag: this.tag, channel, fn });
+      },
+    };
+    const sidebar = new BrowserSidebarController({ O1: bus });
+    assert.equal(subscriptions.length, 2);
+    assert.equal(subscriptions[1].receiverTag, "host-bus");
+    assert.equal(subscriptions[1].channel, "browser-sidebar-destroy-webview");
+    const evictor = new DeadRendererEvictor();
     evictor.evictConversation("conv-del", { reason: "delete" });
     evictor.evictConversation("conv-arch", { reason: "archive" });
     assert.deepEqual(sidebar.removed, []);
-    assert.equal(sidebar.mediaRefreshed, 0);
+    assert.equal(sidebar.mediaCount, 0);
     globalThis.__codeyDisposeBrowserSidebarConversation("conv-del");
     globalThis.__codeyDisposeBrowserSidebarConversation("conv-arch");
     assert.deepEqual(sidebar.removed, ["conv-del", "conv-arch"]);
-    assert.equal(sidebar.mediaRefreshed, 2);
+    assert.equal(sidebar.mediaCount, 2);
   } finally {
     delete globalThis.__codeyDisposeBrowserSidebarConversation;
   }

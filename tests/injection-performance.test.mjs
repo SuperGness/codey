@@ -213,7 +213,11 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   assert.match(securityShield, /pendingRoots\.values\(\)\.next\(\)\.value/);
   assert.doesNotMatch(securityShield, /pendingRoots\.add\(document\.documentElement\)/);
   assert.doesNotMatch(securityShield, /ultraTitlePatterns|ultraActionPatterns|isUltraAction|isUltraConfirmation/);
-  assert.doesNotMatch(sessionTools, /eligibleFallbackRows|eligibleFallbackSet|fallbackRows/);
+  assert.match(sessionTools, /const conversationTurnSelector = "\[data-turn-key\]"/);
+  assert.doesNotMatch(
+    sessionTools,
+    /eligibleFallbackRows|eligibleFallbackSet|fallbackRows|canonicalConversationTurnSelector|modelRouting/,
+  );
   assert.doesNotMatch(petShield, /new MutationObserver/);
   assert.doesNotMatch(securityShield, /new MutationObserver/);
 });

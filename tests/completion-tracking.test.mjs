@@ -44,13 +44,7 @@ class FakeElement extends FakeElementCore {
     return selectors.some((candidate) => (
       candidate === "[data-turn-key]" && this.hasAttribute("data-turn-key")
     ) || (
-      candidate === "[data-message-author-role]" && this.hasAttribute("data-message-author-role")
-    ) || (
-      candidate === "[data-testid=conversation-turn]" && this.getAttribute("data-testid") === "conversation-turn"
-    ) || (
-      candidate === "[data-testid=\"conversation-turn\"]" && this.getAttribute("data-testid") === "conversation-turn"
-    ) || (
-      candidate === "[data-message-id]" && this.hasAttribute("data-message-id")
+      candidate === '[data-message-author-role="user"]' && this.getAttribute("data-message-author-role") === "user"
     ));
   }
 
@@ -209,18 +203,8 @@ function loadInjection({
       if (selector === "[data-turn-key]") {
         return rows.filter((row) => !row.removed && row.hasAttribute("data-turn-key"));
       }
-      if (selector === "[data-turn-key], [data-message-author-role], [data-testid=conversation-turn], [data-message-id]") {
-        return rows.filter((row) => !row.removed && row.matches(selector));
-      }
       if (selector === "[data-codey-message-id]") {
         return rows.filter((row) => !row.removed && row.dataset.codeyMessageId);
-      }
-      if (
-        selector === "[data-message-id]"
-        || selector === "[data-testid=conversation-turn]"
-        || selector === "[data-testid=\"conversation-turn\"]"
-      ) {
-        return rows.filter((row) => !row.removed && row.matches(selector));
       }
       if (selector === ".codey-message-selected[data-codey-message-id]") {
         return rows.filter((row) => (
@@ -982,14 +966,13 @@ test("removes a hard-deleted turn remounted during the in-place update", async (
   assert.deepEqual(runtime.getVisibleTurnIds(), ["turn-2"]);
 });
 
-test("removes a hard-deleted fallback row before showing success", async () => {
+test("removes a hard-deleted remounted turn row before showing success", async () => {
   let runtime;
   let remountedRow;
   const controller = createRecoveryController([], {
     async finishMessageDeletion() {
       remountedRow = new FakeElement({
-        "data-message-id": "turn-1",
-        "data-testid": "conversation-turn",
+        "data-turn-key": "turn-1",
       });
       runtime.appendExistingRow(remountedRow);
     },
@@ -2521,7 +2504,6 @@ function loadHostedManagerInjection(handlers, options = {}) {
     return Promise.resolve().then(() => handler(...args));
   }]));
   let current = { status: "ready", client: { hostId: "local", rpc: fakeRpcStub(rpcHandlers) } };
-  let connectionReads = 0;
   const scope = {
     query: null,
     node: { familyBindings: new Map([[account, new Map([["local", {}]])], [connection, new Map([["local", {}]])]]) },
@@ -2530,7 +2512,6 @@ function loadHostedManagerInjection(handlers, options = {}) {
       assert.equal(hostId, "local");
       if (family === account) return { hostId, rpc: fakeRpcStub({}) };
       assert.equal(family, connection);
-      connectionReads += 1;
       return current;
     },
     set() { throw Error("discovery must not change signals"); },
@@ -2547,7 +2528,6 @@ function loadHostedManagerInjection(handlers, options = {}) {
   return {
     ...runtime,
     calls,
-    connectionReads: () => connectionReads,
     imports: () => imports,
     setConnection: (value) => { current = value; },
   };
@@ -2577,19 +2557,6 @@ test("hosted AppServerManager serves MCP reload, usage, and refresh through its 
   assert.deepEqual(replaced, ["config/mcpServer/reload"]);
   runtime.setConnection({ status: "disconnected", client: null });
   await assert.rejects(runtime.window.__codeyReloadMcpServers(), /宿主会话接口未连接/);
-});
-
-test("hosted AppServerManager rejects page-only capabilities once without rescanning", async () => {
-  const runtime = loadHostedManagerInjection({ sendRequest: () => assert.fail("must not send") });
-  for (const feature of ["modelRouting", "modelRouting"]) {
-    await assert.rejects(
-      runtime.window.__codeyLoadCodexSessionController({ feature }),
-      (error) => error.code === "codey_capability_unavailable" && /桌面宿主进程/.test(error.message),
-    );
-  }
-  assert.equal(runtime.window.__codeyLoadCodexRequestClient, undefined);
-  assert.equal(runtime.connectionReads(), 1, "only the first discovery scans React");
-  assert.equal(runtime.imports(), 0);
 });
 
 function hostedReconcileHandlers(overrides = {}) {
