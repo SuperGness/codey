@@ -236,7 +236,7 @@
     { "allOf": ["huD:()=>5e3"] },
     { "allOf": ["chatgpt-work-flat-project-sidebar-mode-v2", "SIDEBAR_PROJECT_THREAD_ORDERS", "manualThreadIds:"] },
     { "allOf": ["bluetooth_signal_ready", "hands_free", "Microphone input ended"] },
-    { "allOf": ["removeConversationBrowserStateIfEmpty(", "ownerRoutePathsByConversation.delete(", "evictConversation("] },
+    { "allOf": ["removeConversationBrowserStateIfEmpty(", "ownerRoutePathsByConversation.delete(", "browser-sidebar-destroy-webview"] },
     { "allOf": ["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"] },
     { "allOf": ["isComputerUseGateEnabled:", "areRequiredFeaturesEnabled:", "windows_computer_use"] },
     { "allOf": ["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"] }
@@ -464,15 +464,15 @@
       );
     }
     if (
-      !source.includes("/*codey-hang-detection-skip*/")
+      !source.includes("/*codey-hang-detect-skip*/")
       && source.includes("EventLoopBlockRenderer")
       && source.includes("rendererHangDetectionEnabled")
     ) {
       // 禁用渲染进程事件循环卡顿探测（每 500ms 发送 IPC 心跳并触发 V8 栈采样）。
       patched = replaceUniqueRendererGate(
         patched,
-        /[$A-Z_a-z][$\w]*\.rendererHangDetectionEnabled&&(?=function\([$A-Z_a-z][$\w]*\)\{[\s\S]{0,240}?name:[`"]EventLoopBlockRenderer[`"])/g,
-        "/*codey-hang-detection-skip*/!1&&",
+        /(?<![!.\w$])[$A-Z_a-z][$\w]*\.rendererHangDetectionEnabled(?=(?:\)\s*(?:\{|!function\(|function\()|&&)[\s\S]{0,320}?name:[`"]EventLoopBlockRenderer[`"])/g,
+        "/*codey-hang-detect-skip*/!1",
         "renderer hang detection",
       );
     }
@@ -620,10 +620,10 @@
       // 侧边栏切换为按最近更新排序（updated_at）时，同步按组内最新会话时间排列未固定项目组（#31836）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<groupsMap>\b(?<groups>[$A-Z_a-z][$\w]*)=\k<groups>\.map\([$A-Z_a-z][$\w]*=>\{let [$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\(\{getRecencyAt:(?<recency>[$A-Z_a-z][$\w]*),items:[\s\S]{0,320}?,sortMode:(?<sortMode>[$A-Z_a-z][$\w]*)\}\),[$A-Z_a-z][$\w]*=\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\([$A-Z_a-z][$\w]*\.threadKeys,[$A-Z_a-z][$\w]*\);return [$A-Z_a-z][$\w]*===[$A-Z_a-z][$\w]*\.threadKeys\?[$A-Z_a-z][$\w]*:\{\.\.\.[$A-Z_a-z][$\w]*,threadKeys:[$A-Z_a-z][$\w]*\}\}\)),(?="manual"===[$A-Z_a-z][$\w]*&&)/g,
+        /(?<groupsMap>\b(?<groups>[$A-Z_a-z][$\w]*)=\k<groups>\.map\([$A-Z_a-z][$\w]*=>\{let [$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\(\{getRecencyAt:(?<recency>[$A-Z_a-z][$\w]*),items:[\s\S]{0,320}?,sortMode:(?<sortMode>[$A-Z_a-z][$\w]*)\}\),[$A-Z_a-z][$\w]*=\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\([$A-Z_a-z][$\w]*\.threadKeys,[$A-Z_a-z][$\w]*\);return [$A-Z_a-z][$\w]*===[$A-Z_a-z][$\w]*\.threadKeys\?[$A-Z_a-z][$\w]*:\{\.\.\.[$A-Z_a-z][$\w]*,threadKeys:[$A-Z_a-z][$\w]*\}\}\))(?=[;,])/g,
         (...args) => {
           const { groupsMap, groups, recency, sortMode } = args.at(-1);
-          return `${groupsMap},/*codey-project-groups-updated-sort*/("updated_at"===${sortMode}&&(${groups}=${groups}.map((__g,__i)=>({__g,__i,__r:__g.threadKeys.length>0?${recency}(__g.threadKeys[0]):-1/0})).sort((__a,__b)=>__b.__r-__a.__r||__a.__i-__b.__i).map(__e=>__e.__g))),`;
+          return `${groupsMap},/*codey-project-groups-updated-sort*/("updated_at"===${sortMode}&&(${groups}=${groups}.map((__g,__i)=>({__g,__i,__r:__g.threadKeys.length>0?${recency}(__g.threadKeys[0]):-1/0})).sort((__a,__b)=>__b.__r-__a.__r||__a.__i-__b.__i).map(__e=>__e.__g)))`;
         },
         "sidebar project groups updated_at sort",
       );
@@ -637,10 +637,10 @@
       // AirPods 等蓝牙麦克风已持续产出有效非静音 PCM 帧（E>=3）但 CoreAudio 时钟回报 stopped/unavailable 时立即放行，避免 10s 误超时（#63267）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<head>if\([$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*,(?<ready>[$A-Z_a-z][$\w]*)=!1,null!=[$A-Z_a-z][$\w]*\)\{[\s\S]{0,240}?)(?<stable>[$A-Z_a-z][$\w]*)=(?<prev>[$A-Z_a-z][$\w]*)===(?<curr>[$A-Z_a-z][$\w]*)&&\("recognized"===\k<curr>\|\|"hands_free"===\k<curr>\)(?<mid>;\k<ready>=\k<stable>&&(?<streak>[$A-Z_a-z][$\w]*)>=3\|\|"number"==typeof \k<prev>&&"number"==typeof \k<curr>&&\k<curr>>\k<prev>[\s\S]{0,180}?else \k<ready>=!1\})/g,
+        /(?<head>if\([$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*,(?<ready>[$A-Z_a-z][$\w]*)=!1,null!=[$A-Z_a-z][$\w]*\)\{[\s\S]{0,240}?)(?<stable>[$A-Z_a-z][$\w]*)=(?<prev>[$A-Z_a-z][$\w]*)===(?<curr>[$A-Z_a-z][$\w]*)&&\("running"===\k<curr>\|\|"hands_free"===\k<curr>\)(?<mid>;\k<ready>=\k<stable>&&(?<streak>[$A-Z_a-z][$\w]*)>=3\|\|"number"==typeof \k<prev>&&"number"==typeof \k<curr>&&\k<curr>>\k<prev>[\s\S]{0,180}?else \k<ready>=!1\})/g,
         (...args) => {
           const { head, ready, stable, prev, curr, mid, streak } = args.at(-1);
-          return `${head}${stable}=/*codey-bluetooth-clock-stopped-guard*/${prev}===${curr}&&(null===${curr}||"unavailable"===${curr}||"recognized"===${curr}||"hands_free"===${curr})${mid}else ${ready}=${streak}>=3;`;
+          return `${head}${stable}=/*codey-bluetooth-clock-stopped-guard*/${prev}===${curr}&&(null===${curr}||"unavailable"===${curr}||"running"===${curr}||"hands_free"===${curr})${mid}else ${ready}=${streak}>=3;`;
         },
         "bluetooth dictation clock stopped fallback",
       );
@@ -649,22 +649,15 @@
       !source.includes("/*codey-browser-sidebar-dispose*/")
       && source.includes("removeConversationBrowserStateIfEmpty(")
       && source.includes("ownerRoutePathsByConversation.delete(")
-      && source.includes("evictConversation(")
+      && source.includes("browser-sidebar-destroy-webview")
     ) {
-      // 会话删除、归档或丢弃时同步清理渲染侧浏览器边栏宿主与媒体标签状态，避免后台残留 webview（#61121）。
+      // 导出渲染侧浏览器边栏会话清理入口，供会话删除时同步销毁标签与媒体状态（#61121）。
       patched = replaceUniqueRendererGate(
         patched,
         /([$\w.]+\.subscribe\("browser-sidebar-destroy-webview",)/g,
         (_match, subscribeCall) =>
-          `globalThis.__codeyDisposeBrowserSidebarConversation=__id=>{try{this.removeConversationTabs(__id),this.emitMediaChange()}catch{}},${subscribeCall}`,
+          `/*codey-browser-sidebar-dispose*/globalThis.__codeyDisposeBrowserSidebarConversation=__id=>{try{this.removeConversationTabs(__id),this.emitMediaChange()}catch{}},${subscribeCall}`,
         "browser sidebar conversation disposer export",
-      );
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(evictConversation\(([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*)\)\{)(?=switch\(\3\.reason\)\{case"archive":case"archive-notification":)/g,
-        (_match, prefix, convId, opts) =>
-          `${prefix}/*codey-browser-sidebar-dispose*/("delete"===${opts}.reason||"archive"===${opts}.reason||"archive-notification"===${opts}.reason||"discard"===${opts}.reason)&&globalThis.__codeyDisposeBrowserSidebarConversation?.(${convId});`,
-        "evict conversation browser sidebar cleanup",
       );
     }
     if (

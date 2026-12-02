@@ -1323,3 +1323,70 @@ fn fresh_response_headers(headers: &[Value]) -> Vec<Value> {
         .cloned()
         .collect()
 }
+
+#[cfg(test)]
+mod codex26_patch_rule_tests {
+    use super::*;
+
+    #[test]
+    fn anchor_matcher_targets_browser_sidebar_controller_without_evict_conversation() {
+        let matcher = PatchAnchorMatcher::for_script(RENDERER_ASSET_PATCH_SCRIPT)
+            .expect("内置复合前置规则表应解析成功");
+
+        let sidebar_only = concat!(
+            "removeConversationBrowserStateIfEmpty(id);",
+            "this.ownerRoutePathsByConversation.delete(id);",
+            "s.O1.subscribe(\"browser-sidebar-destroy-webview\", cb);"
+        );
+        assert!(
+            matcher.matches_asset("app://-/assets/async/400187.b2bf646938.js", sidebar_only),
+            "含 browser-sidebar-destroy-webview 的浏览器边栏模块无需 evictConversation 也应命中预筛"
+        );
+
+        let missing_destroy_subscribe = concat!(
+            "removeConversationBrowserStateIfEmpty(id);",
+            "this.ownerRoutePathsByConversation.delete(id);",
+            "evictConversation(id,{reason:\"delete\"});"
+        );
+        assert!(
+            !matcher.matches_asset(
+                "app://-/assets/async/400187.b2bf646938.js",
+                missing_destroy_subscribe
+            ),
+            "已移除的 evictConversation 字面量不应再单独触发浏览器边栏补丁预筛"
+        );
+    }
+
+    #[test]
+    fn codex26_patch_script_contains_updated_gate_markers_and_drops_dead_evict_gate() {
+        let matcher = PatchAnchorMatcher::for_script(RENDERER_ASSET_PATCH_SCRIPT)
+            .expect("内置复合前置规则表应解析成功");
+        for (url, sample) in [
+            (
+                "app://-/assets/async/400187.b2bf646938.js",
+                "if(e.rendererHangDetectionEnabled){/* EventLoopBlockRenderer */}",
+            ),
+            (
+                "app://-/assets/async/400187.b2bf646938.js",
+                "chatgpt-work-flat-project-sidebar-mode-v2 SIDEBAR_PROJECT_THREAD_ORDERS manualThreadIds:",
+            ),
+            (
+                "app://-/assets/async/992791.40802be9c4.js",
+                "bluetooth_signal_ready hands_free Microphone input ended",
+            ),
+        ] {
+            assert!(matcher.matches_asset(url, sample), "{sample}");
+        }
+
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-hang-detect-skip*/!1"));
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-project-groups-updated-sort*/"));
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-bluetooth-clock-stopped-guard*/"));
+        assert!(
+            RENDERER_ASSET_PATCH_SCRIPT.contains(r#""unavailable"===${curr}||"running"===${curr}"#)
+        );
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains(
+            "/*codey-browser-sidebar-dispose*/globalThis.__codeyDisposeBrowserSidebarConversation="
+        ));
+        assert!(!RENDERER_ASSET_PATCH_SCRIPT.contains("evictConversation("));
+    }
+}
