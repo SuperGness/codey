@@ -162,16 +162,6 @@ function appendCurrentChineseWarning(body) {
   return { button, warning };
 }
 
-function appendUltraConfirmation(body) {
-  const warning = body.appendChild(new FakeElement(
-    "section",
-    "是否启用 Ultra 搭配完整访问权限? 开启 Ultra 和完整访问权限后，Codex 可运行命令、联网检索并编辑文件。",
-  ));
-  const fullAccessButton = warning.appendChild(new FakeElement("button", "使用完整访问权限"));
-  const continueButton = warning.appendChild(new FakeElement("button", "继续"));
-  return { continueButton, fullAccessButton, warning };
-}
-
 function createBusyTree({ depth = 5, width = 6 } = {}) {
   const root = new FakeElement("section");
   let level = [root];
@@ -271,32 +261,6 @@ test("enabled shield dismisses the current Chinese full-access callout", async (
   assert.equal(button.clicks, 1);
   assert.equal(warning.style.display, "none:important");
   assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
-});
-
-test("enabled shield continues past the Ultra full-access confirmation", async () => {
-  const runtime = createRuntime({ hideFullAccessWarning: true });
-  const { continueButton, fullAccessButton, warning } = appendUltraConfirmation(runtime.body);
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(fullAccessButton.clicks, 1);
-  assert.equal(continueButton.clicks, 0);
-  assert.equal(warning.isConnected, false);
-  assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
-});
-
-test("enabled shield continues past the Codex 26.1120 English Ultra full-access confirmation", async () => {
-  const runtime = createRuntime({ hideFullAccessWarning: true });
-  const warning = runtime.body.appendChild(new FakeElement(
-    "section",
-    "Use Ultra with Full access? With Ultra and Full access on, ChatGPT can use extended reasoning while running commands, using the internet, and editing files anywhere on your computer without asking.",
-  ));
-  const fullAccessButton = warning.appendChild(new FakeElement("button", "Use Full access"));
-  const cancelButton = warning.appendChild(new FakeElement("button", "Cancel"));
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(fullAccessButton.clicks, 1);
-  assert.equal(cancelButton.clicks, 0);
-  assert.equal(warning.isConnected, false);
 });
 
 test("a warning label that renders after insertion is still dismissed", async () => {
@@ -721,7 +685,7 @@ test("config changes publish the shield's current injection status", async () =>
   );
 });
 
-test("enabled shield prefers session-only dismiss on dual-action Chinese and English callouts", async () => {
+test("enabled shield prefers persistent Don’t show again dismiss on dual-action callouts and falls back to session dismiss", async () => {
   for (const { title, sessionLabel, persistentLabel } of [
     {
       title: "完整访问权限已开启 ChatGPT 可以在未经你批准的情况下编辑任何文件，并通过互联网访问权限运行命令。这会增加数据丢失、信息暴露和意外更改的风险。",
@@ -734,28 +698,50 @@ test("enabled shield prefers session-only dismiss on dual-action Chinese and Eng
       persistentLabel: "Don’t show again",
     },
   ]) {
-    const runtime = createRuntime({ hideFullAccessWarning: true });
-    const warning = runtime.body.appendChild(new FakeElement("aside", title));
-    warning.setAttribute("role", "status");
-    const thirtyDayButton = warning.appendChild(new FakeElement("button", persistentLabel));
-    const sessionButton = warning.appendChild(new FakeElement("button", ""));
-    sessionButton.setAttribute("aria-label", sessionLabel);
-    warning.querySelectorAllCalls = 0;
-    thirtyDayButton.querySelectorAllCalls = 0;
-    sessionButton.querySelectorAllCalls = 0;
+    for (const sessionFirst of [false, true]) {
+      const runtime = createRuntime({ hideFullAccessWarning: true });
+      const warning = runtime.body.appendChild(new FakeElement("aside", title));
+      warning.setAttribute("role", "status");
+      const thirtyDayButton = new FakeElement("button", persistentLabel);
+      const sessionButton = new FakeElement("button", "");
+      sessionButton.setAttribute("aria-label", sessionLabel);
+      if (sessionFirst) {
+        warning.appendChild(sessionButton);
+        warning.appendChild(thirtyDayButton);
+      } else {
+        warning.appendChild(thirtyDayButton);
+        warning.appendChild(sessionButton);
+      }
+      warning.querySelectorAllCalls = 0;
+      thirtyDayButton.querySelectorAllCalls = 0;
+      sessionButton.querySelectorAllCalls = 0;
+      await new Promise((resolve) => setImmediate(resolve));
+
+      assert.equal(thirtyDayButton.clicks, 1);
+      assert.equal(sessionButton.clicks, 0);
+      assert.equal(warning.style.display, "none:important");
+      assert.equal(warning.querySelectorAllCalls, 0);
+      assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
+      assert.equal(thirtyDayButton.clicks, 1);
+      assert.equal(sessionButton.clicks, 0);
+    }
+
+    // Falls back to session-only dismiss when persistent action is disabled or absent.
+    const fallbackRuntime = createRuntime({ hideFullAccessWarning: true });
+    const fallbackWarning = fallbackRuntime.body.appendChild(new FakeElement("aside", title));
+    const disabledPersistent = fallbackWarning.appendChild(new FakeElement("button", persistentLabel));
+    disabledPersistent.disabled = true;
+    const fallbackSession = fallbackWarning.appendChild(new FakeElement("button", ""));
+    fallbackSession.setAttribute("aria-label", sessionLabel);
     await new Promise((resolve) => setImmediate(resolve));
 
-    assert.equal(sessionButton.clicks, 1);
-    assert.equal(thirtyDayButton.clicks, 0);
-    assert.equal(warning.style.display, "none:important");
-    assert.equal(warning.querySelectorAllCalls, 0);
-    assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
-    assert.equal(sessionButton.clicks, 1);
-    assert.equal(thirtyDayButton.clicks, 0);
+    assert.equal(disabledPersistent.clicks, 0);
+    assert.equal(fallbackSession.clicks, 1);
+    assert.equal(fallbackWarning.style.display, "none:important");
   }
 });
 
-test("ignores pre-26.1120 legacy Hide from this session copy and covers Traditional Chinese 26.1120.50957 warnings", async () => {
+test("ignores pre-26.1120 legacy Hide from this session copy and prefers persistent dismiss on Traditional Chinese warnings", async () => {
   const runtime = createRuntime({ hideFullAccessWarning: true });
   const legacyWarning = runtime.body.appendChild(new FakeElement(
     "section",
@@ -770,18 +756,11 @@ test("ignores pre-26.1120 legacy Hide from this session copy and covers Traditio
   const zhTwSession = zhTwWarning.appendChild(new FakeElement("button", ""));
   zhTwSession.setAttribute("aria-label", "關閉此工作階段的完整存取權限警告");
   const zhTwPersistent = zhTwWarning.appendChild(new FakeElement("button", "不要再顯示"));
-
-  const zhTwUltra = runtime.body.appendChild(new FakeElement(
-    "section",
-    "要搭配完整存取權限使用 Ultra 嗎？開啟 Ultra 和完整存取權限後，ChatGPT 可以使用進階推理並在電腦各處執行指令、使用網路及編輯檔案。",
-  ));
-  const zhTwUltraConfirm = zhTwUltra.appendChild(new FakeElement("button", "使用完整存取權限"));
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.equal(legacyButton.clicks, 0);
   assert.equal(legacyWarning.style.display, undefined);
-  assert.equal(zhTwSession.clicks, 1);
-  assert.equal(zhTwPersistent.clicks, 0);
+  assert.equal(zhTwPersistent.clicks, 1);
+  assert.equal(zhTwSession.clicks, 0);
   assert.equal(zhTwWarning.style.display, "none:important");
-  assert.equal(zhTwUltraConfirm.clicks, 1);
 });

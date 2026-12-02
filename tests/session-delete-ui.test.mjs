@@ -70,6 +70,7 @@ function attachRowFiber(row, { menuItems, outerMenuItems }) {
 
 function loadInjection({
   bridge,
+  disposeBrowserSidebarConversation,
   menuItems,
   outerMenuItems,
   mouseEvent = FakeMouseEvent,
@@ -270,7 +271,12 @@ function loadInjection({
     }
   }
 
-  vm.runInNewContext(source, {
+  const disposedConversations = [];
+  const context = vm.createContext({
+    __codeyDisposeBrowserSidebarConversation(id) {
+      disposedConversations.push(id);
+      return disposeBrowserSidebarConversation?.(id);
+    },
     Blob,
     CustomEvent,
     Date: ControlledDate,
@@ -285,6 +291,7 @@ function loadInjection({
     location,
     window,
   });
+  vm.runInContext(source, context);
   const dispatchWindowEvent = (type, init = {}) => {
     let defaultPrevented = false;
     let propagationStopped = false;
@@ -331,7 +338,9 @@ function loadInjection({
     hoverCard,
     pinButton,
     bridgeCalls,
+    context,
     dispatched,
+    disposedConversations,
     dispatchDocumentEvent,
     dispatchWindowEvent,
     document,
@@ -579,6 +588,7 @@ test("destroys and removes residual browser <webview> containers on single and b
   assert.equal(targetBrowser.container.parentElement, null);
   assert.equal(survivorBrowser.container.parentElement, runtime.document.body);
   assert.equal(survivorBrowser.webview.stopped, 0);
+  assert.deepEqual(runtime.disposedConversations, ["thread-1"]);
 
   // Batch DeleteThreadDialog confirmation cleans up all deleted threads while sparing cancelled ones.
   const batchA = appendBrowserWebview(runtime.document.body, "batch-1", "tab-1");
@@ -609,6 +619,7 @@ test("destroys and removes residual browser <webview> containers on single and b
   await Promise.resolve();
   assert.equal(batchA.container.parentElement, runtime.document.body);
   assert.equal(batchB.container.parentElement, runtime.document.body);
+  assert.deepEqual(runtime.disposedConversations, ["thread-1"]);
 
   // Submitting the DeleteThreadDialog form destroys all batch threads' webviews once the dialog closes.
   runtime.document.body.appendChild(dialog);
@@ -621,6 +632,38 @@ test("destroys and removes residual browser <webview> containers on single and b
   assert.equal(batchA.webview.stopped, 1);
   assert.equal(batchB.webview.stopped, 1);
   assert.equal(survivorBrowser.container.parentElement, runtime.document.body);
+  assert.deepEqual(runtime.disposedConversations, ["thread-1", "batch-1", "batch-2"]);
+});
+
+test("cleanupDeletedSessionWebviews purges internal browser sidebar state for normalized conversation ids even when DOM webview is absent or hook throws", () => {
+  const runtime = loadInjection({
+    disposeBrowserSidebarConversation(id) {
+      if (id === "conv-throw") throw new Error("sidebar store error");
+    },
+  });
+  const mountedBrowser = appendBrowserWebview(runtime.document.body, "conv-mounted", "tab-1");
+  const survivorBrowser = appendBrowserWebview(runtime.document.body, "conv-keep", "tab-2");
+
+  assert.equal(runtime.window.__codeyCleanupDeletedSessionWebviews(["", "   ", null]), 0);
+  assert.deepEqual(runtime.disposedConversations, []);
+
+  const removedCount = runtime.window.__codeyCleanupDeletedSessionWebviews([
+    "local:conv-throw",
+    "local:conv-mounted",
+    "conv-mounted",
+    "local:conv-headless",
+  ]);
+
+  assert.equal(removedCount, 1);
+  assert.equal(mountedBrowser.webview.stopped, 1);
+  assert.equal(mountedBrowser.webview.parentElement, null);
+  assert.equal(mountedBrowser.container.parentElement, null);
+  assert.equal(survivorBrowser.container.parentElement, runtime.document.body);
+  assert.deepEqual(runtime.disposedConversations, [
+    "conv-throw",
+    "conv-mounted",
+    "conv-headless",
+  ]);
 });
 
 test("blocks CJK IME Enter submit and Escape turn-interrupt during composition and 60ms post-compositionend window", () => {

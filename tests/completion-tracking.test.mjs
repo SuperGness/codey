@@ -2188,24 +2188,36 @@ test("rescans every canonical sibling inside one newly added subtree", () => {
   assert.equal(second.dataset.codeyMessageId, "turn-new-second");
 });
 
-test("installs selection on mixed Codex turn row shapes", () => {
+test("installs selection only on canonical data-turn-key turn rows and ignores legacy non-turn-key wrappers", () => {
   const runtime = loadInjection({
     turnIds: ["turn-keyed"],
   });
-  const reactOnlyRow = new FakeElement({
+  const tailHydratedRow = new FakeElement({
+    "data-turn-key": "history-content:tail:0:local:temporary-react-turn",
     "data-testid": "conversation-turn",
   });
-  reactOnlyRow.__reactFiber$test = {
+  tailHydratedRow.__reactFiber$test = {
     memoizedProps: {
       turn: { id: "history-content:turn:react-turn" },
     },
     return: null,
   };
-  runtime.appendExistingRow(reactOnlyRow);
+  const legacyNonTurnKeyRow = new FakeElement({
+    "data-testid": "conversation-turn",
+  });
+  legacyNonTurnKeyRow.__reactFiber$test = {
+    memoizedProps: {
+      turn: { id: "history-content:turn:legacy-row" },
+    },
+    return: null,
+  };
+  runtime.appendExistingRow(tailHydratedRow);
+  runtime.appendExistingRow(legacyNonTurnKeyRow);
 
   runtime.window.__codeyInstallMessageSelection();
 
-  assert.equal(reactOnlyRow.dataset.codeyMessageId, "react-turn");
+  assert.equal(tailHydratedRow.dataset.codeyMessageId, "react-turn");
+  assert.equal(legacyNonTurnKeyRow.dataset.codeyMessageId, undefined);
 });
 
 test("extracts message ids from React turn state when DOM attributes omit ids", () => {

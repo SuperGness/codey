@@ -16,31 +16,19 @@
     /^(?:不再显示|不要再顯示)$/,
   ];
   const actionPatterns = [
-    ...sessionActionPatterns,
     ...persistentActionPatterns,
-  ];
-  const ultraTitlePatterns = [
-    /\buse ultra with full access\?/i,
-    /是否启用\s*ultra\s*搭配完整访问权限[?？]?/i,
-    /要搭配完整存取權限使用\s*ultra\s*嗎[?？]?/i,
+    ...sessionActionPatterns,
   ];
   const titlePatterns = [
     /\bfull access is on\b/i,
     /完整(?:访问权限已开启|存取權限已開啟)/,
-    ...ultraTitlePatterns,
-  ];
-  const ultraActionPatterns = [
-    /^use full access$/i,
-    /^使用完整(?:访问权限|存取權限)$/,
   ];
   const riskPatterns = [
     /without your approval/i,
     /risk of data loss/i,
-    /with ultra and full access on\b/i,
     /without asking/i,
     /(?:无需|未经)你的?批准|無須你的核准/,
     /数据丢失|資料遺失/,
-    /(?:开启|啟用|開啟)\s*ultra\s*和完整(?:访问权限后|存取權限(?:時|後))/i,
   ];
   const conversationTurnSelector = "[data-turn-key]";
   const warningSurfaceSelector = [
@@ -83,7 +71,6 @@
     [...(root.querySelectorAll?.("button, [role=button]") || [])]
       .some((control) => normalizedControlLabels(control).some((label) => (
         matchesAny(label, actionPatterns)
-        || matchesAny(label, ultraActionPatterns)
       )))
   );
 
@@ -173,7 +160,7 @@
   let scheduleScan = () => {};
   let addPendingRoot = () => {};
 
-  const findSessionControlInContainer = (container) => {
+  const findPersistentControlInContainer = (container) => {
     const stack = [...(container?.children || [])];
     let visited = 0;
     while (stack.length && visited < 32) {
@@ -184,7 +171,7 @@
         !element.disabled
         && element.getAttribute?.(dismissedAttribute) !== "true"
         && element.matches?.("button, [role=button]")
-        && normalizedControlLabels(element).some((label) => matchesAny(label, sessionActionPatterns))
+        && normalizedControlLabels(element).some((label) => matchesAny(label, persistentActionPatterns))
       ) {
         return element;
       }
@@ -206,23 +193,16 @@
         continue;
       }
       const labels = normalizedControlLabels(control);
-      const isGeneralAction = labels.some((label) => matchesAny(label, actionPatterns));
-      const isUltraAction = labels.some((label) => matchesAny(label, ultraActionPatterns));
-      if (!isGeneralAction && !isUltraAction) continue;
+      if (!labels.some((label) => matchesAny(label, actionPatterns))) continue;
       const container = warningContainerFor(control);
       if (!container || container.getAttribute?.(dismissedAttribute) === "true") continue;
-      const isUltraConfirmation = matchesAny(normalizedText(container), ultraTitlePatterns);
-      if (isUltraConfirmation && !isUltraAction) continue;
-      if (!isUltraConfirmation && !isGeneralAction) continue;
-      const targetControl = !isUltraConfirmation
-        && !labels.some((label) => matchesAny(label, sessionActionPatterns))
-        ? (findSessionControlInContainer(container) || control)
-        : control;
+      const targetControl = labels.some((label) => matchesAny(label, persistentActionPatterns))
+        ? control
+        : (findPersistentControlInContainer(container) || control);
       control.setAttribute?.(dismissedAttribute, "true");
       targetControl.setAttribute?.(dismissedAttribute, "true");
       container.setAttribute?.(dismissedAttribute, "true");
       targetControl.click?.();
-      if (isUltraConfirmation) container.remove?.();
       if (container.isConnected !== false) {
         container.style?.setProperty?.("display", "none", "important");
       }

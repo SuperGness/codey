@@ -280,7 +280,7 @@
 
   // #11026 / #20767: CJK 输入法组合态及 compositionend 后 60ms 保护窗内，阻止候选确认
   // Enter 穿透提交回答、阻止取消拼音/假名 Escape 冒泡触发全局打断生成。
-  // #59463: 语音听写控制条激活时，阻止焦点误落取消按钮或全局未组合 Enter 误触丢弃录音。
+  // #59463: 语音听写控制条激活时，将全局未组合 Enter 接管为“转录并发送”快捷提交（保留“停止听写”按钮与弹窗自身回车行为）。
   const imePostCompositionGuardMs = 60;
   const editableKeyTargetSelector = [
     "input",
@@ -2987,7 +2987,7 @@
   };
 
   // #60607 / #61121: 单条/批量硬删除会话时，同步移除关联的内置浏览器侧栏容器与内嵌 <webview>，
-  // 释放后台进程内存与播放中的音频。
+  // 并调用渲染层浏览器侧栏会话清理钩子，释放后台进程内存、标签页状态与播放中的音频。
   const browserSidebarWebviewContainerSelector = "[data-browser-sidebar-webview]";
   const browserSidebarConversationAttribute = "data-browser-sidebar-conversation-id";
   const normalizeConversationIdValue = (value) => (
@@ -3055,6 +3055,9 @@
     }
     for (const container of matchedContainers) {
       try { container.remove?.(); } catch {}
+    }
+    for (const id of targetIds) {
+      try { globalThis.__codeyDisposeBrowserSidebarConversation?.(id); } catch {}
     }
     return matchedContainers.size || matchedWebviews.size;
   };
@@ -3509,38 +3512,17 @@
 
   const messageSelectionRowsWithin = (root) => {
     // A direct canonical boundary is the common streaming path. Keep this fast
-    // path, but never let a generic message wrapper stand in for multiple
-    // sibling turns contained inside it.
+    // path, and only select top-level canonical [data-turn-key] turn rows.
     if (
       root instanceof HTMLElement
       && root.matches?.(canonicalConversationTurnSelector)
     ) {
       return hasCanonicalTurnAncestor(root) || !isRenderedSessionElement(root) ? [] : [root];
     }
-    const candidates = queryWithin(root, conversationTurnSelector);
-    const canonicalRows = new Set(candidates.filter((row) => (
+    return queryWithin(root, canonicalConversationTurnSelector).filter((row) => (
       row.matches?.(canonicalConversationTurnSelector)
       && !hasCanonicalTurnAncestor(row)
-    )));
-    // Older Codex renderers can expose only message/test-id wrappers. Keep
-    // those independent fallbacks, but never allow one to absorb a canonical
-    // turn above or below it.
-    const eligibleFallbackRows = candidates.filter((row) => (
-      !row.matches?.(canonicalConversationTurnSelector)
-      && !hasCanonicalTurnAncestor(row)
-      && !row.querySelector?.(canonicalConversationTurnSelector)
-    ));
-    const eligibleFallbackSet = new Set(eligibleFallbackRows);
-    const fallbackRows = new Set(eligibleFallbackRows.filter((row) => {
-      let parent = row.parentElement;
-      while (parent) {
-        if (eligibleFallbackSet.has(parent)) return false;
-        parent = parent.parentElement;
-      }
-      return true;
-    }));
-    return candidates.filter((row) => (
-      isRenderedSessionElement(row) && (canonicalRows.has(row) || fallbackRows.has(row))
+      && isRenderedSessionElement(row)
     ));
   };
 
