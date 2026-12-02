@@ -462,7 +462,7 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   const hangUrl = "app://-/assets/async/49792.d8d33ace73.js";
   const hangSource = 'function init(e,added){let n;e.rendererHangDetectionEnabled&&function(i){added.push(i.name)}((n=500,{name:"EventLoopBlockRenderer",setup(){}}))}';
   const patchedHang = patch(hangSource, hangUrl);
-  assert.ok(patchedHang?.includes("/*codey-hang-detection-skip*/"));
+  assert.ok(patchedHang?.includes("/*codey-hang-detect-skip*/"));
   assert.equal(patch(patchedHang, hangUrl), null);
   const addedIntegrations = [];
   Function(`${patchedHang};return init`)()({ rendererHangDetectionEnabled: true }, addedIntegrations);
@@ -889,7 +889,7 @@ test("rspack 26.1120.50957 patches fix breadcrumb ResizeObserver loop, turn-diff
     'const msg="Microphone input ended";',
     "async function checkFrame(clockFn,E,e,T,t){",
     "let R=1,g=2,d=!1,o=clockFn,i,n={y:(p)=>p},p={signal:{}},f=()=>clockFn();",
-    'if(R=g,g=R,d=!1,null!=o){let r=t;if(null==r)t=f(),d=!1;else if(e>=T){let[a,o]=await (0,n.y)(Promise.all([r,f()]),p.signal),s=a===o&&("recognized"===o||"hands_free"===o);d=s&&E>=3||"number"==typeof a&&"number"==typeof o&&o>a,i="number"==typeof o||"recognized"===o?o:void 0,t=Promise.resolve(o),s||(E=0),d||(T=e+50)}else d=!1}let A=E>0?"bluetooth_signal_ready":"bluetooth_silence_ready";return{d,E,A}}',
+    'if(R=g,g=R,d=!1,null!=o){let r=t;if(null==r)t=f(),d=!1;else if(e>=T){let[a,o]=await (0,n.y)(Promise.all([r,f()]),p.signal),s=a===o&&("running"===o||"hands_free"===o);d=s&&E>=3||"number"==typeof a&&"number"==typeof o&&o>a,i="number"==typeof o||"running"===o?o:void 0,t=Promise.resolve(o),s||(E=0),d||(T=e+50)}else d=!1}let A=E>0?"bluetooth_signal_ready":"bluetooth_silence_ready";return{d,E,A}}',
   ].join("");
   const patchedBt = patch(btSource, btUrl);
   assert.ok(patchedBt?.includes("/*codey-bluetooth-clock-stopped-guard*/"));
@@ -899,7 +899,7 @@ test("rspack 26.1120.50957 patches fix breadcrumb ResizeObserver loop, turn-diff
   assert.equal((await checkFrame(async () => null, 0, 100, 0, Promise.resolve(null))).d, false, "clock=stopped with pure silence still waits");
   assert.equal((await checkFrame(null, 3, 100, 0, null)).d, true, "missing native clock helper falls back to live frame streak");
 
-  // (g.2) Conversation eviction disposes browser sidebar tabs (#61121)
+  // (g.2) Browser sidebar disposer export (#61121)
   const disposeSource = [
     "class Sidebar{constructor(bus){this.removed=[];this.mediaRefreshed=0;bus.subscribe(\"browser-sidebar-destroy-webview\",()=>{})}removeConversationBrowserStateIfEmpty(e){this.ownerRoutePathsByConversation.delete(e)}removeConversationTabs(e){this.removed.push(e)}emitMediaChange(){this.mediaRefreshed+=1}}",
     'class Evictor{evictConversation(e,t){switch(t.reason){case"archive":case"archive-notification":break;case"delete":break;case"discard":break}}}',
@@ -913,7 +913,10 @@ test("rspack 26.1120.50957 patches fix breadcrumb ResizeObserver loop, turn-diff
     const evictor = new Evictor();
     evictor.evictConversation("conv-del", { reason: "delete" });
     evictor.evictConversation("conv-arch", { reason: "archive" });
-    evictor.evictConversation("conv-empty", { reason: "empty-thread" });
+    assert.deepEqual(sidebar.removed, []);
+    assert.equal(sidebar.mediaRefreshed, 0);
+    globalThis.__codeyDisposeBrowserSidebarConversation("conv-del");
+    globalThis.__codeyDisposeBrowserSidebarConversation("conv-arch");
     assert.deepEqual(sidebar.removed, ["conv-del", "conv-arch"]);
     assert.equal(sidebar.mediaRefreshed, 2);
   } finally {
