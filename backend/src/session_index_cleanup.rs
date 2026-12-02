@@ -899,10 +899,9 @@ pub(crate) fn inspect_sessions_readonly(
         } else {
             read_rollout_header_meta(&item.path)
         };
-        if header_id
-            .as_ref()
-            .is_some_and(|id| !item.related_ids.contains(id) && header_registered(home, id, &jsonl_all_ids))
-        {
+        if header_id.as_ref().is_some_and(|id| {
+            !item.related_ids.contains(id) && header_registered(home, id, &jsonl_all_ids)
+        }) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&item.path) else {

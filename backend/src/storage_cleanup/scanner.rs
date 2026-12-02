@@ -19,7 +19,7 @@ use super::{
     StorageOverviewRoot, StorageScanReport, UnscannedScope, VerifiedFileTarget,
 };
 use crate::codex_config::{StartupBackupDirState, inspect_startup_backups_at};
-use crate::codey_plugins::{PluginLogScanState, inspect_logs_for_cleanup};
+use crate::codey_plugins::{inspect_logs_for_cleanup, logs::PluginLogScanState};
 use crate::fs_util::{FileFingerprint, is_symlink_or_reparse_point, timestamp_millis};
 use crate::renderer_asset_patch::{
     PATCH_CACHE_SUBDIR, PATCH_CACHE_TEMP_GRACE, active_patch_cache_snapshot,

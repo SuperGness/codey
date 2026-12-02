@@ -3199,7 +3199,8 @@ fn collect_backup_tree_files(
     if !meta.is_dir() {
         return Err("备份目标不是普通目录".to_string());
     }
-    for entry in fs::read_dir(dir).map_err(|error| format!("读取备份子目录失败：{error}"))? {
+    for entry in fs::read_dir(dir).map_err(|error| format!("读取备份子目录失败：{error}"))?
+    {
         let entry = entry.map_err(|error| format!("读取备份目录项失败：{error}"))?;
         let path = entry.path();
         let entry_meta = fs::symlink_metadata(&path)
@@ -3559,11 +3560,7 @@ pub(crate) fn delete_verified_startup_backup_at(
             continue;
         }
         if let Some(ts) = parse_startup_backup_dir_timestamp(&path) {
-            current_valid.push((
-                ts,
-                entry.file_name().to_string_lossy().into_owned(),
-                path,
-            ));
+            current_valid.push((ts, entry.file_name().to_string_lossy().into_owned(), path));
         }
     }
     current_valid.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));

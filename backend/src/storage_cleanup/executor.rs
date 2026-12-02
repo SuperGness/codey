@@ -18,7 +18,7 @@ use super::{
 use crate::codex_config::{
     StartupBackupDeleteOutcome, delete_verified_startup_backup_at, with_startup_backup_unreferenced,
 };
-use crate::codey_plugins::{PluginLogClearOutcome, clear_logs_for_cleanup};
+use crate::codey_plugins::{clear_logs_for_cleanup, logs::PluginLogClearOutcome};
 use crate::fs_util::{FileFingerprint, ensure_managed_non_symlink_path};
 use crate::renderer_asset_patch::with_coordinated_patch_cache_cleanup;
 use crate::route_request_log::RouteRequestLogClearResult;

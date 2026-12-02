@@ -75,10 +75,12 @@ impl ActiveTransferOpGuard {
         let mut guard = active_transfers()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(path.to_path_buf()).or_insert(ActiveTransferState {
-            last_activity: SystemTime::now(),
-            in_flight_ops: 0,
-        });
+        let entry = guard
+            .entry(path.to_path_buf())
+            .or_insert(ActiveTransferState {
+                last_activity: SystemTime::now(),
+                in_flight_ops: 0,
+            });
         entry.last_activity = SystemTime::now();
         entry.in_flight_ops = entry.in_flight_ops.saturating_add(1);
         Self {
@@ -1503,9 +1505,7 @@ pub(crate) fn inspect_transfer_files_readonly(
             continue;
         }
         let file_name = entry.file_name();
-        let Some((kind, _uuid)) = file_name
-            .to_str()
-            .and_then(parse_known_transfer_part_name)
+        let Some((kind, _uuid)) = file_name.to_str().and_then(parse_known_transfer_part_name)
         else {
             results.push(SessionTransferScannedEntry {
                 path,
@@ -1597,7 +1597,9 @@ pub(crate) fn delete_verified_transfer_file(
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             unregister_active_transfer(target_path);
-            return Ok(DeleteTransferOutcome::Skipped("暂存文件已不存在".to_string()));
+            return Ok(DeleteTransferOutcome::Skipped(
+                "暂存文件已不存在".to_string(),
+            ));
         }
         Err(error) => {
             return Ok(DeleteTransferOutcome::Skipped(format!(

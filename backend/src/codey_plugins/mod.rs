@@ -1,11 +1,9 @@
 //! Codey 原生插件平台。安装不执行代码，用户显式启用后加载可信动态库。
 pub mod lifecycle;
-mod logs;
+pub(crate) mod logs;
 mod provider;
 pub(crate) mod transport;
 pub(crate) mod turn_state;
-
-pub(crate) use logs::{PluginLogClearOutcome, PluginLogScanState};
 
 #[allow(unused_imports)]
 pub(crate) use provider::{PluginRouteSpec, RouteChange, set_route_handler};

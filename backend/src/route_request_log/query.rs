@@ -1484,10 +1484,7 @@ pub(crate) fn clear_route_request_log_files(
             Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
                 append_clear_error(
                     &mut result.error,
-                    format!(
-                        "拒绝删除非普通请求日志文件 {}",
-                        file_name.to_string_lossy()
-                    ),
+                    format!("拒绝删除非普通请求日志文件 {}", file_name.to_string_lossy()),
                 );
                 continue;
             }

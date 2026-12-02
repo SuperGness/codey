@@ -773,7 +773,8 @@ fn scenario_6_toctou_replacement_relock_symlink_escape_and_rescan_idempotency() 
         .unwrap();
     let expected_remaining =
         (b"modified-after-scan-longer-payload".len() + b"created-after-scan".len()) as u64;
-    #[cfg(unix)]
+    #[cfg(not(unix))]
+    let expected_remaining = expected_remaining + fs::metadata(&file_turned_symlink).unwrap().len();
     assert_eq!(patch_after.size_bytes, expected_remaining);
 }
 

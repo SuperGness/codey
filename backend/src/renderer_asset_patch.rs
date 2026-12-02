@@ -336,7 +336,7 @@ pub(crate) struct ActivePatchCacheSnapshot {
     pub active_scan_file: Option<PathBuf>,
 }
 
-pub(crate) fn active_patch_cache_snapshot(cache_dir: & std::path::Path) -> ActivePatchCacheSnapshot {
+pub(crate) fn active_patch_cache_snapshot(cache_dir: &std::path::Path) -> ActivePatchCacheSnapshot {
     let slot = service_slot().lock().expect("patch service slot poisoned");
     let Some(service) = slot.as_ref() else {
         return ActivePatchCacheSnapshot::default();
@@ -391,8 +391,12 @@ pub(crate) fn with_coordinated_patch_cache_cleanup<R>(
             .expect("asset scan slot poisoned")
             .as_ref()
             .is_some_and(|handle| !handle.is_finished());
-        let active_scan = scan_running
-            .then(|| context.cache.dir.join(format!("{}-asset-scan.json", context.cache.tag)));
+        let active_scan = scan_running.then(|| {
+            context
+                .cache
+                .dir
+                .join(format!("{}-asset-scan.json", context.cache.tag))
+        });
         let (result, removed_bases) = run(active_scan.as_deref());
         context.cache.remove_unchanged_keys(&removed_bases);
         Ok(result)

@@ -2117,7 +2117,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        assert!(MAX_OUTPUT_CHARS > MAX_INPUT_CHARS);
+        const { assert!(MAX_OUTPUT_CHARS > MAX_INPUT_CHARS) };
         let large_draft = "长".repeat(20_000);
         for (protocol, token_field) in [
             (
