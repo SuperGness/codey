@@ -98,8 +98,9 @@ fn read_cache(
         .then_some(cached.scan)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum AssetSource {
-    /// `app.asar`；`unpacked` 指向同名 `.asar.unpacked` 目录。
+    /// `webview.asar` 或 `app.asar`；`unpacked` 指向同名 `.asar.unpacked` 目录。
     Asar { archive: PathBuf, unpacked: PathBuf },
     /// 未打包的 `resources/app` 目录。
     Directory { app: PathBuf },
@@ -116,12 +117,14 @@ impl AssetSource {
             vec![app_dir.join("resources"), app_dir.join("app/resources")]
         };
         for resources in resources {
-            let archive = resources.join("app.asar");
-            if archive.is_file() {
-                return Ok(Self::Asar {
-                    unpacked: resources.join("app.asar.unpacked"),
-                    archive,
-                });
+            for archive_name in ["webview.asar", "app.asar"] {
+                let archive = resources.join(archive_name);
+                if archive.is_file() {
+                    return Ok(Self::Asar {
+                        unpacked: resources.join(format!("{archive_name}.unpacked")),
+                        archive,
+                    });
+                }
             }
             let app = resources.join("app");
             if app.join("webview/assets").is_dir() {
@@ -726,6 +729,126 @@ mod tests {
         assert_eq!(
             third.scan.candidates,
             ["async/1.11111111.js", "async/2.22222222.js"]
+        );
+    }
+
+    #[test]
+    fn split_webview_asar_is_preferred_over_main_only_app_asar() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_dir = temp.path().join("ChatGPT.app");
+        let resources = app_dir.join("Contents/Resources");
+        std::fs::create_dir_all(resources.join("webview.asar.unpacked/webview/assets/async"))
+            .unwrap();
+        std::fs::write(
+            resources.join("webview.asar.unpacked/webview/assets/async/9.ffffffffff.js"),
+            b"x.sendMessageFromView(y)",
+        )
+        .unwrap();
+
+        let cache = temp.path().join("scan.json");
+        let matcher = test_matcher();
+
+        // 先写入单归档 app.asar 缓存，验证升级为拆分归档后缓存会自动失效重扫。
+        write_asar(
+            &resources.join("app.asar"),
+            &[
+                ("package.json", b"{}"),
+                ("webview/index.html", b"<html>"),
+                ("webview/assets/1.aaaaaaaaaa.js", b"{serviceTierAccess:a}"),
+            ],
+            &[],
+        );
+        let legacy = load_or_scan_with_matcher(&app_dir, &cache, &matcher).unwrap();
+        assert!(!legacy.cached);
+        assert_eq!(legacy.scan.candidates, ["1.aaaaaaaaaa.js"]);
+
+        // 拆分归档布局：app.asar 仅有主进程文件（无 webview/assets），webview.asar 承载前端资源。
+        write_asar(
+            &resources.join("app.asar"),
+            &[
+                ("package.json", b"{}"),
+                (".vite/build/main.js", b"console.log('main')"),
+            ],
+            &[],
+        );
+        let webview_asar = resources.join("webview.asar");
+        write_asar(
+            &webview_asar,
+            &[
+                ("webview/index.html", b"<html>"),
+                ("webview/assets/2.bbbbbbbbbb.js", b"{serviceTierAccess:b}"),
+                ("webview/assets/3.cccccccccc.js", b"export const noop = 1;"),
+                (
+                    "webview/assets/async/9.ffffffffff.js",
+                    b"x.sendMessageFromView(y)",
+                ),
+                (
+                    "webview/assets/async/e77f816560c6.css",
+                    b".group:has([data-state=open]){opacity:1}",
+                ),
+            ],
+            &["webview/assets/async/9.ffffffffff.js"],
+        );
+
+        let source = AssetSource::locate(&app_dir).unwrap();
+        assert_eq!(
+            source,
+            AssetSource::Asar {
+                archive: webview_asar.clone(),
+                unpacked: resources.join("webview.asar.unpacked"),
+            }
+        );
+
+        let identity = source.identity().unwrap();
+        assert_eq!(identity.path, webview_asar.to_string_lossy());
+        assert_eq!(
+            identity.len,
+            std::fs::metadata(&webview_asar).unwrap().len()
+        );
+        assert_ne!(
+            identity.len,
+            std::fs::metadata(resources.join("app.asar")).unwrap().len()
+        );
+
+        let direct_scan = source.scan_with_matcher(&matcher).unwrap();
+        assert_eq!(
+            direct_scan.candidates,
+            [
+                "2.bbbbbbbbbb.js",
+                "async/9.ffffffffff.js",
+                "async/e77f816560c6.css",
+            ]
+        );
+
+        let split_outcome = load_or_scan_with_matcher(&app_dir, &cache, &matcher).unwrap();
+        assert!(!split_outcome.cached);
+        assert_eq!(split_outcome.scan, direct_scan);
+        assert!(
+            load_or_scan_with_matcher(&app_dir, &cache, &matcher)
+                .unwrap()
+                .cached
+        );
+
+        // 非 .app 目录布局（如 Windows resources/）同样优先选择 webview.asar，缺失时回退 app.asar。
+        let win_app = temp.path().join("Codex");
+        let win_resources = win_app.join("resources");
+        std::fs::create_dir_all(&win_resources).unwrap();
+        std::fs::write(win_resources.join("app.asar"), b"placeholder").unwrap();
+        std::fs::write(win_resources.join("webview.asar"), b"placeholder").unwrap();
+        assert_eq!(
+            AssetSource::locate(&win_app).unwrap(),
+            AssetSource::Asar {
+                archive: win_resources.join("webview.asar"),
+                unpacked: win_resources.join("webview.asar.unpacked"),
+            }
+        );
+        std::fs::remove_file(win_resources.join("webview.asar")).unwrap();
+        assert_eq!(
+            AssetSource::locate(&win_app).unwrap(),
+            AssetSource::Asar {
+                archive: win_resources.join("app.asar"),
+                unpacked: win_resources.join("app.asar.unpacked"),
+            }
         );
     }
 }
