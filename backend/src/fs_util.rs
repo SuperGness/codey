@@ -296,18 +296,17 @@ impl FileFingerprint {
 
 /// 检查元数据是否为符号链接或 Windows 重解析点（含目录 Junction）。
 pub(crate) fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
+    let is_symlink = metadata.file_type().is_symlink();
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        is_symlink || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        is_symlink
+    }
 }
 
 /// 逐级校验 `target` 位于受管理根目录 `root` 内，且从 `root` 本身到目标的每一级组件均非符号链接或重解析点。
