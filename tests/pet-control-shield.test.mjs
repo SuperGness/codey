@@ -650,3 +650,107 @@ test("pet shield cleanup disconnects the insertion observer", () => {
   assert.equal(runtime.observerDisconnected, true);
   assert.equal(runtime.listeners.size, 0);
 });
+
+test("pet slim mode blocks 26.1123.92249 pet/mini IDs, future semantic intl IDs, and renamed zh-CN/zh-HK/zh-TW labels without touching models or unrelated controls", () => {
+  const runtime = loadShield(true);
+  const { isPetControl } = runtime.window.__codeyPetControlShield;
+
+  // Newly discovered Codex 26.1123.92249 IDs and future semantic intl IDs
+  for (const id of [
+    "composer.petOverlaySlashCommand.title",
+    "composer.petOverlaySlashCommand.description",
+    "desktop.remoteHostedPIP.sendToPetControlTooltip",
+    "petOverlay.hideMini",
+    "petOverlay.closeMini",
+    "petOverlay.settings",
+    "pets.install.usePet",
+    "pets.install.install",
+    "petLab.focusQuickChat",
+    "codex.command.notchVoice",
+    "codex.commandDescription.notchVoice",
+    "chatgpt.shared_pet.button.adopt",
+    "chatgpt.codex_mode.empty_state.pet_selection.button.label",
+    "chatgpt.tpp.work_preview.card_upsell.create_pet.title",
+    "codex.futureMenu.togglePetOverlay",
+    "codex.futureBar.showMiniOverlay",
+    "codex.futurePip.sendToPetAction",
+    "codex.future.alwaysSendToMini.toggle",
+    "codex.future.miniAndPets.entry",
+    "settings.v3.pets.title",
+    "codex.composer.hidePet",
+  ]) {
+    const control = new FakeElement("打开设置");
+    control.__reactProps$test = { children: { props: { id } } };
+    assert.equal(isPetControl(control), true, `expected React ID to be blocked: ${id}`);
+  }
+
+  // Renamed zh-CN / zh-HK / zh-TW plain-text fallback labels
+  for (const label of [
+    "智能伙伴",
+    "唤醒智能伙伴",
+    "显示智能伙伴",
+    "收起智能伙伴",
+    "隐藏智能伙伴",
+    "智能拍檔",
+    "喚醒智能拍檔",
+    "顯示智能拍檔",
+    "收起智能拍檔",
+    "隱藏智能拍檔",
+    "迷你界面",
+    "显示迷你界面",
+    "隐藏迷你界面",
+    "迷你介面",
+    "顯示迷你介面",
+    "隱藏迷你介面",
+    "发送给智能伙伴",
+    "将画中画发送至智能伙伴",
+    "智能伙伴 唤醒或收起桌面智能伙伴",
+  ]) {
+    const control = new FakeElement(label);
+    assert.equal(isPetControl(control), true, `expected label to be blocked: ${label}`);
+  }
+
+  // Negative cases: model names, unrelated settings, shared avatar overlay, and code file pills
+  for (const label of [
+    "GPT-5.4-Mini",
+    "o4-mini",
+    "GPT-4o-mini",
+    "o3-mini-high",
+    "codex-mini-latest",
+    "打开设置",
+    "Minimal",
+    "Minimize",
+    "常规设置",
+    "个人资料",
+  ]) {
+    const control = new FakeElement(label);
+    assert.equal(isPetControl(control), false, `expected label NOT to be blocked: ${label}`);
+  }
+
+  for (const id of [
+    "gpt-5.4-mini",
+    "openai.gpt-5.4-mini",
+    "o4-mini",
+    "models.o4-mini",
+    "codex-mini-latest",
+    "openAvatarOverlay",
+    "avatarOverlay.muteMicrophone",
+    "settings.general.theme",
+    "settings.usage.creditReload.error.minimum",
+    "composer.mode.local.reasoning.minimal.label",
+    "desktop.remoteHostedPIP.closeControlTooltip",
+    "codex.localConversation.remoteHostedPip.showPictureInPicture",
+    "thread.browser.deviceToolbar.ipadMini",
+    "businessProfiles.about.category.option.petCareAndServices",
+    "teams.icons.pet_cat_face",
+    "mini.messageReactions.reply",
+    "pets.ts",
+    "pets.json",
+    "petOverlay.tsx",
+    "showMini.js",
+  ]) {
+    const control = new FakeElement("打开设置");
+    control.__reactProps$test = { children: { props: { id } } };
+    assert.equal(isPetControl(control), false, `expected React ID NOT to be blocked: ${id}`);
+  }
+});
