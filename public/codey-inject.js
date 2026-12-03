@@ -103,7 +103,20 @@
   const sidebarThreadRowSelector = "[data-app-action-sidebar-thread-row]";
   const sidebarProjectListSelector = "[data-app-action-sidebar-project-list-id]";
   const sidebarProjectShowAllAttribute = "data-app-action-sidebar-project-show-all";
-  const taskListSectionHeadings = new Set(["task", "tasks", "recent", "recents", "任务", "最近"]);
+  const sidebarProjectShowAllToggleSelector = "[data-app-action-sidebar-project-show-all-toggle]";
+  const taskListSectionHeadings = new Set([
+    "task",
+    "tasks",
+    "recent",
+    "recents",
+    "chat",
+    "chats",
+    "任务",
+    "任務",
+    "最近",
+    "聊天",
+    "對話",
+  ]);
   const threadRunningLossGraceMs = 2_000;
   const threadTimestampRefreshIntervalMs = 60_000;
   // 桥接应答丢失（如注入重试期间桥接被重装）时不能永久占住 inFlight，
@@ -284,8 +297,23 @@
     "[contenteditable='plaintext-only']",
     "[role='textbox']",
   ].join(", ");
-  const dictationSubmitLabelPattern = /^(?:transcribe and send|send dictated message|end voice input and submit|转录并发送|结束语音输入并提交|发送语音输入的消息|轉錄並傳送|結束語音輸入並提交|傳送語音輸入的訊息)$/i;
-  const dictationStopInsertLabelPattern = /^(?:stop dictation|停止听写|停止聽寫)$/i;
+  const dictationRecordingControlsSelector = "[data-dictation-recording-controls]";
+  const dictationSubmitLabelPattern = /^(?:transcribe and send|send dictated message|finish dictation and submit|end voice input and submit|转录并发送|结束语音输入并提交|发送语音输入的消息|轉錄並傳送|結束語音輸入並提交|結束聽寫並提交|傳送語音輸入的訊息|傳送聽寫內容)$/i;
+  const dictationStopInsertLabelPattern = /^(?:stop dictation|停止听写|停止聽寫|停止口述)$/i;
+  const dictationSubmitReactIds = new Set([
+    "composer.dictation.submit.aria",
+    "composer.dictation.submitInput",
+    "whisperModeControls.sendDictationTooltip",
+  ]);
+  const dictationStopReactIds = new Set([
+    "composer.dictation.cancel.aria",
+    "composer.dictation.cancel.tooltip",
+  ]);
+  const dictationAbortReactIds = new Set([
+    "composer.dictation.abort",
+    "composer.dictation.abortTranscription",
+    "composer.dictation.cancelComment",
+  ]);
   let imeComposingTarget = null;
   let imeCompositionEndedTarget = null;
   let imeCompositionEndedAt = -Infinity;
@@ -337,12 +365,112 @@
     return result;
   };
 
+  const isVisibleDictationElement = (element) => (
+    element instanceof HTMLElement
+    && element.isConnected !== false
+    && !element.closest?.("[hidden], [aria-hidden='true']")
+  );
+
+  const normalizedAriaLabel = (element) => String(
+    element?.getAttribute?.("aria-label") || "",
+  ).replace(/\s+/g, " ").trim();
+
+  const dictationActionRoleFromFiber = (button) => {
+    const label = normalizedAriaLabel(button);
+    if (!label) return "";
+    let fiber = reactFiberFromElement(button);
+    for (let depth = 0; fiber && depth < 5; depth += 1, fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (!props || typeof props !== "object") continue;
+      if (props.primaryAction && props.stopAction) {
+        const primaryLabel = String(props.primaryAction.ariaLabel || "").replace(/\s+/g, " ").trim();
+        const stopLabel = String(props.stopAction.ariaLabel || "").replace(/\s+/g, " ").trim();
+        if (primaryLabel && label === primaryLabel && label !== stopLabel) return "submit";
+        if (stopLabel && label === stopLabel && label !== primaryLabel) return "stop";
+      }
+    }
+    return "";
+  };
+
+  const isDictationStopInsertButton = (button) => {
+    if (!(button instanceof HTMLElement)) return false;
+    if (button.getAttribute?.("data-dictation-button") === "dictating") return true;
+    if (
+      reactInternalGraphIncludes(
+        button,
+        (value) => dictationStopReactIds.has(value),
+        { ancestorDepth: 4, maxDepth: 6 },
+      )
+    ) {
+      return true;
+    }
+    if (dictationActionRoleFromFiber(button) === "stop") return true;
+    const label = normalizedAriaLabel(button);
+    return Boolean(label && dictationStopInsertLabelPattern.test(label));
+  };
+
+  const isDictationSubmitButton = (button) => {
+    if (!isVisibleDictationElement(button)) return false;
+    if (isDictationStopInsertButton(button)) return false;
+    if (
+      reactInternalGraphIncludes(
+        button,
+        (value) => dictationSubmitReactIds.has(value),
+        { ancestorDepth: 4, maxDepth: 6 },
+      )
+    ) {
+      return true;
+    }
+    if (dictationActionRoleFromFiber(button) === "submit") return true;
+    const label = normalizedAriaLabel(button);
+    return Boolean(label && dictationSubmitLabelPattern.test(label));
+  };
+
+  const isNonSubmitDictationControl = (button) => (
+    isDictationStopInsertButton(button)
+    || Boolean(button.hasAttribute?.("aria-pressed"))
+    || Boolean(button.querySelector?.("canvas"))
+    || reactInternalGraphIncludes(
+      button,
+      (value) => dictationAbortReactIds.has(value),
+      { ancestorDepth: 3, maxDepth: 6 },
+    )
+  );
+
+  const recordingBarHasSendButtonProp = (bar) => {
+    let fiber = reactFiberFromElement(bar);
+    for (let depth = 0; fiber && depth < 4; depth += 1, fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (props && typeof props === "object" && "sendButton" in props) {
+        return Boolean(props.sendButton);
+      }
+    }
+    return null;
+  };
+
   const findActiveDictationSubmitButton = () => {
+    const recordingBars = collectMatchingElements(dictationRecordingControlsSelector)
+      .filter((bar) => isVisibleDictationElement(bar));
+    for (const bar of recordingBars) {
+      const buttons = queryWithin(bar, "button, [role=button]")
+        .filter((candidate) => isVisibleDictationElement(candidate));
+      const directMatch = buttons.find((candidate) => isDictationSubmitButton(candidate));
+      if (directMatch) return directMatch;
+
+      const hasSendProp = recordingBarHasSendButtonProp(bar);
+      if (hasSendProp === false) continue;
+      const stopIndex = buttons.findIndex((candidate) => isDictationStopInsertButton(candidate));
+      if (stopIndex >= 0) {
+        for (let index = buttons.length - 1; index > stopIndex; index -= 1) {
+          if (!isNonSubmitDictationControl(buttons[index])) return buttons[index];
+        }
+      } else if (hasSendProp === true && buttons.length >= 2) {
+        const trailing = buttons[buttons.length - 1];
+        if (!isNonSubmitDictationControl(trailing)) return trailing;
+      }
+    }
     for (const candidate of collectMatchingElements("button[aria-label], [role=button]")) {
-      if (!(candidate instanceof HTMLElement) || candidate.isConnected === false) continue;
-      if (candidate.closest?.("[hidden], [aria-hidden='true']")) continue;
-      const label = String(candidate.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
-      if (label && dictationSubmitLabelPattern.test(label)) return candidate;
+      if (isDictationSubmitButton(candidate)) return candidate;
     }
     return null;
   };
@@ -411,10 +539,7 @@
     if (focusTarget) {
       if (focusTarget === submitButton || submitButton.contains?.(focusTarget)) return;
       const focusedButton = focusTarget.closest?.("button, [role=button]");
-      if (focusedButton) {
-        const focusedLabel = String(focusedButton.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
-        if (focusedLabel && dictationStopInsertLabelPattern.test(focusedLabel)) return;
-      }
+      if (focusedButton && isDictationStopInsertButton(focusedButton)) return;
       const modal = focusTarget.closest?.("dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true']");
       if (modal && !modal.contains?.(submitButton)) return;
     }
@@ -461,6 +586,78 @@
     if (!(element instanceof HTMLElement)) return null;
     const key = Object.keys(element).find((candidate) => candidate.startsWith("__reactFiber$"));
     return key ? element[key] : null;
+  };
+
+  const reactInternalGraphIncludes = (element, predicate, options = {}) => {
+    if (!element || typeof predicate !== "function") return false;
+    if (typeof window.__codeySharedRuntime?.reactInternalGraphIncludes === "function") {
+      try {
+        return Boolean(
+          window.__codeySharedRuntime.reactInternalGraphIncludes(element, predicate, options),
+        );
+      } catch {
+        return false;
+      }
+    }
+    const defaultIgnored = ["return", "child", "sibling", "stateNode", "_owner", "alternate", "_store", "ref"];
+    const ignoredKeys = options.ignoredKeys instanceof Set
+      ? options.ignoredKeys
+      : new Set(options.ignoredKeys || defaultIgnored);
+    const ancestorIgnoredKeys = options.ancestorIgnoredKeys instanceof Set
+      ? options.ancestorIgnoredKeys
+      : options.ancestorIgnoredKeys
+        ? new Set(options.ancestorIgnoredKeys)
+        : ignoredKeys;
+    const maxDepth = Number.isFinite(options.maxDepth) ? options.maxDepth : 7;
+    const ancestorDepth = Number.isFinite(options.ancestorDepth)
+      ? Math.max(0, options.ancestorDepth)
+      : 0;
+    const graphMatches = (rootValue, keysToIgnore) => {
+      const seen = new WeakSet();
+      const visit = (current, depth) => {
+        if (typeof current === "string") return Boolean(predicate(current));
+        if (
+          !current
+          || typeof current !== "object"
+          || depth > maxDepth
+          || seen.has(current)
+        ) return false;
+        if (current instanceof HTMLElement || current === window || current === document) return false;
+        seen.add(current);
+        let entries;
+        try {
+          entries = Object.entries(current);
+        } catch {
+          return false;
+        }
+        for (const [key, child] of entries) {
+          if (keysToIgnore.has(key)) continue;
+          if (visit(child, depth + 1)) return true;
+        }
+        return false;
+      };
+      return visit(rootValue, 0);
+    };
+    return reactStateKeys(element).some((key) => {
+      let internal;
+      try {
+        internal = element[key];
+      } catch {
+        return false;
+      }
+      if (!internal || typeof internal !== "object") return false;
+      try {
+        if (graphMatches(internal.memoizedProps ?? internal, ignoredKeys)) return true;
+        let ancestor = ancestorDepth > 0 ? internal.return : null;
+        for (let depth = 0; ancestor && depth < ancestorDepth; depth += 1) {
+          if (graphMatches(ancestor.memoizedProps, ancestorIgnoredKeys)) return true;
+          ancestor = ancestor.return;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    });
   };
 
   const ignoredReactFiberTraversalKeys = new Set([
@@ -1364,6 +1561,53 @@
     });
   };
 
+  const tasksOptionsControlReactIds = new Set([
+    "sidebarElectron.flatProjectSidebar.chatOptionsLabel",
+    "sidebarElectron.tasksSection.options",
+    "organize-sidebar",
+    "sort-sidebar",
+  ]);
+  const tasksOptionsControlLabelPattern = /任务侧边栏选项|聊天侧边栏选项|對話側邊欄選項|task sidebar options|chat sidebar options/i;
+  const tasksNewControlReactIds = new Set([
+    "sidebarElectron.newThread",
+    "sidebar-new-chat",
+  ]);
+  const tasksNewControlLabelPattern = /新建任务|新对话|新聊天|新對話|new task|new chat/i;
+
+  const findTasksOptionsControl = (headerControls) => (
+    headerControls.find((control) => control.getAttribute("aria-haspopup") === "menu")
+    || headerControls.find((control) => reactInternalGraphIncludes(
+      control,
+      (value) => tasksOptionsControlReactIds.has(value),
+      { ancestorDepth: 5, maxDepth: 6 },
+    ))
+    || headerControls.find((control) => tasksOptionsControlLabelPattern.test(
+      String(control.getAttribute("aria-label") || "").trim(),
+    ))
+    || null
+  );
+
+  const findTasksNewControl = (headerControls, optionsControl) => {
+    const candidates = headerControls.filter((control) => (
+      control !== optionsControl
+      && !control.hasAttribute(tasksImportAttribute)
+    ));
+    return candidates.find((control) => tasksNewControlLabelPattern.test(
+      String(control.getAttribute("aria-label") || "").trim(),
+    ))
+      || candidates.find((control) => reactInternalGraphIncludes(
+        control,
+        (value) => tasksNewControlReactIds.has(value),
+        { ancestorDepth: 4, maxDepth: 6 },
+      ))
+      || candidates.find((control) => (
+        optionsControl instanceof HTMLElement
+        && control.parentElement === optionsControl.parentElement
+        && control.getAttribute("aria-haspopup") !== "menu"
+      ))
+      || null;
+  };
+
   const installTasksImportButton = (root = document) => {
     queryWithin(root, "[data-app-action-sidebar-section]").forEach((section) => {
       if (!(section instanceof HTMLElement) || section.querySelector(`[${tasksImportAttribute}]`)) return;
@@ -1376,15 +1620,13 @@
       const titleRow = sectionToggle?.parentElement?.parentElement?.parentElement;
       if (!(titleRow instanceof HTMLElement)) return;
       const headerControls = [...titleRow.querySelectorAll("button, [role=button]")]
-        .filter((control) => control instanceof HTMLElement && control !== sectionToggle);
-      const optionsControl = headerControls.find((control) => {
-        const label = String(control.getAttribute("aria-label") || "").trim();
-        return /任务侧边栏选项|聊天侧边栏选项|task sidebar options|chat sidebar options/i.test(label);
-      });
-      const newTaskControl = headerControls.find((control) => {
-        const label = String(control.getAttribute("aria-label") || "").trim();
-        return /新建任务|新对话|new task|new chat/i.test(label);
-      });
+        .filter((control) => (
+          control instanceof HTMLElement
+          && control !== sectionToggle
+          && !control.hasAttribute(tasksImportAttribute)
+        ));
+      const optionsControl = findTasksOptionsControl(headerControls);
+      const newTaskControl = findTasksNewControl(headerControls, optionsControl);
       if (!(optionsControl instanceof HTMLElement) || !(optionsControl.parentElement instanceof HTMLElement)) return;
       const button = document.createElement("button");
       button.type = "button";
@@ -1989,16 +2231,39 @@
     || "",
   ).replace(/\s+/g, " ").trim();
 
-  const projectShowAllButton = (projectList) => queryWithin(
-    projectList,
-    "button, [role=button]",
-  ).find((button) => (
-    !button.disabled
+  const projectShowAllLabelPattern = /^(?:展开显示|继续展开|显示更多|查看更多|加载更多|全部显示|显示全部|顯示更多|展開顯示|繼續展開|載入更多|全部顯示|顯示全部|Show more|Load more|Show all)$/i;
+
+  const isUsableProjectShowAllCandidate = (button) => (
+    button instanceof HTMLElement
+    && !button.disabled
     && button.getAttribute?.("aria-disabled") !== "true"
+    && button.getAttribute?.("aria-expanded") !== "true"
     && !button.closest?.(sidebarThreadRowSelector)
-    && /^(?:展开显示|继续展开|显示更多|查看更多|加载更多|全部显示|显示全部|Show more|Load more|Show all)$/i
-      .test(projectShowAllButtonText(button))
-  )) || null;
+  );
+
+  const projectShowAllButton = (projectList) => {
+    const toggleMatch = queryWithin(
+      projectList,
+      sidebarProjectShowAllToggleSelector,
+    ).find(isUsableProjectShowAllCandidate);
+    if (toggleMatch) return toggleMatch;
+
+    const candidates = queryWithin(
+      projectList,
+      "button, [role=button]",
+    ).filter(isUsableProjectShowAllCandidate);
+
+    const fiberMatch = candidates.find((button) => reactInternalGraphIncludes(
+      button,
+      (value) => value === "sidebarElectron.showMore",
+      { ancestorDepth: 3, maxDepth: 6 },
+    ));
+    if (fiberMatch) return fiberMatch;
+
+    return candidates.find((button) => (
+      projectShowAllLabelPattern.test(projectShowAllButtonText(button))
+    )) || null;
+  };
 
   const projectListsForRunningRecovery = (root) => {
     const directLists = queryWithin(root, sidebarProjectListSelector);
@@ -3195,22 +3460,204 @@
     return false;
   };
 
-  const findArchiveControl = (thread) => [...thread.querySelectorAll("button, [role=button]")]
-    .find((control) => {
+  const archiveSemanticTokenPattern = /(?:^|[^A-Za-z])(?:[Uu][Nn])?[Aa]rchive(?=$|[^a-z])/;
+  const archiveControlLabelPattern = /归档|取消归档|封存|取消封存|\barchive\b|\bunarchive\b/i;
+  const archiveControlReactIds = new Set([
+    "sidebarElectron.archiveThread",
+    "sidebarElectron.archiveThreadShort",
+    "sidebarElectron.archivedTasks.unarchiveLabel",
+    "thread-unarchive-action",
+    "archive-task",
+    "archive-thread",
+    "archive-chatgpt-conversation",
+  ]);
+  const pinOrNonArchiveSemanticTokenPattern = /(?:^|[^A-Za-z])(?:[Uu][Nn])?[Pp]in(?=$|[^a-z])/;
+  const pinOrNonArchiveLabelPattern = /^(?:(?:取消)?(?:置顶|釘選|固定)|(?:un)?pin(?:\s|$))/i;
+  const pinOrNonArchiveReactIds = new Set([
+    "sidebarElectron.pinThread",
+    "sidebarElectron.unpinThread",
+    "sidebarElectron.pinThreadShort",
+    "sidebarElectron.unpinThreadShort",
+    "pin-thread",
+    "unpin-thread",
+    "pin-chatgpt-conversation",
+    "unpin-chatgpt-conversation",
+    "codex.taskRowLayout.confirm",
+  ]);
+
+  const isThreadRowLevelFiberProps = (props) => Boolean(
+    props
+    && typeof props === "object"
+    && (
+      "statusState" in props
+      || "dataAttributes" in props
+      || "indicatorHoverNode" in props
+      || "indicatorRestNode" in props
+      || "onContextMenu" in props
+      || "renderActions" in props
+      || "isGrouped" in props
+      || "threadKey" in props
+      || "conversationId" in props
+      || "sidebarThreadKey" in props
+    ),
+  );
+
+  const isPinOrConfirmFiberProps = (props) => Boolean(
+    props
+    && typeof props === "object"
+    && (
+      typeof props.onPin === "function"
+      || typeof props.onUnpin === "function"
+      || typeof props.isPinned === "boolean"
+      || typeof props.onConfirm === "function"
+    ),
+  );
+
+  const inspectArchiveControlFiber = (control, thread) => {
+    const controlLabel = normalizedAriaLabel(control);
+    const seenKeys = new Set();
+    let fiber = reactFiberFromElement(control);
+    for (let depth = 0; fiber && depth <= 6; depth += 1, fiber = fiber.return) {
+      if (depth > 0 && fiber.stateNode === thread) break;
+      if (typeof fiber.key === "string" && fiber.key) seenKeys.add(fiber.key);
+      const props = fiber.memoizedProps;
+      if (!props || typeof props !== "object") continue;
+      if (isThreadRowLevelFiberProps(props)) break;
+      if (isPinOrConfirmFiberProps(props)) return false;
       if (
-        !(control instanceof HTMLElement)
-        || control.hasAttribute(sessionExportAttribute)
-        || control.hasAttribute(sessionDeleteAttribute)
-      ) return false;
+        typeof props.onArchive === "function"
+        || (typeof props.archiveAriaLabel === "string" && props.archiveAriaLabel.trim().length > 0)
+      ) {
+        return true;
+      }
+      if (Array.isArray(props.actions)) {
+        const archiveAction = props.actions.find((action) => (
+          action
+          && typeof action === "object"
+          && typeof action.id === "string"
+          && archiveSemanticTokenPattern.test(action.id)
+        ));
+        if (
+          archiveAction
+          && (
+            props.actions.length === 1
+            || seenKeys.has(archiveAction.id)
+            || (
+              controlLabel
+              && typeof archiveAction.ariaLabel === "string"
+              && archiveAction.ariaLabel.replace(/\s+/g, " ").trim() === controlLabel
+            )
+          )
+        ) {
+          return true;
+        }
+        if ("trailingAction" in props && props.trailingAction != null) {
+          return false;
+        }
+      }
+    }
+    return null;
+  };
+
+  const isDefinitelyNonArchiveControl = (control, thread) => {
+    const semanticAttr = [
+      control.getAttribute("data-testid"),
+      control.getAttribute("data-app-action"),
+    ].filter(Boolean).join(" ");
+    if (semanticAttr && pinOrNonArchiveSemanticTokenPattern.test(semanticAttr)) return true;
+    const label = [
+      control.getAttribute("aria-label"),
+      control.getAttribute("title"),
+      control.textContent,
+    ].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+    if (label && pinOrNonArchiveLabelPattern.test(label)) return true;
+    if (inspectArchiveControlFiber(control, thread) === false) return true;
+    if (
+      reactInternalGraphIncludes(
+        control,
+        (value) => pinOrNonArchiveReactIds.has(value),
+        { ancestorDepth: 2, maxDepth: 6 },
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const isTrailingArchiveSlotControl = (control, thread) => {
+    if (control.getAttribute("aria-haspopup") != null) return false;
+    const ariaLabel = normalizedAriaLabel(control);
+    const visibleText = String(control.textContent || "").trim();
+    if (!ariaLabel || visibleText) return false;
+    let slot = control.parentElement;
+    for (let depth = 0; slot && slot !== thread && depth < 3; depth += 1, slot = slot.parentElement) {
+      const className = String(slot.getAttribute?.("class") || slot.className || "");
+      const hasActionSlotMarker = /(?:^|[\s_-])actionSlot(?:$|[\s_-])/.test(className);
+      const hasTrailingHoverClasses = (
+        /\bend-0\b/.test(className)
+        && /\bjustify-end\b/.test(className)
+        && /group-hover:opacity-100/.test(className)
+      );
+      if (!hasActionSlotMarker && !hasTrailingHoverClasses) continue;
+      const slotButtons = [...slot.querySelectorAll("button, [role=button]")]
+        .filter((candidate) => (
+          candidate instanceof HTMLElement
+          && !candidate.hasAttribute(sessionExportAttribute)
+          && !candidate.hasAttribute(sessionDeleteAttribute)
+        ));
+      return slotButtons.length === 1 && slotButtons[0] === control;
+    }
+    return false;
+  };
+
+  const findArchiveControl = (thread) => {
+    const candidates = [...thread.querySelectorAll("button, [role=button]")]
+      .filter((control) => (
+        control instanceof HTMLElement
+        && !control.hasAttribute(sessionExportAttribute)
+        && !control.hasAttribute(sessionDeleteAttribute)
+        && !control.hasAttribute("data-app-action-sidebar-thread-row")
+      ));
+    if (!candidates.length) return undefined;
+
+    const attrMatch = candidates.find((control) => {
+      const semanticAttr = [
+        control.getAttribute("data-testid"),
+        control.getAttribute("data-app-action"),
+      ].filter(Boolean).join(" ");
+      return Boolean(semanticAttr && archiveSemanticTokenPattern.test(semanticAttr));
+    });
+    if (attrMatch) return attrMatch;
+
+    const fiberMatch = candidates.find((control) => {
+      const verdict = inspectArchiveControlFiber(control, thread);
+      if (verdict === true) return true;
+      if (verdict === false) return false;
+      if (isDefinitelyNonArchiveControl(control, thread)) return false;
+      return reactInternalGraphIncludes(
+        control,
+        (value) => archiveControlReactIds.has(value),
+        { ancestorDepth: 2, maxDepth: 6 },
+      );
+    });
+    if (fiberMatch) return fiberMatch;
+
+    const labelMatch = candidates.find((control) => {
+      if (isDefinitelyNonArchiveControl(control, thread)) return false;
       const descriptor = [
         control.getAttribute("aria-label"),
         control.getAttribute("title"),
-        control.getAttribute("data-testid"),
-        control.getAttribute("data-app-action"),
         control.textContent,
       ].filter(Boolean).join(" ");
-      return /归档|取消归档|\barchive\b|\bunarchive\b/i.test(descriptor);
+      return archiveControlLabelPattern.test(descriptor);
     });
+    if (labelMatch) return labelMatch;
+
+    return candidates.find((control) => (
+      !isDefinitelyNonArchiveControl(control, thread)
+      && isTrailingArchiveSlotControl(control, thread)
+    ));
+  };
 
   const projectActionControls = (project) => [...project.querySelectorAll("button, [role=button]")]
     .filter((control) => {

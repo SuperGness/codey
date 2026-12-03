@@ -32,6 +32,7 @@ function loadInjection({
   manualTimeouts = false,
   now,
   rows = [],
+  sharedRuntime,
   signalDispatcher,
 } = {}) {
   const placeholder = new FakeElement();
@@ -105,6 +106,7 @@ function loadInjection({
     },
   };
   if (fetchHandler) window.fetch = fetchHandler;
+  if (sharedRuntime) window.__codeySharedRuntime = sharedRuntime;
   window.window = window;
   const context = {
     console,
@@ -1327,4 +1329,153 @@ test("timestamp metadata uses only the bounded bridge route", () => {
   );
   assert.doesNotMatch(source, /method: "thread\/(?:list|read)"/);
   assert.doesNotMatch(source, /fetch\(url\)/);
+});
+
+function setupHiddenRunningProject({ projectId, sessionId, sharedRuntime } = {}) {
+  const project = sidebarProjectList({ projectId });
+  const running = sidebarThreadEntry({ running: true, sessionId });
+  project.list.appendChild(running.item);
+  project.projectList.__reactFiber$test = {
+    memoizedProps: {},
+    return: {
+      memoizedProps: {
+        threadKeys: [
+          "local:client-new-thread:idle-0",
+          `local:${sessionId}`,
+        ],
+      },
+      return: null,
+    },
+  };
+  const { window } = loadInjection({ rows: [running.row], sharedRuntime });
+  running.item.remove();
+  const visibleIdle = sidebarThreadEntry({ sessionId: "client-new-thread:idle-0" });
+  project.list.appendChild(visibleIdle.item);
+  return { project, visibleIdle, window };
+}
+
+test("projectShowAllButton prefers [data-app-action-sidebar-project-show-all-toggle] in arbitrary locales while skipping disabled, expanded, and row-nested toggles", () => {
+  const { project, visibleIdle, window } = setupHiddenRunningProject({
+    projectId: "project-ja-toggle",
+    sessionId: "client-new-thread:hidden-ja",
+  });
+
+  // Toggle inside a thread row must never be clicked.
+  const nestedRowToggle = new FakeElement("button");
+  nestedRowToggle.setAttribute("data-app-action-sidebar-project-show-all-toggle", "");
+  nestedRowToggle.textContent = "もっと見る";
+  let nestedClicks = 0;
+  nestedRowToggle.click = () => { nestedClicks += 1; };
+  visibleIdle.row.appendChild(nestedRowToggle);
+
+  // Disabled toggle must be skipped.
+  const disabledFooter = new FakeElement();
+  const disabledToggle = new FakeElement("button");
+  disabledToggle.setAttribute("data-app-action-sidebar-project-show-all-toggle", "");
+  disabledToggle.disabled = true;
+  disabledToggle.textContent = "もっと見る";
+  let disabledClicks = 0;
+  disabledToggle.click = () => { disabledClicks += 1; };
+  disabledFooter.appendChild(disabledToggle);
+  project.list.appendChild(disabledFooter);
+
+  // Expanded ("Show less") toggle must be skipped.
+  const expandedToggle = new FakeElement("button");
+  expandedToggle.setAttribute("data-app-action-sidebar-project-show-all-toggle", "");
+  expandedToggle.setAttribute("aria-expanded", "true");
+  expandedToggle.textContent = "表示を減らす";
+  let expandedClicks = 0;
+  expandedToggle.click = () => { expandedClicks += 1; };
+  disabledFooter.appendChild(expandedToggle);
+
+  // Valid locale-independent Japanese show-more toggle must be selected first.
+  const realToggle = new FakeElement("button");
+  realToggle.setAttribute("data-app-action-sidebar-project-show-all-toggle", "");
+  realToggle.setAttribute("aria-expanded", "false");
+  realToggle.textContent = "もっと見る";
+  let realClicks = 0;
+  realToggle.click = () => {
+    realClicks += 1;
+    project.projectList.setAttribute("data-app-action-sidebar-project-show-all", "true");
+  };
+  disabledFooter.appendChild(realToggle);
+
+  window.__codeyRecoverHiddenRunningThreads(project.projectRow);
+
+  assert.equal(nestedClicks, 0);
+  assert.equal(disabledClicks, 0);
+  assert.equal(expandedClicks, 0);
+  assert.equal(realClicks, 1);
+});
+
+test("projectShowAllButton matches React Fiber sidebarElectron.showMore via shared runtime and standalone fallback in arbitrary locales", () => {
+  const sharedCalls = [];
+  const { project: sharedProject, window: sharedWindow } = setupHiddenRunningProject({
+    projectId: "project-de-shared-fiber",
+    sessionId: "client-new-thread:hidden-de-shared",
+    sharedRuntime: {
+      reactInternalGraphIncludes(element, predicate) {
+        sharedCalls.push(element.textContent);
+        return element.textContent === "Mehr anzeigen" && predicate("sidebarElectron.showMore");
+      },
+    },
+  });
+  const sharedFooter = new FakeElement();
+  const germanButton = new FakeElement("button");
+  germanButton.textContent = "Mehr anzeigen";
+  let sharedClicks = 0;
+  germanButton.click = () => { sharedClicks += 1; };
+  sharedFooter.appendChild(germanButton);
+  sharedProject.list.appendChild(sharedFooter);
+
+  sharedWindow.__codeyRecoverHiddenRunningThreads(sharedProject.projectRow);
+  assert.equal(sharedClicks, 1);
+  assert.ok(sharedCalls.includes("Mehr anzeigen"));
+
+  // Standalone fallback (without __codeySharedRuntime) walks __reactFiber$.
+  const { project: localProject, window: localWindow } = setupHiddenRunningProject({
+    projectId: "project-de-local-fiber",
+    sessionId: "client-new-thread:hidden-de-local",
+  });
+  const localFooter = new FakeElement();
+  const localGermanButton = new FakeElement("button");
+  localGermanButton.textContent = "Mehr anzeigen";
+  localGermanButton.__reactFiber$test = {
+    memoizedProps: {
+      children: {
+        props: {
+          children: {
+            props: { id: "sidebarElectron.showMore", defaultMessage: "Show more" },
+          },
+        },
+      },
+    },
+    return: null,
+  };
+  let localClicks = 0;
+  localGermanButton.click = () => { localClicks += 1; };
+  localFooter.appendChild(localGermanButton);
+  localProject.list.appendChild(localFooter);
+
+  localWindow.__codeyRecoverHiddenRunningThreads(localProject.projectRow);
+  assert.equal(localClicks, 1);
+});
+
+test("projectShowAllButton matches Traditional Chinese (zh-TW/zh-HK) labels without toggle attributes or React Fiber", () => {
+  for (const label of ["顯示更多", "展開顯示", "載入更多", "顯示全部"]) {
+    const { project, window } = setupHiddenRunningProject({
+      projectId: `project-zhtw-${label}`,
+      sessionId: `client-new-thread:hidden-${label}`,
+    });
+    const footer = new FakeElement();
+    const button = new FakeElement("button");
+    button.textContent = label;
+    let clicks = 0;
+    button.click = () => { clicks += 1; };
+    footer.appendChild(button);
+    project.list.appendChild(footer);
+
+    window.__codeyRecoverHiddenRunningThreads(project.projectRow);
+    assert.equal(clicks, 1, `expected label "${label}" to trigger show-all expansion`);
+  }
 });
