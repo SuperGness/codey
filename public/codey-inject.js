@@ -3513,53 +3513,125 @@
     ),
   );
 
+  const isMultiActionArchiveWrapperProps = (props) => Boolean(
+    props
+    && typeof props === "object"
+    && (
+      "pinAction" in props
+      || "getMenuItems" in props
+      || "retainArchiveAction" in props
+      || "primaryAction" in props
+    ),
+  );
+
+  const isRowActionMenuButtonProps = (props) => Boolean(
+    props
+    && typeof props === "object"
+    && typeof props.getItems === "function"
+    && (
+      "onBeforeOpen" in props
+      || "awaitBeforeOpen" in props
+      || "ariaLabel" in props
+      || "openOnPointerDown" in props
+    ),
+  );
+
+  const matchActionItemInList = (actions, seenKeys, controlLabel, hasSiblingSlots) => {
+    const validActions = actions.filter((action) => action && typeof action === "object");
+    if (!validActions.length) return null;
+    const keyMatch = validActions.find((action) => (
+      typeof action.id === "string" && seenKeys.has(action.id)
+    ));
+    if (keyMatch) return keyMatch;
+    if (controlLabel) {
+      const labelMatches = validActions.filter((action) => (
+        typeof action.ariaLabel === "string"
+        && action.ariaLabel.replace(/\s+/g, " ").trim() === controlLabel
+      ));
+      if (labelMatches.length === 1) return labelMatches[0];
+    }
+    if (validActions.length === 1 && !hasSiblingSlots) {
+      return validActions[0];
+    }
+    return null;
+  };
+
   const inspectArchiveControlFiber = (control, thread) => {
+    if (control.getAttribute("aria-haspopup") != null) return false;
     const controlLabel = normalizedAriaLabel(control);
     const seenKeys = new Set();
+    let matchedPrimaryAction = false;
+    let sawActionsContainer = false;
     let fiber = reactFiberFromElement(control);
-    for (let depth = 0; fiber && depth <= 6; depth += 1, fiber = fiber.return) {
+    for (let depth = 0; fiber && depth <= 12; depth += 1, fiber = fiber.return) {
       if (depth > 0 && fiber.stateNode === thread) break;
-      if (typeof fiber.key === "string" && fiber.key) seenKeys.add(fiber.key);
+      if (typeof fiber.key === "string" && fiber.key) {
+        seenKeys.add(fiber.key);
+        if (pinOrNonArchiveSemanticTokenPattern.test(fiber.key)) return false;
+      }
       const props = fiber.memoizedProps;
       if (!props || typeof props !== "object") continue;
       if (isThreadRowLevelFiberProps(props)) break;
-      if (isPinOrConfirmFiberProps(props)) return false;
-      if (
-        typeof props.onArchive === "function"
-        || (typeof props.archiveAriaLabel === "string" && props.archiveAriaLabel.trim().length > 0)
-      ) {
-        return true;
-      }
+      if (isPinOrConfirmFiberProps(props) || isRowActionMenuButtonProps(props)) return false;
+
       if (Array.isArray(props.actions)) {
-        const archiveAction = props.actions.find((action) => (
-          action
-          && typeof action === "object"
-          && typeof action.id === "string"
-          && archiveSemanticTokenPattern.test(action.id)
-        ));
+        sawActionsContainer = true;
+        const hasSiblingSlots = props.leadingAction != null || props.trailingAction != null;
+        const matchedAction = matchActionItemInList(
+          props.actions,
+          seenKeys,
+          controlLabel,
+          hasSiblingSlots,
+        );
+        if (!matchedAction) {
+          if (hasSiblingSlots || props.actions.length > 0) return false;
+          continue;
+        }
+        const actionId = typeof matchedAction.id === "string" ? matchedAction.id : "";
+        if (actionId && pinOrNonArchiveSemanticTokenPattern.test(actionId)) return false;
+        if (actionId && archiveSemanticTokenPattern.test(actionId)) return true;
+        if (actionId === "thread-primary-action") {
+          matchedPrimaryAction = true;
+          continue;
+        }
+        return false;
+      }
+
+      if (isMultiActionArchiveWrapperProps(props)) {
+        if (!matchedPrimaryAction) return false;
+        return Boolean(
+          typeof props.archive === "function"
+          || typeof props.onArchive === "function"
+          || (typeof props.archiveAriaLabel === "string" && props.archiveAriaLabel.trim().length > 0),
+        );
+      }
+
+      if (matchedPrimaryAction) {
         if (
-          archiveAction
-          && (
-            props.actions.length === 1
-            || seenKeys.has(archiveAction.id)
-            || (
-              controlLabel
-              && typeof archiveAction.ariaLabel === "string"
-              && archiveAction.ariaLabel.replace(/\s+/g, " ").trim() === controlLabel
-            )
-          )
+          typeof props.archive === "function"
+          || typeof props.onArchive === "function"
+          || (typeof props.archiveAriaLabel === "string" && props.archiveAriaLabel.trim().length > 0)
         ) {
           return true;
         }
-        if ("trailingAction" in props && props.trailingAction != null) {
-          return false;
-        }
+        continue;
+      }
+
+      if (
+        !sawActionsContainer
+        && (
+          typeof props.onArchive === "function"
+          || (typeof props.archiveAriaLabel === "string" && props.archiveAriaLabel.trim().length > 0)
+        )
+      ) {
+        return true;
       }
     }
     return null;
   };
 
   const isDefinitelyNonArchiveControl = (control, thread) => {
+    if (control.getAttribute("aria-haspopup") != null) return true;
     const semanticAttr = [
       control.getAttribute("data-testid"),
       control.getAttribute("data-app-action"),

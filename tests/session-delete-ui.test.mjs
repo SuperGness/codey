@@ -997,6 +997,189 @@ test("findArchiveControl supports safe trailing action-slot fallback in arbitrar
   }
 });
 
+test("findArchiveControl handles real Codex 364303 eV -> 134057 M.q Fiber trees across all pin/menu/retainArchive combinations", () => {
+  // Helper mirroring Codex 364303 `eV` -> 134057 `M.q` -> Tooltip (with key=action.id) -> Button -> <button>.
+  const attachEvButtonFiber = (button, { key = null, tooltipWraps = 2, mqFiber, ekProps = null }) => {
+    let parent = mqFiber;
+    if (ekProps) {
+      parent = { memoizedProps: ekProps, return: mqFiber };
+    } else if (key) {
+      parent = { key, memoizedProps: { content: button.getAttribute("aria-label") }, return: mqFiber };
+      for (let i = 1; i < tooltipWraps; i += 1) {
+        parent = { memoizedProps: { asChild: true }, return: parent };
+      }
+    }
+    button.__reactFiber$test = {
+      memoizedProps: { "aria-label": button.getAttribute("aria-label") },
+      return: {
+        memoizedProps: { size: "3xs", uniform: true },
+        return: parent,
+      },
+    };
+  };
+
+  // (a) pinAction + archive (trailingAction: null) in BOTH EN and Japanese (and with archiveAriaLabel omitted like eH):
+  //     must pick thread-primary-action and NEVER mount beside thread-pin-action.
+  for (const scenario of [
+    { pinLabel: "Pin chat", archiveLabel: "Archive chat", archiveAriaLabel: "Archive chat", withKeys: true },
+    { pinLabel: "チャットを固定", archiveLabel: "チャットをアーカイブ", archiveAriaLabel: "チャットをアーカイブ", withKeys: true },
+    { pinLabel: "チャットを固定", archiveLabel: "チャットをアーカイブ", archiveAriaLabel: undefined, withKeys: true },
+    { pinLabel: "チャットを固定", archiveLabel: "チャットをアーカイブ", archiveAriaLabel: "チャットをアーカイブ", withKeys: false },
+  ]) {
+    const runtime = loadInjection({
+      withPinButton: true,
+      beforeRun({ archiveButton, pinButton, thread }) {
+        pinButton.setAttribute("aria-label", scenario.pinLabel);
+        archiveButton.setAttribute("aria-label", scenario.archiveLabel);
+        const evFiber = {
+          memoizedProps: {
+            archive: () => {},
+            archiveAriaLabel: scenario.archiveAriaLabel,
+            getMenuItems: undefined,
+            pinAction: { ariaLabel: scenario.pinLabel, isPinned: false, save: async () => {} },
+            primaryAction: undefined,
+            retainArchiveAction: false,
+          },
+          return: { memoizedProps: {}, return: null, stateNode: thread },
+        };
+        const mqFiber = {
+          memoizedProps: {
+            actions: [
+              { id: "thread-pin-action", ariaLabel: scenario.pinLabel, onClick: () => {} },
+              { id: "thread-primary-action", ariaLabel: scenario.archiveLabel, onClick: () => {} },
+            ],
+            leadingAction: null,
+            trailingAction: null,
+          },
+          return: evFiber,
+        };
+        attachEvButtonFiber(pinButton, {
+          key: scenario.withKeys ? "thread-pin-action" : null,
+          mqFiber,
+        });
+        attachEvButtonFiber(archiveButton, {
+          key: scenario.withKeys ? "thread-primary-action" : null,
+          tooltipWraps: 4,
+          mqFiber,
+        });
+      },
+    });
+    const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+    const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
+    assert.ok(exportButton, `expected export button in eV combo (a) (${scenario.archiveLabel})`);
+    assert.ok(deleteButton, `expected delete button in eV combo (a) (${scenario.archiveLabel})`);
+    assert.deepEqual(runtime.actionBar.children, [
+      runtime.pinButton,
+      exportButton,
+      runtime.archiveButton,
+      deleteButton,
+    ]);
+  }
+
+  // (b) pinAction + getMenuItems + retainArchiveAction: true (non-null trailingAction containing MoreActionsButton)
+  //     in EN and Japanese -> must pick thread-primary-action, never Pin or MoreActions.
+  for (const scenario of [
+    { pinLabel: "Pin chat", archiveLabel: "Archive chat", moreLabel: "More actions" },
+    { pinLabel: "チャットを固定", archiveLabel: "チャットをアーカイブ", moreLabel: "その他の操作" },
+  ]) {
+    let moreButton;
+    const runtime = loadInjection({
+      withPinButton: true,
+      beforeRun({ actionBar, archiveButton, pinButton, thread }) {
+        pinButton.setAttribute("aria-label", scenario.pinLabel);
+        archiveButton.setAttribute("aria-label", scenario.archiveLabel);
+        moreButton = new FakeElement("button", {
+          "aria-haspopup": "menu",
+          "aria-label": scenario.moreLabel,
+        });
+        actionBar.appendChild(moreButton);
+        const evFiber = {
+          memoizedProps: {
+            archive: () => {},
+            archiveAriaLabel: scenario.archiveLabel,
+            getMenuItems: () => [],
+            pinAction: { ariaLabel: scenario.pinLabel, isPinned: false, save: async () => {} },
+            primaryAction: undefined,
+            retainArchiveAction: true,
+          },
+          return: { memoizedProps: {}, return: null, stateNode: thread },
+        };
+        const mqFiber = {
+          memoizedProps: {
+            actions: [
+              { id: "thread-pin-action", ariaLabel: scenario.pinLabel, onClick: () => {} },
+              { id: "thread-primary-action", ariaLabel: scenario.archiveLabel, onClick: () => {} },
+            ],
+            leadingAction: null,
+            trailingAction: { type: "Fragment", props: { children: [{}, null] } },
+          },
+          return: evFiber,
+        };
+        attachEvButtonFiber(pinButton, { key: "thread-pin-action", mqFiber });
+        attachEvButtonFiber(archiveButton, { key: "thread-primary-action", tooltipWraps: 3, mqFiber });
+        attachEvButtonFiber(moreButton, {
+          mqFiber,
+          ekProps: { ariaLabel: scenario.moreLabel, getItems: () => [], onBeforeOpen: () => {} },
+        });
+      },
+    });
+    const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+    const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
+    assert.ok(exportButton, `expected export button in eV combo (b) (${scenario.archiveLabel})`);
+    assert.ok(deleteButton, `expected delete button in eV combo (b) (${scenario.archiveLabel})`);
+    assert.deepEqual(runtime.actionBar.children, [
+      runtime.pinButton,
+      exportButton,
+      runtime.archiveButton,
+      deleteButton,
+      moreButton,
+    ]);
+  }
+
+  // (c) pinAction + getMenuItems + retainArchiveAction: false (`actions: [thread-pin-action]`,
+  //     archiveAriaLabel still set on eV, trailingAction = MoreActionsButton) -> must return undefined
+  //     and NEVER mount export/delete beside Pin or MoreActions (even without aria-haspopup on MoreActions).
+  for (const withAriaHasPopup of [true, false]) {
+    const runtime = loadInjection({
+      withPinButton: true,
+      beforeRun({ actionBar, archiveButton, pinButton, thread }) {
+        archiveButton.remove();
+        pinButton.setAttribute("aria-label", "チャットを固定");
+        const moreButton = new FakeElement("button", {
+          "aria-label": "その他の操作",
+          ...(withAriaHasPopup ? { "aria-haspopup": "menu" } : {}),
+        });
+        actionBar.appendChild(moreButton);
+        const evFiber = {
+          memoizedProps: {
+            archive: () => {},
+            archiveAriaLabel: "Archive chat",
+            getMenuItems: () => [],
+            pinAction: { ariaLabel: "チャットを固定", isPinned: false, save: async () => {} },
+            primaryAction: undefined,
+            retainArchiveAction: false,
+          },
+          return: { memoizedProps: {}, return: null, stateNode: thread },
+        };
+        const mqFiber = {
+          memoizedProps: {
+            actions: [
+              { id: "thread-pin-action", ariaLabel: "チャットを固定", onClick: () => {} },
+            ],
+            leadingAction: null,
+            trailingAction: { type: "ek" },
+          },
+          return: evFiber,
+        };
+        attachEvButtonFiber(pinButton, { key: "thread-pin-action", mqFiber });
+        attachEvButtonFiber(moreButton, { mqFiber });
+      },
+    });
+    assert.equal(runtime.thread.querySelector("[data-codey-session-export]"), null);
+    assert.equal(runtime.thread.querySelector("[data-codey-session-delete]"), null);
+  }
+});
+
 test("installTasksImportButton works in zh-TW/zh-HK, zh-CN, and arbitrary locales via aria-haspopup='menu' and React Fiber IDs", () => {
   // 1. zh-TW/zh-HK and zh-CN localized labels & headings.
   for (const scenario of [
