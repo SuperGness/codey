@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -15,8 +15,9 @@ const artifacts = [
   ["Codey-1.2.3-windows-x64-setup.exe", "windows-setup"],
 ];
 
-test("generates a public update manifest with checksummed platform assets", async () => {
+test("generates a public update manifest with checksummed platform assets", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "codey-update-manifest-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
   const paths = [];
   for (const [fileName, contents] of artifacts) {
     const filePath = join(directory, fileName);
@@ -60,8 +61,9 @@ test("generates a public update manifest with checksummed platform assets", asyn
   );
 });
 
-test("rejects a release whose tag does not match its version", async () => {
+test("rejects a release whose tag does not match its version", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "codey-update-manifest-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
   const result = spawnSync(
     process.execPath,
     [
@@ -79,8 +81,9 @@ test("rejects a release whose tag does not match its version", async () => {
   assert.match(result.stderr, /must match version/);
 });
 
-test("rejects non-HTTPS download URLs", async () => {
+test("rejects non-HTTPS download URLs", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "codey-update-manifest-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
   const result = spawnSync(
     process.execPath,
     [
@@ -98,8 +101,9 @@ test("rejects non-HTTPS download URLs", async () => {
   assert.match(result.stderr, /must use HTTPS/);
 });
 
-test("rejects duplicate release asset basenames", async () => {
+test("rejects duplicate release asset basenames", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "codey-update-manifest-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
   const duplicateName = artifacts[0][0];
   const result = spawnSync(
     process.execPath,
