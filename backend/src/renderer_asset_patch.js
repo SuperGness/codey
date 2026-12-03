@@ -81,6 +81,7 @@
     "request-user-input-auto-resolution-changed",
     "isComputerUseGateEnabled:",
     "electron-desktop-features-changed",
+    "onDismissImageGenerationLimit:",
   ];
   const rendererGateFailureExcerpts = (source) => {
     const excerpts = [];
@@ -204,6 +205,7 @@
     { "allOf": ["modelSettingsPersistAsDefault:", "userSavedReasoningEffort:", "draftModelSettings:", "isNewThreadDraft:"] },
     { "allOf": ["isManuallyChanged:!1,modelSettings:null,serviceTier:null"] },
     { "allOf": ["submitDisabledReasons:", "CodexComposerAdapter", "resolvedHostId:", "let{agentMode:"] },
+    { "allOf": ["codex.upsellBanner.enterprise.warning.title", "onDismissImageGenerationLimit:", "canShowUsageBanners:", "lowerPriorityContent"] },
     { "allOf": ["Failed to send message from view", "codex-message-from-view", "sendMessageFromView"] },
     { "allOf": ["AppServerRequestClient is missing a message dispatcher", "mcp_request_enqueued"] },
     { "allOf": ["checkout-webview-presentation-changed", "isPrewarm:"] },
@@ -248,27 +250,56 @@
   const hostedTurnStart = /\b([$A-Z_a-z][$\w]*)\.startTurn\((?=[$A-Z_a-z][$\w]*,\{\.\.\.[$A-Z_a-z][$\w]*,context:\{\.\.\.[$A-Z_a-z][$\w]*\.context,onRequestDispatched:)/g;
   const hostedTurnStartAnchor = /\.startTurn\([$A-Z_a-z][$\w]*,\{\.\.\.[$A-Z_a-z][$\w]*,context:\{\.\.\.[$A-Z_a-z][$\w]*\.context,onRequestDispatched:/;
   const patchComposerQuotaGates = (patched, source) => {
-    if (!(
+    if (
       source.includes("CodexComposerAdapter")
       && source.includes("let{agentMode:")
       && source.includes("resolvedHostId:")
       && source.includes("submitDisabledReasons:")
       && !source.includes("/*codey-local-quota-gate*/")
-    )) {
-      return patched;
+    ) {
+      // Codex 26.1120 起把 usage-limit 与 reserve-limit 合并进共享额度原因原子，
+      // 经 let 变量汇总进 submitDisabledReasons。仅在本机允许第三方线路发送时清空
+      // 该额度原因，保留共享订阅、其他禁用原因与 React Compiler 缓存失效。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<prefix>\{activeMode:(?<mode>[$A-Z_a-z][$\w]*),modelSettings:[\s\S]{0,8000}?resolvedHostId:(?<host>[$A-Z_a-z][$\w]*),[\s\S]{0,8000}?)(?<reasons>let [$A-Z_a-z][$\w]*=void 0!==[$A-Z_a-z][$\w]*&&[$A-Z_a-z][$\w]*&&[`"]caller-disabled[`"][\s\S]{0,2000}?\[(?:[$A-Z_a-z][$\w]*,)+(?<quota>[$A-Z_a-z][$\w]*)\]\.filter\(Boolean\)[\s\S]{0,4000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
+        (...args) => {
+          const { prefix, reasons, host, mode, quota } = args.at(-1);
+          return `${prefix}/*codey-local-quota-gate*/if(${quota}&&(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${mode}?.settings?.model})===true}catch{return false}})())${quota}="";${reasons}`;
+        },
+        "local third-party composer quota",
+      );
     }
-    // Codex 26.1120 起把 usage-limit 与 reserve-limit 合并进共享额度原因原子，
-    // 经 let 变量汇总进 submitDisabledReasons。仅在本机允许第三方线路发送时清空
-    // 该额度原因，保留共享订阅、其他禁用原因与 React Compiler 缓存失效。
-    return replaceUniqueRendererGate(
-      patched,
-      /(?<prefix>\{activeMode:(?<mode>[$A-Z_a-z][$\w]*),modelSettings:[\s\S]{0,8000}?resolvedHostId:(?<host>[$A-Z_a-z][$\w]*),[\s\S]{0,8000}?)(?<reasons>let [$A-Z_a-z][$\w]*=void 0!==[$A-Z_a-z][$\w]*&&[$A-Z_a-z][$\w]*&&[`"]caller-disabled[`"][\s\S]{0,2000}?\[(?:[$A-Z_a-z][$\w]*,)+(?<quota>[$A-Z_a-z][$\w]*)\]\.filter\(Boolean\)[\s\S]{0,4000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
-      (...args) => {
-        const { prefix, reasons, host, mode, quota } = args.at(-1);
-        return `${prefix}/*codey-local-quota-gate*/if(${quota}&&(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${mode}?.settings?.model})===true}catch{return false}})())${quota}="";${reasons}`;
-      },
-      "local third-party composer quota",
-    );
+    if (
+      source.includes("codex.upsellBanner.enterprise.warning.title")
+      && source.includes("onDismissImageGenerationLimit:")
+      && source.includes("canShowUsageBanners:")
+      && source.includes("lowerPriorityContent")
+    ) {
+      // 屏蔽输入框上方的官方额度预警、耗尽升级横幅及伴随弹出的重置购买弹窗，
+      // 保留 lowerPriorityContent（安全提示等）与侧栏、设置页的官方额度数据。
+      if (!source.includes("/*codey-composer-usage-banner-state*/")) {
+        patched = replaceUniqueRendererGate(
+          patched,
+          /\{canShowUsageBanners:[$A-Z_a-z][$\w]*,(imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:)[$A-Z_a-z][$\w]*(,sendBlocked:[$A-Z_a-z][$\w]*\})/g,
+          (_match, mid, suffix) =>
+            `{/*codey-composer-usage-banner-state*/canShowUsageBanners:!1,${mid}null${suffix}`,
+          "composer usage banner state",
+        );
+      }
+      if (!source.includes("/*codey-composer-usage-banner-skip*/")) {
+        patched = replaceUniqueRendererGate(
+          patched,
+          /(?<head>function [$A-Z_a-z][$\w]*\((?<props>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\)\{\s*(?:var [$\w,\s]+;\s*)?let\s+[^{;]{0,240}?\{(?=[^}]{0,260}?\bcanShowUsageBanners:(?<canShow>[$A-Z_a-z][$\w]*))(?=[^}]{0,260}?\bimageGenerationLimit:(?<imgLimit>[$A-Z_a-z][$\w]*))(?=[^}]{0,260}?\brateLimit:(?<rateLimit>[$A-Z_a-z][$\w]*))[^};]{1,280}\}=\k<props>[^;]{0,320};)(?=[\s\S]{0,1600}?lowerPriorityContent)/g,
+          (...args) => {
+            const { head, canShow, imgLimit, rateLimit } = args.at(-1);
+            return `${head}/*codey-composer-usage-banner-skip*/${canShow}=!1,${imgLimit}=null,${rateLimit}=null;`;
+          },
+          "composer usage banner controller",
+        );
+      }
+    }
+    return patched;
   };
 
   const patchThreadScrollMeasurements = (patched, source) => {

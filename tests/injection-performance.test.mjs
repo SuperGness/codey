@@ -12,7 +12,6 @@ test("renderer core loads session tools after idle time or sidebar use", async (
     petShield,
     securityShield,
     promptOptimize,
-    quotaDismiss,
   ] = await Promise.all([
     readSource("public/renderer-inject.js"),
     readSource("public/codey-inject.js"),
@@ -20,7 +19,6 @@ test("renderer core loads session tools after idle time or sidebar use", async (
     readSource("public/pet-control-shield.js"),
     readSource("public/security-warning-shield.js"),
     readSource("public/prompt-optimize.js"),
-    readSource("public/quota-notice-dismiss.js"),
   ]);
 
   assert.match(inject, /const queryWithin = \(root, selector\)/);
@@ -201,12 +199,6 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   assert.doesNotMatch(petShield, /const controlsWithin = \(root, selector\) =>/);
   assert.match(petShield, /__codeyMutationDispatcher\?\.createShieldLifecycle/);
   assert.match(securityShield, /__codeyMutationDispatcher\.subscribe/);
-  assert.match(quotaDismiss, /__codeyMutationDispatcher\.subscribe/);
-  assert.match(quotaDismiss, /const conversationTurnSelector = "\[data-turn-key\]"/);
-  assert.match(quotaDismiss, /shouldSkipMountedTurnMutation/);
-  assert.match(quotaDismiss, /warningSurfaceSelector[\s\S]*node\.children[\s\S]*warningSurfaceSelector/);
-  assert.match(quotaDismiss, /pendingRoots\.values\(\)\.next\(\)\.value/);
-  assert.doesNotMatch(quotaDismiss, /pendingRoots\.add\(document\.documentElement\)/);
   assert.match(securityShield, /const conversationTurnSelector = "\[data-turn-key\]"/);
   assert.match(securityShield, /shouldSkipMountedTurnMutation/);
   assert.match(securityShield, /warningSurfaceSelector[\s\S]*node\.children[\s\S]*warningSurfaceSelector/);

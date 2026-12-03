@@ -146,3 +146,94 @@ test("numeric renderer URLs require a bounded hashed chunk name", () => {
     assert.equal(h.patch(composerFixture, rejectedUrl), composerFixture);
   }
 });
+
+const usageBannerFixture = `function createUsageBannerModule(){
+const memo=() => Array(40).fill(Symbol.for("react.memo_cache_sentinel"));
+const warningId="codex.upsellBanner.enterprise.warning.title";
+const hooks=[];
+function useAuth(){hooks.push("auth");return{accountId:"acc-1",userId:"usr-1"}}
+function useAtom(name){hooks.push(name);return{data:null}}
+function useRef(init){hooks.push("ref");return{current:init}}
+function B(e){
+  let t,n,o,l=memo(),i={active:!0,hardBlocked:!0},s={account_id:"acc-1",rate_limit_upsell:{banner_type:"plus_rate_limit_reached",ctas:[{action:"reset_usage"}]}},c=!0,d=s?.rate_limit_upsell;
+  t=d?.banner_type==="workspace_member_usage_limit_reached";
+  let u=t;
+  n=null!=s&&(!e||u||c)&&(i.active||i.hardBlocked||c||null!=s.rate_limit_upsell);
+  let m=i.hardBlocked||c;
+  return l[9]!==s||l[10]!==n||l[11]!==m?(o={canShowUsageBanners:n,imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:s,sendBlocked:m},l[9]=s,l[10]=n,l[11]=m,l[12]=o):o=l[12],o;
+}
+function L(e,t){
+  let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,rateLimit:g,selectedModel:y,sendBlocked:v}=e,_=e.hostId??"local",{accountId:S,userId:w}=useAuth(),A=useAtom("imgFailure"),E=useRef(null);
+  n=null!=h&&null!=A?"img-key":void 0;
+  let I=n;
+  s={accountId:S,userId:w,selectedModel:y};
+  let T=f&&null!=h;
+  c={enabled:T};
+  let{data:M}=useAtom(c.enabled?"imgQuery:on":"imgQuery:off"),D=null==h||v?g:M??g,R=D?.rate_limit_upsell,N=R?.banner_type==="image_generation_limit_reached",B2=useAtom("luna");
+  d=f&&null!=g&&null!=e.rateLimitWarningThreshold?{type:"enterprise-warning",warningId}:e.lowerPriorityContent??null;
+  let U=d;
+  u=null!=D&&null!=R?{banner:R,fallbackContent:"unified"===t?null:U,hostId:_,mode:t,status:D,props:e}:null;
+  let P=u;
+  return m={backend:P,hostId:_,status:D,render:n=>!f||null==P||"legacy"!==t&&null==n?U:{type:"upsell-banner",banner:N?P.banner:n}},m;
+}
+return{yw:B,qs:L,hooks};
+}`;
+
+test("suppresses composer usage and upsell banners at the hCPT controller while preserving lowerPriorityContent and hooks", () => {
+  const h = harness();
+  const assetUrl = "app://-/assets/async/220329.ab050e1e0c.js";
+  const patched = h.patch(usageBannerFixture, assetUrl);
+  assert.ok(patched.includes("/*codey-composer-usage-banner-state*/"));
+  assert.ok(patched.includes("/*codey-composer-usage-banner-skip*/"));
+  assert.equal(h.patch(patched, assetUrl), patched);
+  assert.deepEqual(h.failures, []);
+
+  vm.runInContext(patched, h.context);
+  const mod = h.context.createUsageBannerModule();
+  const state = mod.yw(false);
+  assert.equal(state.canShowUsageBanners, false);
+  assert.equal(state.rateLimit, null);
+  assert.equal(state.sendBlocked, true);
+
+  const safetyFallback = { type: "safety-banner" };
+  const legacy = mod.qs({
+    canShowUsageBanners: true,
+    imageGenerationLimit: { resetsAt: 9999999999 },
+    rateLimit: {
+      account_id: "acc-1",
+      rate_limit_upsell: { title: "You’re out of Codex and Work usage" },
+    },
+    rateLimitWarningThreshold: 85,
+    selectedModel: "[plus] gpt-6.2-astra",
+    sendBlocked: true,
+    lowerPriorityContent: safetyFallback,
+  }, "legacy");
+  assert.equal(legacy.backend, null);
+  assert.equal(legacy.status, null);
+  assert.equal(legacy.render({ type: "rendered-upsell" }), safetyFallback);
+  assert.deepEqual([...mod.hooks], ["auth", "imgFailure", "ref", "imgQuery:off", "luna"]);
+
+  const unified = mod.qs({
+    canShowUsageBanners: true,
+    imageGenerationLimit: null,
+    rateLimit: {
+      account_id: "acc-1",
+      rate_limit_upsell: { title: "You’re out of Codex and Work usage" },
+    },
+    rateLimitWarningThreshold: 90,
+    selectedModel: "[plus] gpt-6.2-astra",
+    sendBlocked: true,
+  }, "unified");
+  assert.equal(unified.backend, null);
+  assert.equal(unified.status, null);
+  assert.equal(unified.render({ type: "rendered-upsell" }), null);
+
+  // Reordered destructuring keys and optional rspack temp var declarations still match.
+  const reordered = usageBannerFixture.replace(
+    "let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,rateLimit:g,selectedModel:y,sendBlocked:v}=e,",
+    "var tmp;let n,s,c,d,u,m,p=memo(),{selectedModel:y,rateLimit:g,sendBlocked:v,imageGenerationLimit:h,canShowUsageBanners:f}=e,",
+  );
+  const reorderedPatched = h.patch(reordered, "app://-/assets/async/220330.ab050e1e0c.js");
+  assert.ok(reorderedPatched.includes("/*codey-composer-usage-banner-skip*/f=!1,h=null,g=null;"));
+  assert.deepEqual(h.failures, []);
+});

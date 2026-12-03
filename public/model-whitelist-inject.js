@@ -2462,22 +2462,6 @@
     return requestProviderId(route.routeProviderId);
   };
 
-  let officialSendBypassSignature = "";
-  // 额度提示展示的是启动账号的快照，切换默认账号后内容已经过期；bypass
-  // 名单更新时连同提示一起清掉，避免挡住刚切换的账号。
-  const dismissStaleQuotaNotices = () => {
-    const helper = window.__codeyQuotaNoticeDismiss;
-    if (typeof helper?.scan !== "function" || typeof helper?.dismiss !== "function") return;
-    try { helper.scan(document); } catch { return; }
-    let notices = [];
-    try {
-      notices = [...(document.querySelectorAll?.('[data-codey-quota-notice="true"]') || [])];
-    } catch { return; }
-    for (const notice of notices) {
-      if (notice.getAttribute?.("data-codey-quota-notice-dismissed") === "true") continue;
-      try { helper.dismiss(notice); } catch {}
-    }
-  };
   // quota-unlock 注入在本补丁之后，最后一份 bypass 名单留在补丁上，
   // helper 安装时通过 officialSendBypassProviderIds() 回读，不靠注入顺序。
   let latestOfficialSendBypass = [];
@@ -2487,11 +2471,6 @@
     try {
       window.__codeyQuotaUnlock?.setOfficialSendBypass?.(latestOfficialSendBypass);
     } catch {}
-    const signature = ids?.size ? [...ids].sort().join("|") : "";
-    if (signature && signature !== officialSendBypassSignature) {
-      dismissStaleQuotaNotices();
-    }
-    officialSendBypassSignature = signature;
   };
 
   const rememberSupersededModelMenuItems = (previousCatalog, nextCatalog) => {
