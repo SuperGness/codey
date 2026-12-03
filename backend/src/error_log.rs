@@ -929,6 +929,39 @@ pub fn error_log_path() -> PathBuf {
     codey_runtime_core::paths::default_app_state_dir().join(ERROR_LOG_FILE)
 }
 
+pub(crate) fn clear_error_log_at(path: &Path) -> std::io::Result<u64> {
+    let initial = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if crate::fs_util::is_symlink_or_reparse_point(&initial) || !initial.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("错误日志路径不是普通文件：{}", path.display()),
+        ));
+    }
+    with_log_file_lock(path, || {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("错误日志路径不是普通文件：{}", path.display()),
+            ));
+        }
+        let prev_len = metadata.len();
+        if prev_len == 0 {
+            return Ok(0);
+        }
+        OpenOptions::new().write(true).truncate(true).open(path)?;
+        Ok(prev_len)
+    })
+}
+
 fn file_is_from_different_day(path: &Path, today: NaiveDate) -> std::io::Result<bool> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,

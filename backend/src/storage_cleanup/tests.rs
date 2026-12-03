@@ -56,7 +56,11 @@ impl TestSandbox {
                 codey_config_dir,
                 codey_state_dir,
                 codex_app_data_dir: None,
+                codex_app_cache_dir: None,
+                codex_bundle_cache_dir: None,
                 codex_app_logs_dir: None,
+                legacy_codey_dir: None,
+                fastctx_dir: None,
                 current_version: current_version.to_string(),
                 available_update_version: None,
                 shutting_down_for_update: false,
@@ -1365,4 +1369,583 @@ fn history_segments_of_registered_sessions_are_not_flagged_as_orphans() {
     assert_eq!(meta.session_id, lonely);
     assert_eq!(meta.preview.as_deref(), Some("帮我 整理 发布日志"));
     assert!(orphans[0].title.contains("帮我 整理 发布日志"));
+}
+
+// 僵尸会话、孤立子代理、废弃 sqlite/state_5.sqlite、auto_vacuum=0 数据库空闲页与孤立附件/空工作树清理
+#[test]
+fn zombie_state_threads_orphan_subagents_and_auto_vacuum_zero_are_reclaimed() {
+    let sb = TestSandbox::new("0.5.0");
+    let codex = &sb.roots.codex_home;
+    let now_secs = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let old_ts = now_secs - 7 * 24 * 3600;
+    let recent_ts = now_secs - 3600;
+
+    let live_rollout_id = "01b00000-0000-7000-8000-000000000001";
+    let live_subagent_id = "01b00000-0000-7000-8000-000000000002";
+    let indexed_only_id = "01b00000-0000-7000-8000-000000000003";
+    let fresh_id = "01b00000-0000-7000-8000-000000000004";
+    let zombie_parent_id = "01b00000-0000-7000-8000-000000000011";
+    let zombie_child_id = "01b00000-0000-7000-8000-000000000012";
+    let orphan_subagent_id = "01b00000-0000-7000-8000-000000000013";
+    let legacy_db_zombie_id = "01b00000-0000-7000-8000-000000000014";
+    let vanished_parent_id = "01b00000-0000-7000-8000-000000000099";
+
+    let live_rollout_path = codex.join(format!(
+        "sessions/2026/11/01/rollout-2026-11-01-{live_rollout_id}.jsonl"
+    ));
+    fs::create_dir_all(live_rollout_path.parent().unwrap()).unwrap();
+    fs::write(&live_rollout_path, b"{\"type\":\"session_meta\"}\n").unwrap();
+    fs::write(
+        codex.join("session_index.jsonl"),
+        format!("{{\"id\":\"{indexed_only_id}\",\"thread_name\":\"indexed\"}}\n"),
+    )
+    .unwrap();
+
+    let missing_path = codex.join("sessions/2026/01/01/missing-rollout.jsonl");
+    let state_db = codex.join("state_5.sqlite");
+    let state = rusqlite::Connection::open(&state_db).unwrap();
+    state
+        .execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;\
+             CREATE TABLE threads (\
+               id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, updated_at INTEGER NOT NULL,\
+               source TEXT NOT NULL, preview TEXT NOT NULL DEFAULT '', first_user_message TEXT NOT NULL DEFAULT ''\
+             );\
+             CREATE TABLE thread_spawn_edges (\
+               parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL\
+             );\
+             CREATE TABLE thread_dynamic_tools (\
+               thread_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL,\
+               PRIMARY KEY(thread_id, position),\
+               FOREIGN KEY(thread_id) REFERENCES threads(id) ON DELETE CASCADE\
+             );\
+             CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY NOT NULL, revision TEXT NOT NULL);",
+        )
+        .unwrap();
+
+    let live_sub_src = format!(
+        "{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"{live_rollout_id}\"}}}}}}"
+    );
+    let zombie_sub_src = format!(
+        "{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"{zombie_parent_id}\"}}}}}}"
+    );
+    let orphan_sub_src = format!(
+        "{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"{vanished_parent_id}\"}}}}}}"
+    );
+    for (id, rp, ts, src) in [
+        (
+            live_rollout_id,
+            live_rollout_path.to_string_lossy().into_owned(),
+            old_ts,
+            "vscode".to_string(),
+        ),
+        (
+            live_subagent_id,
+            missing_path.to_string_lossy().into_owned(),
+            old_ts,
+            live_sub_src,
+        ),
+        (
+            indexed_only_id,
+            missing_path.to_string_lossy().into_owned(),
+            old_ts,
+            "vscode".to_string(),
+        ),
+        (
+            fresh_id,
+            missing_path.to_string_lossy().into_owned(),
+            recent_ts,
+            "vscode".to_string(),
+        ),
+        (
+            zombie_parent_id,
+            missing_path.to_string_lossy().into_owned(),
+            old_ts,
+            "vscode".to_string(),
+        ),
+        (
+            zombie_child_id,
+            missing_path.to_string_lossy().into_owned(),
+            old_ts,
+            zombie_sub_src,
+        ),
+        (
+            orphan_subagent_id,
+            missing_path.to_string_lossy().into_owned(),
+            old_ts,
+            orphan_sub_src,
+        ),
+    ] {
+        state
+            .execute(
+                "INSERT INTO threads VALUES (?1, ?2, ?3, ?4, 'preview', 'hello')",
+                rusqlite::params![id, rp, ts, src],
+            )
+            .unwrap();
+        state
+            .execute(
+                "INSERT INTO thread_dynamic_tools VALUES (?1, 0, 'tool')",
+                [id],
+            )
+            .unwrap();
+        state
+            .execute("INSERT INTO thread_read_receipts VALUES (?1, 'r1')", [id])
+            .unwrap();
+    }
+    state
+        .execute(
+            "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'completed')",
+            [live_rollout_id, live_subagent_id],
+        )
+        .unwrap();
+    state
+        .execute(
+            "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'completed')",
+            [zombie_parent_id, zombie_child_id],
+        )
+        .unwrap();
+    state
+        .execute(
+            "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'completed')",
+            [vanished_parent_id, orphan_subagent_id],
+        )
+        .unwrap();
+    state
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(state);
+
+    // 废弃的 sqlite/state_5.sqlite
+    let legacy_state_db = codex.join("sqlite/state_5.sqlite");
+    fs::create_dir_all(legacy_state_db.parent().unwrap()).unwrap();
+    let legacy_state = rusqlite::Connection::open(&legacy_state_db).unwrap();
+    legacy_state
+        .execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, updated_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+    legacy_state
+        .execute(
+            "INSERT INTO threads VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                legacy_db_zombie_id,
+                missing_path.to_string_lossy().into_owned(),
+                old_ts
+            ],
+        )
+        .unwrap();
+    drop(legacy_state);
+
+    // thread_history_1.sqlite 含存活 + 僵尸会话历史
+    let history_db = codex.join("thread_history_1.sqlite");
+    let history = rusqlite::Connection::open(&history_db).unwrap();
+    history
+        .execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;\
+             CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, item_json TEXT);",
+        )
+        .unwrap();
+    let payload = "y".repeat(2048);
+    for id in [
+        live_rollout_id,
+        live_subagent_id,
+        indexed_only_id,
+        fresh_id,
+        zombie_parent_id,
+        zombie_child_id,
+        orphan_subagent_id,
+        legacy_db_zombie_id,
+    ] {
+        for idx in 0..40 {
+            history
+                .execute(
+                    "INSERT INTO thread_items VALUES (?1, 't1', ?2, ?3)",
+                    rusqlite::params![id, idx.to_string(), payload],
+                )
+                .unwrap();
+        }
+    }
+    history
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(history);
+
+    // auto_vacuum=0 的 .codex-global-state.sqlite 制造 > 2 MiB 空闲页
+    let global_db = codex.join(".codex-global-state.sqlite");
+    let global = rusqlite::Connection::open(&global_db).unwrap();
+    global
+        .execute_batch(
+            "PRAGMA auto_vacuum = NONE;\
+             CREATE TABLE settings (k TEXT PRIMARY KEY, v TEXT);",
+        )
+        .unwrap();
+    let big_val = "z".repeat(4096);
+    for i in 0..700 {
+        global
+            .execute(
+                "INSERT INTO settings VALUES (?1, ?2)",
+                rusqlite::params![format!("k{i}"), big_val],
+            )
+            .unwrap();
+    }
+    global
+        .execute("DELETE FROM settings WHERE k != 'k0'", [])
+        .unwrap();
+    drop(global);
+    let global_before = fs::metadata(&global_db).unwrap().len();
+
+    // 孤立附件、空附件目录、被粘贴索引引用的附件目录，以及空/非空工作树
+    let att_empty_id = "01b00000-0000-7000-8000-0000000000a1";
+    let att_orphan_id = "01b00000-0000-7000-8000-0000000000a2";
+    let att_kept_id = "01b00000-0000-7000-8000-0000000000a3";
+    let att_empty = codex.join("attachments").join(att_empty_id);
+    let att_orphan = codex.join("attachments").join(att_orphan_id);
+    let att_kept = codex.join("attachments").join(att_kept_id);
+    fs::create_dir_all(&att_empty).unwrap();
+    write_aged(
+        &att_orphan.join("pasted-text.txt"),
+        b"orphan attachment body",
+        Duration::from_secs(3 * 86400),
+    );
+    write_aged(
+        &att_kept.join("pasted-text.txt"),
+        b"referenced attachment body",
+        Duration::from_secs(3 * 86400),
+    );
+    // 空目录自身修改时间置为 3 天前（Unix 可直接改目录时间；在不支持 set_modified 的平台跳过该空目录断言）
+    let _ = OpenOptions::new()
+        .read(true)
+        .open(&att_empty)
+        .and_then(|f| f.set_modified(SystemTime::now() - Duration::from_secs(3 * 86400)));
+    fs::write(
+        codex.join("attachments/pasted-text-attachments.json"),
+        serde_json::to_vec(&json!({
+            "attachmentPaths": [att_kept.join("pasted-text.txt").display().to_string()],
+            "pendingRemovalPaths": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let wt_empty = codex.join("worktrees/empty-branch");
+    let wt_active = codex.join("worktrees/active-branch");
+    fs::create_dir_all(&wt_empty).unwrap();
+    write_aged(
+        &wt_active.join("README.md"),
+        b"keep worktree",
+        Duration::from_secs(3 * 86400),
+    );
+
+    let (report, snapshot) = scan_storage_cleanup(
+        "scan-zombies".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+
+    let deleted = report
+        .recommended
+        .iter()
+        .find(|item| item.id == "deleted-sessions")
+        .expect("deleted-sessions recommended");
+    let history_child = deleted
+        .children
+        .iter()
+        .find(|c| c.id == "deleted-sessions:history:thread_history_1.sqlite")
+        .expect("orphan history detected");
+    assert_eq!(history_child.count, 4);
+    assert!(
+        deleted
+            .children
+            .iter()
+            .any(|c| c.id == "deleted-sessions:state:state_5.sqlite" && c.count >= 3)
+    );
+    assert!(
+        deleted
+            .children
+            .iter()
+            .any(|c| c.id.starts_with("deleted-sessions:state:") && c.path.ends_with("state_5.sqlite"))
+    );
+    assert!(
+        deleted
+            .children
+            .iter()
+            .any(|c| c.id == "deleted-sessions:attachments")
+    );
+
+    let db_space = report
+        .recommended
+        .iter()
+        .find(|item| item.id == "database-space")
+        .expect("database-space recommended");
+    assert!(
+        db_space
+            .children
+            .iter()
+            .any(|c| c.id == "database-space:.codex-global-state.sqlite")
+    );
+
+    let exec = execute_storage_cleanup(
+        snapshot,
+        &["deleted-sessions".to_string(), "database-space".to_string()],
+        &PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused")),
+    );
+    assert!(exec.failed.is_empty());
+
+    // 存活与近期会话全部完好，僵尸会话与孤立子代理在 history 和 state 库中全部清除
+    for live in [live_rollout_id, live_subagent_id, indexed_only_id, fresh_id] {
+        assert_eq!(history_rows(&history_db, live), 40, "现存会话 {live} 历史必须保留");
+    }
+    for dead in [
+        zombie_parent_id,
+        zombie_child_id,
+        orphan_subagent_id,
+        legacy_db_zombie_id,
+    ] {
+        assert_eq!(history_rows(&history_db, dead), 0, "僵尸会话 {dead} 历史应已删除");
+    }
+    let state_after = rusqlite::Connection::open(&state_db).unwrap();
+    let remaining_threads: i64 = state_after
+        .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining_threads, 4);
+    let remaining_edges: i64 = state_after
+        .query_row("SELECT COUNT(*) FROM thread_spawn_edges", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining_edges, 1);
+
+    let legacy_after = rusqlite::Connection::open(&legacy_state_db).unwrap();
+    let legacy_count: i64 = legacy_after
+        .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(legacy_count, 0);
+
+    // auto_vacuum=0 数据库经过 VACUUM 显著缩小且数据完整
+    assert!(fs::metadata(&global_db).unwrap().len() < global_before / 2);
+    let global_after = rusqlite::Connection::open(&global_db).unwrap();
+    let check: String = global_after
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    let kept_setting: i64 = global_after
+        .query_row("SELECT COUNT(*) FROM settings WHERE k = 'k0'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept_setting, 1);
+
+    // 孤立附件已删除，粘贴索引引用中的附件与非空工作树保留
+    assert!(!att_orphan.exists());
+    assert!(att_kept.join("pasted-text.txt").exists());
+    assert!(wt_active.join("README.md").exists());
+}
+
+// 扩展受管目录、打开位置登记、应用缓存、活跃日志安全截断、新增旧版遗留路径与未卸载插件残留
+#[test]
+fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
+    let mut sb = TestSandbox::new("0.5.0");
+    let app_data = sb._temp.path().join("codex-app-data");
+    let app_cache = sb._temp.path().join("codex-app-cache");
+    let bundle_cache = sb._temp.path().join("codex-bundle-cache");
+    let app_logs = sb._temp.path().join("codex-app-logs");
+    let legacy_codey = sb._temp.path().join("legacy-codey");
+    let fastctx = sb._temp.path().join("fastctx-home");
+
+    fs::create_dir_all(&app_data).unwrap();
+    fs::write(app_data.join("Local State"), b"{}").unwrap();
+    let app_cache_file = app_data.join("Default/Cache/entry.bin");
+    write_aged(&app_cache_file, b"app-render-cache", Duration::from_secs(60));
+    let artifact_file = app_data.join("artifact-sessions/runtime-generations/gen-1/bundle.js");
+    write_aged(&artifact_file, b"artifact-runtime-bytes", Duration::from_secs(60));
+    let pending_crash = app_data.join("Crashpad/pending/crash.dmp");
+    write_aged(&pending_crash, b"crash-dump", Duration::from_secs(60));
+    let metrics_file = app_data.join("BrowserMetrics-spare.pma");
+    write_aged(&metrics_file, b"metrics-bytes", Duration::from_secs(60));
+
+    let sys_code_cache = app_cache.join("Default/Code Cache/js/chunk.bin");
+    write_aged(&sys_code_cache, b"macos-code-cache-payload", Duration::from_secs(60));
+
+    let bundle_cached = bundle_cache.join("fsCachedData/cached-resp");
+    write_aged(&bundle_cached, b"nsurlcache-bytes", Duration::from_secs(60));
+
+    let old_app_log = app_logs.join("2026/01/01/app.log");
+    write_aged(&old_app_log, b"old-app-log", Duration::from_secs(10 * 86400));
+
+    let legacy_desktop_db = legacy_codey.join("desktop.sqlite");
+    write_aged(&legacy_desktop_db, b"ancient-desktop-db", LEGACY_AGE);
+    let legacy_state_dmg = sb.roots.codey_state_dir.join("updates/CodexPlusPlus-1.0.dmg");
+    write_aged(&legacy_state_dmg, b"old-dmg-bytes", LEGACY_AGE);
+    let legacy_workflow = sb.roots.codey_config_dir.join("workflow.sqlite");
+    write_aged(&legacy_workflow, b"old-workflow-db", LEGACY_AGE);
+    let recent_msg_bak = sb
+        .roots
+        .codey_config_dir
+        .join("message-delete-backups/recent.json");
+    write_aged(&recent_msg_bak, b"recent-backup", Duration::from_secs(60));
+
+    let fastctx_job = fastctx.join("jobs/job-1.log");
+    write_aged(&fastctx_job, b"finished-job-output", Duration::from_secs(3 * 86400));
+
+    let plugin_sync_file = sb.roots.codex_home.join(".tmp/plugins-remote/index.json");
+    write_aged(&plugin_sync_file, b"remote-plugins", Duration::from_secs(60));
+    let codex_bak = sb.roots.codex_home.join(".codex-global-state.json.bak");
+    write_aged(&codex_bak, b"old-state-bak", Duration::from_secs(60));
+
+    let gate_dir = sb.roots.codex_home.join(crate::subagent_gate::STATE_DIRECTORY);
+    let stale_gate_session = gate_dir.join("a".repeat(64));
+    write_aged(
+        &stale_gate_session.join("hook-state.lock"),
+        b"",
+        Duration::from_secs(3 * 86400),
+    );
+    let plugin_trash = sb.roots.codey_state_dir.join("codey-plugins/.trash-abc/old.bin");
+    write_aged(&plugin_trash, b"trash-bytes", Duration::from_secs(3 * 86400));
+
+    // 已卸载插件保留数据（有 state.json 登记 kept，未登记 removed）
+    let plugins_root = sb.roots.codey_state_dir.join("codey-plugins");
+    fs::write(
+        plugins_root.join("state.json"),
+        serde_json::to_vec(&json!({ "plugins": { "kept": {} } })).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(plugins_root.join("installed/kept/data")).unwrap();
+    let uninstalled_data = plugins_root.join("installed/removed/data/cache.db");
+    write_aged(&uninstalled_data, b"uninstalled-plugin-data", Duration::from_secs(60));
+
+    // 超过 64 KiB 的当前活跃诊断日志、错误日志与子代理追踪日志
+    let big_log = vec![b'a'; 70 * 1024];
+    let diag_log = sb.roots.codey_state_dir.join("codey.log");
+    let err_log = sb.roots.codey_state_dir.join("codey-errors.log");
+    let trace_log = gate_dir.join("subagent-traces-v1.jsonl");
+    fs::write(&diag_log, &big_log).unwrap();
+    fs::write(&err_log, &big_log).unwrap();
+    fs::write(&trace_log, &big_log).unwrap();
+
+    sb.roots.codex_app_data_dir = Some(app_data.clone());
+    sb.roots.codex_app_cache_dir = Some(app_cache.clone());
+    sb.roots.codex_bundle_cache_dir = Some(bundle_cache.clone());
+    sb.roots.codex_app_logs_dir = Some(app_logs.clone());
+    sb.roots.legacy_codey_dir = Some(legacy_codey.clone());
+    sb.roots.fastctx_dir = Some(fastctx.clone());
+
+    let (report, snapshot) = scan_storage_cleanup(
+        "scan-extended".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+
+    // 所有新增受管根目录与其中条目均已登记为可打开位置
+    for expected_root in [&app_data, &app_cache, &bundle_cache, &app_logs, &legacy_codey, &fastctx] {
+        assert!(
+            snapshot.revealable_paths.contains_key(expected_root),
+            "根目录 {} 应可打开位置",
+            expected_root.display()
+        );
+    }
+    assert!(snapshot.revealable_paths.contains_key(&app_cache.join("Default")));
+    assert!(report.overview.iter().any(|r| r.id == "codex-app-cache"));
+    assert!(report.overview.iter().any(|r| r.id == "codex-bundle-cache"));
+    assert!(report.overview.iter().any(|r| r.id == "codey-legacy"));
+    assert!(report.overview.iter().any(|r| r.id == "fastctx"));
+
+    // 推荐与手动条目均准确扫描
+    let legacy = report
+        .recommended
+        .iter()
+        .find(|i| i.id == "legacy-residues")
+        .unwrap();
+    assert!(legacy.children.iter().any(|c| c.id == "legacy-residues:legacy-codey-home"));
+    assert!(legacy.children.iter().any(|c| c.id == "legacy-residues:state-legacy-updates"));
+    assert!(legacy.children.iter().any(|c| c.id == "legacy-residues:config-legacy-workflow"));
+
+    let protected_legacy = report
+        .protected
+        .iter()
+        .find(|i| i.id == "protected:legacy-residues")
+        .unwrap();
+    assert!(protected_legacy.overridable);
+
+    let app_cache_item = report
+        .manual
+        .iter()
+        .find(|i| i.id == "codex-app-cache")
+        .unwrap();
+    assert!(app_cache_item.children.iter().any(|c| c.id == "codex-app-cache:artifact-runtime"));
+    assert!(app_cache_item.children.iter().any(|c| c.id == "codex-app-cache:system-render-cache"));
+    assert!(app_cache_item.children.iter().any(|c| c.id == "codex-app-cache:bundle-network-cache"));
+    assert!(app_cache_item.children.iter().any(|c| c.id == "codex-app-cache:crash-reports"));
+
+    assert!(report.manual.iter().any(|i| i.id == "active-logs"));
+    assert!(report.manual.iter().any(|i| i.id == "fastctx-jobs"));
+    assert!(report.manual.iter().any(|i| i.id == "codex-config-backups"));
+    assert!(report.manual.iter().any(|i| i.id == "uninstalled-plugin-data"));
+
+    let exec = execute_storage_cleanup_with_options(
+        snapshot,
+        &[
+            "legacy-residues".to_string(),
+            "codex-temp".to_string(),
+            "codex-app-cache".to_string(),
+            "codex-caches".to_string(),
+            "active-logs".to_string(),
+            "fastctx-jobs".to_string(),
+            "codex-config-backups".to_string(),
+            "uninstalled-plugin-data".to_string(),
+            "protected:legacy-residues".to_string(),
+        ],
+        &PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused")),
+        true,
+    );
+    assert!(exec.failed.is_empty(), "failed: {:?}", exec.failed);
+
+    assert!(!legacy_desktop_db.exists());
+    assert!(!legacy_state_dmg.exists());
+    assert!(!legacy_workflow.exists());
+    assert!(!recent_msg_bak.exists());
+    assert!(!artifact_file.exists());
+    assert!(!sys_code_cache.exists());
+    assert!(!bundle_cached.exists());
+    assert!(!pending_crash.exists());
+    assert!(!metrics_file.exists());
+    assert!(!old_app_log.exists());
+    assert!(!plugin_sync_file.exists());
+    assert!(!codex_bak.exists());
+    assert!(!stale_gate_session.exists());
+    assert!(!plugin_trash.exists());
+    assert!(!fastctx_job.exists());
+    assert!(!uninstalled_data.exists());
+    assert!(plugins_root.join("installed/kept/data").exists());
+
+    // 活跃日志已安全截断为 0 字节且文件保留，再次扫描不再提示
+    for log_path in [&diag_log, &err_log, &trace_log] {
+        assert_eq!(fs::metadata(log_path).unwrap().len(), 0);
+    }
+    let (rescan, _) = scan_storage_cleanup(
+        "scan-extended-after".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    assert!(!rescan.manual.iter().any(|i| i.id == "active-logs"));
+
+    // 嵌套日志目录（Windows/Linux 下 logs 在 app_data 内）不在 overview 中重复累计
+    let nested_logs = app_data.join("logs");
+    fs::create_dir_all(&nested_logs).unwrap();
+    fs::write(nested_logs.join("run.log"), b"nested").unwrap();
+    sb.roots.codex_app_logs_dir = Some(nested_logs);
+    let (nested_report, _) = scan_storage_cleanup(
+        "scan-nested".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    assert!(
+        !nested_report
+            .overview
+            .iter()
+            .any(|root| root.id == "codex-app-logs"),
+        "嵌套在 codex-app 内部的日志目录不得在空间概览中重复计算"
+    );
 }

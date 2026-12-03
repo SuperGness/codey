@@ -247,6 +247,62 @@ pub(crate) fn trace_file(state_root: &Path) -> PathBuf {
     state_root.join(TRACE_FILE)
 }
 
+pub(crate) fn clear_trace_log_at(state_root: &Path) -> std::result::Result<u64, String> {
+    let trace_path = state_root.join(TRACE_FILE);
+    let initial = match crate::fs_util::ensure_managed_non_symlink_path(state_root, &trace_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("路径核验未通过：{error}")),
+    };
+    if !initial.is_file() {
+        return Err("子代理追踪日志不是普通文件".to_string());
+    }
+    let lock_path = state_root.join(TRACE_LOCK_FILE);
+    if let Ok(lock_meta) = fs::symlink_metadata(&lock_path)
+        && crate::fs_util::is_symlink_or_reparse_point(&lock_meta)
+    {
+        return Err("子代理追踪锁文件为符号链接，已拒绝跟随".to_string());
+    }
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| format!("无法打开子代理追踪锁：{error}"))?;
+    crate::fs_util::acquire_exclusive_lock_with_timeout(
+        &lock_file,
+        &lock_path,
+        Duration::from_secs(2),
+        Duration::from_millis(25),
+        || "子代理追踪日志正在写入，已跳过".to_string(),
+        || "无法锁定子代理追踪锁".to_string(),
+    )
+    .map_err(|error| error.to_string())?;
+    let result = (|| -> std::result::Result<u64, String> {
+        let meta = match crate::fs_util::ensure_managed_non_symlink_path(state_root, &trace_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(format!("路径核验未通过：{error}")),
+        };
+        if !meta.is_file() {
+            return Err("子代理追踪日志已不再是普通文件".to_string());
+        }
+        let prev_len = meta.len();
+        if prev_len == 0 {
+            return Ok(0);
+        }
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&trace_path)
+            .map_err(|error| format!("清空子代理追踪日志失败：{error}"))?;
+        Ok(prev_len)
+    })();
+    let _ = FileExt::unlock(&lock_file);
+    result
+}
+
 fn hash_identifier(value: &str) -> String {
     crate::fs_util::sha256_hex_str(value)
 }

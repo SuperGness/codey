@@ -96,7 +96,15 @@ fn describe(root_id: &str, name: &str) -> Option<&'static str> {
             "plans" => "计划文件",
             "memories" => "记忆",
             "browser" => "浏览器组件数据",
-            "vendor_imports" => "外部导入数据",
+            "vendor_imports" => "官方精选 Skills 缓存",
+            "ambient-suggestions" => "环境建议缓存",
+            "dictation-history" => "语音听写历史",
+            "visualizations" => "可视化产物",
+            "process_manager" => "进程管理记录",
+            "node_repl" => "Node REPL 状态",
+            "rollout-migrations" => "会话迁移记录",
+            ".codey-message-delete-tombstones-v1" => "消息删除墓碑记录",
+            "hooks.json" => "Codex Hook 配置",
             "model-catalogs" | "models_cache.json" => "模型目录缓存",
             "codey-session-models" => "Codey 会话模型记录",
             "codey-subagent-gate-v3" => "Codey 子代理状态",
@@ -117,6 +125,10 @@ fn describe(root_id: &str, name: &str) -> Option<&'static str> {
             "updates" => "Codey 更新安装包",
             "codex-backups" => "启动配置备份",
             "session-backups" => "旧版会话删除备份",
+            "workflow.sqlite" => "旧版工作流数据库",
+            "workflow-artifacts" => "旧版工作流产物",
+            "message-delete-backups" => "旧版消息删除备份",
+            "global-provider-backups" => "旧版全局供应商备份",
             "official-accounts" => "官方账号",
             "codex-constraints" => "Codex 约束配置",
             "codex-extensions" => "Codex 扩展配置",
@@ -125,13 +137,22 @@ fn describe(root_id: &str, name: &str) -> Option<&'static str> {
             _ if starts("config.json") => "Codey 配置",
             _ => return None,
         },
-        "codex-app" => match stem {
+        "codex-app" | "codex-app-cache" | "codex-bundle-cache" => match stem {
             "artifact-sessions" => "产物运行环境",
             "Default" => "浏览器配置与缓存",
-            "component_crx_cache" => "组件下载缓存",
-            "GraphiteDawnCache" | "GPUCache" => "渲染缓存",
+            "Cache" | "Code Cache" => "渲染与脚本缓存",
+            "codex-browser-app" => "内置浏览器组件数据",
+            "component_crx_cache" | "extensions_crx_cache" => "组件下载缓存",
+            "GraphiteDawnCache" | "GPUCache" | "DawnWebGPUCache" | "DawnGraphiteCache" => {
+                "渲染缓存"
+            }
             "WidevineCdm" | "WasmTtsEngine" => "浏览器组件",
             "Crashpad" => "崩溃报告",
+            "sentry" => "错误上报缓存",
+            "storage-cache" => "存储缓存",
+            "fsCachedData" | "Cache.db" => "系统网络缓存",
+            "org.sparkle-project.Sparkle" => "应用更新缓存",
+            _ if starts("BrowserMetrics") => "运行指标缓存",
             _ => return None,
         },
         "codey-state" => match stem {
@@ -141,7 +162,22 @@ fn describe(root_id: &str, name: &str) -> Option<&'static str> {
             "plugin-log-terminals" => "插件日志终端",
             "cli-wrapper" => "Codex 命令行包装",
             "codey-errors.log" => "Codey 错误日志",
+            "updates" => "旧版更新安装包",
+            "backups" => "旧版会话备份",
+            "calls.sqlite3" => "旧版调用记录",
+            _ if starts("codex-plus.log") => "旧版运行日志",
             _ if starts("codey.log") => "Codey 诊断日志",
+            _ => return None,
+        },
+        "codey-legacy" => match stem {
+            "desktop.sqlite" => "早期桌面端数据库",
+            "desktop-device-id" => "早期设备标识",
+            _ => return None,
+        },
+        "fastctx" => match stem {
+            "jobs" => "后台任务输出日志",
+            "bin" => "FastCtx 运行程序",
+            "config.toml" => "FastCtx 配置",
             _ => return None,
         },
         _ => return None,
@@ -290,16 +326,40 @@ pub(super) fn scan_storage_overview(
             roots.codex_app_data_dir.as_ref(),
         ),
         (
+            "codex-app-cache",
+            "Codex 应用缓存目录",
+            roots.codex_app_cache_dir.as_ref(),
+        ),
+        (
+            "codex-bundle-cache",
+            "Codex 系统缓存目录",
+            roots.codex_bundle_cache_dir.as_ref(),
+        ),
+        (
             "codex-app-logs",
             "Codex 应用日志目录",
             roots.codex_app_logs_dir.as_ref(),
         ),
+        (
+            "codey-legacy",
+            "早期 Codey 遗留目录",
+            roots.legacy_codey_dir.as_ref(),
+        ),
+        ("fastctx", "FastCtx 数据目录", roots.fastctx_dir.as_ref()),
     ];
+    let active_paths: Vec<&PathBuf> = candidates
+        .iter()
+        .filter_map(|(_, _, root)| *root)
+        .collect();
     for (id, label, root) in candidates {
         let Some(root) = root else {
             continue;
         };
-        if seen.contains(&root) {
+        if seen.contains(&root)
+            || active_paths
+                .iter()
+                .any(|other| *other != root && root.starts_with(other))
+        {
             continue;
         }
         seen.push(root);

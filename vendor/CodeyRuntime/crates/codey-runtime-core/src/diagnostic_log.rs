@@ -129,6 +129,36 @@ impl DiagnosticWriter {
         self.bytes_written = 0;
         self.open(path)
     }
+
+    fn clear(&mut self, path: &Path) -> std::io::Result<u64> {
+        if self.path.as_deref() == Some(path) {
+            let _ = self.flush();
+            self.file.take();
+            self.path = None;
+            self.bytes_written = 0;
+        }
+        truncate_regular_non_symlink(path)
+    }
+}
+
+fn truncate_regular_non_symlink(path: &Path) -> std::io::Result<u64> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("diagnostic log path is not a regular file: {}", path.display()),
+        ));
+    }
+    let prev_len = metadata.len();
+    if prev_len == 0 {
+        return Ok(0);
+    }
+    OpenOptions::new().write(true).truncate(true).open(path)?;
+    Ok(prev_len)
 }
 
 enum LogCommand {
@@ -138,6 +168,10 @@ enum LogCommand {
         dropped_before: u64,
     },
     Flush(mpsc::Sender<std::io::Result<()>>),
+    Clear {
+        path: PathBuf,
+        reply: mpsc::Sender<std::io::Result<u64>>,
+    },
 }
 
 struct DiagnosticLogDispatcher {
@@ -178,7 +212,9 @@ impl DiagnosticLogDispatcher {
                 std::io::ErrorKind::BrokenPipe,
                 "diagnostic log worker stopped",
             )),
-            Err(TrySendError::Full(LogCommand::Flush(_))) => unreachable!(),
+            Err(TrySendError::Full(LogCommand::Flush(_) | LogCommand::Clear { .. })) => {
+                unreachable!()
+            }
         }
     }
 
@@ -196,6 +232,29 @@ impl DiagnosticLogDispatcher {
                 std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!("timed out flushing diagnostic log: {error}"),
+                )
+            })?
+    }
+
+    fn clear(&self, path: PathBuf) -> std::io::Result<u64> {
+        let (sender, receiver) = mpsc::channel();
+        self.sender
+            .send(LogCommand::Clear {
+                path,
+                reply: sender,
+            })
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "diagnostic log worker stopped",
+                )
+            })?;
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out clearing diagnostic log: {error}"),
                 )
             })?
     }
@@ -235,6 +294,11 @@ fn diagnostic_log_worker(receiver: Receiver<LogCommand>) {
             }
             Ok(LogCommand::Flush(reply)) => {
                 let result = writer.flush();
+                pending_records = 0;
+                let _ = reply.send(result);
+            }
+            Ok(LogCommand::Clear { path, reply }) => {
+                let result = writer.clear(&path);
                 pending_records = 0;
                 let _ = reply.send(result);
             }
@@ -283,6 +347,14 @@ pub fn append_diagnostic_log(event: &str, detail: impl Serialize) -> std::io::Re
 
 pub fn flush_diagnostic_log() -> std::io::Result<()> {
     diagnostic_log_dispatcher().flush()
+}
+
+pub fn clear_diagnostic_log_at(path: &Path) -> std::io::Result<u64> {
+    if let Some(dispatcher) = LOG_DISPATCHER.get() {
+        dispatcher.clear(path.to_path_buf())
+    } else {
+        truncate_regular_non_symlink(path)
+    }
 }
 
 pub fn diagnostic_log_path() -> PathBuf {
@@ -472,8 +544,11 @@ mod tests {
         );
     }
 
+    static TEST_GLOBAL_PATH_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn queued_diagnostic_records_are_visible_after_an_explicit_flush() {
+        let _guard = TEST_GLOBAL_PATH_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("queued.log");
         set_diagnostic_log_path_for_tests(Some(path.clone()));
@@ -492,6 +567,30 @@ mod tests {
             .count();
         assert_eq!(queued_record_count, 100);
         assert!(contents.contains("\"event\":\"test.queued\""));
+        set_diagnostic_log_path_for_tests(None);
+    }
+
+    #[test]
+    fn clear_diagnostic_log_truncates_active_file_and_allows_continued_appends() {
+        let _guard = TEST_GLOBAL_PATH_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("codey.log");
+        set_diagnostic_log_path_for_tests(Some(path.clone()));
+
+        append_diagnostic_log("test.before_clear", json!({ "n": 1 })).unwrap();
+        flush_diagnostic_log().unwrap();
+        let before_len = std::fs::metadata(&path).unwrap().len();
+        assert!(before_len > 0);
+
+        let freed = clear_diagnostic_log_at(&path).unwrap();
+        assert!(freed >= before_len);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+        append_diagnostic_log("test.after_clear", json!({ "n": 2 })).unwrap();
+        flush_diagnostic_log().unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("\"event\":\"test.after_clear\""));
+        assert!(!contents.contains("\"event\":\"test.before_clear\""));
         set_diagnostic_log_path_for_tests(None);
     }
 }

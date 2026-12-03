@@ -314,6 +314,20 @@ test("selection summary flags database maintenance for deleted session history a
   const withHistory = state.computeSelectionSummary(report, state.initialSelectedIds(report));
   assert.equal(withHistory.includesDatabaseMaintenance, true);
   assert.ok(withHistory.payloadIds.includes("deleted-sessions:history:thread_history_1.sqlite"));
+
+  report.recommended[report.recommended.length - 1].children.push({
+    id: "deleted-sessions:state:state_5.sqlite",
+    title: "僵尸会话与孤立子代理记录（state_5.sqlite）",
+    path: "/codex/state_5.sqlite",
+    count: 5,
+    countUnit: "个会话",
+    sizeBytes: 4096,
+  });
+  const withState = state.computeSelectionSummary(
+    report,
+    new Set(["deleted-sessions:state:state_5.sqlite"]),
+  );
+  assert.equal(withState.includesDatabaseMaintenance, true);
 });
 
 test("overridable protected items are opt-in, counted separately and never reconciled", () => {

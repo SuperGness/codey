@@ -108,12 +108,43 @@ pub(crate) struct StorageCleanupRoots {
     pub codex_home: PathBuf,
     pub codey_config_dir: PathBuf,
     pub codey_state_dir: PathBuf,
-    /// Codex 桌面应用的 Electron 数据目录与日志目录；不存在或无法识别时为 `None`。
+    /// Codex 桌面应用的 Electron 数据目录、缓存目录与日志目录；不存在或无法识别时为 `None`。
     pub codex_app_data_dir: Option<PathBuf>,
+    pub codex_app_cache_dir: Option<PathBuf>,
+    pub codex_bundle_cache_dir: Option<PathBuf>,
     pub codex_app_logs_dir: Option<PathBuf>,
+    /// 早期独立 `~/.codey` 遗留目录与 FastCtx 数据目录；不存在或与当前受管目录重合时为 `None`。
+    pub legacy_codey_dir: Option<PathBuf>,
+    pub fastctx_dir: Option<PathBuf>,
     pub current_version: String,
     pub available_update_version: Option<String>,
     pub shutting_down_for_update: bool,
+}
+
+impl StorageCleanupRoots {
+    pub(crate) fn managed_roots(&self) -> Vec<&PathBuf> {
+        let mut roots = vec![
+            &self.codex_home,
+            &self.codey_config_dir,
+            &self.codey_state_dir,
+        ];
+        for extra in [
+            self.codex_app_data_dir.as_ref(),
+            self.codex_app_cache_dir.as_ref(),
+            self.codex_bundle_cache_dir.as_ref(),
+            self.codex_app_logs_dir.as_ref(),
+            self.legacy_codey_dir.as_ref(),
+            self.fastctx_dir.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !roots.contains(&extra) {
+                roots.push(extra);
+            }
+        }
+        roots
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,20 +427,40 @@ pub(crate) enum SnapshotTargetAction {
         identity: FileFingerprint,
         thread_ids: Vec<String>,
     },
+    /// Codex 会话状态库与附属库中的僵尸会话/孤立子代理记录：执行前重新核对存活来源，删除后整理空间。
+    OrphanStateThreads {
+        db: PathBuf,
+        identity: FileFingerprint,
+        thread_ids: Vec<String>,
+    },
     /// 用户确认后强制删除受保护条目中可删除的部分；每个目标执行前重新检查其保护条件。
     ForceTrees {
         targets: Vec<ForceTarget>,
     },
-    /// 回收 Codex 数据库（增量 auto_vacuum 模式）中的空闲页，不改动任何记录。
+    /// 回收受管 SQLite 数据库中的空闲页与膨胀 WAL，不改动任何业务记录。
     CompactDatabase {
+        root: PathBuf,
         db: PathBuf,
         identity: FileFingerprint,
+    },
+    /// 与写入器或模块锁协调后将当前活跃日志截断为空，不破坏正在运行的写句柄。
+    TruncateActiveLog {
+        kind: ActiveLogKind,
+        root: PathBuf,
+        path: PathBuf,
     },
     PluginLogs {
         plugin_id: String,
         plugin_name: String,
     },
     RequestLogs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveLogKind {
+    Diagnostic,
+    Error,
+    SubagentTrace,
 }
 
 #[derive(Clone, Debug)]

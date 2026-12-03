@@ -4,16 +4,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::codex_threads::KnownThreads;
-use super::codex_threads::{DatabaseOutcome, compact_database, delete_orphan_history};
+use super::codex_threads::{
+    DatabaseOutcome, compact_database, delete_orphan_history, delete_orphan_state_threads,
+};
 use super::tree::{TreeDeleteOutcome, delete_tree};
 use super::updates_cleaner::update_activity_blocks;
 use super::updates_cleaner::{
     SingleUpdateDeleteResult, delete_verified_update_file, try_remove_empty_version_dirs,
 };
 use super::{
-    ExecutionItemOutcome, ForceGuard, ForceTarget, MAX_INLINE_PATHS_PER_ITEM, ScanSnapshot,
-    SnapshotActionEntry, SnapshotTargetAction, StorageCleanupExecutionReport, StorageCleanupRoots,
-    TreeTarget, VerifiedFileTarget,
+    ActiveLogKind, ExecutionItemOutcome, ForceGuard, ForceTarget, MAX_INLINE_PATHS_PER_ITEM,
+    ScanSnapshot, SnapshotActionEntry, SnapshotTargetAction, StorageCleanupExecutionReport,
+    StorageCleanupRoots, TreeTarget, VerifiedFileTarget,
 };
 use crate::codex_config::{
     StartupBackupDeleteOutcome, delete_verified_startup_backup_at, with_startup_backup_unreferenced,
@@ -296,13 +298,27 @@ fn execute_single_entry(
             cleaned,
             skipped,
         ),
-        SnapshotTargetAction::CompactDatabase { db, identity } => push_database_outcome(
+        SnapshotTargetAction::OrphanStateThreads {
+            db,
+            identity,
+            thread_ids,
+        } => push_database_outcome(
             entry,
             db,
-            compact_database(&roots.codex_home, db, identity),
+            delete_orphan_state_threads(&roots.codex_home, db, identity, thread_ids),
             cleaned,
             skipped,
         ),
+        SnapshotTargetAction::CompactDatabase { root, db, identity } => push_database_outcome(
+            entry,
+            db,
+            compact_database(root, db, identity),
+            cleaned,
+            skipped,
+        ),
+        SnapshotTargetAction::TruncateActiveLog { kind, root, path } => {
+            execute_truncate_active_log(roots, entry, *kind, root, path, cleaned, skipped, failed);
+        }
         SnapshotTargetAction::PluginLogs {
             plugin_id,
             plugin_name,
@@ -592,12 +608,14 @@ fn push_database_outcome(
     };
     match result {
         Ok(result) => {
-            cleaned.push(outcome(
-                entry.id.clone(),
-                result.freed_bytes,
-                result.affected,
-                None,
-            ));
+            if result.affected > 0 || result.freed_bytes > 0 {
+                cleaned.push(outcome(
+                    entry.id.clone(),
+                    result.freed_bytes,
+                    result.affected,
+                    None,
+                ));
+            }
             if result.skipped > 0 {
                 skipped.push(outcome(
                     format!("{}:skipped", entry.id),
@@ -608,6 +626,92 @@ fn push_database_outcome(
             }
         }
         Err(reason) => skipped.push(outcome(format!("{}:skipped", entry.id), 0, 1, Some(reason))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_truncate_active_log(
+    roots: &StorageCleanupRoots,
+    entry: &SnapshotActionEntry,
+    kind: ActiveLogKind,
+    root: &Path,
+    path: &Path,
+    cleaned: &mut Vec<ExecutionItemOutcome>,
+    skipped: &mut Vec<ExecutionItemOutcome>,
+    failed: &mut Vec<ExecutionItemOutcome>,
+) {
+    let display = path.display().to_string();
+    let outcome = |id: String, freed_bytes, affected_count, reason| ExecutionItemOutcome {
+        id,
+        category: entry.category,
+        title: entry.title.clone(),
+        freed_bytes,
+        affected_count,
+        paths: vec![display.clone()],
+        reason,
+    };
+    match ensure_managed_non_symlink_path(root, path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            skipped.push(outcome(
+                format!("{}:skipped", entry.id),
+                0,
+                1,
+                Some("目标已不再是普通文件".to_string()),
+            ));
+            return;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            skipped.push(outcome(
+                format!("{}:skipped", entry.id),
+                0,
+                1,
+                Some("日志文件已不存在".to_string()),
+            ));
+            return;
+        }
+        Err(error) => {
+            skipped.push(outcome(
+                format!("{}:skipped", entry.id),
+                0,
+                1,
+                Some(format!("路径安全核验未通过：{error}")),
+            ));
+            return;
+        }
+    }
+
+    let result: Result<u64, String> = match kind {
+        ActiveLogKind::Diagnostic => {
+            codey_runtime_core::diagnostic_log::clear_diagnostic_log_at(path)
+                .map_err(|error| format!("清空诊断日志失败：{error}"))
+        }
+        ActiveLogKind::Error => crate::error_log::clear_error_log_at(path)
+            .map_err(|error| format!("清空错误日志失败：{error}")),
+        ActiveLogKind::SubagentTrace => {
+            let gate_root = roots.codex_home.join(crate::subagent_gate::STATE_DIRECTORY);
+            crate::subagent::telemetry::clear_trace_log_at(&gate_root)
+        }
+    };
+
+    match result {
+        Ok(0) => skipped.push(outcome(
+            format!("{}:skipped", entry.id),
+            0,
+            0,
+            Some("日志当前已为空".to_string()),
+        )),
+        Ok(freed_bytes) => cleaned.push(outcome(entry.id.clone(), freed_bytes, 1, None)),
+        Err(reason) => {
+            if reason.contains("正在写入")
+                || reason.contains("符号链接")
+                || reason.contains("核验")
+            {
+                skipped.push(outcome(format!("{}:skipped", entry.id), 0, 1, Some(reason)));
+            } else {
+                failed.push(outcome(format!("{}:failed", entry.id), 0, 1, Some(reason)));
+            }
+        }
     }
 }
 

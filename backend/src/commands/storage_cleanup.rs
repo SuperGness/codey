@@ -65,13 +65,37 @@ async fn build_roots_from_state(state: &AppState) -> Result<StorageCleanupRoots,
             *state.shutdown_reason.borrow(),
             Some(AppShutdownReason::InstallUpdate)
         );
-    let (codex_app_data_dir, codex_app_logs_dir) = default_codex_app_dirs();
+    let codex_home_dir = codex_home().to_path_buf();
+    let codey_state_dir = codey_runtime_core::paths::default_app_state_dir();
+    let app_dirs = default_codex_app_dirs();
+    let distinct_real_dir = |candidate: std::path::PathBuf| -> Option<std::path::PathBuf> {
+        let meta = std::fs::symlink_metadata(&candidate).ok()?;
+        if !meta.is_dir() || crate::fs_util::is_symlink_or_reparse_point(&meta) {
+            return None;
+        }
+        let overlaps = [&codex_home_dir, &codey_config_dir, &codey_state_dir]
+            .into_iter()
+            .any(|existing| candidate.starts_with(existing) || existing.starts_with(&candidate));
+        (!overlaps).then_some(candidate)
+    };
+    let (legacy_codey_dir, fastctx_dir) = directories::BaseDirs::new()
+        .map(|base| {
+            (
+                distinct_real_dir(base.home_dir().join(".codey")),
+                distinct_real_dir(base.home_dir().join(".fastctx")),
+            )
+        })
+        .unwrap_or((None, None));
     Ok(StorageCleanupRoots {
-        codex_home: codex_home().to_path_buf(),
-        codex_app_data_dir,
-        codex_app_logs_dir,
+        codex_home: codex_home_dir,
+        codex_app_data_dir: app_dirs.data_dir,
+        codex_app_cache_dir: app_dirs.cache_dir,
+        codex_bundle_cache_dir: app_dirs.bundle_cache_dir,
+        codex_app_logs_dir: app_dirs.logs_dir,
+        legacy_codey_dir,
+        fastctx_dir,
         codey_config_dir,
-        codey_state_dir: codey_runtime_core::paths::default_app_state_dir(),
+        codey_state_dir,
         current_version: env!("CARGO_PKG_VERSION").to_string(),
         available_update_version,
         shutting_down_for_update,

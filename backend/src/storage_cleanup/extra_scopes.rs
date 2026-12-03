@@ -1,27 +1,32 @@
 //! 旧版本遗留数据、已删除会话残留、Codex 运行临时文件、数据库空闲空间、
 //! 诊断日志历史副本与 Codex 可重建缓存的扫描。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::codex_threads::{
-    KnownThreads, MIN_COMPACT_BYTES, codex_database_files, inspect_orphan_history,
-    reclaimable_bytes, uuids_in,
+    KnownThreads, codex_database_files, collect_referenced_attachment_ids, inspect_orphan_history,
+    inspect_orphan_state_records, is_uuid, reclaimable_bytes, uuids_in,
 };
 use super::scanner::{ProtectedDetail, ScanCollector, path_detail, summarize_details_basis};
 use super::tree::{TreeScanError, collect_tree, lock_if_released};
 use super::{
-    CancelFlag, CleanupCategory, CleanupGroupKind, CleanupScanItem, CleanupSubItem, ForceGuard,
-    SnapshotTargetAction, StorageCleanupRoots, TreeTarget,
+    ActiveLogKind, CancelFlag, CleanupCategory, CleanupGroupKind, CleanupScanItem, CleanupSubItem,
+    ForceGuard, SnapshotTargetAction, StorageCleanupRoots, TreeTarget,
 };
-use crate::fs_util::FileFingerprint;
+use crate::fs_util::{
+    FileFingerprint, ensure_managed_non_symlink_path, is_symlink_or_reparse_point,
+};
 
 /// 遗留数据最近一次写入距今不足该时长时，可能仍有其他 Codey 版本在使用，不纳入清理。
 const LEGACY_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// 运行时临时文件与会话附属文件在该时长内仍可能属于进行中的任务。
 const RUNTIME_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const APP_LOG_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// 当前活跃日志小于该大小时不展示为可清空项，避免刚清空后写入几行又反复提示。
+pub(super) const MIN_ACTIVE_LOG_CLEAN_BYTES: u64 = 64 * 1024;
 const LEGACY_PROVIDER_SYNC_NAMESPACE: &str = "provider-sync";
 const LEGACY_PROVIDER_SYNC_MANAGER: &str = "Codey provider sync";
 
@@ -339,10 +344,51 @@ pub(super) fn scan_legacy_residues(
 ) {
     let config = &roots.codey_config_dir;
     let codex = &roots.codex_home;
+    let state = &roots.codey_state_dir;
     let legacy = |key, title, root: &Path, paths, unit| {
         TreeChild::new(key, title, root, paths, unit, Some(LEGACY_IDLE))
     };
-    let children = vec![
+
+    let mut codex_legacy_files = existing([
+        codex.join("model-catalogs/codey.json"),
+        codex.join("backups_state/computer-use-cleanup"),
+        codex.join("backups_state/computer-use-repair"),
+        codex.join("rollout-migrations"),
+    ]);
+    codex_legacy_files.extend(list_children(&codex.join("model-catalogs"), |name| {
+        name.contains(".bak") || name.contains(".before-")
+    }));
+    codex_legacy_files.extend(list_children(codex, |name| {
+        name.starts_with("config.toml.pre-codey-") || name.starts_with("config.toml.before-")
+    }));
+    codex_legacy_files.extend(list_children(&codex.join("sqlite"), |name| {
+        name.starts_with("codex-dev.db") || name.starts_with("codex-thread-summaries-dev.db")
+    }));
+    let empty_threads_db = codex.join("sqlite/threads.db");
+    if fs::symlink_metadata(&empty_threads_db)
+        .ok()
+        .is_some_and(|meta| meta.is_file() && !is_symlink_or_reparse_point(&meta) && meta.len() == 0)
+    {
+        codex_legacy_files.push(empty_threads_db);
+    }
+
+    let state_codex_plus = list_children(state, |name| {
+        name == "codex-plus.log"
+            || name.starts_with("codex-plus.log.")
+            || name == "calls.sqlite3"
+            || name.starts_with("calls.sqlite3-")
+            || matches!(
+                name,
+                "settings.json"
+                    | "latest-status.json"
+                    | "host-launch.env"
+                    | "electron-fuses.json"
+                    | "router-token"
+                    | "runtime-misc-model"
+            )
+    });
+
+    let mut children = vec![
         legacy(
             "session-backups",
             "旧版会话删除备份",
@@ -388,7 +434,76 @@ pub(super) fn scan_legacy_residues(
             existing([codex.join("codey-conversation-git-v2")]),
             "个目录",
         ),
+        legacy(
+            "state-legacy-updates",
+            "早期状态目录内的旧更新包",
+            state,
+            existing([state.join("updates")]),
+            "个目录",
+        ),
+        legacy(
+            "state-legacy-backups",
+            "早期状态目录内的旧会话备份",
+            state,
+            existing([state.join("backups")]),
+            "个目录",
+        ),
+        legacy(
+            "state-legacy-codex-plus",
+            "早期 CodexPlus 运行日志与状态",
+            state,
+            state_codex_plus,
+            "项",
+        ),
+        legacy(
+            "config-legacy-workflow",
+            "已下线工作流模块残留",
+            config,
+            existing([
+                config.join("workflow.sqlite"),
+                config.join("workflow.sqlite-wal"),
+                config.join("workflow.sqlite-shm"),
+                config.join("workflow.sqlite-journal"),
+                config.join("workflow-artifacts"),
+            ]),
+            "项",
+        ),
+        legacy(
+            "config-legacy-backups",
+            "早期消息删除与供应商备份",
+            config,
+            existing([
+                config.join("message-delete-backups"),
+                config.join("global-provider-backups"),
+                config.join("session-repair-marker-v1.json"),
+            ]),
+            "项",
+        ),
+        legacy(
+            "codex-legacy-files",
+            "旧版模型目录与修复备份",
+            codex,
+            codex_legacy_files,
+            "项",
+        ),
     ];
+
+    if let Some(legacy_dir) = &roots.legacy_codey_dir {
+        children.push(legacy(
+            "legacy-codey-home",
+            "早期 Codey 独立数据目录",
+            legacy_dir,
+            existing([
+                legacy_dir.join("desktop.sqlite"),
+                legacy_dir.join("desktop.sqlite-wal"),
+                legacy_dir.join("desktop.sqlite-shm"),
+                legacy_dir.join("desktop.sqlite-journal"),
+                legacy_dir.join("desktop-device-id"),
+            ]),
+            "项",
+        ));
+    }
+
     push_tree_group(
         c,
         ParentSpec {
@@ -396,7 +511,7 @@ pub(super) fn scan_legacy_residues(
             group: CleanupGroupKind::Recommended,
             category: CleanupCategory::LegacyResidue,
             title: "旧版本遗留数据",
-            source_label: "Codey 配置目录与 Codex 数据目录".to_string(),
+            source_label: "Codey 配置/状态目录、早期数据目录与 Codex 数据目录".to_string(),
             basis: "早期 Codey 版本创建、当前版本已不再读写的目录与文件，且最近 30 天没有任何写入",
             impact: "不影响当前功能；其中的旧备份无法再通过当前版本恢复",
         },
@@ -411,6 +526,88 @@ fn orphan_session_paths(dir: &Path, known: &KnownThreads) -> Vec<PathBuf> {
         let ids = uuids_in(name);
         !ids.is_empty() && name.len() <= 64 && ids.iter().all(|id| !known.contains(id))
     })
+}
+
+fn is_empty_real_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() || is_symlink_or_reparse_point(&meta) {
+        return false;
+    }
+    fs::read_dir(path)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_none())
+}
+
+/// 扫描 `~/.codex/attachments` 下无引用的孤立附件目录与空目录；读取粘贴附件索引失败时跳过以防误删。
+fn orphan_attachment_dirs(codex: &Path, known: &KnownThreads) -> Result<Vec<PathBuf>, String> {
+    let attachments_dir = codex.join("attachments");
+    match fs::symlink_metadata(&attachments_dir) {
+        Ok(meta) if meta.is_dir() && !is_symlink_or_reparse_point(&meta) => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("无法读取附件目录：{error}")),
+    }
+
+    let mut pasted_referenced = HashSet::<String>::new();
+    let pasted_index = attachments_dir.join("pasted-text-attachments.json");
+    match fs::symlink_metadata(&pasted_index) {
+        Ok(meta) if meta.is_file() && !is_symlink_or_reparse_point(&meta) => {
+            let bytes = crate::fs_util::read_bounded(&pasted_index, 8 * 1024 * 1024)
+                .map_err(|error| format!("无法读取粘贴附件索引：{error}"))?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("无法解析粘贴附件索引：{error}"))?;
+            if let Some(paths) = value
+                .get("attachmentPaths")
+                .and_then(serde_json::Value::as_array)
+            {
+                for entry in paths {
+                    if let Some(text) = entry.as_str() {
+                        pasted_referenced.extend(uuids_in(text));
+                    }
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("无法读取粘贴附件索引：{error}")),
+    }
+
+    let db_referenced = collect_referenced_attachment_ids(codex)?;
+    let mut orphans = Vec::new();
+    for child in list_children(&attachments_dir, is_uuid) {
+        let Ok(meta) = fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if !meta.is_dir() || is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
+        if is_empty_real_dir(&child) {
+            orphans.push(child);
+            continue;
+        }
+        let lower = child
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !pasted_referenced.contains(&lower)
+            && !db_referenced.contains(&lower)
+            && !known.contains(&lower)
+        {
+            orphans.push(child);
+        }
+    }
+    Ok(orphans)
+}
+
+fn empty_worktree_dirs(codex: &Path) -> Vec<PathBuf> {
+    list_children(&codex.join("worktrees"), |name| {
+        name != ".metadata_never_index"
+    })
+    .into_iter()
+    .filter(|path| is_empty_real_dir(path))
+    .collect()
 }
 
 pub(super) fn scan_deleted_session_data(
@@ -430,8 +627,8 @@ pub(super) fn scan_deleted_session_data(
         category: CleanupCategory::DeletedSessionData,
         title: "已删除会话的残留数据",
         source_label: format!("Codex 数据目录（{}）", codex.display()),
-        basis: "会话 ID 已不在 Codex 会话表、桌面端会话列表、会话索引和任何会话正文中，无法再被打开",
-        impact: "不影响现有会话；已删除会话遗留的历史记录、模型记录和计划文件一并移除",
+        basis: "会话正文已缺失且不在会话索引、桌面端会话列表及存活父子关系中，无法再被打开",
+        impact: "不影响现有会话；已删除会话遗留的历史记录、僵尸会话表行、模型记录和空目录一并移除",
     };
 
     let mut resolved = Vec::new();
@@ -443,51 +640,84 @@ pub(super) fn scan_deleted_session_data(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if !name.starts_with("thread_history_") {
-            continue;
-        }
         let Ok(meta) = fs::symlink_metadata(&db) else {
             continue;
         };
-        let history = match inspect_orphan_history(&db, &known) {
-            Ok(history) => history,
-            Err(error) => {
-                c.unscanned("Codex 线程历史库", &db, format!("无法读取：{error}"));
+        if name.starts_with("thread_history_") {
+            let history = match inspect_orphan_history(&db, &known) {
+                Ok(history) => history,
+                Err(error) => {
+                    c.unscanned("Codex 线程历史库", &db, format!("无法读取：{error}"));
+                    continue;
+                }
+            };
+            if history.thread_ids.is_empty() {
                 continue;
             }
-        };
-        if history.thread_ids.is_empty() {
-            continue;
+            let count = history.thread_ids.len();
+            resolved.push(ResolvedChild {
+                sub_item: CleanupSubItem {
+                    id: format!("deleted-sessions:history:{name}"),
+                    title: "线程历史中的已删除会话".to_string(),
+                    path: db.display().to_string(),
+                    count,
+                    count_unit: "个会话",
+                    size_bytes: history.estimated_bytes,
+                    created_at_ms: None,
+                },
+                details: vec![path_detail(
+                    &db,
+                    history.estimated_bytes,
+                    Some(format!(
+                        "{count} 个已删除会话的历史记录，删除后回收数据库空间"
+                    )),
+                )],
+                action_title: format!("{} · 线程历史", parent.title),
+                action: SnapshotTargetAction::OrphanThreadHistory {
+                    db,
+                    identity: FileFingerprint::from_metadata(&meta),
+                    thread_ids: history.thread_ids,
+                },
+            });
+        } else {
+            let state_orphans = match inspect_orphan_state_records(&db, &known) {
+                Ok(orphans) => orphans,
+                Err(error) => {
+                    c.unscanned("Codex 会话状态库", &db, format!("无法读取：{error}"));
+                    continue;
+                }
+            };
+            if state_orphans.thread_ids.is_empty() {
+                continue;
+            }
+            let relative = db.strip_prefix(codex).unwrap_or(&db).display().to_string();
+            let count = state_orphans.thread_ids.len();
+            resolved.push(ResolvedChild {
+                sub_item: CleanupSubItem {
+                    id: format!("deleted-sessions:state:{relative}"),
+                    title: format!("僵尸会话与孤立子代理记录（{relative}）"),
+                    path: db.display().to_string(),
+                    count,
+                    count_unit: "个会话",
+                    size_bytes: state_orphans.estimated_bytes,
+                    created_at_ms: None,
+                },
+                details: vec![path_detail(
+                    &db,
+                    state_orphans.estimated_bytes,
+                    Some(format!("{count} 个已失效会话或孤立子代理记录")),
+                )],
+                action_title: format!("{} · {relative}", parent.title),
+                action: SnapshotTargetAction::OrphanStateThreads {
+                    db,
+                    identity: FileFingerprint::from_metadata(&meta),
+                    thread_ids: state_orphans.thread_ids,
+                },
+            });
         }
-        let count = history.thread_ids.len();
-        resolved.push(ResolvedChild {
-            sub_item: CleanupSubItem {
-                id: format!("deleted-sessions:history:{name}"),
-                title: "线程历史中的已删除会话".to_string(),
-                path: db.display().to_string(),
-                count,
-                count_unit: "个会话",
-                size_bytes: history.estimated_bytes,
-                created_at_ms: None,
-            },
-            details: vec![path_detail(
-                &db,
-                history.estimated_bytes,
-                Some(format!(
-                    "{count} 个已删除会话的历史记录，删除后回收数据库空间"
-                )),
-            )],
-            action_title: format!("{} · 线程历史", parent.title),
-            action: SnapshotTargetAction::OrphanThreadHistory {
-                db,
-                identity: FileFingerprint::from_metadata(&meta),
-                thread_ids: history.thread_ids,
-            },
-        });
     }
 
-    let mut protected = Vec::new();
-    for child in [
+    let mut tree_children = vec![
         TreeChild::new(
             "session-models",
             "Codey 会话模型记录",
@@ -512,7 +742,33 @@ pub(super) fn scan_deleted_session_data(
             "个文件",
             Some(RUNTIME_IDLE),
         ),
-    ] {
+        TreeChild::new(
+            "empty-worktrees",
+            "空壳工作树目录",
+            codex,
+            empty_worktree_dirs(codex),
+            "个目录",
+            Some(RUNTIME_IDLE),
+        ),
+    ];
+
+    match orphan_attachment_dirs(codex, &known) {
+        Ok(paths) if !paths.is_empty() => {
+            tree_children.push(TreeChild::new(
+                "attachments",
+                "孤立对话附件与空目录",
+                codex,
+                paths,
+                "个目录",
+                Some(RUNTIME_IDLE),
+            ));
+        }
+        Ok(_) => {}
+        Err(reason) => c.unscanned("Codex 对话附件目录", &codex.join("attachments"), reason),
+    }
+
+    let mut protected = Vec::new();
+    for child in tree_children {
         match resolve_tree_child(&parent, child, cancel, &mut protected) {
             Ok(Some(child)) => resolved.push(child),
             Ok(None) => {}
@@ -532,13 +788,25 @@ pub(super) fn scan_database_space(
         id: "database-space",
         group: CleanupGroupKind::Recommended,
         category: CleanupCategory::DatabaseSpace,
-        title: "Codex 数据库空闲空间",
-        source_label: format!("Codex 数据目录（{}）", codex.display()),
-        basis: "数据库中已删除记录留下的空闲页，Codex 启用了增量回收但没有及时整理",
-        impact: "不删除任何记录，只缩小数据库文件；整理期间 Codex 的写入可能短暂等待",
+        title: "数据库空闲空间与 WAL 日志",
+        source_label: format!("Codex 数据目录（{}）与 Codey 配置目录", codex.display()),
+        basis: "数据库中已删除记录留下的空闲页或尚未截断的膨胀 WAL 日志",
+        impact: "不删除任何业务记录，只缩小数据库或 WAL 文件；整理期间读写可能短暂等待",
     };
+    let mut candidates: Vec<(&Path, PathBuf)> = codex_database_files(codex)
+        .into_iter()
+        .map(|db| (codex.as_path(), db))
+        .collect();
+    let outbox_db = roots.codey_config_dir.join("notification-outbox.sqlite3");
+    if fs::symlink_metadata(&outbox_db)
+        .ok()
+        .is_some_and(|meta| meta.is_file() && !is_symlink_or_reparse_point(&meta))
+    {
+        candidates.push((roots.codey_config_dir.as_path(), outbox_db));
+    }
+
     let mut resolved = Vec::new();
-    for db in codex_database_files(codex) {
+    for (db_root, db) in candidates {
         if cancel.is_cancelled() {
             return;
         }
@@ -546,14 +814,14 @@ pub(super) fn scan_database_space(
             continue;
         };
         let bytes = match reclaimable_bytes(&db) {
-            Ok(Some(bytes)) if bytes >= MIN_COMPACT_BYTES => bytes,
-            Ok(_) => continue,
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
             Err(error) => {
-                c.unscanned("Codex 数据库空闲空间", &db, format!("无法读取：{error}"));
+                c.unscanned("数据库空闲空间", &db, format!("无法读取：{error}"));
                 continue;
             }
         };
-        let relative = db.strip_prefix(codex).unwrap_or(&db).display().to_string();
+        let relative = db.strip_prefix(db_root).unwrap_or(&db).display().to_string();
         resolved.push(ResolvedChild {
             sub_item: CleanupSubItem {
                 id: format!("database-space:{relative}"),
@@ -564,15 +832,67 @@ pub(super) fn scan_database_space(
                 size_bytes: bytes,
                 created_at_ms: None,
             },
-            details: vec![path_detail(&db, bytes, Some("可回收的空闲页".to_string()))],
+            details: vec![path_detail(
+                &db,
+                bytes,
+                Some("可回收的空闲页或膨胀 WAL".to_string()),
+            )],
             action_title: format!("{} · {relative}", parent.title),
             action: SnapshotTargetAction::CompactDatabase {
+                root: db_root.to_path_buf(),
                 db,
                 identity: FileFingerprint::from_metadata(&meta),
             },
         });
     }
     push_group(c, parent, resolved, Vec::new(), cancel);
+}
+
+fn is_session_hash(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn is_retired_gate_root_lock(name: &str) -> bool {
+    matches!(
+        name,
+        "hook-state.lock" | "orchestrator-admission.lock" | "orchestrator-ledger-v1.lock"
+    ) || name
+        .strip_prefix("orchestrator-ledger-v1.lock.")
+        .is_some_and(is_session_hash)
+}
+
+fn entry_has_contended_lock(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if is_symlink_or_reparse_point(&meta) {
+        return false;
+    }
+    if meta.is_file() {
+        return path.extension().and_then(|ext| ext.to_str()) == Some("lock")
+            && lock_if_released(path).is_err();
+    }
+    if !meta.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if child.extension().and_then(|ext| ext.to_str()) == Some("lock")
+            && fs::symlink_metadata(&child)
+                .ok()
+                .is_some_and(|m| m.is_file() && !is_symlink_or_reparse_point(&m))
+            && lock_if_released(&child).is_err()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn scan_codex_temp_files(
@@ -597,6 +917,19 @@ pub(super) fn scan_codex_temp_files(
     );
     alias.guard_lock_name = Some(".lock");
     alias.allow_link_leaves = true;
+
+    let gate = codex.join(crate::subagent_gate::STATE_DIRECTORY);
+    let gate_stale: Vec<PathBuf> = list_children(&gate, |name| {
+        is_session_hash(name) || is_retired_gate_root_lock(name)
+    })
+    .into_iter()
+    .filter(|path| !entry_has_contended_lock(path))
+    .collect();
+
+    let plugin_trash = list_children(&roots.codey_state_dir.join("codey-plugins"), |name| {
+        name.starts_with(".trash-")
+    });
+
     let children = vec![
         alias,
         TreeChild::new(
@@ -607,6 +940,22 @@ pub(super) fn scan_codex_temp_files(
             "个目录",
             Some(RUNTIME_IDLE),
         ),
+        TreeChild::new(
+            "subagent-gate-sessions",
+            "已结束会话的子代理门禁状态",
+            codex,
+            gate_stale,
+            "项",
+            Some(RUNTIME_IDLE),
+        ),
+        TreeChild::new(
+            "plugin-trash",
+            "插件安装与卸载残留暂存",
+            &roots.codey_state_dir,
+            plugin_trash,
+            "项",
+            Some(RUNTIME_IDLE),
+        ),
     ];
     push_tree_group(
         c,
@@ -614,12 +963,125 @@ pub(super) fn scan_codex_temp_files(
             id: "codex-temp",
             group: CleanupGroupKind::Recommended,
             category: CleanupCategory::CodexTempFiles,
-            title: "Codex 运行临时文件",
-            source_label: format!("Codex 数据目录（{}）", codex.display()),
-            basis: "Codex 进程运行时创建的命令别名与临时 Git 克隆目录，所属进程已退出或超过一天未使用",
-            impact: "不影响 Codex 功能，需要时会重新创建",
+            title: "Codex 与 Codey 运行临时文件",
+            source_label: format!("Codex 数据目录（{}）与 Codey 状态目录", codex.display()),
+            basis: "运行期创建的命令别名、临时 Git 克隆、闲置子代理门禁目录与插件暂存，所属进程已退出或超过一天未使用",
+            impact: "不影响正常功能，需要时会重新创建",
         },
         children,
+        cancel,
+    );
+}
+
+fn scan_active_logs(c: &mut ScanCollector, roots: &StorageCleanupRoots, cancel: &CancelFlag) {
+    let gate = roots.codex_home.join(crate::subagent_gate::STATE_DIRECTORY);
+    let candidates = [
+        (
+            "diagnostic",
+            "Codey 当前诊断日志",
+            roots.codey_state_dir.as_path(),
+            roots.codey_state_dir.join("codey.log"),
+            ActiveLogKind::Diagnostic,
+        ),
+        (
+            "error",
+            "Codey 当前错误日志",
+            roots.codey_state_dir.as_path(),
+            roots.codey_state_dir.join("codey-errors.log"),
+            ActiveLogKind::Error,
+        ),
+        (
+            "subagent-trace",
+            "当前子代理追踪日志",
+            roots.codex_home.as_path(),
+            gate.join("subagent-traces-v1.jsonl"),
+            ActiveLogKind::SubagentTrace,
+        ),
+    ];
+    let parent = ParentSpec {
+        id: "active-logs",
+        group: CleanupGroupKind::Manual,
+        category: CleanupCategory::RotatedLogs,
+        title: "当前运行与追踪日志",
+        source_label: format!("Codey 状态目录（{}）与子代理状态目录", roots.codey_state_dir.display()),
+        basis: "当前持续写入且体积超过 64 KiB 的诊断、错误与子代理追踪日志；清空时与写入器或模块锁协调截断",
+        impact: "清空已有排障与追踪记录，文件本身保留且程序可继续正常写入",
+    };
+
+    let mut resolved = Vec::new();
+    let mut protected = Vec::new();
+    for (key, title, root, path, kind) in candidates {
+        if cancel.is_cancelled() {
+            return;
+        }
+        match ensure_managed_non_symlink_path(root, &path) {
+            Ok(meta) if meta.is_file() && meta.len() >= MIN_ACTIVE_LOG_CLEAN_BYTES => {
+                let size_bytes = meta.len();
+                let child_id = format!("{}:{key}", parent.id);
+                resolved.push(ResolvedChild {
+                    sub_item: CleanupSubItem {
+                        id: child_id,
+                        title: title.to_string(),
+                        path: path.display().to_string(),
+                        count: 1,
+                        count_unit: "个文件",
+                        size_bytes,
+                        created_at_ms: None,
+                    },
+                    details: vec![path_detail(&path, size_bytes, Some(title.to_string()))],
+                    action_title: format!("{} · {title}", parent.title),
+                    action: SnapshotTargetAction::TruncateActiveLog {
+                        kind,
+                        root: root.to_path_buf(),
+                        path,
+                    },
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                protected.push(ProtectedDetail::locked(path_detail(
+                    &path,
+                    0,
+                    Some(format!("路径核验未通过：{error}")),
+                )));
+            }
+        }
+    }
+    push_group(c, parent, resolved, protected, cancel);
+}
+
+fn scan_fastctx_jobs(c: &mut ScanCollector, roots: &StorageCleanupRoots, cancel: &CancelFlag) {
+    let Some(fastctx_dir) = &roots.fastctx_dir else {
+        return;
+    };
+    let jobs_dir = fastctx_dir.join("jobs");
+    let entries: Vec<PathBuf> = list_children(&jobs_dir, |_| true)
+        .into_iter()
+        .filter(|path| !entry_has_contended_lock(path))
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    push_tree_group(
+        c,
+        ParentSpec {
+            id: "fastctx-jobs",
+            group: CleanupGroupKind::Manual,
+            category: CleanupCategory::RotatedLogs,
+            title: "FastCtx 已结束后台任务日志",
+            source_label: format!("FastCtx 任务目录（{}）", jobs_dir.display()),
+            basis: "FastCtx 后台任务产生的完整输出日志，超过一天未更新且未持锁",
+            impact: "删除后无法再按旧 job id 查询对应后台任务的输出日志",
+        },
+        vec![TreeChild::new(
+            "jobs",
+            "超过一天的后台任务输出日志",
+            fastctx_dir,
+            entries,
+            "项",
+            Some(RUNTIME_IDLE),
+        )],
         cancel,
     );
 }
@@ -672,6 +1134,119 @@ pub(super) fn scan_rotated_logs(
         children,
         cancel,
     );
+
+    if !cancel.is_cancelled() {
+        scan_active_logs(c, roots, cancel);
+    }
+    if !cancel.is_cancelled() {
+        scan_fastctx_jobs(c, roots, cancel);
+    }
+}
+
+pub(super) fn scan_codex_config_backups(
+    c: &mut ScanCollector,
+    roots: &StorageCleanupRoots,
+    cancel: &CancelFlag,
+) {
+    let codex = &roots.codex_home;
+    let mut codex_baks = existing([codex.join(".codex-global-state.json.bak")]);
+    codex_baks.extend(list_children(codex, |name| {
+        name == "config.toml.bak"
+            || name
+                .strip_prefix("config.toml.bak.")
+                .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    }));
+    codex_baks.extend(list_children(&codex.join("backups"), |_| true));
+
+    let unreadable_configs = list_children(&roots.codey_config_dir, |name| {
+        name.contains(".unreadable-")
+    });
+
+    push_tree_group(
+        c,
+        ParentSpec {
+            id: "codex-config-backups",
+            group: CleanupGroupKind::Manual,
+            category: CleanupCategory::StartupBackups,
+            title: "Codex 状态与配置旧备份",
+            source_label: format!("Codex 数据目录（{}）与 Codey 配置目录", codex.display()),
+            basis: "Codex 自身生成的配置/全局状态 .bak 副本、backups 目录以及无法解析的配置保护副本",
+            impact: "保留当前生效的 config.toml 与全局状态，仅移除旧副本",
+        },
+        vec![
+            TreeChild::new(
+                "codex-state-bak",
+                "Codex 配置与全局状态旧备份",
+                codex,
+                codex_baks,
+                "项",
+                None,
+            ),
+            TreeChild::new(
+                "unreadable-codey-config",
+                "Codey 损坏配置保护副本",
+                &roots.codey_config_dir,
+                unreadable_configs,
+                "个文件",
+                None,
+            ),
+        ],
+        cancel,
+    );
+}
+
+pub(super) fn scan_uninstalled_plugin_data(
+    c: &mut ScanCollector,
+    roots: &StorageCleanupRoots,
+    cancel: &CancelFlag,
+) {
+    let plugins_root = roots.codey_state_dir.join("codey-plugins");
+    let state_path = plugins_root.join("state.json");
+    let Ok(meta) = fs::symlink_metadata(&state_path) else {
+        return;
+    };
+    if !meta.is_file() || is_symlink_or_reparse_point(&meta) {
+        return;
+    }
+    let Ok(bytes) = crate::fs_util::read_bounded(&state_path, 4 * 1024 * 1024) else {
+        return;
+    };
+    let Ok(state_json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return;
+    };
+    let Some(installed_map) = state_json
+        .get("plugins")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+    let retained_dirs: Vec<PathBuf> = list_children(&plugins_root.join("installed"), |name| {
+        !name.starts_with('.') && !installed_map.contains_key(name)
+    });
+    if retained_dirs.is_empty() {
+        return;
+    }
+    push_tree_group(
+        c,
+        ParentSpec {
+            id: "uninstalled-plugin-data",
+            group: CleanupGroupKind::Manual,
+            category: CleanupCategory::PluginLogs,
+            title: "已卸载插件保留的数据",
+            source_label: format!("Codey 插件目录（{}）", plugins_root.display()),
+            basis: "已从 Codey 卸载但当初选择保留数据目录的插件残留",
+            impact: "删除后若再次安装该插件，需要重新配置并重新生成本地数据",
+        },
+        vec![TreeChild::new(
+            "retained",
+            "未登记在已安装列表中的插件目录",
+            &roots.codey_state_dir,
+            retained_dirs,
+            "个目录",
+            None,
+        )],
+        cancel,
+    );
 }
 
 pub(super) fn scan_codex_caches(
@@ -680,24 +1255,60 @@ pub(super) fn scan_codex_caches(
     cancel: &CancelFlag,
 ) {
     let codex = &roots.codex_home;
-    let children = vec![TreeChild::new(
-        "remote-catalogs",
-        "Codex 应用与插件目录缓存",
+    let mut remote_catalogs = list_children(&codex.join("cache"), |name| !name.ends_with(".lock"));
+    remote_catalogs.extend(existing([codex.join("models_cache.json")]));
+
+    let mut plugin_sync = TreeChild::new(
+        "plugin-sync",
+        "插件市场同步暂存目录",
         codex,
-        list_children(&codex.join("cache"), |name| !name.ends_with(".lock")),
-        "项",
+        existing([
+            codex.join(".tmp/bundled-marketplaces"),
+            codex.join(".tmp/plugins-remote"),
+            codex.join(".tmp/marketplaces"),
+        ]),
+        "个目录",
         None,
-    )];
+    );
+    plugin_sync.lock_file = Some(codex.join(".tmp/plugins.sync.lock"));
+
+    let children = vec![
+        TreeChild::new(
+            "remote-catalogs",
+            "Codex 应用与模型目录缓存",
+            codex,
+            remote_catalogs,
+            "项",
+            None,
+        ),
+        plugin_sync,
+        TreeChild::new(
+            "browser-sessions",
+            "内置浏览器历史会话缓存",
+            codex,
+            list_children(&codex.join("browser/sessions"), |_| true),
+            "项",
+            Some(APP_LOG_IDLE),
+        ),
+        TreeChild::new(
+            "ambient-suggestions",
+            "环境建议缓存",
+            codex,
+            list_children(&codex.join("ambient-suggestions"), |_| true),
+            "项",
+            Some(APP_LOG_IDLE),
+        ),
+    ];
     push_tree_group(
         c,
         ParentSpec {
             id: "codex-caches",
             group: CleanupGroupKind::Manual,
             category: CleanupCategory::CodexCache,
-            title: "Codex 远端目录缓存",
+            title: "Codex 远端目录与功能缓存",
             source_label: format!("Codex 数据目录（{}）", codex.display()),
-            basis: "Codex 从远端获取的应用与插件目录缓存",
-            impact: "Codex 下次使用时重新下载；Codex 运行中可能正在读写缓存，建议先退出 Codex",
+            basis: "Codex 从远端拉取的应用/模型目录缓存、插件市场同步暂存以及 7 天前的浏览器与建议缓存",
+            impact: "Codex 下次使用时重新下载或生成；Codex 运行中可能正在读写缓存，建议先退出 Codex",
         },
         children,
         cancel,

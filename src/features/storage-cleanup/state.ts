@@ -143,7 +143,12 @@ export function computeSelectionSummary(
       if (CODEX_CACHE_CATEGORIES.has(item.category)) includesCodexCache = true;
       if (
         DATABASE_CATEGORIES.has(item.category) &&
-        chosenChildren.some((child) => child.id.includes(":history:") || item.category === "databaseSpace")
+        chosenChildren.some(
+          (child) =>
+            child.id.includes(":history:") ||
+            child.id.includes(":state:") ||
+            item.category === "databaseSpace",
+        )
       ) {
         includesDatabaseMaintenance = true;
       }

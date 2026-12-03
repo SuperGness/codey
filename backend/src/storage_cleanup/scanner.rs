@@ -6,8 +6,9 @@ use std::time::SystemTime;
 use super::codex_app::scan_codex_app_cache;
 use super::codex_threads::KnownThreads;
 use super::extra_scopes::{
-    scan_codex_caches, scan_codex_temp_files, scan_database_space, scan_deleted_session_data,
-    scan_legacy_residues, scan_rotated_logs,
+    scan_codex_caches, scan_codex_config_backups, scan_codex_temp_files, scan_database_space,
+    scan_deleted_session_data, scan_legacy_residues, scan_rotated_logs,
+    scan_uninstalled_plugin_data,
 };
 use super::overview::{attribute_cleanable_bytes, scan_storage_overview};
 use super::tree::{TreeScanError, collect_tree};
@@ -414,15 +415,12 @@ pub(crate) fn scan_storage_cleanup_with_progress(
 }
 
 pub(super) fn managed_root_for(roots: &StorageCleanupRoots, path: &Path) -> Option<PathBuf> {
-    [
-        &roots.codex_home,
-        &roots.codey_config_dir,
-        &roots.codey_state_dir,
-    ]
-    .into_iter()
-    .filter(|root| path.starts_with(root))
-    .max_by_key(|root| root.components().count())
-    .cloned()
+    roots
+        .managed_roots()
+        .into_iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .cloned()
 }
 
 /// 扫描结果中出现的路径（含受保护项与空间概览条目）都可以在文件管理器中查看。
@@ -437,11 +435,7 @@ fn collect_revealable_paths<'a>(
             revealable.insert(path, root);
         }
     };
-    for root in [
-        &roots.codex_home,
-        &roots.codey_config_dir,
-        &roots.codey_state_dir,
-    ] {
+    for root in roots.managed_roots() {
         if root.exists() {
             register(root.clone());
         }
@@ -913,6 +907,9 @@ fn scan_startup_backups_scope(
             |_| {},
         );
     }
+    if !cancel.is_cancelled() {
+        scan_codex_config_backups(c, roots, cancel);
+    }
 }
 
 fn scan_plugin_logs_scope(c: &mut ScanCollector, roots: &StorageCleanupRoots, cancel: &CancelFlag) {
@@ -1010,6 +1007,9 @@ fn scan_plugin_logs_scope(c: &mut ScanCollector, roots: &StorageCleanupRoots, ca
                 );
             }
         }
+    }
+    if !cancel.is_cancelled() {
+        scan_uninstalled_plugin_data(c, roots, cancel);
     }
 }
 
