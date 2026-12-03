@@ -176,7 +176,7 @@ pub(super) fn scan_codex_app_cache(
         crash_and_metrics.extend(list_children(&data.join("Crashpad/new"), |_| true));
         crash_and_metrics.extend(list_children(&data.join("sentry"), |_| true));
         crash_and_metrics.extend(list_children(data, |name| {
-            name == "BrowserMetrics" || name.starts_with("BrowserMetrics-")
+            name == "BrowserMetrics-spare.pma"
         }));
         children.push(TreeChild::new(
             "crash-reports",
@@ -198,15 +198,13 @@ pub(super) fn scan_codex_app_cache(
         ));
     }
     if let Some(bundle_cache) = &roots.codex_bundle_cache_dir {
+        // Cache.db* 由运行中的 NSURLCache 持有，不直接删除底层文件，交由数据库空间整理安全回收。
         children.push(TreeChild::new(
             "bundle-network-cache",
             "系统网络与更新缓存",
             bundle_cache,
             existing([
                 bundle_cache.join("fsCachedData"),
-                bundle_cache.join("Cache.db"),
-                bundle_cache.join("Cache.db-wal"),
-                bundle_cache.join("Cache.db-shm"),
                 bundle_cache.join("org.sparkle-project.Sparkle"),
             ]),
             "项",
@@ -245,7 +243,7 @@ pub(super) fn scan_codex_app_cache(
                 .map(|dir| format!("Codex 应用目录（{}）", dir.display()))
                 .unwrap_or_else(|| "Codex 应用日志与缓存目录".to_string()),
             basis: "Codex 桌面应用的渲染与脚本缓存、产物预览运行环境、系统网络缓存、崩溃报告和 7 天前的日志",
-            impact: "Codex 会按需重建缓存和产物运行环境，下次启动或预览可能稍慢；建议先退出 Codex 再清理",
+            impact: "支持在线清理；正被 Codex 占用的文件会自动保留，已清理的缓存和产物运行环境按需重建，下次启动或预览可能稍慢",
         },
         children,
         cancel,

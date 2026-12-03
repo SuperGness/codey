@@ -1882,6 +1882,20 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     assert!(report.manual.iter().any(|i| i.id == "codex-config-backups"));
     assert!(report.manual.iter().any(|i| i.id == "uninstalled-plugin-data"));
 
+    // Codey 依赖运行中的 Codex 展示，任何清理提示均不得要求先退出 Codex
+    for item in report
+        .recommended
+        .iter()
+        .chain(report.manual.iter())
+        .chain(report.protected.iter())
+    {
+        assert!(
+            !item.basis.contains("退出 Codex") && !item.impact.contains("退出 Codex"),
+            "条目 {} 不应提示先退出 Codex",
+            item.id
+        );
+    }
+
     let exec = execute_storage_cleanup_with_options(
         snapshot,
         &[

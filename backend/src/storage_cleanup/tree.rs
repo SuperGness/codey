@@ -128,6 +128,24 @@ pub(super) fn collect_tree(
     })
 }
 
+fn is_file_in_use_error(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        const ERROR_USER_MAPPED_FILE: i32 = 1224;
+        matches!(
+            error.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_USER_MAPPED_FILE)
+        ) || crate::fs_util::file_lock_is_contended(error)
+    }
+    #[cfg(not(windows))]
+    {
+        error.kind() == std::io::ErrorKind::ResourceBusy
+            || crate::fs_util::file_lock_is_contended(error)
+    }
+}
+
 fn remove_verified_leaf(
     root: &Path,
     file: &Path,
@@ -156,6 +174,9 @@ fn remove_verified_leaf(
             outcome.removed_files += 1;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if is_file_in_use_error(&error) => {
+            outcome.busy_files += 1;
+        }
         Err(error) => {
             outcome.failed_files += 1;
             outcome
@@ -202,6 +223,7 @@ pub(super) struct TreeDeleteOutcome {
     pub freed_bytes: u64,
     pub removed_files: usize,
     pub kept_files: usize,
+    pub busy_files: usize,
     pub failed_files: usize,
     pub failure: Option<String>,
 }

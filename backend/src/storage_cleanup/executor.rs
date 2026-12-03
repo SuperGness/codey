@@ -833,11 +833,19 @@ fn run_tree_targets<'a>(
             }
             Ok(outcome) => {
                 cleaned_bytes = cleaned_bytes.saturating_add(outcome.freed_bytes);
-                if outcome.kept_files > 0 {
+                if outcome.kept_files > 0 || outcome.busy_files > 0 {
                     skipped_paths.push(display.clone());
+                }
+                if outcome.kept_files > 0 {
                     push_reason(
                         &mut skipped_reasons,
                         "扫描后有文件发生变化或新增，这部分已保留".to_string(),
+                    );
+                }
+                if outcome.busy_files > 0 {
+                    push_reason(
+                        &mut skipped_reasons,
+                        "部分文件正被运行中的进程占用，已自动保留".to_string(),
                     );
                 }
                 if outcome.failed_files > 0 {
@@ -850,7 +858,9 @@ fn run_tree_targets<'a>(
                     );
                 }
                 if outcome.removed_files > 0
-                    || (outcome.kept_files == 0 && outcome.failed_files == 0)
+                    || (outcome.kept_files == 0
+                        && outcome.busy_files == 0
+                        && outcome.failed_files == 0)
                 {
                     cleaned_paths.push(display);
                 }

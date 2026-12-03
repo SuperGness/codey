@@ -804,6 +804,15 @@ pub(super) fn scan_database_space(
     {
         candidates.push((roots.codey_config_dir.as_path(), outbox_db));
     }
+    if let Some(bundle_cache) = &roots.codex_bundle_cache_dir {
+        let url_cache_db = bundle_cache.join("Cache.db");
+        if fs::symlink_metadata(&url_cache_db)
+            .ok()
+            .is_some_and(|meta| meta.is_file() && !is_symlink_or_reparse_point(&meta))
+        {
+            candidates.push((bundle_cache.as_path(), url_cache_db));
+        }
+    }
 
     let mut resolved = Vec::new();
     for (db_root, db) in candidates {
@@ -1308,7 +1317,7 @@ pub(super) fn scan_codex_caches(
             title: "Codex 远端目录与功能缓存",
             source_label: format!("Codex 数据目录（{}）", codex.display()),
             basis: "Codex 从远端拉取的应用/模型目录缓存、插件市场同步暂存以及 7 天前的浏览器与建议缓存",
-            impact: "Codex 下次使用时重新下载或生成；Codex 运行中可能正在读写缓存，建议先退出 Codex",
+            impact: "支持在线清理；正被读写或占用的缓存会自动保留，其余内容在 Codex 下次使用时重新下载或生成",
         },
         children,
         cancel,

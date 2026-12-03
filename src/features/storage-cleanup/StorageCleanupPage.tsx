@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Tabs } from "@heroui/react";
 import {
   IconAlertTriangle,
@@ -80,6 +80,17 @@ function RevealButton({ path, onReveal, label = "在文件管理器中显示" }:
         <IconFolderOpen size={14} aria-hidden="true" />
       </Button>
     </Tooltip>
+  );
+}
+
+function PathText({ path }: { path: string }) {
+  const segments = path.match(/[^\\/]*[\\/]?/g)?.filter(Boolean) ?? [path];
+  return (
+    <code className="storage-path">
+      {segments.map((segment, index) => (
+        <Fragment key={index}>{index > 0 && <wbr />}{segment}</Fragment>
+      ))}
+    </code>
   );
 }
 
@@ -325,7 +336,7 @@ function PathList({ paths, truncated, onReveal, showSize }: {
         {paths.map((detail) => (
           <li key={detail.path}>
             <div className="min-w-0 flex-1">
-              <code className="storage-path">{detail.path}</code>
+              <PathText path={detail.path} />
               {detail.note && <span className="storage-path-note">{detail.note}</span>}
             </div>
             {detail.locked && (
@@ -357,7 +368,7 @@ function ItemFacts({ item }: { item: CleanupScanItem }) {
         <dt>{item.selectable ? "删除影响" : "处理方式"}</dt>
         <dd>{item.impact}</dd>
       </div>
-      <div className="storage-facts-wide">
+      <div>
         <dt>来源</dt>
         <dd className="break-all">{item.sourceLabel}</dd>
       </div>
@@ -371,7 +382,7 @@ function SessionFacts({ item }: { item: CleanupScanItem }) {
   return (
     <dl className="storage-facts">
       {meta.preview && (
-        <div className="storage-facts-wide">
+        <div>
           <dt>第一条消息</dt>
           <dd>{meta.preview}</dd>
         </div>
@@ -481,7 +492,7 @@ function CleanupItemRow({ item, selectedIds, disabled, onToggle, onToggleChild, 
                           {child.createdAtMs ? ` · ${formatTimestamp(child.createdAtMs)}` : ""}
                         </span>
                       </div>
-                      <code className="storage-path">{child.path}</code>
+                      <PathText path={child.path} />
                     </div>
                     <span className="storage-path-size tabular-nums">{formatItemSize(child.sizeBytes)}</span>
                     <RevealButton path={child.path} onReveal={onReveal} />
@@ -762,7 +773,7 @@ function ConfirmDialog({ open, busy, selection, container, onCancel, onConfirm }
         )}
         {selection.includesCodexCache && (
           <Callout tone="neutral" icon={<IconInfoCircle size={15} />} title="包含 Codex 缓存">
-            <p className="storage-callout-text">建议先退出 Codex 再清理，Codex 会按需重新下载或重建。</p>
+            <p className="storage-callout-text">支持在 Codex 运行时直接清理：正被读写或占用的文件会自动跳过，已清理的缓存按需重新下载或重建。</p>
           </Callout>
         )}
         {selection.includesDatabaseMaintenance && (

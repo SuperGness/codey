@@ -1916,13 +1916,13 @@ if (import.meta.env.DEV) {
             "codex-caches", "manual", "codexCache", "Codex 远端目录缓存",
             `Codex 数据目录（${PREVIEW_CODEX}）`,
             "Codex 从远端获取的应用与插件目录缓存",
-            "Codex 下次使用时重新下载；Codex 运行中可能正在读写缓存，建议先退出 Codex",
+            "支持在线清理；正被读写或占用的缓存会自动保留，其余内容在 Codex 下次使用时重新下载或生成",
           ),
           previewStorageGroup(
             "codex-app-cache", "manual", "codexAppCache", "Codex 应用缓存与旧日志",
             `Codex 应用数据目录（${PREVIEW_APP}）`,
             "Codex 桌面应用的渲染缓存、组件下载缓存、已处理的崩溃报告和 7 天前的日志",
-            "Codex 会按需重建缓存，下次启动可能稍慢；建议先退出 Codex 再清理",
+            "支持在线清理；正被 Codex 占用的文件会自动保留，已清理的缓存和产物运行环境按需重建，下次启动或预览可能稍慢",
           ),
           !previewStorageCleanedIds.has("request-logs") &&
             previewRouteRequestLogs.length > 0 && {
