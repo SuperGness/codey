@@ -46,8 +46,12 @@
   // Codex 把左侧图标栏收进 nav[data-app-navigation-rail]，图标栏底部的贴底
   // 堆栈里放着帮助与个人资料按钮，Codey 入口跟随它们落在这里。
   const navigationRailSelector = "[data-app-navigation-rail]";
-  const railHelpLabelPattern = /帮助|help/i;
-  const railProfileLabelPattern = /个人资料|账户|账号|profile|account/i;
+  const railHelpLabelPattern = /帮助|說明|help/i;
+  const railProfileLabelPattern = /个人资料|個人檔案|账户|帳戶|账号|帳號|profile|account/i;
+  const railProfileReactIds = new Set([
+    "codex.profileFooter.openProfileMenu",
+    "codex.profileFooter.openSettings",
+  ]);
   const bootstrapProbeSelector = `${navigationRailSelector}, ${sidebarSelector}`;
   const settingsIcon = `
     <img class="codey-settings-icon" src="__CODEY_APP_ICON_DATA_URL__" alt="" aria-hidden="true" draggable="false">
@@ -1163,21 +1167,68 @@
       ? null
       : mountableRect(element);
 
-  // 图标栏底部的贴底堆栈：nav 的最后一个可见子容器 → 它的 flex 列容器，
-  // 帮助菜单可能不再显示，此时将 Codey 入口放在个人资料菜单之前。
+  const isDecorativeRailDivider = (element) =>
+    element.getAttribute?.("aria-hidden") === "true"
+    && (element.children?.length ?? 0) === 0
+    && element.tagName !== "BUTTON";
+
+  const isScrollableNavigationContainer = (element) => {
+    if (!(element instanceof HTMLElement)) return false;
+    if (
+      element.classList?.contains?.("overflow-y-auto")
+      || element.classList?.contains?.("overflow-y-scroll")
+      || element.classList?.contains?.("vertical-scroll-fade-mask")
+    ) {
+      return true;
+    }
+    const style = window.getComputedStyle?.(element);
+    if (style?.overflowY === "auto" || style?.overflowY === "scroll") {
+      return true;
+    }
+    return Boolean(element.querySelector?.("[data-sidebar-destination]"));
+  };
+
+  const isRailProfileReactControl = (candidate) =>
+    window.__codeySharedRuntime?.reactInternalGraphIncludes?.(
+      candidate,
+      (value) => typeof value === "string" && railProfileReactIds.has(value),
+      { ancestorDepth: 4 },
+    ) === true;
+
+  // 图标栏底部的贴底入口：可能是 nav 末尾的 footer 容器（cluster -> stack ->
+  // 帮助/个人资料按钮），或在未登录/不支持的认证回退态下直接作为 nav 最后一个
+  // 可见子元素的独立设置按钮。滚动导航目的地列表绝不作为底部挂载点。
   const findRailFooterMount = () => {
     const rail = document.querySelector(navigationRailSelector);
     if (!(rail instanceof HTMLElement)) return null;
     if (!railMountRect(rail)) return null;
-    const cluster = [...rail.children]
-      .filter((child) => railMountRect(child))
-      .at(-1);
-    const stack = cluster?.firstElementChild;
-    if (!(stack instanceof HTMLElement)) return null;
+    const railChildren = [...rail.children].filter(
+      (child) =>
+        child instanceof HTMLElement
+        && child.id !== buttonId
+        && !isDecorativeRailDivider(child)
+        && railMountRect(child),
+    );
+    const cluster = railChildren.at(-1);
+    if (!(cluster instanceof HTMLElement) || isScrollableNavigationContainer(cluster)) {
+      return null;
+    }
+    if (cluster.tagName === "BUTTON") {
+      if (cluster.hasAttribute?.("data-sidebar-destination")) return null;
+      return { target: rail, before: cluster };
+    }
+    const stack = cluster.firstElementChild;
+    if (!(stack instanceof HTMLElement) || isScrollableNavigationContainer(stack)) {
+      return null;
+    }
     const controls = [...stack.querySelectorAll("button")]
       .filter((candidate) => candidate.id !== buttonId && railMountRect(candidate));
+    if (controls.length === 0) return null;
     const anchor = controls.find((candidate) => railHelpLabelPattern.test(candidate.getAttribute("aria-label") || ""))
-      || controls.find((candidate) => railProfileLabelPattern.test(candidate.getAttribute("aria-label") || ""));
+      || controls.find((candidate) => isRailProfileReactControl(candidate))
+      || [...controls].reverse().find((candidate) => candidate.getAttribute("aria-haspopup") === "menu")
+      || controls.find((candidate) => railProfileLabelPattern.test(candidate.getAttribute("aria-label") || ""))
+      || (railChildren.length >= 2 && controls.length <= 4 ? controls.at(-1) : null);
     if (!(anchor instanceof HTMLElement)) return null;
     // 菜单按钮外面可能还包着 radix 的触发层，只取 stack 的直接子容器作锚点。
     const before = [...stack.children]
@@ -1195,7 +1246,9 @@
       return false;
     }
     // 模态对话框给背景补的 aria-hidden 不算真实隐藏，与 railMountRect 一致。
-    if (button.closest("[hidden]")) return false;
+    if (button.closest("[hidden]") || button.__codeyRailAnchor?.closest?.("[hidden]")) {
+      return false;
+    }
     const rail = button.closest?.(navigationRailSelector);
     return !!rail
       && rail.isConnected !== false

@@ -2038,4 +2038,137 @@ test("refreshButton reads composer text at most once without pending optimizatio
   assert.equal(currentText, "用户已编辑的新草稿");
 });
 
+test("mounts via data-composer-navigation-target='permissions' without aria-label or title across arbitrary locales", async () => {
+  for (const label of ["请求批准", "帮我批准", "自定义", "要求核准", "権限を変更"]) {
+    const env = createEnvironment({
+      enabled: true,
+      apiKeyConfigured: true,
+      anchors: false,
+      newChatComposer: true,
+    });
+    env.accessButton.setAttribute("data-composer-navigation-target", "permissions");
+    env.accessButton.removeAttribute("aria-label");
+    env.accessButton.removeAttribute("title");
+    env.accessButton.textContent = label;
+    env.modelButton.removeAttribute("aria-label");
+    env.modelButton.removeAttribute("title");
+    env.modelButton.textContent = "Sol 极高";
+    await flush();
+
+    const button = env.getElementById("codey-prompt-optimize-button");
+    assert.ok(button, `button should mount for permissions target label "${label}"`);
+    assert.equal(button.style.display, "inline-flex");
+    assert.equal(button.parentElement, env.toolbar);
+    assert.equal(env.accessButton.nextElementSibling, button);
+    assert.equal(env.snapshot().hasInput, true);
+  }
+});
+
+test("prefers data-composer-navigation-target='permissions' over text-matched controls and never hijacks other navigation targets", async () => {
+  const env = createEnvironment({ enabled: true, apiKeyConfigured: true });
+  env.accessButton.setAttribute("data-composer-navigation-target", "permissions");
+  env.accessButton.removeAttribute("aria-label");
+  env.accessButton.removeAttribute("title");
+  env.accessButton.textContent = "権限を変更";
+
+  const competingButton = new FakeElement("button", {
+    rect: {
+      bottom: 290,
+      height: 36,
+      left: 260,
+      right: 380,
+      top: 254,
+      width: 120,
+    },
+  });
+  competingButton.textContent = "Full access";
+  competingButton.setAttribute("aria-haspopup", "menu");
+  env.toolbar.insertBefore(competingButton, env.modelButton);
+
+  const envPicker = new FakeElement("button", {
+    rect: {
+      bottom: 290,
+      height: 36,
+      left: 390,
+      right: 490,
+      top: 254,
+      width: 100,
+    },
+  });
+  envPicker.setAttribute("data-composer-navigation-target", "environment");
+  envPicker.setAttribute("aria-haspopup", "menu");
+  envPicker.textContent = "Default";
+  env.toolbar.insertBefore(envPicker, env.modelButton);
+
+  env.modelButton.setAttribute("data-model-picker-view-toggle", "true");
+  env.modelButton.textContent = "Custom";
+
+  const originalQuery = env.scope.querySelectorAll;
+  env.scope.querySelectorAll = (selector) => {
+    const items = originalQuery(selector);
+    if (selector === "button, [role='button']") {
+      return [env.accessButton, competingButton, envPicker, env.modelButton, env.microphoneButton, env.sendButton];
+    }
+    return items;
+  };
+
+  await flush();
+  const button = env.getElementById("codey-prompt-optimize-button");
+  assert.ok(button);
+  assert.equal(button.style.display, "inline-flex");
+  assert.equal(env.accessButton.nextElementSibling, button, "permissions navigation target outranks text hints");
+
+  // When the permissions picker is hidden, other navigation targets labeled Default/Custom must not hijack it.
+  env.accessButton.visible = false;
+  competingButton.visible = false;
+  env.emitMutation([{ type: "attributes", target: env.accessButton, attributeName: "hidden" }]);
+  await flush(280);
+  assert.equal(button.style.display, "none");
+});
+
+test("text fallback mounts on localized approval and custom labels without hijacking settings panels", async () => {
+  const env = createEnvironment({ enabled: true, apiKeyConfigured: true });
+  await flush();
+  const button = env.getElementById("codey-prompt-optimize-button");
+
+  for (const label of ["请求批准", "帮我批准", "Approve for me", "要求核准"]) {
+    env.accessButton.removeAttribute("data-composer-navigation-target");
+    env.accessButton.removeAttribute("aria-label");
+    env.accessButton.removeAttribute("title");
+    env.accessButton.textContent = label;
+    env.emitMutation([{ type: "childList", target: env.toolbar }]);
+    await flush(280);
+    assert.equal(button.style.display, "inline-flex", `approval fallback label "${label}" should mount`);
+    assert.equal(env.accessButton.nextElementSibling, button);
+  }
+
+  // Short mode labels ("Custom"/"自定义"/"自訂"/"預設") require composer action context (e.g. model picker) so settings panels cannot hijack them.
+  env.modelButton.setAttribute("data-model-picker-view-toggle", "true");
+  for (const label of ["Custom", "自定义", "自訂", "預設"]) {
+    env.accessButton.removeAttribute("data-composer-navigation-target");
+    env.accessButton.removeAttribute("aria-label");
+    env.accessButton.removeAttribute("title");
+    env.accessButton.textContent = label;
+    env.emitMutation([{ type: "childList", target: env.toolbar }]);
+    await flush(280);
+    assert.equal(button.style.display, "inline-flex", `mode fallback label "${label}" should mount in composer context`);
+    assert.equal(env.accessButton.nextElementSibling, button);
+  }
+
+  // A standalone settings panel with a Custom/自定义 button still has no composer action context.
+  const settingsOnly = createEnvironment({
+    enabled: true,
+    apiKeyConfigured: true,
+    anchors: false,
+    composerDom: false,
+    settingsPanel: true,
+    onlySettingsPanel: true,
+  });
+  settingsOnly.settingsToneControl.textContent = "自定义";
+  await flush();
+  assert.equal(settingsOnly.getElementById("codey-prompt-optimize-button"), null);
+  assert.equal(settingsOnly.snapshot().hasInput, false);
+});
+
+
 

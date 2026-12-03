@@ -716,4 +716,22 @@ test("error after fresh ok keeps stale state across sidebar DOM removal and sync
   assert.equal(fourthUsage.hasAttribute("title"), false);
 });
 
+test("self-inserted direct rail button mutations stay no-ops while native rail button changes schedule a scan", () => {
+  const runtime = createRuntime();
+  const rail = runtime.body.appendChild(new FakeElement("nav", {
+    attributes: { "data-app-navigation-rail": "true" },
+  }));
+  const selfButton = new FakeElement("button");
+  selfButton.id = "codey-settings-button";
+  rail.appendChild(selfButton);
+
+  runtime.bootstrap.handler([childListMutation(rail, [selfButton])]);
+  assert.equal(runtime.timers.size, 0, "inserting #codey-settings-button directly into rail must not trigger a remount scan");
+
+  const nativeSettingsButton = rail.appendChild(new FakeElement("button"));
+  runtime.bootstrap.handler([childListMutation(rail, [nativeSettingsButton])]);
+  assert.equal(runtime.timers.size, 1, "adding a native direct rail footer button must schedule a scan");
+});
+
+
 

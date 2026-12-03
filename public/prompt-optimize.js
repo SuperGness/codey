@@ -285,10 +285,21 @@
   const isVisible = (element, cache = null) =>
     measureInput(element, cache)?.visible === true;
 
-  const controlLooksLikeComposerAction = (control) =>
-    /(^|[^a-z])(model|send|submit|attach|upload|microphone|mic|voice|full access|permissions?|approvals?)([^a-z]|$)|模型|发送|提交|附件|上传|语音|麦克风|完全访问|权限|审批|只读/i.test(
+  const isComposerNavigationControl = (control) =>
+    Boolean(
+      control?.getAttribute?.("data-composer-navigation-target") ||
+        control?.hasAttribute?.("data-model-picker-view-toggle") ||
+        control?.matches?.(
+          "[data-composer-navigation-target], [data-model-picker-view-toggle]",
+        ),
+    );
+
+  const controlLooksLikeComposerAction = (control) => {
+    if (isComposerNavigationControl(control)) return true;
+    return /(^|[^a-z])(model|send|submit|attach|upload|microphone|mic|voice|full access|permissions?|approvals?|approve)([^a-z]|$)|模型|发送|提交|附件|上传|语音|麦克风|完全访问|完全存取|权限|權限|存取權|审批|批准|核准|只读|唯讀/i.test(
       controlDescriptor(control),
     );
+  };
 
   const measureVisibleControl = (control, cache = null) => {
     if (!control || control === button) return null;
@@ -420,22 +431,38 @@
     if (!controlIsNearInput(control, inputRect, measured)) {
       return Number.NEGATIVE_INFINITY;
     }
+    const proximityScore =
+      (control.getAttribute?.("aria-haspopup") ? 100_000 : 0) +
+      Math.max(0, inputRect.right - rect.left) * 10 +
+      Math.min(rect.width, 500);
+    const navigationTarget = control.getAttribute?.(
+      "data-composer-navigation-target",
+    );
+    if (navigationTarget === "permissions") {
+      return 10_000_000 + proximityScore;
+    }
+    if (
+      navigationTarget ||
+      control.hasAttribute?.("data-model-picker-view-toggle") ||
+      control.matches?.("[data-model-picker-view-toggle]")
+    ) {
+      return Number.NEGATIVE_INFINITY;
+    }
     const descriptor = controlDescriptor(control);
     const visibleText = (typeof control.textContent === "string" ? control.textContent : "")
       .replace(/\s+/g, " ")
       .trim();
     const hasAccessHint =
-      /(^|[^a-z])(permissions?|approvals?|full access|read.only)([^a-z]|$)|权限|审批|完全访问|只读/i.test(descriptor);
-    const hasDefaultLabel = /^(default|默认)$/i.test(visibleText);
-    if (!hasAccessHint && !hasDefaultLabel) {
+      /(^|[^a-z])(permissions?|approvals?|approve|full access|read.only)([^a-z]|$)|权限|權限|存取權|审批|批准|核准|完全访问|完全存取|只读|唯讀/i.test(
+        descriptor,
+      );
+    const hasModeLabel = /^(default|custom|默认|預設|自定义|自訂)$/i.test(
+      visibleText,
+    );
+    if (!hasAccessHint && !hasModeLabel) {
       return Number.NEGATIVE_INFINITY;
     }
-    return (
-      (hasAccessHint ? 1_000_000 : 0) +
-      (control.getAttribute?.("aria-haspopup") ? 100_000 : 0) +
-      Math.max(0, inputRect.right - rect.left) * 10 +
-      Math.min(rect.width, 500)
-    );
+    return (hasAccessHint ? 1_000_000 : 0) + proximityScore;
   };
 
   const findAccessInsertionTarget = (
@@ -471,7 +498,7 @@
           bestScore = score;
         }
       }
-      if (bestScore >= 1_000_000) break;
+      if (bestScore >= 10_000_000) break;
       scope = scope.parentElement;
       depth += 1;
     }
