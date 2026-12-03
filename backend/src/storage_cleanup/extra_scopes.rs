@@ -367,7 +367,9 @@ pub(super) fn scan_legacy_residues(
     let empty_threads_db = codex.join("sqlite/threads.db");
     if fs::symlink_metadata(&empty_threads_db)
         .ok()
-        .is_some_and(|meta| meta.is_file() && !is_symlink_or_reparse_point(&meta) && meta.len() == 0)
+        .is_some_and(|meta| {
+            meta.is_file() && !is_symlink_or_reparse_point(&meta) && meta.len() == 0
+        })
     {
         codex_legacy_files.push(empty_threads_db);
     }
@@ -830,7 +832,11 @@ pub(super) fn scan_database_space(
                 continue;
             }
         };
-        let relative = db.strip_prefix(db_root).unwrap_or(&db).display().to_string();
+        let relative = db
+            .strip_prefix(db_root)
+            .unwrap_or(&db)
+            .display()
+            .to_string();
         resolved.push(ResolvedChild {
             sub_item: CleanupSubItem {
                 id: format!("database-space:{relative}"),
@@ -1012,7 +1018,10 @@ fn scan_active_logs(c: &mut ScanCollector, roots: &StorageCleanupRoots, cancel: 
         group: CleanupGroupKind::Manual,
         category: CleanupCategory::RotatedLogs,
         title: "当前运行与追踪日志",
-        source_label: format!("Codey 状态目录（{}）与子代理状态目录", roots.codey_state_dir.display()),
+        source_label: format!(
+            "Codey 状态目录（{}）与子代理状态目录",
+            roots.codey_state_dir.display()
+        ),
         basis: "当前持续写入且体积超过 64 KiB 的诊断、错误与子代理追踪日志；清空时与写入器或模块锁协调截断",
         impact: "清空已有排障与追踪记录，文件本身保留且程序可继续正常写入",
     };
@@ -1161,9 +1170,9 @@ pub(super) fn scan_codex_config_backups(
     let mut codex_baks = existing([codex.join(".codex-global-state.json.bak")]);
     codex_baks.extend(list_children(codex, |name| {
         name == "config.toml.bak"
-            || name
-                .strip_prefix("config.toml.bak.")
-                .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+            || name.strip_prefix("config.toml.bak.").is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            })
     }));
     codex_baks.extend(list_children(&codex.join("backups"), |_| true));
 

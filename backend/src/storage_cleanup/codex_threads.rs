@@ -203,8 +203,8 @@ fn load_external_live_ids(codex_home: &Path, dbs: &[PathBuf]) -> Result<HashSet<
     }
 
     for db in dbs {
-        let connection = open_read_only(db)
-            .map_err(|error| format!("无法读取 {}：{error}", db.display()))?;
+        let connection =
+            open_read_only(db).map_err(|error| format!("无法读取 {}：{error}", db.display()))?;
         collect_column(&connection, "local_thread_catalog", "thread_id", &mut ids)
             .map_err(|error| format!("无法读取 {} 中的桌面会话目录：{error}", db.display()))?;
     }
@@ -246,7 +246,10 @@ impl KnownThreads {
                         "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges",
                     )?;
                     let rows = stmt.query_map([], |row| {
-                        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
                     })?;
                     for row in rows {
                         let (parent, child) = row?;
@@ -304,14 +307,8 @@ impl KnownThreads {
                     ))
                 })?;
                 for row in rows {
-                    let (
-                        raw_id,
-                        rollout_path,
-                        updated_at,
-                        updated_at_ms,
-                        source,
-                        attached_parent,
-                    ) = row?;
+                    let (raw_id, rollout_path, updated_at, updated_at_ms, source, attached_parent) =
+                        row?;
                     let Some(raw_id) = raw_id else {
                         continue;
                     };
@@ -329,18 +326,15 @@ impl KnownThreads {
                         add_edge(&mut edges, &parent, &id);
                     }
 
-                    let trimmed_rollout = rollout_path
-                        .as_deref()
-                        .map(str::trim)
-                        .unwrap_or("");
+                    let trimmed_rollout = rollout_path.as_deref().map(str::trim).unwrap_or("");
                     let updated_secs = updated_at_ms
                         .filter(|ms| *ms > 0)
                         .map(|ms| ms / 1000)
                         .or_else(|| updated_at.filter(|secs| *secs > 0));
                     let recently_updated = updated_secs
                         .is_some_and(|ts| now_secs.saturating_sub(ts) < THREAD_RECENT_GRACE_SECS);
-                    let rollout_exists =
-                        !trimmed_rollout.is_empty() && fs::symlink_metadata(trimmed_rollout).is_ok();
+                    let rollout_exists = !trimmed_rollout.is_empty()
+                        && fs::symlink_metadata(trimmed_rollout).is_ok();
                     let directly_live = external_live.contains(&id)
                         || trimmed_rollout.is_empty()
                         || rollout_exists
@@ -428,8 +422,8 @@ pub(super) fn collect_referenced_attachment_ids(
 ) -> Result<HashSet<String>, String> {
     let mut ids = HashSet::new();
     for db in codex_database_files(codex_home) {
-        let connection = open_read_only(&db)
-            .map_err(|error| format!("无法读取 {}：{error}", db.display()))?;
+        let connection =
+            open_read_only(&db).map_err(|error| format!("无法读取 {}：{error}", db.display()))?;
         let cols = table_columns(&connection, "thread_attachments")
             .map_err(|error| format!("无法读取 {} 中的附件表结构：{error}", db.display()))?;
         if cols.is_empty() {
@@ -544,16 +538,15 @@ pub(super) fn inspect_orphan_state_records(
             let lower = id.to_ascii_lowercase();
             if is_uuid(&lower) && !known.contains(&lower) {
                 orphan_ids.insert(lower);
-                estimated_bytes =
-                    estimated_bytes.saturating_add(u64::try_from(bytes).unwrap_or(0));
+                estimated_bytes = estimated_bytes.saturating_add(u64::try_from(bytes).unwrap_or(0));
             }
         }
     }
 
     let spawn_cols = table_columns(&connection, "thread_spawn_edges")?;
     if spawn_cols.contains("parent_thread_id") && spawn_cols.contains("child_thread_id") {
-        let mut stmt =
-            connection.prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")?;
+        let mut stmt = connection
+            .prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?,

@@ -347,10 +347,7 @@ pub(super) fn scan_storage_overview(
         ),
         ("fastctx", "FastCtx 数据目录", roots.fastctx_dir.as_ref()),
     ];
-    let active_paths: Vec<&PathBuf> = candidates
-        .iter()
-        .filter_map(|(_, _, root)| *root)
-        .collect();
+    let active_paths: Vec<&PathBuf> = candidates.iter().filter_map(|(_, _, root)| *root).collect();
     for (id, label, root) in candidates {
         let Some(root) = root else {
             continue;

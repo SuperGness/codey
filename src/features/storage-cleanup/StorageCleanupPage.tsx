@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Tabs } from "@heroui/react";
 import {
   IconAlertTriangle,
@@ -83,15 +83,63 @@ function RevealButton({ path, onReveal, label = "在文件管理器中显示" }:
   );
 }
 
-function PathText({ path }: { path: string }) {
-  const segments = path.match(/[^\\/]*[\\/]?/g)?.filter(Boolean) ?? [path];
+const HOME_DIR_PATTERN = /(?:\/Users\/(?!Shared(?:\/|$))[^/\\\s（）()]+|\/home\/[^/\\\s（）()]+|[A-Za-z]:\\Users\\[^\\/（）()]+)(?=[\\/（）()]|$)/g;
+
+function shortenHome(text: string) {
+  return text.replace(HOME_DIR_PATTERN, "~");
+}
+
+function sourceRootOf(sourceLabel: string) {
+  const root = /（([^（）]+)）/.exec(sourceLabel)?.[1];
+  return root && /^(~|\/|[A-Za-z]:\\)/.test(root) ? shortenHome(root) : undefined;
+}
+
+function BreakablePath({ text }: { text: string }) {
+  const segments = text.match(/[^\\/]*[\\/]?/g)?.filter(Boolean) ?? [text];
+  return segments.map((segment, index) => <Fragment key={index}>{index > 0 && <wbr />}{segment}</Fragment>);
+}
+
+function PathText({ path, root }: { path: string; root?: string }) {
+  const display = shortenHome(path);
+  const prefix = root && display.length > root.length && display.startsWith(root) && /[\\/]/.test(display[root.length]) ? root : "";
   return (
-    <code className="storage-path">
-      {segments.map((segment, index) => (
-        <Fragment key={index}>{index > 0 && <wbr />}{segment}</Fragment>
-      ))}
+    <code className={`storage-path${prefix ? " has-root" : ""}`} title={path}>
+      {prefix && <span className="storage-path-root"><BreakablePath text={prefix} /></span>}
+      <BreakablePath text={display.slice(prefix.length)} />
     </code>
   );
+}
+
+function RowDetail({ id, open, children }: { id: string; open: boolean; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [mounted, setMounted] = useState(open);
+  const [shown, setShown] = useState(open);
+  useEffect(() => {
+    if (open) setMounted(true);
+    else setShown(false);
+  }, [open]);
+  useLayoutEffect(() => {
+    if (!mounted || !open) return;
+    void ref.current?.offsetHeight;
+    setShown(true);
+  }, [mounted, open]);
+  if (!mounted) return null;
+  return (
+    <div ref={ref} id={id} className={`storage-row-collapse${shown ? " is-open" : ""}`} inert={!open}>
+      <div className="storage-row-collapse-inner">
+        <div className="storage-row-detail">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function isInteractiveTarget(event: MouseEvent) {
+  return event.target instanceof Element && event.target.closest("label, button, a, input") !== null;
+}
+
+function hasTextSelection() {
+  const selection = window.getSelection();
+  return selection !== null && !selection.isCollapsed;
 }
 
 function CopyPathButton({ path }: { path: string }) {
@@ -322,11 +370,12 @@ function ExecutionResult({ execution, onDismiss }: { execution: StorageCleanupEx
 
 /* ---------------------------------------------------------------- 条目 */
 
-function PathList({ paths, truncated, onReveal, showSize }: {
+function PathList({ paths, truncated, onReveal, showSize, root }: {
   paths: CleanupPathDetail[];
   truncated: number;
   onReveal: (path: string) => void;
   showSize: boolean;
+  root?: string;
 }) {
   if (paths.length === 0) return null;
   return (
@@ -336,7 +385,7 @@ function PathList({ paths, truncated, onReveal, showSize }: {
         {paths.map((detail) => (
           <li key={detail.path}>
             <div className="min-w-0 flex-1">
-              <PathText path={detail.path} />
+              <PathText path={detail.path} root={root} />
               {detail.note && <span className="storage-path-note">{detail.note}</span>}
             </div>
             {detail.locked && (
@@ -370,7 +419,7 @@ function ItemFacts({ item }: { item: CleanupScanItem }) {
       </div>
       <div>
         <dt>来源</dt>
-        <dd className="break-all">{item.sourceLabel}</dd>
+        <dd className="break-all" title={item.sourceLabel}>{shortenHome(item.sourceLabel)}</dd>
       </div>
     </dl>
   );
@@ -446,9 +495,10 @@ function CleanupItemRow({ item, selectedIds, disabled, onToggle, onToggleChild, 
   const detailId = useId();
   const checked = getItemCheckedState(item, selectedIds);
   const children = item.children ?? [];
-  const partialBytes = checked === "indeterminate"
-    ? children.filter((child) => selectedIds.has(child.id)).reduce((sum, child) => sum + child.sizeBytes, 0)
-    : undefined;
+  const selectedChildren = children.filter((child) => selectedIds.has(child.id));
+  const selectedChildBytes = selectedChildren.reduce((sum, child) => sum + child.sizeBytes, 0);
+  const partialBytes = checked === "indeterminate" ? selectedChildBytes : undefined;
+  const sourceRoot = sourceRootOf(item.sourceLabel);
 
   return (
     <li className={`storage-row${checked ? " is-selected" : ""}${expanded ? " is-expanded" : ""}`}>
@@ -469,18 +519,32 @@ function CleanupItemRow({ item, selectedIds, disabled, onToggle, onToggleChild, 
           selectedBytes={partialBytes}
         />
       </div>
-      {expanded && (
-        <div id={detailId} className="storage-row-detail">
-          <ItemFacts item={item} />
-          {children.length > 0 ? (
-            <div className="storage-detail-block">
-              <div className="storage-detail-label">包含内容</div>
-              <ul className="storage-child-list">
-                {children.map((child) => (
-                  <li key={child.id}>
+      <RowDetail id={detailId} open={expanded}>
+        <ItemFacts item={item} />
+        {children.length > 0 ? (
+          <div className="storage-detail-block">
+            <div className="storage-detail-head">
+              <span className="storage-detail-label">包含内容</span>
+              <span className={`storage-detail-stat tabular-nums${selectedChildren.length > 0 ? " is-active" : ""}`}>
+                已选 {selectedChildren.length}/{children.length}
+                {selectedChildren.length > 0 && ` · ${formatItemSize(selectedChildBytes)}`}
+              </span>
+            </div>
+            <ul className="storage-child-list">
+              {children.map((child) => {
+                const childChecked = selectedIds.has(child.id);
+                return (
+                  <li
+                    key={child.id}
+                    className={`${childChecked ? "is-selected" : ""}${disabled ? " is-disabled" : ""}`}
+                    onClick={(event) => {
+                      if (disabled || isInteractiveTarget(event) || hasTextSelection()) return;
+                      onToggleChild(item, child.id);
+                    }}
+                  >
                     <Checkbox
                       aria-label={`选择${child.title}`}
-                      checked={selectedIds.has(child.id)}
+                      checked={childChecked}
                       disabled={disabled}
                       onCheckedChange={() => onToggleChild(item, child.id)}
                     />
@@ -492,19 +556,19 @@ function CleanupItemRow({ item, selectedIds, disabled, onToggle, onToggleChild, 
                           {child.createdAtMs ? ` · ${formatTimestamp(child.createdAtMs)}` : ""}
                         </span>
                       </div>
-                      <PathText path={child.path} />
+                      <PathText path={child.path} root={sourceRoot} />
                     </div>
                     <span className="storage-path-size tabular-nums">{formatItemSize(child.sizeBytes)}</span>
                     <RevealButton path={child.path} onReveal={onReveal} />
                   </li>
-                ))}
-              </ul>
-            </div>
-          ) : (
-            <PathList paths={item.paths} truncated={item.pathsTruncatedCount} onReveal={onReveal} showSize={item.showSize} />
-          )}
-        </div>
-      )}
+                );
+              })}
+            </ul>
+          </div>
+        ) : (
+          <PathList paths={item.paths} truncated={item.pathsTruncatedCount} onReveal={onReveal} showSize={item.showSize} root={sourceRoot} />
+        )}
+      </RowDetail>
     </li>
   );
 }
@@ -548,13 +612,11 @@ function ProtectedItemRow({ item, selectedIds, disabled, onToggle, onReveal }: {
           partialLabel="可删除"
         />
       </div>
-      {expanded && (
-        <div id={detailId} className="storage-row-detail">
-          <ItemFacts item={item} />
-          <SessionFacts item={item} />
-          <PathList paths={item.paths} truncated={item.pathsTruncatedCount} onReveal={onReveal} showSize={item.showSize} />
-        </div>
-      )}
+      <RowDetail id={detailId} open={expanded}>
+        <ItemFacts item={item} />
+        <SessionFacts item={item} />
+        <PathList paths={item.paths} truncated={item.pathsTruncatedCount} onReveal={onReveal} showSize={item.showSize} root={sourceRootOf(item.sourceLabel)} />
+      </RowDetail>
     </li>
   );
 }

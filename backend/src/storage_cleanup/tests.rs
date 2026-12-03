@@ -1667,7 +1667,8 @@ fn zombie_state_threads_orphan_subagents_and_auto_vacuum_zero_are_reclaimed() {
         deleted
             .children
             .iter()
-            .any(|c| c.id.starts_with("deleted-sessions:state:") && c.path.ends_with("state_5.sqlite"))
+            .any(|c| c.id.starts_with("deleted-sessions:state:")
+                && c.path.ends_with("state_5.sqlite"))
     );
     assert!(
         deleted
@@ -1697,7 +1698,11 @@ fn zombie_state_threads_orphan_subagents_and_auto_vacuum_zero_are_reclaimed() {
 
     // 存活与近期会话全部完好，僵尸会话与孤立子代理在 history 和 state 库中全部清除
     for live in [live_rollout_id, live_subagent_id, indexed_only_id, fresh_id] {
-        assert_eq!(history_rows(&history_db, live), 40, "现存会话 {live} 历史必须保留");
+        assert_eq!(
+            history_rows(&history_db, live),
+            40,
+            "现存会话 {live} 历史必须保留"
+        );
     }
     for dead in [
         zombie_parent_id,
@@ -1705,7 +1710,11 @@ fn zombie_state_threads_orphan_subagents_and_auto_vacuum_zero_are_reclaimed() {
         orphan_subagent_id,
         legacy_db_zombie_id,
     ] {
-        assert_eq!(history_rows(&history_db, dead), 0, "僵尸会话 {dead} 历史应已删除");
+        assert_eq!(
+            history_rows(&history_db, dead),
+            0,
+            "僵尸会话 {dead} 历史应已删除"
+        );
     }
     let state_after = rusqlite::Connection::open(&state_db).unwrap();
     let remaining_threads: i64 = state_after
@@ -1731,7 +1740,9 @@ fn zombie_state_threads_orphan_subagents_and_auto_vacuum_zero_are_reclaimed() {
         .unwrap();
     assert_eq!(check, "ok");
     let kept_setting: i64 = global_after
-        .query_row("SELECT COUNT(*) FROM settings WHERE k = 'k0'", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM settings WHERE k = 'k0'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(kept_setting, 1);
 
@@ -1755,26 +1766,45 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     fs::create_dir_all(&app_data).unwrap();
     fs::write(app_data.join("Local State"), b"{}").unwrap();
     let app_cache_file = app_data.join("Default/Cache/entry.bin");
-    write_aged(&app_cache_file, b"app-render-cache", Duration::from_secs(60));
+    write_aged(
+        &app_cache_file,
+        b"app-render-cache",
+        Duration::from_secs(60),
+    );
     let artifact_file = app_data.join("artifact-sessions/runtime-generations/gen-1/bundle.js");
-    write_aged(&artifact_file, b"artifact-runtime-bytes", Duration::from_secs(60));
+    write_aged(
+        &artifact_file,
+        b"artifact-runtime-bytes",
+        Duration::from_secs(60),
+    );
     let pending_crash = app_data.join("Crashpad/pending/crash.dmp");
     write_aged(&pending_crash, b"crash-dump", Duration::from_secs(60));
     let metrics_file = app_data.join("BrowserMetrics-spare.pma");
     write_aged(&metrics_file, b"metrics-bytes", Duration::from_secs(60));
 
     let sys_code_cache = app_cache.join("Default/Code Cache/js/chunk.bin");
-    write_aged(&sys_code_cache, b"macos-code-cache-payload", Duration::from_secs(60));
+    write_aged(
+        &sys_code_cache,
+        b"macos-code-cache-payload",
+        Duration::from_secs(60),
+    );
 
     let bundle_cached = bundle_cache.join("fsCachedData/cached-resp");
     write_aged(&bundle_cached, b"nsurlcache-bytes", Duration::from_secs(60));
 
     let old_app_log = app_logs.join("2026/01/01/app.log");
-    write_aged(&old_app_log, b"old-app-log", Duration::from_secs(10 * 86400));
+    write_aged(
+        &old_app_log,
+        b"old-app-log",
+        Duration::from_secs(10 * 86400),
+    );
 
     let legacy_desktop_db = legacy_codey.join("desktop.sqlite");
     write_aged(&legacy_desktop_db, b"ancient-desktop-db", LEGACY_AGE);
-    let legacy_state_dmg = sb.roots.codey_state_dir.join("updates/CodexPlusPlus-1.0.dmg");
+    let legacy_state_dmg = sb
+        .roots
+        .codey_state_dir
+        .join("updates/CodexPlusPlus-1.0.dmg");
     write_aged(&legacy_state_dmg, b"old-dmg-bytes", LEGACY_AGE);
     let legacy_workflow = sb.roots.codey_config_dir.join("workflow.sqlite");
     write_aged(&legacy_workflow, b"old-workflow-db", LEGACY_AGE);
@@ -1785,22 +1815,40 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     write_aged(&recent_msg_bak, b"recent-backup", Duration::from_secs(60));
 
     let fastctx_job = fastctx.join("jobs/job-1.log");
-    write_aged(&fastctx_job, b"finished-job-output", Duration::from_secs(3 * 86400));
+    write_aged(
+        &fastctx_job,
+        b"finished-job-output",
+        Duration::from_secs(3 * 86400),
+    );
 
     let plugin_sync_file = sb.roots.codex_home.join(".tmp/plugins-remote/index.json");
-    write_aged(&plugin_sync_file, b"remote-plugins", Duration::from_secs(60));
+    write_aged(
+        &plugin_sync_file,
+        b"remote-plugins",
+        Duration::from_secs(60),
+    );
     let codex_bak = sb.roots.codex_home.join(".codex-global-state.json.bak");
     write_aged(&codex_bak, b"old-state-bak", Duration::from_secs(60));
 
-    let gate_dir = sb.roots.codex_home.join(crate::subagent_gate::STATE_DIRECTORY);
+    let gate_dir = sb
+        .roots
+        .codex_home
+        .join(crate::subagent_gate::STATE_DIRECTORY);
     let stale_gate_session = gate_dir.join("a".repeat(64));
     write_aged(
         &stale_gate_session.join("hook-state.lock"),
         b"",
         Duration::from_secs(3 * 86400),
     );
-    let plugin_trash = sb.roots.codey_state_dir.join("codey-plugins/.trash-abc/old.bin");
-    write_aged(&plugin_trash, b"trash-bytes", Duration::from_secs(3 * 86400));
+    let plugin_trash = sb
+        .roots
+        .codey_state_dir
+        .join("codey-plugins/.trash-abc/old.bin");
+    write_aged(
+        &plugin_trash,
+        b"trash-bytes",
+        Duration::from_secs(3 * 86400),
+    );
 
     // 已卸载插件保留数据（有 state.json 登记 kept，未登记 removed）
     let plugins_root = sb.roots.codey_state_dir.join("codey-plugins");
@@ -1811,7 +1859,11 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     .unwrap();
     fs::create_dir_all(plugins_root.join("installed/kept/data")).unwrap();
     let uninstalled_data = plugins_root.join("installed/removed/data/cache.db");
-    write_aged(&uninstalled_data, b"uninstalled-plugin-data", Duration::from_secs(60));
+    write_aged(
+        &uninstalled_data,
+        b"uninstalled-plugin-data",
+        Duration::from_secs(60),
+    );
 
     // 超过 64 KiB 的当前活跃诊断日志、错误日志与子代理追踪日志
     let big_log = vec![b'a'; 70 * 1024];
@@ -1837,14 +1889,25 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     .unwrap();
 
     // 所有新增受管根目录与其中条目均已登记为可打开位置
-    for expected_root in [&app_data, &app_cache, &bundle_cache, &app_logs, &legacy_codey, &fastctx] {
+    for expected_root in [
+        &app_data,
+        &app_cache,
+        &bundle_cache,
+        &app_logs,
+        &legacy_codey,
+        &fastctx,
+    ] {
         assert!(
             snapshot.revealable_paths.contains_key(expected_root),
             "根目录 {} 应可打开位置",
             expected_root.display()
         );
     }
-    assert!(snapshot.revealable_paths.contains_key(&app_cache.join("Default")));
+    assert!(
+        snapshot
+            .revealable_paths
+            .contains_key(&app_cache.join("Default"))
+    );
     assert!(report.overview.iter().any(|r| r.id == "codex-app-cache"));
     assert!(report.overview.iter().any(|r| r.id == "codex-bundle-cache"));
     assert!(report.overview.iter().any(|r| r.id == "codey-legacy"));
@@ -1856,9 +1919,24 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
         .iter()
         .find(|i| i.id == "legacy-residues")
         .unwrap();
-    assert!(legacy.children.iter().any(|c| c.id == "legacy-residues:legacy-codey-home"));
-    assert!(legacy.children.iter().any(|c| c.id == "legacy-residues:state-legacy-updates"));
-    assert!(legacy.children.iter().any(|c| c.id == "legacy-residues:config-legacy-workflow"));
+    assert!(
+        legacy
+            .children
+            .iter()
+            .any(|c| c.id == "legacy-residues:legacy-codey-home")
+    );
+    assert!(
+        legacy
+            .children
+            .iter()
+            .any(|c| c.id == "legacy-residues:state-legacy-updates")
+    );
+    assert!(
+        legacy
+            .children
+            .iter()
+            .any(|c| c.id == "legacy-residues:config-legacy-workflow")
+    );
 
     let protected_legacy = report
         .protected
@@ -1872,15 +1950,40 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
         .iter()
         .find(|i| i.id == "codex-app-cache")
         .unwrap();
-    assert!(app_cache_item.children.iter().any(|c| c.id == "codex-app-cache:artifact-runtime"));
-    assert!(app_cache_item.children.iter().any(|c| c.id == "codex-app-cache:system-render-cache"));
-    assert!(app_cache_item.children.iter().any(|c| c.id == "codex-app-cache:bundle-network-cache"));
-    assert!(app_cache_item.children.iter().any(|c| c.id == "codex-app-cache:crash-reports"));
+    assert!(
+        app_cache_item
+            .children
+            .iter()
+            .any(|c| c.id == "codex-app-cache:artifact-runtime")
+    );
+    assert!(
+        app_cache_item
+            .children
+            .iter()
+            .any(|c| c.id == "codex-app-cache:system-render-cache")
+    );
+    assert!(
+        app_cache_item
+            .children
+            .iter()
+            .any(|c| c.id == "codex-app-cache:bundle-network-cache")
+    );
+    assert!(
+        app_cache_item
+            .children
+            .iter()
+            .any(|c| c.id == "codex-app-cache:crash-reports")
+    );
 
     assert!(report.manual.iter().any(|i| i.id == "active-logs"));
     assert!(report.manual.iter().any(|i| i.id == "fastctx-jobs"));
     assert!(report.manual.iter().any(|i| i.id == "codex-config-backups"));
-    assert!(report.manual.iter().any(|i| i.id == "uninstalled-plugin-data"));
+    assert!(
+        report
+            .manual
+            .iter()
+            .any(|i| i.id == "uninstalled-plugin-data")
+    );
 
     // Codey 依赖运行中的 Codex 展示，任何清理提示均不得要求先退出 Codex
     for item in report

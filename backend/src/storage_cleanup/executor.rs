@@ -703,9 +703,7 @@ fn execute_truncate_active_log(
         )),
         Ok(freed_bytes) => cleaned.push(outcome(entry.id.clone(), freed_bytes, 1, None)),
         Err(reason) => {
-            if reason.contains("正在写入")
-                || reason.contains("符号链接")
-                || reason.contains("核验")
+            if reason.contains("正在写入") || reason.contains("符号链接") || reason.contains("核验")
             {
                 skipped.push(outcome(format!("{}:skipped", entry.id), 0, 1, Some(reason)));
             } else {

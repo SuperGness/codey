@@ -75,9 +75,11 @@ pub(crate) fn default_codex_app_dirs() -> DefaultCodexAppDirs {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let data_dir = Some(base.config_dir().join("Codex")).filter(|dir| is_electron_profile(dir));
-        let cache_dir = real_dir(base.cache_dir().join("Codex"))
-            .filter(|dir| data_dir.as_ref() != Some(dir));
-        let logs_dir = data_dir.as_ref().and_then(|data| real_dir(data.join("logs")));
+        let cache_dir =
+            real_dir(base.cache_dir().join("Codex")).filter(|dir| data_dir.as_ref() != Some(dir));
+        let logs_dir = data_dir
+            .as_ref()
+            .and_then(|data| real_dir(data.join("logs")));
         DefaultCodexAppDirs {
             data_dir,
             cache_dir,
@@ -88,10 +90,11 @@ pub(crate) fn default_codex_app_dirs() -> DefaultCodexAppDirs {
     #[cfg(windows)]
     {
         let data_dir = Some(base.config_dir().join("Codex")).filter(|dir| is_electron_profile(dir));
-        let cache_dir = real_dir(base.data_local_dir().join("Codex")).filter(|dir| {
-            data_dir.as_ref() != Some(dir) && !chromium_cache_dirs(dir).is_empty()
-        });
-        let logs_dir = data_dir.as_ref().and_then(|data| real_dir(data.join("logs")));
+        let cache_dir = real_dir(base.data_local_dir().join("Codex"))
+            .filter(|dir| data_dir.as_ref() != Some(dir) && !chromium_cache_dirs(dir).is_empty());
+        let logs_dir = data_dir
+            .as_ref()
+            .and_then(|data| real_dir(data.join("logs")));
         DefaultCodexAppDirs {
             data_dir,
             cache_dir,
@@ -167,7 +170,9 @@ pub(super) fn scan_codex_app_cache(
             "artifact-runtime",
             "产物预览运行环境",
             data,
-            list_children(&data.join("artifact-sessions/runtime-generations"), |_| true),
+            list_children(&data.join("artifact-sessions/runtime-generations"), |_| {
+                true
+            }),
             "个目录",
             None,
         ));

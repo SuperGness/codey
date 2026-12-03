@@ -150,7 +150,10 @@ fn truncate_regular_non_symlink(path: &Path) -> std::io::Result<u64> {
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("diagnostic log path is not a regular file: {}", path.display()),
+            format!(
+                "diagnostic log path is not a regular file: {}",
+                path.display()
+            ),
         ));
     }
     let prev_len = metadata.len();
