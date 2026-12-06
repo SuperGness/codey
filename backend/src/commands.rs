@@ -24,10 +24,7 @@ mod webhooks;
 mod wechat_claw;
 
 #[cfg(windows)]
-use codey_runtime_core::app_paths::{
-    build_codex_executable, normalize_codex_app_path_checked,
-    resolve_validated_codex_app_dir_with_saved_checked,
-};
+use codey_runtime_core::app_paths::{build_codex_executable, normalize_codex_app_path_checked};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, RwLock, oneshot, watch};
@@ -95,7 +92,9 @@ use crate::config::{
 };
 use crate::error_log;
 #[cfg(windows)]
-use crate::launcher::{CODEX_APP_NOT_FOUND_ERROR, CODEX_APP_PATH_INVALID_ERROR};
+use crate::launcher::{
+    CODEX_APP_NOT_FOUND_ERROR, CODEX_APP_PATH_INVALID_ERROR, resolve_windows_codex_app_for_preflight,
+};
 use crate::launcher::{CodeyRuntime, RuntimeSubagentConfig};
 use crate::message_delete::delete_messages_persistently;
 use crate::model_catalog;
@@ -1664,10 +1663,9 @@ async fn ensure_windows_codex_app_path(state: &Arc<AppState>) -> Result<(), Stri
     let configured_path =
         (!configured_app_path.is_empty()).then(|| PathBuf::from(configured_app_path.as_str()));
     let resolved = tokio::task::spawn_blocking(move || {
-        // The launcher needs a startable executable, not merely a normalizable
-        // path: a stale or third-party directory must be reselected here instead
-        // of surfacing later as a bare spawn failure.
-        resolve_validated_codex_app_dir_with_saved_checked(configured_path.as_deref(), None)
+        // Refresh a saved Store installation before deciding whether the user
+        // needs to select a valid desktop executable again.
+        resolve_windows_codex_app_for_preflight(configured_path.as_deref())
     })
     .await
     .map_err(|error| format!("检测 Codex 桌面应用目录的任务异常退出：{error}"))?;

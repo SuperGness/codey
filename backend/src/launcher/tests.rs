@@ -2,6 +2,46 @@ use super::*;
 use std::collections::HashMap;
 use std::path::Path;
 
+#[cfg(windows)]
+#[test]
+fn windows_preflight_validates_the_replacement_for_a_removed_store_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let old = directory
+        .path()
+        .join("OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0/app");
+    let current = directory
+        .path()
+        .join("OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0/app");
+    let metadata_dir = current.join("resources/app");
+    std::fs::create_dir_all(&metadata_dir).unwrap();
+    std::fs::write(current.join("ChatGPT.exe"), []).unwrap();
+    std::fs::write(
+        metadata_dir.join("package.json"),
+        br#"{"name":"openai-codex-electron","version":"26.1201.5006"}"#,
+    )
+    .unwrap();
+    assert!(!old.exists());
+
+    let resolved = resolve_windows_codex_app_for_preflight_with(Some(&old), |selected| {
+        assert_eq!(selected, old.as_path());
+        Ok(current.clone())
+    })
+    .unwrap();
+
+    assert_eq!(resolved, Some(current));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_preflight_does_not_fall_back_when_the_saved_store_family_cannot_be_resolved() {
+    let error = resolve_windows_codex_app_for_preflight_with(
+        Some(Path::new(r"C:\_codey_test\unavailable")),
+        |_| anyhow::bail!("registered Store package unavailable"),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "registered Store package unavailable");
+}
+
 #[test]
 fn packaged_activation_detects_a_reused_process_id() {
     let existing_process_ids = HashSet::from([41_u32, 42_u32]);

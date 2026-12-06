@@ -543,6 +543,26 @@ async fn run_startup_session_maintenance(
     Ok(session_maintenance_summary(&index_cleanup))
 }
 
+#[cfg(windows)]
+pub(crate) fn resolve_windows_codex_app_for_preflight(
+    configured_path: Option<&std::path::Path>,
+) -> Result<Option<PathBuf>> {
+    resolve_windows_codex_app_for_preflight_with(configured_path, refresh_windows_packaged_app_dir)
+}
+
+#[cfg(windows)]
+fn resolve_windows_codex_app_for_preflight_with(
+    configured_path: Option<&std::path::Path>,
+    refresh_packaged_path: impl FnOnce(&std::path::Path) -> Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    // A Store update can remove the saved version directory before preflight runs.
+    let current_path = configured_path.map(refresh_packaged_path).transpose()?;
+    codey_runtime_core::app_paths::resolve_validated_codex_app_dir_with_saved_checked(
+        current_path.as_deref(),
+        None,
+    )
+}
+
 async fn resolve_configured_codex_app_dir(config: &CodeyConfig) -> Result<PathBuf> {
     let configured_app_path = config.codex_app_path.trim();
     let configured_app_path_is_empty = configured_app_path.is_empty();
