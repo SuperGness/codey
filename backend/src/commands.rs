@@ -93,7 +93,8 @@ use crate::config::{
 use crate::error_log;
 #[cfg(windows)]
 use crate::launcher::{
-    CODEX_APP_NOT_FOUND_ERROR, CODEX_APP_PATH_INVALID_ERROR, resolve_windows_codex_app_for_preflight,
+    CODEX_APP_NOT_FOUND_ERROR, CODEX_APP_PATH_INVALID_ERROR,
+    resolve_windows_codex_app_for_preflight,
 };
 use crate::launcher::{CodeyRuntime, RuntimeSubagentConfig};
 use crate::message_delete::delete_messages_persistently;
