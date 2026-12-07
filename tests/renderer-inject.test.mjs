@@ -733,5 +733,109 @@ test("self-inserted direct rail button mutations stay no-ops while native rail b
   assert.equal(runtime.timers.size, 1, "adding a native direct rail footer button must schedule a scan");
 });
 
+test("mounts account usage into empty 26.1201 shrink-0 sidebar footer slot and keeps it before native banners", async () => {
+  const runtime = createRuntime();
+  const navRoot = runtime.documentElement.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
+  }));
+  const contents = navRoot.appendChild(new FakeElement("div", {
+    attributes: { class: "contents" },
+  }));
+  const sidebarNav = contents.appendChild(new FakeElement("nav"));
+  sidebarNav.appendChild(new FakeElement("div", {
+    attributes: { "data-app-action-sidebar-scroll": "" },
+  }));
+  const footerSlot = contents.appendChild(new FakeElement("div", {
+    attributes: { class: "relative z-20 shrink-0" },
+  }));
+  footerSlot._boundingClientRect = {
+    x: 0,
+    y: 0,
+    top: 0,
+    left: 0,
+    right: 240,
+    bottom: 0,
+    width: 240,
+    height: 0,
+  };
+  runtime.window.getComputedStyle = (element) => (
+    element === footerSlot
+      ? { display: "block", visibility: "visible", position: "relative", bottom: "auto", flexShrink: "0" }
+      : { display: "flex", visibility: "visible", position: "static", bottom: "auto", flexShrink: "1" }
+  );
+
+  const resetsAt = Math.floor(Date.now() / 1000) + 4 * 3600;
+  runtime.window.__codeyReadAccountRateLimits = async () => ({ status: "unavailable" });
+  runtime.window.__codexSessionDeleteBridge = async (path) => (
+    path === "/account/usage"
+      ? {
+          status: "ok",
+          planType: "pro",
+          fetchedAt: Math.floor(Date.now() / 1000),
+          primary: { usedPercent: 20, windowMinutes: 10080, resetsAt },
+        }
+      : { status: "ok" }
+  );
+
+  await runtime.window.__codeyRefreshAccountUsage();
+  const usage = runtime.document.getElementById("codey-account-usage");
+  assert.ok(usage, "usage block should mount into empty relative shrink-0 footer slot");
+  assert.equal(usage.parentElement, footerSlot);
+  assert.equal(footerSlot.getAttribute("data-codey-usage-host"), "true");
+  assert.deepEqual(footerSlot.children, [usage]);
+
+  const appendedBanner = footerSlot.appendChild(new FakeElement("div"));
+  runtime.window.__codeyRendererScan();
+  assert.deepEqual(footerSlot.children, [usage, appendedBanner]);
+
+  appendedBanner.remove();
+  const prependedBanner = new FakeElement("div");
+  footerSlot.insertBefore(prependedBanner, usage);
+  runtime.window.__codeyRendererScan();
+  assert.deepEqual(footerSlot.children, [usage, prependedBanner]);
+});
+
+test("climbs single-child wrapper around sidebar nav to locate sibling footer slot", async () => {
+  const runtime = createRuntime();
+  const navRoot = runtime.documentElement.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
+  }));
+  const contents = navRoot.appendChild(new FakeElement("div", {
+    attributes: { class: "contents" },
+  }));
+  const navWrapper = contents.appendChild(new FakeElement("div"));
+  const sidebarNav = navWrapper.appendChild(new FakeElement("nav"));
+  sidebarNav.appendChild(new FakeElement("div", {
+    attributes: { "data-app-action-sidebar-scroll": "" },
+  }));
+  const footerSlot = contents.appendChild(new FakeElement("div", {
+    attributes: { class: "relative z-20 shrink-0" },
+  }));
+  runtime.window.getComputedStyle = (element) => (
+    element === footerSlot
+      ? { display: "block", visibility: "visible", position: "relative", bottom: "auto", flexShrink: "0" }
+      : { display: "flex", visibility: "visible", position: "static", bottom: "auto", flexShrink: "1" }
+  );
+
+  const resetsAt = Math.floor(Date.now() / 1000) + 4 * 3600;
+  runtime.window.__codeyReadAccountRateLimits = async () => ({ status: "unavailable" });
+  runtime.window.__codexSessionDeleteBridge = async (path) => (
+    path === "/account/usage"
+      ? {
+          status: "ok",
+          planType: "plus",
+          fetchedAt: Math.floor(Date.now() / 1000),
+          primary: { usedPercent: 35, windowMinutes: 10080, resetsAt },
+        }
+      : { status: "ok" }
+  );
+
+  await runtime.window.__codeyRefreshAccountUsage();
+  const usage = runtime.document.getElementById("codey-account-usage");
+  assert.ok(usage, "usage block should mount after climbing single-child nav wrapper");
+  assert.equal(usage.parentElement, footerSlot);
+  assert.equal(footerSlot.getAttribute("data-codey-usage-host"), "true");
+});
+
 
 

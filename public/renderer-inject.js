@@ -660,8 +660,8 @@
     return label ? `${label} 重置` : "";
   };
 
-  // Codex 把侧边栏底部内容收进贴底的绝对定位 footer 容器后，容器内容由 Codex
-  // 自己渲染，可能暂时为空，所以不能再要求它一定含控件。
+  // Codex 把侧边栏底部内容收进贴底的绝对定位 footer 容器或文档流 shrink-0 尾槽后，
+  // 容器内容由 Codex 自己渲染，可能暂时为空，所以不能再要求它一定含控件。
   const visibleMountRect = (element) => {
     if (!(element instanceof HTMLElement)) return null;
     const style = window.getComputedStyle(element);
@@ -673,9 +673,12 @@
   const sidebarFooterSlot = (element) => {
     const style = window.getComputedStyle(element);
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
-    return style.position === "absolute"
-      && style.bottom === "0px"
-      && element.getBoundingClientRect().width > 0;
+    if (!(element.getBoundingClientRect()?.width > 0)) return false;
+    return (style.position === "absolute" && style.bottom === "0px")
+      || (
+        (style.flexShrink === "0" || element.classList?.contains?.("shrink-0"))
+        && Boolean(element.closest?.("[data-sidebar-navigation-root]"))
+      );
   };
 
   const findAccountUsageMount = () => {
@@ -685,15 +688,26 @@
       if (!(navigation instanceof HTMLElement) || seenNavigations.has(navigation)) continue;
       seenNavigations.add(navigation);
       if (!visibleMountRect(navigation)) continue;
-      const sidebarRoot = navigation.parentElement;
+      let sidebarRoot = navigation.parentElement;
+      while (
+        sidebarRoot instanceof HTMLElement
+        && (sidebarRoot.children?.length || 0) <= 1
+        && sidebarRoot.parentElement instanceof HTMLElement
+        && !sidebarRoot.hasAttribute?.("data-sidebar-navigation-root")
+      ) {
+        sidebarRoot = sidebarRoot.parentElement;
+      }
       if (!(sidebarRoot instanceof HTMLElement)) continue;
       const siblings = Array.from(sidebarRoot.children || []);
-      const navigationIndex = siblings.indexOf(navigation);
+      const navigationIndex = siblings.findIndex(
+        (child) => child === navigation || child.contains?.(navigation),
+      );
+      if (navigationIndex < 0) continue;
       const trailing = siblings
         .slice(navigationIndex + 1)
         .filter((target) => target instanceof HTMLElement && target.id !== accountUsageId);
-      // 老布局的 footer 自带账号控件，新布局只剩 Codex 的贴底容器；两者都接受，
-      // 一律插到容器内最后一个子元素之前，让 Codex 的测量继续覆盖额度块。
+      // 老布局的 footer 自带账号控件，新布局只剩 Codex 的贴底容器或文档流尾槽；
+      // 两者都接受，一律插到容器内最后一个子元素之前，让 Codex 的测量继续覆盖额度块。
       const target = trailing.find((candidate) => (candidate.querySelectorAll?.("button, [role=button], a[href]")?.length || 0) > 0)
         || trailing.find(sidebarFooterSlot);
       if (!target) continue;
@@ -710,7 +724,8 @@
     const host = usage.parentElement;
     return host instanceof HTMLElement
       && host.getAttribute("data-codey-usage-host") === "true"
-      && usage.nextElementSibling === usage.__codeyUsageAnchor;
+      && usage.nextElementSibling === usage.__codeyUsageAnchor
+      && (usage.__codeyUsageAnchor !== null || usage.previousElementSibling == null);
   };
 
   const accountUsageTone = (remaining) => remaining <= 20
