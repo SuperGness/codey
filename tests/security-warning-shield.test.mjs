@@ -764,3 +764,114 @@ test("ignores pre-26.1120 legacy Hide from this session copy and prefers persist
   assert.equal(zhTwSession.clicks, 0);
   assert.equal(zhTwWarning.style.display, "none:important");
 });
+
+test("dismisses unrecognized locale warnings via React Fiber and intl message IDs without hiding parent container", async () => {
+  for (const { sessionFirst, useFiberChild } of [
+    { sessionFirst: false, useFiberChild: false },
+    { sessionFirst: true, useFiberChild: false },
+    { sessionFirst: true, useFiberChild: true },
+  ]) {
+    const runtime = createRuntime({ hideFullAccessWarning: true });
+    const outerParent = runtime.body.appendChild(new FakeElement("div", "アプリ全体"));
+    const warning = outerParent.appendChild(new FakeElement(
+      "aside",
+      "フルアクセスが有効です 承認なしでファイルを編集しコマンドを実行できます。",
+    ));
+    const actionsRow = warning.appendChild(new FakeElement("div"));
+    const onDismissForThirtyDays = () => {};
+    const onDismissForSession = () => {};
+    const persistentLabelElement = {
+      props: { id: "composer.fullAccessWarning.dismissForThirtyDays" },
+    };
+    const appFiber = { type: function App() {}, memoizedProps: {}, return: null };
+    const outerFiber = { type: "div", memoizedProps: {}, return: appFiber };
+    const wrapperFiber = {
+      type: function FullAccessWarning() {},
+      memoizedProps: { onDismissForThirtyDays, onDismissForSession },
+      return: outerFiber,
+    };
+    const calloutFiber = {
+      type: function Callout() {},
+      memoizedProps: {
+        title: { props: { id: "composer.fullAccessWarning.title" } },
+        primaryAction: { label: persistentLabelElement, onClick: onDismissForThirtyDays },
+        dismissAction: {
+          ariaLabel: "このセッションの警告を閉じる",
+          onClick: onDismissForSession,
+        },
+      },
+      return: wrapperFiber,
+    };
+    const warningFiber = { type: "aside", memoizedProps: {}, return: calloutFiber };
+    const actionsFiber = { type: "div", memoizedProps: {}, return: warningFiber };
+    outerParent.__reactFiber$test = outerFiber;
+    warning.__reactFiber$test = warningFiber;
+    actionsRow.__reactFiber$test = actionsFiber;
+
+    const persistentButton = new FakeElement("button", "今後表示しない");
+    if (useFiberChild) {
+      persistentButton.__reactFiber$test = {
+        type: "button",
+        memoizedProps: { onClick: onDismissForThirtyDays },
+        return: actionsFiber,
+        child: {
+          type: function FormattedMessage() {},
+          memoizedProps: { id: "composer.fullAccessWarning.dismissForThirtyDays" },
+        },
+      };
+    } else {
+      persistentButton.__reactProps$test = {
+        onClick: onDismissForThirtyDays,
+        children: persistentLabelElement,
+      };
+      persistentButton.__reactFiber$test = {
+        type: "button",
+        memoizedProps: persistentButton.__reactProps$test,
+        return: actionsFiber,
+      };
+    }
+
+    const sessionButton = new FakeElement("button", "");
+    sessionButton.setAttribute("aria-label", "このセッションの警告を閉じる");
+    sessionButton.__reactProps$test = { onClick: onDismissForSession };
+    sessionButton.__reactFiber$test = {
+      type: "button",
+      memoizedProps: sessionButton.__reactProps$test,
+      return: actionsFiber,
+    };
+
+    if (sessionFirst) {
+      actionsRow.appendChild(sessionButton);
+      actionsRow.appendChild(persistentButton);
+    } else {
+      actionsRow.appendChild(persistentButton);
+      actionsRow.appendChild(sessionButton);
+    }
+
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(persistentButton.clicks, 1);
+    assert.equal(sessionButton.clicks, 0);
+    assert.equal(warning.style.display, "none:important");
+    assert.equal(actionsRow.style.display, undefined);
+    assert.equal(outerParent.style.display, undefined);
+    assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
+  }
+});
+
+test("dismisses zh-HK full-access warning via plain-text fallback", async () => {
+  const runtime = createRuntime({ hideFullAccessWarning: true });
+  const outerParent = runtime.body.appendChild(new FakeElement("div"));
+  const zhHkWarning = outerParent.appendChild(new FakeElement(
+    "aside",
+    "完整存取權已開啟 ChatGPT 可以編輯任何檔案並執行指令，無須經你批准。",
+  ));
+  const zhHkPersistent = zhHkWarning.appendChild(new FakeElement("button", "不再顯示"));
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(zhHkPersistent.clicks, 1);
+  assert.equal(zhHkWarning.style.display, "none:important");
+  assert.equal(outerParent.style.display, undefined);
+  assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
+});
