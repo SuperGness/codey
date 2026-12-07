@@ -733,6 +733,8 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(!matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom"));
     assert!(matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom paddingInlineEnd"));
     assert!(matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom \"--path-width\""));
+    assert!(!matcher.matches("\"lsp-configured-languages\" .configuredLanguageIds("));
+    assert!(matcher.matches("\"lsp-configured-languages\" .configuredLanguageIds( \"login-required\""));
 
     // JS 与 CSS 规则互不误命中。
     assert!(!matcher.matches_asset(

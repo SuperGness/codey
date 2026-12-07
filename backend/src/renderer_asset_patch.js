@@ -82,6 +82,7 @@
     "isComputerUseGateEnabled:",
     "electron-desktop-features-changed",
     "onDismissImageGenerationLimit:",
+    "\"lsp-configured-languages\"",
   ];
   const rendererGateFailureExcerpts = (source) => {
     const excerpts = [];
@@ -242,7 +243,8 @@
     { "allOf": ["removeConversationBrowserStateIfEmpty(", "ownerRoutePathsByConversation.delete(", "browser-sidebar-destroy-webview"] },
     { "allOf": ["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"] },
     { "allOf": ["isComputerUseGateEnabled:", "areRequiredFeaturesEnabled:", "windows_computer_use"] },
-    { "allOf": ["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"] }
+    { "allOf": ["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"] },
+    { "allOf": ["\"lsp-configured-languages\"", ".configuredLanguageIds(", "\"login-required\""] }
   ]/*end-codey-renderer-patch-rules*/;
   const jsRendererPatchRules = rendererPatchRules.filter((rule) => rule.kind !== "css");
   const hostedTurnCall = "(globalThis.__codeyModelWhitelistPatch?.hostedTurnCall??((t,m,...a)=>t[m](...a)))";
@@ -685,6 +687,24 @@
           return `${head}${stable}=/*codey-bluetooth-clock-stopped-guard*/${prev}===${curr}&&(null===${curr}||"unavailable"===${curr}||"running"===${curr}||"hands_free"===${curr})${mid}else ${ready}=${streak}>=3;`;
         },
         "bluetooth dictation clock stopped fallback",
+      );
+    }
+    if (
+      !source.includes("/*codey-lsp-durable-host-skip*/")
+      && source.includes("\"lsp-configured-languages\"")
+      && source.includes(".configuredLanguageIds(")
+      && source.includes("\"login-required\"")
+    ) {
+      // durable 宿主未连接时跳过 LSP 语言探测且不订阅 disconnectCount$，既阻断未登录/离线重连风暴，又保留已连接云端宿主的语言列表（#65144）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(let (?<lspVar>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\.appServices\?\.lsp,(?<connVar>[$A-Z_a-z][$\w]*)=(?<getFn>[$A-Z_a-z][$\w]*)\([$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*,(?<host>[$A-Z_a-z][$\w]*)\)),(?=(?<stateKey>[$A-Z_a-z][$\w]*)="connected"!==\k<getFn>\(\k<connVar>\.state\$\)&&\((?<isDurable>\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\))\(\k<host>\)\|\|\k<getFn>\(\k<connVar>\.error\$\)\?\.code!=="login-required"\)\?\{offline:\k<getFn>\(\k<connVar>\.disconnectCount\$\)\}:\{connected:\k<getFn>\(\k<connVar>\.revision\$\)\};return\{queryKey:\["lsp-configured-languages",\k<host>,\k<stateKey>\],queryFn:null==\k<lspVar>\?(?<skipToken>[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*):\(\)=>\k<lspVar>\.configuredLanguageIds\(\k<host>\),)/g,
+        (...args) => {
+          const [, prefix] = args;
+          const { lspVar, connVar, getFn, host, isDurable, skipToken } = args.at(-1);
+          return `${prefix};/*codey-lsp-durable-host-skip*/if("connected"!==${getFn}(${connVar}.state$)&&${isDurable}(${host}))return{queryKey:["lsp-configured-languages",${host},"offline"],queryFn:null==${lspVar}?${skipToken}:()=>[],staleTime:1/0};let `;
+        },
+        "durable host lsp configured languages skip",
       );
     }
     if (

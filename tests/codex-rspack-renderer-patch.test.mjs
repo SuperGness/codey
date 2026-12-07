@@ -1116,6 +1116,85 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
     "missing clock helper waits until streak >= 3",
   );
 
+  // (g.1b) Disconnected durable host LSP configured languages skip (#65144)
+  const skipToken = Symbol("skipToken");
+  const lspSource = [
+    "function createLspQuery(r,a,o,l){",
+    'return(e,{get:t})=>{let n=l.appServices?.lsp,i=t(a.kA,e),s="connected"!==t(i.state$)&&((0,o.C)(e)||t(i.error$)?.code!=="login-required")?{offline:t(i.disconnectCount$)}:{connected:t(i.revision$)};return{queryKey:["lsp-configured-languages",e,s],queryFn:null==n?r.hT:()=>n.configuredLanguageIds(e),staleTime:1/0}}}',
+  ].join("");
+  const patchedLsp = patch(lspSource, mainChunkUrl);
+  assert.ok(patchedLsp?.includes("/*codey-lsp-durable-host-skip*/"));
+  assert.equal(patch(patchedLsp, mainChunkUrl), null);
+  new vm.Script(patchedLsp);
+  const lspProbes = [];
+  const createLspQuery = Function(`${patchedLsp};return createLspQuery`)();
+  const buildLspQuery = createLspQuery(
+    { hT: skipToken },
+    { kA: "connAtom" },
+    { C: (host) => host === "durable" || host.startsWith("durable:") },
+    { appServices: { lsp: { configuredLanguageIds: async (host) => { lspProbes.push(host); return host.startsWith("durable") ? ["latex"] : ["typescript"]; } } } },
+  );
+  let disconnectReads = 0;
+  const makeGetter = (records) => (atom, host) => {
+    if (atom === "connAtom") return records[host];
+    if (atom && typeof atom === "object" && "disconnect" in atom) {
+      disconnectReads += 1;
+      return atom.disconnect;
+    }
+    return atom;
+  };
+  const offlineDurable = buildLspQuery("durable", {
+    get: makeGetter({
+      durable: { state$: "disconnected", error$: { code: "auth" }, disconnectCount$: { disconnect: 9 }, revision$: 0 },
+    }),
+  });
+  assert.deepEqual(offlineDurable.queryKey, ["lsp-configured-languages", "durable", "offline"]);
+  assert.equal(offlineDurable.staleTime, Infinity);
+  assert.deepEqual(await offlineDurable.queryFn(), []);
+  assert.equal(disconnectReads, 0, "disconnected durable host must not subscribe to disconnectCount$");
+  assert.deepEqual(lspProbes, []);
+
+  const connectedDurable = buildLspQuery("durable", {
+    get: makeGetter({
+      durable: { state$: "connected", error$: null, disconnectCount$: { disconnect: 9 }, revision$: 3 },
+    }),
+  });
+  assert.deepEqual(connectedDurable.queryKey, ["lsp-configured-languages", "durable", { connected: 3 }]);
+  assert.deepEqual(await connectedDurable.queryFn(), ["latex"]);
+  assert.equal(disconnectReads, 0);
+  assert.deepEqual(lspProbes, ["durable"]);
+
+  const offlineLocal = buildLspQuery("local", {
+    get: makeGetter({
+      local: { state$: "disconnected", error$: null, disconnectCount$: { disconnect: 2 }, revision$: 1 },
+    }),
+  });
+  assert.deepEqual(offlineLocal.queryKey, ["lsp-configured-languages", "local", { offline: 2 }]);
+  assert.deepEqual(await offlineLocal.queryFn(), ["typescript"]);
+  assert.equal(disconnectReads, 1);
+
+  const connectedLocal = buildLspQuery("local", {
+    get: makeGetter({
+      local: { state$: "connected", error$: null, disconnectCount$: { disconnect: 2 }, revision$: 5 },
+    }),
+  });
+  assert.deepEqual(connectedLocal.queryKey, ["lsp-configured-languages", "local", { connected: 5 }]);
+  assert.deepEqual(await connectedLocal.queryFn(), ["typescript"]);
+  assert.deepEqual(lspProbes, ["durable", "local", "local"]);
+
+  const buildNoLspQuery = createLspQuery(
+    { hT: skipToken },
+    { kA: "connAtom" },
+    { C: (host) => host === "durable" },
+    { appServices: { lsp: null } },
+  );
+  const noLspDurable = buildNoLspQuery("durable", {
+    get: makeGetter({
+      durable: { state$: "disconnected", error$: null, disconnectCount$: { disconnect: 1 }, revision$: 0 },
+    }),
+  });
+  assert.equal(noLspDurable.queryFn, skipToken, "missing lsp service preserves skipToken");
+
   // (g.2) Browser sidebar disposer export (#61121)
   const disposeSource = [
     "class BrowserSidebarController{",
