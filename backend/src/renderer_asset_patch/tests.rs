@@ -732,10 +732,16 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
 
     // 26.1123 与 26.1201.41126 双版本面包屑锚点及新增 3 条 Issue 规则（#65144 / #65908）前置字面量校验。
     assert!(!matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom"));
-    assert!(matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom paddingInlineEnd"));
-    assert!(matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom \"--path-width\""));
+    assert!(
+        matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom paddingInlineEnd")
+    );
+    assert!(
+        matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom \"--path-width\"")
+    );
     assert!(!matcher.matches("\"lsp-configured-languages\" .configuredLanguageIds("));
-    assert!(matcher.matches("\"lsp-configured-languages\" .configuredLanguageIds( \"login-required\""));
+    assert!(
+        matcher.matches("\"lsp-configured-languages\" .configuredLanguageIds( \"login-required\"")
+    );
     assert!(!matcher.matches("workedCompletedAtMs: finalAssistantStartedAtMs:"));
     assert!(matcher.matches("workedCompletedAtMs: finalAssistantStartedAtMs: \"worked-for\""));
     assert!(!matcher.matches("{isTurnInProgress: .phase==null&&"));
