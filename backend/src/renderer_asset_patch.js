@@ -232,6 +232,7 @@
     { "allOf": ["CodexStatsigProvider.async.identity"] },
     { "allOf": ["useStatsigInternalClientFactoryAsync=function(", ".initializeAsync().catch("] },
     { "allOf": ["review.fileSource.breadcrumb.ariaLabel", "currentCSSZoom", "paddingInlineEnd"] },
+    { "allOf": ["review.fileSource.breadcrumb.ariaLabel", "currentCSSZoom", "\"--path-width\""] },
     { "allOf": ["tokenizeTimeLimit:0", "tokenizeMaxLineLength:", "cssVariablePrefix:"] },
     { "allOf": ["operationSource:\"turn_diff_analytics\"", "turn-diff-capture-start", "turn-diff-capture-complete", "visualizationSnapshot:"] },
     { "allOf": [".appServices.customAvatars.load()", "\"custom-avatars\""] },
@@ -447,7 +448,7 @@
       // 启动阶段会批量预加载数十个设置页与对话框分包，改为打开对应页面时再按需拉取。
       patched = replaceUniqueRendererGate(
         patched,
-        /function ([$A-Z_a-z][$\w]*)\(\)\{[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\.prefetch\(\),function\(\)\{for\(let [$A-Z_a-z][$\w]* of\([^;]{0,800}?\[[`"]general-settings[`"],[`"]appearance[`"],[`"]keyboard-shortcuts[`"]\]\)\)[\s\S]{0,2000}?\.then\([$A-Z_a-z][$\w]*\.bind\([$A-Z_a-z][$\w]*,[`"][^`"]+[`"]\)\)\.catch\(\(\)=>void 0\)\}\(\)\}/g,
+        /function ([$A-Z_a-z][$\w]*)\(\)\{[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\.prefetch\(\),function\(\)\{for\(let [$A-Z_a-z][$\w]* of\([^;]{0,800}?\[[`"]general-settings[`"],[`"]appearance[`"],[`"]keyboard-shortcuts[`"]\]\)\)[\s\S]{0,3200}?\.then\((?:[$A-Z_a-z][$\w]*\.bind\([$A-Z_a-z][$\w]*,[`"][^`"]+[`"]\)|\(\)=>[$A-Z_a-z][$\w]*\([`"][^`"]+[`"]\))\)\.catch\(\(\)=>void 0\)\}\(\)\}/g,
         (_match, fnName) => `function ${fnName}(){/*codey-startup-prefetch-skip*/}`,
         "startup secondary route prefetch",
       );
@@ -578,18 +579,28 @@
       !source.includes("/*codey-breadcrumb-subpixel-guard*/")
       && source.includes("review.fileSource.breadcrumb.ariaLabel")
       && source.includes("currentCSSZoom")
-      && source.includes("paddingInlineEnd")
+      && (source.includes("\"--path-width\"") || source.includes("paddingInlineEnd"))
     ) {
       // 文件预览面包屑增加 0.5px 亚像素溢出容差，并在恢复可见路径段循环之后再计算前导省略号 showRoot，防止 ResizeObserver 振荡死循环（#62669）。
-      patched = replaceUniqueRendererGate(
-        patched,
-        /,(?<overflow>[$A-Z_a-z][$\w]*)=(?<avail>[$A-Z_a-z][$\w]*)<(?<widths>[$A-Z_a-z][$\w]*)\.reduce\((?<sumFn>[$A-Z_a-z][$\w]*|\([^)]*\)=>[^,]+),0\)\?\k<widths>\.length-1:0,(?<rem>[$A-Z_a-z][$\w]*)=\k<avail>-(?<lastWidth>[$A-Z_a-z][$\w]*)-(?<ellipsisWidth>[$A-Z_a-z][$\w]*),(?<root>[$A-Z_a-z][$\w]*)=\k<overflow>>0&&\k<rem>>=0;(?<loop>for\(;\k<overflow>>0&&\k<rem>>=Math\.min\(\k<widths>\[\k<overflow>-1\],\k<ellipsisWidth>\+[$A-Z_a-z][$\w]*\);\)\k<overflow>-=1,\k<rem>-=\k<widths>\[\k<overflow>\];)(?=let [$A-Z_a-z][$\w]*=`\$\{[$A-Z_a-z][$\w]*\/(?:\()?[$A-Z_a-z][$\w]*\.currentCSSZoom)/g,
-        (...args) => {
-          const { overflow, avail, widths, sumFn, rem, lastWidth, ellipsisWidth, root, loop } = args.at(-1);
-          return `,${overflow}=/*codey-breadcrumb-subpixel-guard*/(${avail}+.5)<${widths}.reduce(${sumFn},0)?${widths}.length-1:0,${rem}=${avail}-${lastWidth}-${ellipsisWidth};${loop}let ${root}=${overflow}>0&&${rem}>=0;`;
-        },
-        "file breadcrumb resize observer guard",
-      );
+      patched = source.includes(".style.getPropertyValue(\"--path-width\")")
+        ? replaceUniqueRendererGate(
+          patched,
+          /,(?<overflow>[$A-Z_a-z][$\w]*)=(?<avail>[$A-Z_a-z][$\w]*)\+\.01<(?<total>[$A-Z_a-z][$\w]*)\?(?<widths>[$A-Z_a-z][$\w]*)\.length-1:0,(?<rem>[$A-Z_a-z][$\w]*)=\k<avail>-(?<lastWidth>[$A-Z_a-z][$\w]*)-(?<ellipsisWidth>[$A-Z_a-z][$\w]*),(?<root>[$A-Z_a-z][$\w]*)=\k<overflow>>0&&\k<rem>>=0;(?<loop>for\(;\k<overflow>>0&&\k<rem>>=Math\.min\(\k<widths>\[\k<overflow>-1\],\k<ellipsisWidth>\+[$A-Z_a-z][$\w]*\);\)\k<overflow>-=1,\k<rem>-=\k<widths>\[\k<overflow>\];)(?=let [$A-Z_a-z][$\w]*=\k<widths>\.slice\(\k<overflow>\)\.reduce\([^;]{1,80};[$A-Z_a-z][$\w]*\.style\.getPropertyValue\("--path-width"\))/g,
+          (...args) => {
+            const { overflow, avail, total, widths, rem, lastWidth, ellipsisWidth, root, loop } = args.at(-1);
+            return `,${overflow}=/*codey-breadcrumb-subpixel-guard*/${avail}+.5<${total}?${widths}.length-1:0,${rem}=${avail}-${lastWidth}-${ellipsisWidth};${loop}let ${root}=${overflow}>0&&${rem}>=0;`;
+          },
+          "file breadcrumb resize observer guard",
+        )
+        : replaceUniqueRendererGate(
+          patched,
+          /,(?<overflow>[$A-Z_a-z][$\w]*)=(?<avail>[$A-Z_a-z][$\w]*)<(?<widths>[$A-Z_a-z][$\w]*)\.reduce\((?<sumFn>[$A-Z_a-z][$\w]*|\([^)]*\)=>[^,]+),0\)\?\k<widths>\.length-1:0,(?<rem>[$A-Z_a-z][$\w]*)=\k<avail>-(?<lastWidth>[$A-Z_a-z][$\w]*)-(?<ellipsisWidth>[$A-Z_a-z][$\w]*),(?<root>[$A-Z_a-z][$\w]*)=\k<overflow>>0&&\k<rem>>=0;(?<loop>for\(;\k<overflow>>0&&\k<rem>>=Math\.min\(\k<widths>\[\k<overflow>-1\],\k<ellipsisWidth>\+[$A-Z_a-z][$\w]*\);\)\k<overflow>-=1,\k<rem>-=\k<widths>\[\k<overflow>\];)(?=let [$A-Z_a-z][$\w]*=`\$\{[$A-Z_a-z][$\w]*\/(?:\()?[$A-Z_a-z][$\w]*\.currentCSSZoom)/g,
+          (...args) => {
+            const { overflow, avail, widths, sumFn, rem, lastWidth, ellipsisWidth, root, loop } = args.at(-1);
+            return `,${overflow}=/*codey-breadcrumb-subpixel-guard*/(${avail}+.5)<${widths}.reduce(${sumFn},0)?${widths}.length-1:0,${rem}=${avail}-${lastWidth}-${ellipsisWidth};${loop}let ${root}=${overflow}>0&&${rem}>=0;`;
+          },
+          "file breadcrumb resize observer guard",
+        );
     }
     if (
       !source.includes("/*codey-turn-diff-analytics-skip*/")
@@ -607,7 +618,7 @@
       );
       patched = replaceUniqueRendererGate(
         patched,
-        /(let\[(?<diffResult>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\]=await Promise\.all\(\[)\(0,[$\w]+\.[$\w]+\)\("git"\)\.request\(\{method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics"[^{}]*\}\}\),null==[$A-Z_a-z][$\w]*\|\|![$A-Z_a-z][$\w]*\(\)\?null:\(async function\([$\w,=]+\)\{[\s\S]{0,2400}?"Failed to complete visualization turn diff snapshot",\{safe:\{\},sensitive:\{error:[$\w]+\}\}\),null\)\)\](\);if\()(?![\s\S]{0,24}null==)/g,
+        /((?:let|,)\[(?<diffResult>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\]=await Promise\.all\(\[)\(0,[$\w]+\.[$\w]+\)\("git"\)\.request\(\{method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics"[^{}]*\}\}\),null==[$A-Z_a-z][$\w]*\|\|![$A-Z_a-z][$\w]*\(\)\?null:\(async function\([$\w,=]+\)\{[\s\S]{0,2400}?"Failed to complete visualization turn diff snapshot",\{safe:\{\},sensitive:\{error:[$\w]+\}\}\),null\)\)\](\);if\()(?![\s\S]{0,24}null==)/g,
         (...args) => {
           const [, prefix, , suffix] = args;
           const { diffResult } = args.at(-1);
@@ -626,7 +637,7 @@
         patched,
         /(\{queryKey:[$A-Z_a-z][$\w]*,queryFn:\(\)=>)(?<call>[$A-Z_a-z][$\w]*\.appServices\.customAvatars\.load\(\))(?=,enabled:!0,networkMode:"always")/g,
         (_match, prefix, call) =>
-          `${prefix}/*codey-custom-avatars-slim-skip*/(globalThis.__codeyPetControlShield?.enabled?Promise.resolve([]):${call})`,
+          `${prefix}/*codey-custom-avatars-slim-skip*/(globalThis.__codeyPetControlShield?.enabled?Promise.resolve({avatarDirectory:null,avatars:[]}):${call})`,
         "custom avatars slim short-circuit",
       );
     }
@@ -780,33 +791,50 @@
       // thread/start and prewarm requests bind the selected Codey route before
       // they reach the app server. Keep the live client so MCP reload can send
       // config/mcpServer/reload without walking the React tree.
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(enqueueRequest\(([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*=>\{this\.dispatchMessage\?\.\([`"]mcp-request[`"],\{request:[$A-Z_a-z][$\w]*,hostId:this\.hostId,[\s\S]{0,1500}?widget:\4\?\.widget\}\)\},[$A-Z_a-z][$\w]*=null,([$A-Z_a-z][$\w]*)\)\{if\(\6\?\.aborted\)return Promise\.reject\([^;]{0,200}\);)let /g,
-        (_match, prefix, methodName, paramsName) =>
-          `${prefix}let __codeyGuard=globalThis.__codeyModelWhitelistPatch?.guardOutgoingRequest?.(this,${methodName},${paramsName},()=>this.enqueueRequest(...arguments));if(__codeyGuard)return __codeyGuard;(globalThis.__codeyAppServerRequestClients??(globalThis.__codeyAppServerRequestClients=new Map)).set(this.hostId,this);let __codeyRoute=globalThis.__codeyModelWhitelistPatch?.rewriteOutgoingMessage?.({type:\`mcp-request\`,hostId:this.hostId,request:{method:${methodName},params:${paramsName}}});if(__codeyRoute?.request){if(globalThis.__codeyModelWhitelistPatch?.isBlockedOutgoingMessage?.(__codeyRoute)){globalThis.__codeyModelWhitelistPatch?.notifyBlockedOutgoingMessage?.(__codeyRoute);return Promise.reject(Error(\`Codey blocked cross-provider model request\`))}${methodName}=__codeyRoute.request.method??${methodName},${paramsName}=__codeyRoute.request.params??${paramsName}}let `,
-        "app server request route preflight",
-      );
+      if (!patched.includes("let __codeyRoute=globalThis.__codeyModelWhitelistPatch?.rewriteOutgoingMessage")) {
+        patched = replaceUniqueRendererGate(
+          patched,
+          /(enqueueRequest\(([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*=>\{this\.dispatchMessage\?\.\([`"]mcp-request[`"],\{request:[$A-Z_a-z][$\w]*,hostId:this\.hostId,[\s\S]{0,1500}?widget:\4\?\.widget\}\)\},[$A-Z_a-z][$\w]*=null,([$A-Z_a-z][$\w]*)\)\{if\(\6\?\.aborted\)return Promise\.reject\([^;]{0,200}\);)let /g,
+          (_match, prefix, methodName, paramsName) =>
+            `${prefix}let __codeyGuard=globalThis.__codeyModelWhitelistPatch?.guardOutgoingRequest?.(this,${methodName},${paramsName},()=>this.enqueueRequest(...arguments));if(__codeyGuard)return __codeyGuard;(globalThis.__codeyAppServerRequestClients??(globalThis.__codeyAppServerRequestClients=new Map)).set(this.hostId,this);let __codeyRoute=globalThis.__codeyModelWhitelistPatch?.rewriteOutgoingMessage?.({type:\`mcp-request\`,hostId:this.hostId,request:{method:${methodName},params:${paramsName}}});if(__codeyRoute?.request){if(globalThis.__codeyModelWhitelistPatch?.isBlockedOutgoingMessage?.(__codeyRoute)){globalThis.__codeyModelWhitelistPatch?.notifyBlockedOutgoingMessage?.(__codeyRoute);return Promise.reject(Error(\`Codey blocked cross-provider model request\`))}${methodName}=__codeyRoute.request.method??${methodName},${paramsName}=__codeyRoute.request.params??${paramsName}}let `,
+          "app server request route preflight",
+        );
+      }
       // AppServerRequestClient runs the preflight before createRequest assigns
       // an id. Register the concrete request afterwards so the reply can
       // confirm the thread's actual runtime provider and selected route.
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(let\{request:([$A-Z_a-z][$\w]*),promise:[$A-Z_a-z][$\w]*\}=this\.createRequest\([^;]{1,256}\);)/g,
-        (_match, createRequest, requestName) =>
-          `${createRequest}globalThis.__codeyModelWhitelistPatch?.trackOutgoingMessage?.({type:\`mcp-request\`,hostId:this.hostId,request:${requestName}});`,
-        "app server request identity tracking",
-      );
+      if (!patched.includes("globalThis.__codeyModelWhitelistPatch?.trackOutgoingMessage")) {
+        patched = replaceUniqueRendererGate(
+          patched,
+          /(let\{request:([$A-Z_a-z][$\w]*),promise:[$A-Z_a-z][$\w]*\}=this\.createRequest\([^;]{1,256}\);)/g,
+          (_match, createRequest, requestName) =>
+            `${createRequest}globalThis.__codeyModelWhitelistPatch?.trackOutgoingMessage?.({type:\`mcp-request\`,hostId:this.hostId,request:${requestName}});`,
+          "app server request identity tracking",
+        );
+      }
       // Promise consumers update React Query before the diagnostic response
       // event runs. Rewrite model/list at the resolver boundary so the native
       // result can never replace Codey's current route catalog.
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(([$A-Z_a-z][$\w]*)\.resolve\()([$A-Z_a-z][$\w]*)(\),this\.emitRequestLifecycleEvent\(\{type:[`"]completed[`"],hostId:this\.hostId,method:\2\.method)/g,
-        (_match, prefix, requestName, resultName, suffix) =>
-          `${prefix}${resultName}=globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult?.(${requestName}.method,${resultName},this.hostId)??${resultName}${suffix}`,
-        "app server model result rewrite",
-      );
+      if (!patched.includes("globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult")) {
+        patched = /"completed"===[$A-Z_a-z][$\w]*\.type\?[$A-Z_a-z][$\w]*\.resolve\(/.test(patched)
+          ? replaceUniqueRendererGate(
+            patched,
+            /("completed"===(?<outcome>[$A-Z_a-z][$\w]*)\.type\?(?<req>[$A-Z_a-z][$\w]*)\.resolve\()(\k<outcome>\.result)(\):\k<req>\.reject\([$A-Z_a-z][$\w]*\),this\.emitRequestLifecycleEvent\(\{\.\.\.\k<outcome>,id:[$A-Z_a-z][$\w]*,endedAtMs:[$A-Z_a-z][$\w]*,hostId:this\.hostId,method:\k<req>\.method)/g,
+            (...args) => {
+              const [, prefix, , , resultExpr, suffix] = args;
+              const { req } = args.at(-1);
+              return `${prefix}${resultExpr}=globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult?.(${req}.method,${resultExpr},this.hostId)??${resultExpr}${suffix}`;
+            },
+            "app server model result rewrite",
+          )
+          : replaceUniqueRendererGate(
+            patched,
+            /(([$A-Z_a-z][$\w]*)\.resolve\()([$A-Z_a-z][$\w]*)(\),this\.emitRequestLifecycleEvent\(\{type:[`"]completed[`"],hostId:this\.hostId,method:\2\.method)/g,
+            (_match, prefix, requestName, resultName, suffix) =>
+              `${prefix}${resultName}=globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult?.(${requestName}.method,${resultName},this.hostId)??${resultName}${suffix}`,
+            "app server model result rewrite",
+          );
+      }
     }
     if (
       source.includes("Desktop host did not provide its AppServerManager service")

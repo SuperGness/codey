@@ -61,7 +61,7 @@ test("rspack request client keeps route, identity and model result gates in one 
   const source = [
     'class C{async sendRequest(e,t,n){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");return this.enqueueRequest(e,t,n)}',
     'enqueueRequest(e,t,n,r=t=>{this.dispatchMessage?.("mcp-request",{request:t,hostId:this.hostId,retainResponse:void 0,source:n?.source,timeoutMs:n?.timeoutMs,widget:n?.widget})},i=null,a){if(a?.aborted)return Promise.reject(new DOMException("App-server request cancelled","AbortError"));let s=1;log("mcp_request_enqueued");let{request:o,promise:l}=this.createRequest(e,t,n,i);r(o);return l}',
-    'onResult(e,t){let r=this.requestPromises.get(e);r.resolve(t),this.emitRequestLifecycleEvent({type:"completed",hostId:this.hostId,method:r.method,id:e})}}',
+    'settleRequest(e,t,n,r,i){"completed"===r.type?t.resolve(r.result):t.reject(i),this.emitRequestLifecycleEvent({...r,id:e,endedAtMs:n,hostId:this.hostId,method:t.method})}}',
   ].join("");
   const patched = patch(source);
   for (const marker of [
@@ -71,19 +71,128 @@ test("rspack request client keeps route, identity and model result gates in one 
     "globalThis.__codeyModelRequestSourceGateInstalled=true",
   ]) assert.ok(patched.includes(marker), marker);
   assert.equal(patch(patched), null, "the patch is idempotent");
-  // Pre-aborted requests reject before running route preflight.
+  // Pre-aborted requests reject before running route preflight, and settleRequest rewrites both resolve and lifecycle payload.
   let guardCalled = false;
-  globalThis.__codeyModelWhitelistPatch = {
-    guardOutgoingRequest: () => { guardCalled = true; return null; },
-  };
-  const C = Function("log", `${patched};return C`)(() => {});
-  const client = new C();
-  client.hostId = "local";
-  await assert.rejects(
-    client.enqueueRequest("model/list", {}, undefined, undefined, null, { aborted: true }),
-    /cancelled/,
-  );
-  assert.equal(guardCalled, false);
+  const rewriteCalls = [];
+  try {
+    globalThis.__codeyModelWhitelistPatch = {
+      guardOutgoingRequest: () => { guardCalled = true; return null; },
+      rewriteIncomingResult: (method, result, hostId) => {
+        rewriteCalls.push({ method, result, hostId });
+        return { data: [{ id: "rewritten-model" }] };
+      },
+    };
+    const C = Function("log", `${patched};return C`)(() => {});
+    const client = new C();
+    client.hostId = "local";
+    const lifecycleEvents = [];
+    client.emitRequestLifecycleEvent = (event) => lifecycleEvents.push(event);
+    await assert.rejects(
+      client.enqueueRequest("model/list", {}, undefined, undefined, null, { aborted: true }),
+      /cancelled/,
+    );
+    assert.equal(guardCalled, false);
+    let resolvedValue = null;
+    client.settleRequest(
+      "req-1",
+      { method: "model/list", resolve: (value) => { resolvedValue = value; }, reject: () => { throw Error("unexpected reject"); } },
+      1234,
+      { type: "completed", result: { data: [{ id: "native-model" }] } },
+      null,
+    );
+    assert.deepEqual(rewriteCalls, [{ method: "model/list", result: { data: [{ id: "native-model" }] }, hostId: "local" }]);
+    assert.deepEqual(resolvedValue, { data: [{ id: "rewritten-model" }] });
+    assert.deepEqual(lifecycleEvents, [{
+      type: "completed",
+      result: { data: [{ id: "rewritten-model" }] },
+      id: "req-1",
+      endedAtMs: 1234,
+      hostId: "local",
+      method: "model/list",
+    }]);
+    let rejectedErr = null;
+    const failure = Error("boom");
+    client.settleRequest(
+      "req-2",
+      { method: "model/list", resolve: () => { throw Error("unexpected resolve"); }, reject: (err) => { rejectedErr = err; } },
+      1235,
+      { type: "failed" },
+      failure,
+    );
+    assert.equal(rejectedErr, failure);
+    assert.equal(rewriteCalls.length, 1);
+  } finally {
+    delete globalThis.__codeyModelWhitelistPatch;
+  }
+  assert.deepEqual(logs, []);
+
+  // Partial sub-gate mismatch: re-running patch() must not re-inject already applied sibling sub-gates.
+  const partial = await installPatch();
+  const nativeConsoleError = console.error;
+  console.error = () => {};
+  try {
+    const partialSource = [
+      'class C{async sendRequest(e,t,n){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");return this.enqueueRequest(e,t,n)}',
+      'enqueueRequest(e,t,n,r=t=>{this.dispatchMessage?.("mcp-request",{request:t,hostId:this.hostId,retainResponse:void 0,source:n?.source,timeoutMs:n?.timeoutMs,widget:n?.widget})},i=null,a){if(a?.aborted)return Promise.reject(new DOMException("App-server request cancelled","AbortError"));let s=1;log("mcp_request_enqueued");let{request:o,promise:l}=this.createRequest(e,t,n,i);r(o);return l}',
+      'settleRequest(e,t){t.resolve(e)}}',
+    ].join("");
+    const partialUrl = "app://-/assets/async/55123.deadbeef01.js";
+    const firstPass = partial.patch(partialSource, partialUrl);
+    assert.ok(firstPass);
+    assert.equal(firstPass.includes("globalThis.__codeyModelRequestSourceGateInstalled=true"), false);
+    assert.equal(firstPass.includes("globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult"), false);
+    const routeMarker = "let __codeyRoute=globalThis.__codeyModelWhitelistPatch?.rewriteOutgoingMessage";
+    const trackMarker = "globalThis.__codeyModelWhitelistPatch?.trackOutgoingMessage";
+    assert.equal(firstPass.split(routeMarker).length - 1, 1);
+    assert.equal(firstPass.split(trackMarker).length - 1, 1);
+    assert.equal(partial.patch(firstPass, partialUrl), null, "second pass must not duplicate prior sub-gates");
+    assert.equal(firstPass.split(routeMarker).length - 1, 1);
+    assert.equal(firstPass.split(trackMarker).length - 1, 1);
+    assert.ok(partial.logs.some((entry) => entry.operation === "renderer_patch:app server model result rewrite"));
+  } finally {
+    console.error = nativeConsoleError;
+  }
+});
+
+test("rspack request client retains legacy onResult model result rewrite", async () => {
+  const { logs, patch } = await installPatch();
+  const legacySource = [
+    'class C{async sendRequest(e,t,n){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");return this.enqueueRequest(e,t,n)}',
+    'enqueueRequest(e,t,n,r=t=>{this.dispatchMessage?.("mcp-request",{request:t,hostId:this.hostId,retainResponse:void 0,source:n?.source,timeoutMs:n?.timeoutMs,widget:n?.widget})},i=null,a){if(a?.aborted)return Promise.reject(new DOMException("App-server request cancelled","AbortError"));let s=1;log("mcp_request_enqueued");let{request:o,promise:l}=this.createRequest(e,t,n,i);r(o);return l}',
+    'onResult(e,t){let r=this.requestPromises.get(e);r.resolve(t),this.emitRequestLifecycleEvent({type:"completed",hostId:this.hostId,method:r.method,id:e})}}',
+  ].join("");
+  const patched = patch(legacySource);
+  for (const marker of [
+    "let __codeyRoute=globalThis.__codeyModelWhitelistPatch?.rewriteOutgoingMessage",
+    "globalThis.__codeyModelWhitelistPatch?.trackOutgoingMessage",
+    "globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult",
+    "globalThis.__codeyModelRequestSourceGateInstalled=true",
+  ]) assert.ok(patched.includes(marker), marker);
+  assert.equal(patch(patched), null, "legacy onResult patch is idempotent");
+  const rewriteCalls = [];
+  try {
+    globalThis.__codeyModelWhitelistPatch = {
+      rewriteIncomingResult: (method, result, hostId) => {
+        rewriteCalls.push({ method, result, hostId });
+        return { data: [{ id: "rewritten-legacy-model" }] };
+      },
+    };
+    const C = Function("log", `${patched};return C`)(() => {});
+    const client = new C();
+    client.hostId = "local";
+    let resolvedValue = null;
+    const lifecycleEvents = [];
+    client.requestPromises = new Map([
+      ["req-legacy", { method: "model/list", resolve: (value) => { resolvedValue = value; } }],
+    ]);
+    client.emitRequestLifecycleEvent = (event) => lifecycleEvents.push(event);
+    client.onResult("req-legacy", { data: [{ id: "native-legacy-model" }] });
+    assert.deepEqual(rewriteCalls, [{ method: "model/list", result: { data: [{ id: "native-legacy-model" }] }, hostId: "local" }]);
+    assert.deepEqual(resolvedValue, { data: [{ id: "rewritten-legacy-model" }] });
+    assert.deepEqual(lifecycleEvents, [{ type: "completed", hostId: "local", method: "model/list", id: "req-legacy" }]);
+  } finally {
+    delete globalThis.__codeyModelWhitelistPatch;
+  }
   assert.deepEqual(logs, []);
 });
 
@@ -393,9 +502,11 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   assert.equal(spy.s, 1);
   assert.equal(appended.length, 0);
 
-  // 3. Startup secondary route prefetch: e_() becomes a no-op without prefetching settings/dialog chunks.
+  // 3. Startup secondary route prefetch: e_() becomes a no-op even across >2000 chars and arrow `.then(()=>t("..."))`.
   const prefetchUrl = "app://-/assets/async/55935.5583618e49.js";
-  const prefetchSource = 'function e_(){ea.x.prefetch(),function(){for(let e of(O.B.prefetch(),["general-settings","appearance","keyboard-shortcuts"]))(0,en.OU)(e).catch(()=>void 0);Promise.all([t.e(1),t.e(2)]).then(t.bind(t,"njHN")).catch(()=>void 0)}()}';
+  const prefetchPadding = "t.e(100).catch(()=>void 0);".repeat(90);
+  assert.ok(prefetchPadding.length > 2000);
+  const prefetchSource = `function e_(){ea.x.prefetch(),function(){for(let e of(O.B.prefetch(),["general-settings","appearance","keyboard-shortcuts"]))(0,en.OU)(e).catch(()=>void 0);${prefetchPadding}Promise.all([t.e(1),t.e(2)]).then(()=>t("njHN")).catch(()=>void 0)}()}`;
   const patchedPrefetch = patch(prefetchSource, prefetchUrl);
   assert.ok(patchedPrefetch?.includes("/*codey-startup-prefetch-skip*/"));
   assert.equal(patch(patchedPrefetch, prefetchUrl), null);
@@ -404,7 +515,7 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
     { x: { prefetch() { prefetchCalls += 1; } } },
     { B: { prefetch() { prefetchCalls += 1; } } },
     { OU: async () => { prefetchCalls += 1; } },
-    { e() { prefetchCalls += 1; return Promise.resolve(); }, bind() {} },
+    Object.assign(() => { prefetchCalls += 1; }, { e() { prefetchCalls += 1; return Promise.resolve(); }, bind() {} }),
   );
   assert.equal(prefetchCalls, 0);
 
@@ -786,9 +897,9 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   const breadcrumbSource = [
     'const label="review.fileSource.breadcrumb.ariaLabel";',
     "function compute(avail,trailWidths,ellipsisW,sepW,zoom){",
-    "let e={currentCSSZoom:zoom,style:{paddingInlineEnd:\"\"}};",
+    'let props=new Map(),e={currentCSSZoom:zoom,style:{getPropertyValue:k=>props.get(k)??"",setProperty:(k,v)=>props.set(k,v)}};',
     "let state={first:0,showRoot:!1,empty:!1};",
-    "let i=10,a=avail,s=[...trailWidths,ellipsisW,sepW],[o,l]=s.splice(-2),u=s.at(-1)??0,d=a<Math.min(u,l),c=a<s.reduce((x,y)=>x+y,0)?s.length-1:0,p=a-u-o,h=c>0&&p>=0;for(;c>0&&p>=Math.min(s[c-1],o+l);)c-=1,p-=s[c];let f=`${i/(e.currentCSSZoom||1)}px`;e.style.paddingInlineEnd!==f&&(e.style.paddingInlineEnd=f),(t=>{state=t(state)})(e=>e.first===c&&e.showRoot===h&&e.empty===d?e:{first:c,showRoot:h,empty:d});",
+    'let d=avail,s=[...trailWidths,ellipsisW,sepW],[o,l]=s.splice(-2),u=s.at(-1)??0,p=s.reduce((x,y)=>x+y,0),f=d<Math.min(u,l),c=d+.01<p?s.length-1:0,g=d-u-o,h=c>0&&g>=0;for(;c>0&&g>=Math.min(s[c-1],o+l);)c-=1,g-=s[c];let v=s.slice(c).reduce((x,y)=>x+y,0),w=`${v/(e.currentCSSZoom||1)}px`;e.style.getPropertyValue("--path-width")!==w&&e.style.setProperty("--path-width",w),(t=>{state=t(state)})(e=>e.first===c&&e.showRoot===h&&e.empty===f?e:{first:c,showRoot:h,empty:f});',
     "return state}",
   ].join("");
   const patchedBreadcrumb = patch(breadcrumbSource, mainChunkUrl);
@@ -796,9 +907,9 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   assert.equal(patch(patchedBreadcrumb, mainChunkUrl), null);
   const computeBreadcrumb = Function(`${patchedBreadcrumb};return compute`)();
   assert.deepEqual(
-    computeBreadcrumb(99.8, [40, 60], 12, 8, 1),
+    computeBreadcrumb(99.7, [40, 60], 12, 8, 1),
     { first: 0, showRoot: false, empty: false },
-    "0.2px subpixel rounding difference does not trigger false overflow",
+    "0.3px subpixel rounding difference does not trigger false overflow",
   );
   assert.deepEqual(
     computeBreadcrumb(84, [40, 45], 12, 8, 1),
@@ -808,7 +919,7 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   assert.deepEqual(
     computeBreadcrumb(70, [35, 30, 30], 12, 8, 1),
     { first: 1, showRoot: false, empty: false },
-    "when restored segment borrows ellipsis space (p < 0), showRoot must turn off to prevent overflow",
+    "when restored segment borrows ellipsis space (g < 0), showRoot must turn off to prevent overflow",
   );
   assert.deepEqual(
     computeBreadcrumb(75, [35, 30, 30], 12, 8, 1),
@@ -816,11 +927,45 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
     "genuinely truncated path with room for ellipsis displays showRoot",
   );
 
+  // (a.2) Legacy 26.1123 file breadcrumb paddingInlineEnd layout (#62669)
+  const legacyBreadcrumbSource = [
+    'const label="review.fileSource.breadcrumb.ariaLabel";',
+    "function compute(avail,trailWidths,ellipsisW,sepW,zoom){",
+    "let e={currentCSSZoom:zoom,style:{paddingInlineEnd:\"\"}};",
+    "let state={first:0,showRoot:!1,empty:!1};",
+    "let i=10,a=avail,s=[...trailWidths,ellipsisW,sepW],[o,l]=s.splice(-2),u=s.at(-1)??0,d=a<Math.min(u,l),c=a<s.reduce((x,y)=>x+y,0)?s.length-1:0,p=a-u-o,h=c>0&&p>=0;for(;c>0&&p>=Math.min(s[c-1],o+l);)c-=1,p-=s[c];let f=`${i/(e.currentCSSZoom||1)}px`;e.style.paddingInlineEnd!==f&&(e.style.paddingInlineEnd=f),(t=>{state=t(state)})(e=>e.first===c&&e.showRoot===h&&e.empty===d?e:{first:c,showRoot:h,empty:d});",
+    "return state}",
+  ].join("");
+  const patchedLegacyBreadcrumb = patch(legacyBreadcrumbSource, mainChunkUrl);
+  assert.ok(patchedLegacyBreadcrumb?.includes("/*codey-breadcrumb-subpixel-guard*/"));
+  assert.equal(patch(patchedLegacyBreadcrumb, mainChunkUrl), null);
+  const computeLegacyBreadcrumb = Function(`${patchedLegacyBreadcrumb};return compute`)();
+  assert.deepEqual(
+    computeLegacyBreadcrumb(99.8, [40, 60], 12, 8, 1),
+    { first: 0, showRoot: false, empty: false },
+    "legacy 26.1123 0.2px subpixel rounding difference does not trigger false overflow",
+  );
+  assert.deepEqual(
+    computeLegacyBreadcrumb(84, [40, 45], 12, 8, 1),
+    { first: 0, showRoot: false, empty: false },
+    "legacy 26.1123 recovery loop restores all segments with showRoot=false",
+  );
+  assert.deepEqual(
+    computeLegacyBreadcrumb(70, [35, 30, 30], 12, 8, 1),
+    { first: 1, showRoot: false, empty: false },
+    "legacy 26.1123 restored segment borrowing ellipsis turns showRoot off",
+  );
+  assert.deepEqual(
+    computeLegacyBreadcrumb(75, [35, 30, 30], 12, 8, 1),
+    { first: 1, showRoot: true, empty: false },
+    "legacy 26.1123 genuinely truncated path keeps showRoot=true",
+  );
+
   // (c) Turn diff analytics full-repo Git snapshot short-circuit (#54955)
   const turnDiffSource = [
     "async function runTurnDiff(gitReq,visStart,visDone,analytics,retain){",
-    'let ctx={capture:async function(e,t,n,r,i,a){try{return await (0,gitReq.V)("git").request({method:"turn-diff-capture-start",params:{baseTurnId:i,checkpointKey:r,cwd:n,hostConfig:t,operationSource:"turn_diff_analytics",turnId:a}})}catch(e){return console.warn("Failed to start turn diff analytics capture",{safe:{},sensitive:{error:e}}),null}}(1,2,"/repo","k","b","t1"),visualizationSnapshot:(async function(e,t){return await visStart()})(1,2).catch(e=>(console.warn("Failed to start visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))};',
-    'let[u,c]=await Promise.all([ctx.capture,ctx.visualizationSnapshot]);let[p,h]=await Promise.all([(0,gitReq.V)("git").request({method:"turn-diff-capture-complete",params:{capture:u??"forced",hostConfig:2,operationSource:"turn_diff_analytics",retainCheckpoint:retain()}}),null==c||!retain()?null:(async function(e,t,n=null,r){return await visDone()})(1,c).catch(e=>(console.warn("Failed to complete visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))]);if(!retain())return"not-retained";if("error"===p.diff.type)return analytics();return"sent"}',
+    'let ctx={sessionStartDiff:"start",capture:async function(e,t,n,r,i,a){try{return await (0,gitReq.V)("git").request({method:"turn-diff-capture-start",params:{baseTurnId:i,checkpointKey:r,cwd:n,hostConfig:t,operationSource:"turn_diff_analytics",turnId:a}})}catch(e){return console.warn("Failed to start turn diff analytics capture",{safe:{},sensitive:{error:e}}),null}}(1,2,"/repo","k","b","t1"),visualizationSnapshot:(async function(e,t){return await visStart()})(1,2).catch(e=>(console.warn("Failed to start visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))};',
+    'let[u,c]=await Promise.all([ctx.capture,ctx.visualizationSnapshot]);let{sessionStartDiff:k}=ctx,[p,h]=await Promise.all([(0,gitReq.V)("git").request({method:"turn-diff-capture-complete",params:{capture:u??"forced",hostConfig:2,operationSource:"turn_diff_analytics",retainCheckpoint:retain()}}),null==c||!retain()?null:(async function(e,t,n=null,r){return await visDone()})(1,c).catch(e=>(console.warn("Failed to complete visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))]);if(!retain())return"not-retained";if("error"===p.diff.type)return analytics();return k??"sent"}',
   ].join("");
   const patchedTurnDiff = patch(turnDiffSource, mainChunkUrl);
   assert.ok(patchedTurnDiff?.includes("/*codey-turn-diff-analytics-skip*/"));
@@ -848,16 +993,16 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   let rpcLoads = 0;
   const queryDef = Function(`${patchedAvatars};return buildQuery`)()(
     (_atom, factory) => factory(),
-    { appServices: { customAvatars: { load: async () => { rpcLoads += 1; return [{ id: "custom:1" }]; } } } },
+    { appServices: { customAvatars: { load: async () => { rpcLoads += 1; return { avatarDirectory: "/avatars", avatars: [{ id: "custom:1" }] }; } } } },
     null,
     Infinity,
   );
   try {
     globalThis.__codeyPetControlShield = { enabled: true };
-    assert.deepEqual(await queryDef.queryFn(), []);
+    assert.deepEqual(await queryDef.queryFn(), { avatarDirectory: null, avatars: [] });
     assert.equal(rpcLoads, 0);
     globalThis.__codeyPetControlShield = { enabled: false };
-    assert.deepEqual(await queryDef.queryFn(), [{ id: "custom:1" }]);
+    assert.deepEqual(await queryDef.queryFn(), { avatarDirectory: "/avatars", avatars: [{ id: "custom:1" }] });
     assert.equal(rpcLoads, 1);
   } finally {
     delete globalThis.__codeyPetControlShield;

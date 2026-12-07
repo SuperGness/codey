@@ -730,6 +730,10 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(matcher.matches(".appServices.customAvatars.load() \"custom-avatars\""));
     assert!(matcher.matches("bluetooth_signal_ready hands_free Microphone input ended"));
 
+    assert!(!matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom"));
+    assert!(matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom paddingInlineEnd"));
+    assert!(matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom \"--path-width\""));
+
     // JS 与 CSS 规则互不误命中。
     assert!(!matcher.matches_asset(
         "app://-/assets/1.aaaaaaaa.js",
