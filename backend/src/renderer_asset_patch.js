@@ -83,6 +83,8 @@
     "electron-desktop-features-changed",
     "onDismissImageGenerationLimit:",
     "\"lsp-configured-languages\"",
+    "workedCompletedAtMs:",
+    "{isTurnInProgress:",
   ];
   const rendererGateFailureExcerpts = (source) => {
     const excerpts = [];
@@ -244,7 +246,9 @@
     { "allOf": ["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"] },
     { "allOf": ["isComputerUseGateEnabled:", "areRequiredFeaturesEnabled:", "windows_computer_use"] },
     { "allOf": ["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"] },
-    { "allOf": ["\"lsp-configured-languages\"", ".configuredLanguageIds(", "\"login-required\""] }
+    { "allOf": ["\"lsp-configured-languages\"", ".configuredLanguageIds(", "\"login-required\""] },
+    { "allOf": ["workedCompletedAtMs:", "finalAssistantStartedAtMs:", "\"worked-for\""] },
+    { "allOf": ["{isTurnInProgress:", ".phase==null&&", ".requestUserInputAsync==null"] }
   ]/*end-codey-renderer-patch-rules*/;
   const jsRendererPatchRules = rendererPatchRules.filter((rule) => rule.kind !== "css");
   const hostedTurnCall = "(globalThis.__codeyModelWhitelistPatch?.hostedTurnCall??((t,m,...a)=>t[m](...a)))";
@@ -705,6 +709,38 @@
           return `${prefix};/*codey-lsp-durable-host-skip*/if("connected"!==${getFn}(${connVar}.state$)&&${isDurable}(${host}))return{queryKey:["lsp-configured-languages",${host},"offline"],queryFn:null==${lspVar}?${skipToken}:()=>[],staleTime:1/0};let `;
         },
         "durable host lsp configured languages skip",
+      );
+    }
+    if (
+      !source.includes("/*codey-inprogress-null-phase-worked-guard*/")
+      && source.includes("workedCompletedAtMs:")
+      && source.includes("finalAssistantStartedAtMs:")
+      && source.includes("\"worked-for\"")
+    ) {
+      // 回合进行中不对缺少 phase 标记的自定义模型流式消息提前插入 worked-for 分隔，避免每次工具调用前折叠闪烁（#65908）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(if\("in_progress"===[$A-Z_a-z][$\w]*\)\{[\s\S]{0,260}?"final_answer"===(?<msg>[$A-Z_a-z][$\w]*)\.phase)\|\|[$A-Z_a-z][$\w]*===[$A-Z_a-z][$\w]*\.length-1&&null==\k<msg>\.phase&&!\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\(\k<msg>\)(?=\)\)return [$A-Z_a-z][$\w]*;return [$A-Z_a-z][$\w]*\.length\})/g,
+        (_match, prefix) => `${prefix}/*codey-inprogress-null-phase-worked-guard*/`,
+        "in-progress null-phase worked-for guard",
+      );
+    }
+    if (
+      !source.includes("/*codey-inprogress-null-phase-collapse-guard*/")
+      && source.includes("{isTurnInProgress:")
+      && source.includes(".phase==null&&")
+      && source.includes(".requestUserInputAsync==null")
+    ) {
+      // 回合进行中禁止将缺少 phase 标记的流式消息提前判定为最终回答完成折叠，回合结束后照常折叠（#65908）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(\{isTurnInProgress:(?<isInProgress>[$A-Z_a-z][$\w]*),assistantItem:(?<lastMsg>[$A-Z_a-z][$\w]*),[\s\S]{0,360}?\),[$A-Z_a-z][$\w]*=\([$A-Z_a-z][$\w]*\|\|)(?<nullBranch>[$A-Z_a-z][$\w]*&&\k<lastMsg>\?\.phase==null&&\k<lastMsg>\?\.delivery!=="async"&&\k<lastMsg>\?\.requestUserInputAsync==null)(?=\)&&)/g,
+        (...args) => {
+          const [, prefix] = args;
+          const { nullBranch, isInProgress } = args.at(-1);
+          return `${prefix}/*codey-inprogress-null-phase-collapse-guard*/!${isInProgress}&&${nullBranch}`;
+        },
+        "in-progress null-phase collapse guard",
       );
     }
     if (

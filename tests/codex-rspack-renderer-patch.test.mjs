@@ -1195,6 +1195,61 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   });
   assert.equal(noLspDurable.queryFn, skipToken, "missing lsp service preserves skipToken");
 
+  // (g.1c) In-progress null-phase worked-for and collapse guards (#65908)
+  const workedSource = [
+    'const KIND="worked-for";',
+    "function splitIdx(e,t,n){",
+    "let meta={workedCompletedAtMs:1,finalAssistantStartedAtMs:0,kind:KIND};",
+    'if("in_progress"===e){for(let i=0,r;i<t.length;i++)if(r=t[i],"assistant"===r.type&&("final_answer"===r.phase||i===t.length-1&&null==r.phase&&!(0,n.X)(r)))return i;return t.length}',
+    "return meta.finalAssistantStartedAtMs}",
+  ].join("");
+  const patchedWorked = patch(workedSource, mainChunkUrl);
+  assert.ok(patchedWorked?.includes("/*codey-inprogress-null-phase-worked-guard*/"));
+  assert.equal(patch(patchedWorked, mainChunkUrl), null);
+  new vm.Script(patchedWorked);
+  const splitIdx = Function(`${patchedWorked};return splitIdx`)();
+  assert.equal(
+    splitIdx("in_progress", [{ type: "assistant", phase: null }], { X: () => false }),
+    1,
+    "in-progress null-phase message must not trigger premature worked-for split",
+  );
+  assert.equal(
+    splitIdx("in_progress", [{ type: "assistant", phase: "final_answer" }], { X: () => false }),
+    0,
+    "explicit final_answer phase still splits while in progress",
+  );
+  assert.equal(
+    splitIdx("completed", [{ type: "assistant", phase: null }], { X: () => false }),
+    0,
+    "completed turn falls through normally",
+  );
+
+  const collapseSource = [
+    "function shouldCollapse({isTurnInProgress:e,assistantItem:t,hasSteps:n}){",
+    'let r=Boolean(t?.phase==="final_answer"),i=(r||n&&t?.phase==null&&t?.delivery!=="async"&&t?.requestUserInputAsync==null)&&!0;',
+    "return i}",
+  ].join("");
+  const patchedCollapse = patch(collapseSource, mainChunkUrl);
+  assert.ok(patchedCollapse?.includes("/*codey-inprogress-null-phase-collapse-guard*/"));
+  assert.equal(patch(patchedCollapse, mainChunkUrl), null);
+  new vm.Script(patchedCollapse);
+  const shouldCollapse = Function(`${patchedCollapse};return shouldCollapse`)();
+  assert.equal(
+    shouldCollapse({ isTurnInProgress: true, assistantItem: { phase: null, delivery: "sync", requestUserInputAsync: null }, hasSteps: true }),
+    false,
+    "in-progress null-phase message must not collapse prematurely",
+  );
+  assert.equal(
+    shouldCollapse({ isTurnInProgress: false, assistantItem: { phase: null, delivery: "sync", requestUserInputAsync: null }, hasSteps: true }),
+    true,
+    "completed turn with null-phase message collapses normally",
+  );
+  assert.equal(
+    shouldCollapse({ isTurnInProgress: true, assistantItem: { phase: "final_answer", delivery: "sync", requestUserInputAsync: null }, hasSteps: true }),
+    true,
+    "explicit final_answer message still collapses during turn",
+  );
+
   // (g.2) Browser sidebar disposer export (#61121)
   const disposeSource = [
     "class BrowserSidebarController{",
