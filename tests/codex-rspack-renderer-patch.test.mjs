@@ -1028,6 +1028,28 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
     "legacy 26.1123 genuinely truncated path keeps showRoot=true",
   );
 
+  // (a.3) 26.1204 CSS-grid file breadcrumb layout (#62669)
+  const gridBreadcrumbSource = [
+    'const label="review.fileSource.breadcrumb.ariaLabel";',
+    "function compute(avail,trailWidths,ellipsisW,sepW,zoom){",
+    'let props=new Map(),n={style:{getPropertyValue:k=>props.get(k)??"",setProperty:(k,v)=>props.set(k,v)}},t={currentCSSZoom:zoom},Q=(x,y)=>x+y;',
+    'let a=ellipsisW,s=sepW,o=[...trailWidths],u=0,d=avail,c=o.at(-1)??0,p=o.reduce(Q,0),h=d+.01<p,f=d+.01<Math.min(p,a),g=h&&d+.01>=Math.min(c,a)+s,_=h?g?s:a:0,I=h?o.length-1:0,v=d-c-_+.01;for(;I>0&&v>=Math.min(o[I-1],s);)I-=1,v-=o[I];let y=o.slice(I).reduce(Q,_);let E=`${p+u+.01}px`;n.style.getPropertyValue("--path-width")!==E&&n.style.setProperty("--path-width",E);',
+    "return{first:I,collapsed:h,showSeparator:g,empty:f,suffixWidth:y}}",
+  ].join("");
+  const patchedGridBreadcrumb = patch(gridBreadcrumbSource, mainChunkUrl);
+  assert.ok(patchedGridBreadcrumb?.includes("/*codey-breadcrumb-subpixel-guard*/"));
+  assert.equal(patch(patchedGridBreadcrumb, mainChunkUrl), null);
+  new vm.Script(patchedGridBreadcrumb);
+  const computeGridBreadcrumb = Function(`${patchedGridBreadcrumb};return compute`)();
+  assert.deepEqual(
+    computeGridBreadcrumb(99.7, [40, 60], 12, 20, 1),
+    { first: 0, collapsed: false, showSeparator: false, empty: false, suffixWidth: 100 },
+    "26.1204 0.3px subpixel rounding difference does not trigger false collapse",
+  );
+  const overflowGrid = computeGridBreadcrumb(85, [40, 60], 12, 20, 1);
+  assert.equal(overflowGrid.collapsed, true, "26.1204 genuine overflow still collapses");
+  assert.equal(overflowGrid.first, 1);
+
   // (c) Turn diff analytics full-repo Git snapshot short-circuit (#54955)
   const turnDiffSource = [
     "async function runTurnDiff(gitReq,visStart,visDone,analytics,retain){",
