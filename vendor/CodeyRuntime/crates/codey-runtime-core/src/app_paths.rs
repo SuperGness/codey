@@ -223,7 +223,7 @@ pub fn find_macos_codex_app(search_roots: &[PathBuf]) -> Option<PathBuf> {
 
 pub fn find_macos_codex_app_default() -> Option<PathBuf> {
     let mut roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
+    if let Some(home) = crate::std_ext::directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
         roots.push(home.join("Applications"));
     }
     find_macos_codex_app(&roots)

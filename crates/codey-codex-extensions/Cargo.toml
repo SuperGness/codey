@@ -7,13 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
-chrono.workspace = true
-fs2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 toml_edit = { workspace = true, features = ["serde"] }
-uuid.workspace = true
 zip.workspace = true
-serde_yaml = "0.9"

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 
 pub(super) const PATCH_RULES_START: &str = "/*codey-renderer-patch-rules*/";
 pub(super) const PATCH_RULES_END: &str = "/*end-codey-renderer-patch-rules*/";

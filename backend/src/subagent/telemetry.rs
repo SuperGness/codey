@@ -7,10 +7,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 use super::api::{TokenUsage, TraceContext};
 
@@ -163,7 +162,7 @@ impl<'a> TraceRecorder<'a> {
             file.flush().context("刷新子代理 trace 失败")?;
             Ok(())
         })();
-        let _ = FileExt::unlock(&lock);
+        let _ = (&lock).unlock();
         write_result
     }
 
@@ -299,7 +298,7 @@ pub(crate) fn clear_trace_log_at(state_root: &Path) -> std::result::Result<u64, 
             .map_err(|error| format!("清空子代理追踪日志失败：{error}"))?;
         Ok(prev_len)
     })();
-    let _ = FileExt::unlock(&lock_file);
+    let _ = (&lock_file).unlock();
     result
 }
 
@@ -391,7 +390,7 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        held_lock.lock_exclusive().unwrap();
+        held_lock.lock().unwrap();
 
         let trace = TraceContext::new(None);
         let event = SubagentTraceEvent::new(
@@ -411,7 +410,7 @@ mod tests {
         assert!(format!("{error:#}").contains("遥测已丢弃"));
         assert!(!trace_file(temp.path()).exists());
 
-        FileExt::unlock(&held_lock).unwrap();
+        (&held_lock).unlock().unwrap();
         TraceRecorder::new(temp.path()).record(&event).unwrap();
         assert_eq!(
             fs::read_to_string(trace_file(temp.path()))

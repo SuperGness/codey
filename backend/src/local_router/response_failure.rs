@@ -14,8 +14,8 @@ impl ResponseRetryAdvice {
         let delay = if let Ok(seconds) = value.parse::<u64>() {
             Duration::from_secs(seconds)
         } else {
-            let deadline = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-            (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now())
+            let deadline = crate::chrono::DateTime::parse_from_rfc2822(value).ok()?;
+            (deadline.with_timezone(&crate::chrono::Utc) - crate::chrono::Utc::now())
                 .to_std()
                 .unwrap_or_default()
         };
@@ -436,7 +436,7 @@ mod tests {
         };
         assert!((1900..=2000).contains(&advice("2").unwrap().remaining_ms()));
         assert_eq!(advice("0").unwrap().remaining_ms(), 0);
-        let future = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+        let future = (crate::chrono::Utc::now() + crate::chrono::Duration::seconds(30)).to_rfc2822();
         assert!((28000..=30000).contains(&advice(&future).unwrap().remaining_ms()));
         assert_eq!(
             advice("Wed, 21 Oct 2015 07:28:00 GMT")

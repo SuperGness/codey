@@ -13,7 +13,7 @@ pub(super) async fn invoke(state: &Arc<AppState>, args: &Value) -> Result<Value,
     if state.is_shutting_down() || state.restart_in_progress.load(Ordering::Acquire) {
         return Err("Codey 正在退出或重启，请稍后重新操作".into());
     }
-    let user_home = directories::BaseDirs::new()
+    let user_home = crate::directories::BaseDirs::new()
         .ok_or("无法确定当前用户目录")?
         .home_dir()
         .to_path_buf();

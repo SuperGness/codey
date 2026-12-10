@@ -178,7 +178,7 @@ pub(super) async fn start_official_account_login(state: &Arc<AppState>) -> Resul
     .await
     .map_err(|error| format!("{error:#}"))?;
     let auth_url = session.auth_url.clone();
-    let login_id = uuid::Uuid::new_v4().to_string();
+    let login_id = crate::uuid::Uuid::new_v4().to_string();
     state
         .official_account_logins
         .lock()
@@ -289,7 +289,7 @@ pub(super) async fn start_official_account_siwc(
     .await
     .map_err(|error| format!("{error:#}"))?;
     let auth_url = session.auth_url.clone();
-    let login_id = uuid::Uuid::new_v4().to_string();
+    let login_id = crate::uuid::Uuid::new_v4().to_string();
     state
         .official_siwc_logins
         .lock()

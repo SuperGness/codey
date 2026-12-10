@@ -403,7 +403,7 @@ mod native {
         }
 
         let mut shortcuts = Vec::new();
-        if let Some(user_dirs) = directories::UserDirs::new()
+        if let Some(user_dirs) = crate::directories::UserDirs::new()
             && let Some(desktop) = user_dirs.desktop_dir()
         {
             shortcuts.push(desktop.join("Codey.lnk"));

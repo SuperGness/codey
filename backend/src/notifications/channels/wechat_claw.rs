@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 use super::{NotificationChannelAdapter, bounded_remote_message, redact_secret, redact_url};
 use crate::notifications::formatting::{format_duration, format_timestamp, plain_text_value};

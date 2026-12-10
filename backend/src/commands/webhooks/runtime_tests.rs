@@ -528,7 +528,7 @@ async fn watcher_refreshes_waiting_before_recovery_and_delivers_appended_failure
     writeln!(
         file,
         "{}",
-        json!({"type":"event_msg", "timestamp":chrono::Utc::now().to_rfc3339(),
+        json!({"type":"event_msg", "timestamp":crate::chrono::Utc::now().to_rfc3339(),
         "payload":{"type":"task_complete","turn_id":"turn","error":"test failure"}})
     )
     .unwrap();
@@ -629,9 +629,9 @@ async fn assert_native_new_session_delivery(commit_delay: Duration, two_database
         };
         for record in [
             json!({"type":"session_meta", "payload":{"id":session_id, "thread_source":"user"}}),
-            json!({"type":"event_msg", "timestamp":chrono::Utc::now().to_rfc3339(),
+            json!({"type":"event_msg", "timestamp":crate::chrono::Utc::now().to_rfc3339(),
                 "payload":{"type":"task_started","turn_id":"new-turn"}}),
-            json!({"type":"event_msg", "timestamp":chrono::Utc::now().to_rfc3339(),
+            json!({"type":"event_msg", "timestamp":crate::chrono::Utc::now().to_rfc3339(),
                 "payload":{"type":"task_complete","turn_id":"new-turn","error":error}}),
         ] {
             writeln!(writer, "{record}").unwrap();

@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 use tempfile::TempDir;
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 use super::*;
 use crate::config::RouteRequestLogConfig;
@@ -729,7 +729,7 @@ fn scenario_6_toctou_replacement_relock_symlink_escape_and_rescan_idempotency() 
 
     // (c) 插件日志锁被进程持有
     let lock_file = File::create(gamma_logs.join("plugin.log.lock")).unwrap();
-    fs2::FileExt::lock_exclusive(&lock_file).unwrap();
+    (&lock_file).lock().unwrap();
 
     // (d) 扫描后新产生的文件（不在快照内，必须留到下次扫描）
     let newly_created = patch_dir.join(format!("{tag}-400.44444444.js"));
@@ -760,7 +760,7 @@ fn scenario_6_toctou_replacement_relock_symlink_escape_and_rescan_idempotency() 
         b"gamma-history"
     );
 
-    let _ = fs2::FileExt::unlock(&lock_file);
+    let _ = (&lock_file).unlock();
     drop(lock_file);
 
     // 再次扫描不会重复累计已删除的 file_keep_unchanged，但会发现残留与新增的缓存文件
@@ -1162,7 +1162,6 @@ fn deleted_session_history_is_removed_and_database_space_reclaimed() {
 #[cfg(unix)]
 #[test]
 fn codex_alias_dirs_respect_process_locks_and_never_follow_links() {
-    use fs2::FileExt;
 
     let sb = TestSandbox::new("0.5.0");
     let target = sb.user_project_dir.join("codex-binary");
@@ -1180,7 +1179,7 @@ fn codex_alias_dirs_respect_process_locks_and_never_follow_links() {
         .write(true)
         .open(running.join(".lock"))
         .unwrap();
-    held.lock_exclusive().unwrap();
+    held.lock().unwrap();
 
     let (report, snapshot) = scan_storage_cleanup(
         "scan-arg0".to_string(),
@@ -1209,7 +1208,7 @@ fn codex_alias_dirs_respect_process_locks_and_never_follow_links() {
     assert!(!exited.exists());
     assert!(running.join("apply_patch").exists());
     assert_eq!(fs::read(&target).unwrap(), b"binary");
-    FileExt::unlock(&held).unwrap();
+    (&held).unlock().unwrap();
 }
 
 // 受保护条目的手动删除：未二次确认时忽略；确认后只删除可强制删除的部分，引用中的备份和已登记会话保留

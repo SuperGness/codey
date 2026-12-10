@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 use reqwest::Client;
 use serde_json::{Value, json};
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 use super::AppState;
 use crate::codex_config::codex_home;

@@ -70,7 +70,7 @@ impl Uploads {
                 if chunk.offset != 0 || self.files.len() >= MAX_UPLOADS {
                     return Err("插件包上传起点无效或正在处理的文件过多，请稍后重试".into());
                 }
-                let id = uuid::Uuid::new_v4().to_string();
+                let id = crate::uuid::Uuid::new_v4().to_string();
                 let file = tempfile::Builder::new()
                     .prefix("codey-import-")
                     .suffix(".codey-plugin")

@@ -1031,7 +1031,7 @@ fn reset_credits_next_expiry(summary: &Value, now: u64) -> Option<u64> {
 fn reset_credit_timestamp(value: &Value) -> Option<u64> {
     let timestamp = if let Some(text) = value.as_str() {
         let trimmed = text.trim();
-        match chrono::DateTime::parse_from_rfc3339(trimmed) {
+        match crate::chrono::DateTime::parse_from_rfc3339(trimmed) {
             Ok(datetime) => datetime.timestamp(),
             Err(_) => trimmed.parse::<f64>().ok()?.round() as i64,
         }
@@ -1726,7 +1726,7 @@ mod tests {
         let snapshot = parse_account_usage(&value, 1_700_000_000).unwrap();
         let credits = snapshot.reset_credits.unwrap();
         assert_eq!(credits.available_count, 2);
-        let expected = chrono::DateTime::parse_from_rfc3339("2027-01-14T15:03:00Z")
+        let expected = crate::chrono::DateTime::parse_from_rfc3339("2027-01-14T15:03:00Z")
             .unwrap()
             .timestamp() as u64;
         assert_eq!(credits.next_expires_at, Some(expected));

@@ -26,7 +26,7 @@ impl LaunchJournal {
             .write(true)
             .open(directory.join("environment.lock"))
             .context("打开 Windows 包启动状态锁失败")?;
-        fs2::FileExt::try_lock_exclusive(&lock)
+        (&lock).try_lock()
             .context("另一个 Codey 会话正在处理 Windows 包启动设置，请稍后重试")?;
         Ok(Self {
             path: directory.join("pending.json"),
@@ -61,7 +61,7 @@ impl LaunchJournal {
 impl Drop for LaunchJournal {
     fn drop(&mut self) {
         // Unix 上复制或被子进程继承的句柄可能延长锁的寿命，因此主动解锁。
-        let _ = fs2::FileExt::unlock(&self.lock);
+        let _ = (&self.lock).unlock();
     }
 }
 
@@ -84,13 +84,13 @@ enum ResumeFeedbackState {
 }
 
 struct ResumeFeedback {
-    id: uuid::Uuid,
+    id: crate::uuid::Uuid,
     path: PathBuf,
 }
 
 impl ResumeFeedback {
     fn new(directory: &Path) -> Result<Self> {
-        let id = uuid::Uuid::new_v4();
+        let id = crate::uuid::Uuid::new_v4();
         let path = resume_feedback_path(directory, id);
         crate::fs_util::atomic_write_private(
             &path,
@@ -106,7 +106,7 @@ impl Drop for ResumeFeedback {
     }
 }
 
-fn resume_feedback_path(directory: &Path, id: uuid::Uuid) -> PathBuf {
+fn resume_feedback_path(directory: &Path, id: crate::uuid::Uuid) -> PathBuf {
     directory.join(format!("resume-{id}.json"))
 }
 
@@ -183,7 +183,7 @@ pub(super) async fn wait_for_resume_failure(path: Option<PathBuf>) -> anyhow::Er
 pub(crate) fn resume_windows_packaged_thread(
     process_id: u32,
     thread_id: u32,
-    launch_id: uuid::Uuid,
+    launch_id: crate::uuid::Uuid,
     path: &Path,
 ) -> Result<()> {
     anyhow::ensure!(
@@ -591,7 +591,7 @@ fn windows_short_parent_path(path: &Path) -> PathBuf {
 fn build_debugger_command(
     executable: &Path,
     feedback_path: &Path,
-    feedback_id: uuid::Uuid,
+    feedback_id: crate::uuid::Uuid,
 ) -> Vec<u16> {
     let mut command = vec![u16::from(b'"')];
     command.extend(encode_path_utf16(executable));
@@ -987,7 +987,7 @@ mod tests {
 
     #[test]
     fn debugger_command_keeps_resume_state_file_name_and_terminates() {
-        let id = uuid::Uuid::parse_str("37f4f759-55f1-4b66-a45d-160644fe20d4").unwrap();
+        let id = crate::uuid::Uuid::parse_str("37f4f759-55f1-4b66-a45d-160644fe20d4").unwrap();
         let command = build_debugger_command(
             Path::new(r"C:\Program Files\Codey\codey.exe"),
             Path::new(
@@ -1028,7 +1028,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn debugger_command_never_carries_a_verbatim_prefix() {
-        let id = uuid::Uuid::parse_str("37f4f759-55f1-4b66-a45d-160644fe20d4").unwrap();
+        let id = crate::uuid::Uuid::parse_str("37f4f759-55f1-4b66-a45d-160644fe20d4").unwrap();
         let command = build_debugger_command(
             Path::new(r"C:\Program Files\Codey\codey.exe"),
             &windows_command_line_path(Path::new(

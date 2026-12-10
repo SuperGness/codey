@@ -208,9 +208,9 @@ impl Drop for BusyGuard {
     }
 }
 
-static PLUGINS: OnceLock<arc_swap::ArcSwap<Vec<Arc<LifecyclePlugin>>>> = OnceLock::new();
-fn plugins() -> &'static arc_swap::ArcSwap<Vec<Arc<LifecyclePlugin>>> {
-    PLUGINS.get_or_init(|| arc_swap::ArcSwap::from_pointee(Vec::new()))
+static PLUGINS: OnceLock<crate::arc_swap::ArcSwap<Vec<Arc<LifecyclePlugin>>>> = OnceLock::new();
+fn plugins() -> &'static crate::arc_swap::ArcSwap<Vec<Arc<LifecyclePlugin>>> {
+    PLUGINS.get_or_init(|| crate::arc_swap::ArcSwap::from_pointee(Vec::new()))
 }
 
 /// 与 [`LifecycleRequest::new`] 同一快照源：测试优先 `TEST_PLUGINS`，否则 ArcSwap。

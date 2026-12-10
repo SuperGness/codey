@@ -26,19 +26,15 @@ path = "src/bin/codey-fastctx.rs"
 
 [dependencies]
 anyhow.workspace = true
-arc-swap.workspace = true
 base64.workspace = true
 bytes.workspace = true
-chrono.workspace = true
 codey-runtime-core = { path = "../vendor/CodeyRuntime/crates/codey-runtime-core" }
 codey-plugin-sdk = { path = "../crates/codey-plugin-sdk" }
 codey-codex-extensions = { path = "../crates/codey-codex-extensions" }
 libloading.workspace = true
 zip.workspace = true
 tempfile.workspace = true
-directories.workspace = true
 fastctx = { git = "https://github.com/yc-duan/fastctx", rev = "22b40ea324a186a921dfe38c205e3ffacdf6546d", default-features = false }
-fs2.workspace = true
 futures-util.workspace = true
 http-body = "1"
 hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"], default-features = false }
@@ -50,16 +46,13 @@ ring = "0.17"
 rusqlite = { workspace = true, features = ["functions", "hooks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
-semver.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
-sha2.workspace = true
 socket2 = { version = "0.6.5", features = ["all"] }
 tokio = { workspace = true, features = ["io-std", "io-util", "net", "signal", "sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite.workspace = true
 toml_edit.workspace = true
-uuid.workspace = true
 webpki-roots = "1"
 zstd = { version = "0.13", default-features = false }
 

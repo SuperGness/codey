@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 use super::WebhookConfig;
 use super::normalize::*;

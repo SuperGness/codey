@@ -7,11 +7,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
-use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 
 // Rollout JSONL lives under date-sharded folders; archived threads move to the
 // sibling folder but keep the same rollout-<timestamp>-<thread-id>.jsonl name.
@@ -284,7 +283,7 @@ fn lock_message_deletes(home: &Path) -> Result<MessageDeleteLock> {
     let file = options
         .open(&path)
         .with_context(|| format!("打开消息删除墓碑锁失败：{}", path.display()))?;
-    file.lock_exclusive()
+    file.lock()
         .with_context(|| format!("获取消息删除墓碑锁失败：{}", path.display()))?;
     Ok(MessageDeleteLock {
         _file: file,
@@ -1083,7 +1082,7 @@ fn rewrite_if_unchanged(
             .read(true)
             .write(true)
             .open(destination)?;
-        current.try_lock_exclusive()?;
+        current.try_lock()?;
         let mut buffer = [0; 64 * 1024];
         let mut offset = 0;
         loop {
@@ -1174,7 +1173,7 @@ fn recover_rollout_write(destination: &Path) -> Result<()> {
         .read(true)
         .write(true)
         .open(destination)?;
-    file.try_lock_exclusive()?;
+    file.try_lock()?;
     anyhow::ensure!(
         rollout_identity(&file.metadata()?) == recovery.identity,
         "会话文件身份已变化，保留恢复记录以供检查"

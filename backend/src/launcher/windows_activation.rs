@@ -154,7 +154,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("launch.lock");
         let lock = std::fs::File::create(&path).unwrap();
-        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        (&lock).try_lock().unwrap();
         // Unix 上并发启动的子进程可能在 exec 前继承文件锁。
         let inherited_lock = lock.try_clone().unwrap();
         let contender = std::fs::File::open(&path).unwrap();
@@ -171,7 +171,7 @@ mod tests {
             },
             move || {
                 // 与 LaunchJournal::drop 一致，在复制的句柄仍存在时主动解锁。
-                fs2::FileExt::unlock(&lock)?;
+                (&lock).unlock()?;
                 drop(lock);
                 Ok(())
             },
@@ -180,12 +180,12 @@ mod tests {
         let error = response.await.unwrap().unwrap_err();
         assert!(!error.is::<IntegrationFailure>());
         assert!(!task.is_finished());
-        assert!(fs2::FileExt::try_lock_exclusive(&contender).is_err());
+        assert!((&contender).try_lock().is_err());
         alive.store(true, Ordering::Release);
         complete.send(Ok(42)).unwrap();
         task.await.unwrap().unwrap();
         assert!(!alive.load(Ordering::Acquire));
-        fs2::FileExt::try_lock_exclusive(&contender).unwrap();
+        (&contender).try_lock().unwrap();
         drop(inherited_lock);
     }
 

@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -734,7 +733,7 @@ fn cleanup_old_quarantines(session_dir: &Path) -> Result<()> {
 
 impl Drop for LedgerStore {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.lock);
+        let _ = (&self.lock).unlock();
     }
 }
 

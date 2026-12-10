@@ -1,12 +1,53 @@
 use crate::fsutil;
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+fn generate_audit_uuid_v4() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut b = [0u8; 16];
+    let filled = {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut b))
+                .is_ok()
+        }
+        #[cfg(windows)]
+        {
+            #[link(name = "advapi32")]
+            unsafe extern "system" {
+                fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
+            }
+            unsafe { SystemFunction036(b.as_mut_ptr(), b.len() as u32) != 0 }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    };
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        b[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
+        b[8..].copy_from_slice(&(seq ^ (u64::from(std::process::id()) << 32)).to_le_bytes());
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
 
 pub struct Change {
     pub path: PathBuf,
@@ -67,7 +108,7 @@ pub fn lock(paths: &[PathBuf]) -> Result<Locks> {
             options.mode(0o600);
         }
         let file = options.open(path)?;
-        file.lock_exclusive()?;
+        file.lock()?;
         files.push(file);
     }
     Ok(Locks { _files: files })
@@ -122,7 +163,7 @@ fn commit_with_apply(
     for c in &changes {
         ensure!(c.matches_before()?, "文件已被其他程序修改，操作未提交");
     }
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = generate_audit_uuid_v4();
     audit(data, &id, operation, changes.len(), "prepared")?;
     let mut applied = 0;
     let result = (|| -> Result<()> {

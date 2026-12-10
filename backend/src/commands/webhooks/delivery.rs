@@ -5,7 +5,7 @@ use super::*;
 use crate::notifications::outbox::{DeliveryOutcome, DeliveryTarget, Outbox, OutboxDelivery};
 
 pub(super) fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    crate::chrono::Utc::now().timestamp_millis()
 }
 
 pub(super) async fn outbox(state: &AppState) -> Result<Outbox, String> {

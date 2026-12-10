@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 use super::{AppShutdownReason, AppState, argument, optional_argument, string_argument};
 use crate::codex_config::codex_home;
@@ -78,7 +78,7 @@ async fn build_roots_from_state(state: &AppState) -> Result<StorageCleanupRoots,
             .any(|existing| candidate.starts_with(existing) || existing.starts_with(&candidate));
         (!overlaps).then_some(candidate)
     };
-    let (legacy_codey_dir, fastctx_dir) = directories::BaseDirs::new()
+    let (legacy_codey_dir, fastctx_dir) = crate::directories::BaseDirs::new()
         .map(|base| {
             (
                 distinct_real_dir(base.home_dir().join(".codey")),

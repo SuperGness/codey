@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 #[cfg(target_os = "windows")]
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 
 const UPDATE_HELPER_FLAG: &str = "--codey-install-update";
 #[cfg(target_os = "windows")]
@@ -429,7 +429,7 @@ pub(crate) fn spawn_update_installer(
     cleanup_previous_update_helpers(update_dir);
     let helper_path = update_dir.join(format!(
         "{UPDATE_HELPER_FILE_PREFIX}{}.exe",
-        uuid::Uuid::new_v4().simple()
+        crate::uuid::Uuid::new_v4().simple()
     ));
     std::fs::copy(&executable, &helper_path)
         .map_err(|error| format!("创建原生更新助手失败：{error}"))?;
@@ -915,7 +915,7 @@ fn restart_codey(invocation: &UpdateHelperInvocation, log_path: &Path) -> Result
 fn append_update_log(log_path: &Path, message: &str) {
     use std::io::Write;
 
-    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let timestamp = crate::chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
     if let Ok(mut log) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

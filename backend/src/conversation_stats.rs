@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 
 use crate::route_request_log::{RouteRequestLogEntry, SessionGenerationTotals};
 
@@ -554,7 +554,7 @@ mod tests {
             requested_service_tier: None,
             service_tier: None,
             schema_version: 1,
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id: crate::uuid::Uuid::new_v4().to_string(),
             trace_id: "trace".into(),
             timestamp_unix_ms: 1_000,
             provider: None,

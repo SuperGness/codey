@@ -36,14 +36,157 @@ impl PluginContext {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LocalDateTime {
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    millis: u16,
+    offset_seconds: i32,
+}
+
+fn local_now() -> LocalDateTime {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis() as u16;
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const i8,
+        }
+        unsafe extern "C" {
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        let ptr = unsafe { localtime_r(&secs, tm.as_mut_ptr()) };
+        if !ptr.is_null() {
+            let tm = unsafe { tm.assume_init() };
+            return LocalDateTime {
+                year: tm.tm_year + 1900,
+                month: (tm.tm_mon + 1).clamp(1, 12) as u8,
+                day: tm.tm_mday.clamp(1, 31) as u8,
+                hour: tm.tm_hour.clamp(0, 23) as u8,
+                minute: tm.tm_min.clamp(0, 59) as u8,
+                second: tm.tm_sec.clamp(0, 59) as u8,
+                millis,
+                offset_seconds: tm.tm_gmtoff as i32,
+            };
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[repr(C)]
+        struct TzInfo {
+            bias: i32,
+            standard_name: [u16; 32],
+            standard_date: SystemTimeWin,
+            standard_bias: i32,
+            daylight_name: [u16; 32],
+            daylight_date: SystemTimeWin,
+            daylight_bias: i32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+            fn GetTimeZoneInformation(lp_tz: *mut TzInfo) -> u32;
+        }
+        let mut st = std::mem::MaybeUninit::<SystemTimeWin>::zeroed();
+        let mut tz = std::mem::MaybeUninit::<TzInfo>::zeroed();
+        unsafe {
+            GetLocalTime(st.as_mut_ptr());
+            let tz_id = GetTimeZoneInformation(tz.as_mut_ptr());
+            let st = st.assume_init();
+            let tz = tz.assume_init();
+            let total_bias_min = tz.bias
+                + match tz_id {
+                    1 => tz.standard_bias,
+                    2 => tz.daylight_bias,
+                    _ => 0,
+                };
+            return LocalDateTime {
+                year: i32::from(st.year),
+                month: st.month as u8,
+                day: st.day as u8,
+                hour: st.hour as u8,
+                minute: st.minute as u8,
+                second: st.second as u8,
+                millis: st.milliseconds,
+                offset_seconds: -total_bias_min * 60,
+            };
+        }
+    }
+    // UTC fallback
+    let days = secs.div_euclid(86_400);
+    let sec_of_day = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+    let year = (y + i64::from(month <= 2)) as i32;
+    LocalDateTime {
+        year,
+        month,
+        day,
+        hour: (sec_of_day / 3_600) as u8,
+        minute: ((sec_of_day % 3_600) / 60) as u8,
+        second: (sec_of_day % 60) as u8,
+        millis,
+        offset_seconds: 0,
+    }
+}
+
 /// 带本地时区与毫秒的标准时间，供文件日志和插件事件复用。
 pub fn timestamp_rfc3339() -> String {
-    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
+    let t = local_now();
+    let sign = if t.offset_seconds < 0 { '-' } else { '+' };
+    let abs = t.offset_seconds.unsigned_abs();
+    let off_h = abs / 3600;
+    let off_m = (abs % 3600) / 60;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}{}{:02}:{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second, t.millis, sign, off_h, off_m
+    )
 }
 
 /// Local log timestamp in the compact format used by plugin.log and events.
 pub fn timestamp_log() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    let t = local_now();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
 }
 
 /// 有界事件日志；目录必须由宿主预先创建，不创建或重建目录。
@@ -79,7 +222,7 @@ pub fn append_log(directory: &std::path::Path, name: &str, event: &str) -> Resul
         .truncate(false)
         .open(lock_path)
         .map_err(|e| e.to_string())?;
-    fs2::FileExt::try_lock_exclusive(&lock)
+    lock.try_lock()
         .map_err(|e| format!("日志写入被占用或无法锁定: {e}"))?;
     let timestamp = timestamp_log();
     let line = format!("{timestamp} {}\n", event.replace(['\r', '\n'], " "));
@@ -279,7 +422,7 @@ mod tests {
             .truncate(false)
             .open(root.path().join("plugin.log.lock"))
             .unwrap();
-        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        lock.lock().unwrap();
         assert!(append_log(root.path(), "plugin.log", "blocked").is_err());
         assert_eq!(fs::metadata(&current).unwrap().len(), 1024 * 1024);
         assert!(!root.path().join("plugin.log.1").exists());

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::Context;
-use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
+use crate::chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use codey_runtime_core::app_paths::{codex_app_version, resolve_codex_app_dir_with_saved};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -617,9 +617,9 @@ fn with_log_file_lock<T>(
     #[cfg(unix)]
     options.mode(0o600);
     let lock_file = options.open(lock_path)?;
-    fs2::FileExt::lock_exclusive(&lock_file)?;
+    (&lock_file).lock()?;
     let result = action();
-    let unlock_result = fs2::FileExt::unlock(&lock_file);
+    let unlock_result = (&lock_file).unlock();
     match (result, unlock_result) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), _) => Err(error),
@@ -1118,7 +1118,7 @@ mod tests {
         // 单元测试进程已被隔离到临时状态目录，不会写入用户的真实日志。
         assert!(
             !error_log_path().starts_with(
-                directories::BaseDirs::new()
+                crate::directories::BaseDirs::new()
                     .unwrap()
                     .home_dir()
                     .join(".codex-session-delete")

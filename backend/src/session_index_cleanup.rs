@@ -88,13 +88,11 @@ impl CleanupLock {
         }
         fs::create_dir(&path)
             .with_context(|| format!("会话索引清理锁已存在：{}", path.display()))?;
-        fs::write(
-            path.join("owner.json"),
-            serde_json::to_vec(&json!({
-                "pid": std::process::id(),
-                "startedAt": timestamp_millis(),
-            }))?,
-        )?;
+        let owner_bytes = serde_json::to_vec(&json!({
+            "pid": std::process::id(),
+            "startedAt": timestamp_millis(),
+        }))?;
+        crate::fs_util::atomic_write_private_with_parent(&path.join("owner.json"), &owner_bytes)?;
         Ok(Self { path })
     }
 }

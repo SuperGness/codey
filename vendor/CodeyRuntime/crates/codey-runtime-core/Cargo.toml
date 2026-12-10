@@ -6,18 +6,14 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-directories.workspace = true
 futures-util.workspace = true
-fs2.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 tokio-tungstenite.workspace = true
 toml_edit.workspace = true
-uuid.workspace = true
 zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]

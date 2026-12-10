@@ -40,9 +40,9 @@ impl NativeUpdateUi {
         latest_version: &str,
         release_notes: Option<&str>,
     ) -> Result<bool, String> {
-        let rollback = semver::Version::parse(latest_version)
+        let rollback = crate::semver::Version::parse(latest_version)
             .ok()
-            .zip(semver::Version::parse(current_version).ok())
+            .zip(crate::semver::Version::parse(current_version).ok())
             .is_some_and(|(target, current)| target < current);
         let prompt = if rollback {
             UpdatePrompt {

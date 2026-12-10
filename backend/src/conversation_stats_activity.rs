@@ -1,7 +1,7 @@
 //! 原生事件中的轮次、生成步骤和工具计时。按追加位置读取，避免轮询重复扫描历史。
 use super::{ConversationStatsSnapshot, LastTurnStatsSnapshot, normalize_session_id};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
@@ -67,12 +67,12 @@ struct TurnActivity {
 }
 
 fn record_timestamp(record: &Value) -> Option<u64> {
-    let timestamp = chrono::DateTime::parse_from_rfc3339(record["timestamp"].as_str()?).ok()?;
+    let timestamp = crate::chrono::DateTime::parse_from_rfc3339(record["timestamp"].as_str()?).ok()?;
     u64::try_from(timestamp.timestamp_millis()).ok()
 }
 
 fn record_turn_time(record: &Value) -> Option<TurnStartTime> {
-    let timestamp = chrono::DateTime::parse_from_rfc3339(record["timestamp"].as_str()?).ok()?;
+    let timestamp = crate::chrono::DateTime::parse_from_rfc3339(record["timestamp"].as_str()?).ok()?;
     Some((
         u64::try_from(timestamp.timestamp()).ok()?,
         timestamp.timestamp_subsec_nanos(),
@@ -440,7 +440,7 @@ mod tests {
     fn total_turn_count_stays_bounded_and_rejects_old_replayed_events() {
         let mut activity = Activity::default();
         for index in 0..10_000 {
-            let timestamp = chrono::DateTime::from_timestamp(1_792_281_600 + index, 0)
+            let timestamp = crate::chrono::DateTime::from_timestamp(1_792_281_600 + index, 0)
                 .unwrap()
                 .to_rfc3339();
             activity.record(&json!({"type":"event_msg","timestamp":timestamp,"payload":{"type":"task_started","turn_id":format!("turn-{index}")}}), "own");
@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(activity.turn_count.value(), Some(10_000));
         assert_eq!(activity.turn_count.recent.len(), MAX_RECENT_TURNS);
         assert_eq!(activity.recent_turn_ids.len(), MAX_RECENT_TURNS);
-        let timestamp = chrono::DateTime::from_timestamp(1_792_281_600, 0)
+        let timestamp = crate::chrono::DateTime::from_timestamp(1_792_281_600, 0)
             .unwrap()
             .to_rfc3339();
         activity.record(&json!({"type":"event_msg","timestamp":timestamp,"payload":{"type":"task_started","turn_id":"turn-0"}}), "own");

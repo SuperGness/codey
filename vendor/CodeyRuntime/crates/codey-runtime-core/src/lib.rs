@@ -11,6 +11,7 @@ pub mod model_suffix;
 pub mod paths;
 pub mod plugin_marketplace;
 pub mod ports;
+pub mod std_ext;
 #[cfg(any(windows, test))]
 mod windows_integration;
 

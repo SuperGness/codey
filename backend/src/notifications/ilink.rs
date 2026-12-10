@@ -6,7 +6,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 pub(crate) fn random_wechat_uin() -> String {
     let uuid = Uuid::new_v4();

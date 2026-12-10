@@ -1,6 +1,7 @@
 //! Independent, filesystem-based Codex extension management. No process execution.
 mod fsutil;
 mod mcp;
+mod simple_yaml;
 mod skill_cache;
 mod skill_config;
 mod skills;

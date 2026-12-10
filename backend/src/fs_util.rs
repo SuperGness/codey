@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 
 pub(crate) fn timestamp_millis() -> u128 {
     SystemTime::now()
@@ -31,11 +31,25 @@ pub(crate) fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// `try_lock_*` 失败是否表示锁被其他进程占用（Windows 的 LockFileEx 以
-/// ERROR_LOCK_VIOLATION 报告，fs2 已按平台封装）。
-pub(crate) fn file_lock_is_contended(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+pub(crate) trait LockContentionError {
+    fn is_contended(&self) -> bool;
+}
+
+impl LockContentionError for std::io::Error {
+    fn is_contended(&self) -> bool {
+        self.kind() == std::io::ErrorKind::WouldBlock
+    }
+}
+
+impl LockContentionError for std::fs::TryLockError {
+    fn is_contended(&self) -> bool {
+        matches!(self, std::fs::TryLockError::WouldBlock)
+    }
+}
+
+/// `try_lock` 失败是否表示锁被其他进程占用。
+pub(crate) fn file_lock_is_contended(error: &impl LockContentionError) -> bool {
+    error.is_contended()
 }
 
 /// 在超时范围内重试独占锁，最后一次等待不超过剩余时间。
@@ -49,16 +63,16 @@ pub(crate) fn acquire_exclusive_lock_with_timeout(
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     loop {
-        match fs2::FileExt::try_lock_exclusive(file) {
+        match file.try_lock() {
             Ok(()) => return Ok(()),
-            Err(error) if file_lock_is_contended(&error) => {
+            Err(std::fs::TryLockError::WouldBlock) => {
                 let elapsed = started.elapsed();
                 if elapsed >= timeout {
                     anyhow::bail!(timeout_msg());
                 }
                 std::thread::sleep(retry.min(timeout.saturating_sub(elapsed)));
             }
-            Err(error) => return Err(error).with_context(&lock_err_msg),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error).with_context(&lock_err_msg),
         }
     }
 }
@@ -142,7 +156,7 @@ pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codey".to_string());
-    parent.join(format!(".{file_name}.codey-{}.tmp", uuid::Uuid::new_v4()))
+    parent.join(format!(".{file_name}.codey-{}.tmp", crate::uuid::Uuid::new_v4()))
 }
 
 /// 把写好的同目录临时文件替换到目标位置。Windows 文件占用导致替换失败时，
@@ -412,7 +426,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        fs2::FileExt::try_lock_exclusive(&first).unwrap();
+        (&first).try_lock().unwrap();
 
         let acquire = || {
             acquire_exclusive_lock_with_timeout(
@@ -425,9 +439,9 @@ mod tests {
             )
         };
         assert_eq!(acquire().unwrap_err().to_string(), "lock timeout");
-        fs2::FileExt::unlock(&first).unwrap();
+        (&first).unlock().unwrap();
         acquire().unwrap();
-        fs2::FileExt::unlock(&second).unwrap();
+        (&second).unlock().unwrap();
     }
 
     #[test]

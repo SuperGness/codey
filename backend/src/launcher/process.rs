@@ -765,7 +765,7 @@ const WINDOWS_CLI_RUNTIME_FILES: [&str; 4] = [
 
 #[cfg(any(windows, test))]
 fn sha256_file(path: &std::path::Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
+    use crate::sha2::{Digest, Sha256};
     use std::io::Read;
 
     let mut file = std::fs::File::open(path)
@@ -1023,7 +1023,7 @@ fn publish_windows_staged_runtime(
     // hides it from `metadata`. The staging tree is already verified, so launch
     // from a sibling instead of dropping every runtime constraint.
     if staged_runtime_ready(staging, sources) {
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let suffix = crate::uuid::Uuid::new_v4().simple().to_string();
         let fallback = destination.with_file_name(format!("{hash_name}-{}", &suffix[..8]));
         let runtime_dir = if std::fs::rename(staging, &fallback).is_ok() {
             fallback
@@ -1092,7 +1092,7 @@ fn stage_windows_cli_runtime(
     target: &std::path::Path,
     local_app_data: &std::path::Path,
 ) -> Result<PathBuf> {
-    use sha2::{Digest, Sha256};
+    use crate::sha2::{Digest, Sha256};
 
     let sources = windows_cli_runtime_sources(target)?;
     let mut cache_hasher = Sha256::new();
@@ -1131,7 +1131,7 @@ fn stage_windows_cli_runtime(
 
     let staging = cache_root.join(format!(
         ".staging-{hash_name}-{}",
-        uuid::Uuid::new_v4().simple()
+        crate::uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir(&staging)
         .with_context(|| format!("创建 Codex 运行暂存目录失败：{}", staging.display()))?;
@@ -1168,7 +1168,7 @@ fn windows_local_app_data(value: Option<std::ffi::OsString>) -> Result<PathBuf> 
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         // 浏览器辅助进程可能过滤 LOCALAPPDATA；Windows 已知文件夹查询不依赖该变量。
-        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf()))
+        .or_else(|| crate::directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf()))
         .context("无法定位 Windows 本地应用数据目录，无法准备 Codex 用户运行目录")
 }
 
@@ -1228,7 +1228,7 @@ async fn prepare_cli_wrapper(
         .await
         .context("创建 Codex CLI 兼容校验端口失败")?;
     let port = listener.local_addr()?.port();
-    let token = uuid::Uuid::new_v4().to_string();
+    let token = crate::uuid::Uuid::new_v4().to_string();
     let marker_path = prepare_cli_wrapper_marker(&token).await;
     let overrides = serde_json::to_string(runtime_config_overrides)
         .context("序列化 Codex CLI 兼容运行时配置失败")?;
@@ -2020,7 +2020,7 @@ mod cli_wrapper_tests {
     ) -> (CliWrapperHandshake, PathBuf) {
         let marker_path = std::env::temp_dir().join(format!(
             "codey-cli-wrapper-test-{}.json",
-            uuid::Uuid::new_v4().simple()
+            crate::uuid::Uuid::new_v4().simple()
         ));
         (
             CliWrapperHandshake {
@@ -2454,7 +2454,7 @@ mod cli_wrapper_tests {
 
     #[test]
     fn windows_local_app_data_recovers_filtered_environment() {
-        let system_directory = directories::BaseDirs::new().unwrap();
+        let system_directory = crate::directories::BaseDirs::new().unwrap();
         for value in [None, Some("".into()), Some("relative-directory".into())] {
             assert_eq!(
                 windows_local_app_data(value).unwrap(),

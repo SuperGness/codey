@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
+use crate::directories::ProjectDirs;
 
 use super::CodeyConfig;
 

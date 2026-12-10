@@ -12,7 +12,7 @@ fn codex_home_env_path_is_valid(path: &Path) -> bool {
 }
 
 fn default_user_codex_home_dir() -> PathBuf {
-    directories::BaseDirs::new()
+    crate::std_ext::directories::BaseDirs::new()
         .map(|dirs| dirs.home_dir().join(".codex"))
         .unwrap_or_else(|| PathBuf::from(".codex"))
 }

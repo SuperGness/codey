@@ -1431,8 +1431,8 @@ pub(crate) async fn write_gateway_compaction<D: ResponsesDownstream + ?Sized>(
             .collect::<Vec<_>>().join("\n");
         anyhow::ensure!(!text.trim().is_empty(), "上游未返回可用的压缩摘要");
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text.as_bytes());
-        let value = json!({"id":format!("resp_codey_{}", uuid::Uuid::new_v4()), "object":"response", "status":"completed", "model":model,
-            "output":[{"type":"compaction","id":format!("cmp_codey_{}", uuid::Uuid::new_v4()),"encrypted_content":format!("{CODEY_SUMMARY_PREFIX}{encoded}")}]});
+        let value = json!({"id":format!("resp_codey_{}", crate::uuid::Uuid::new_v4()), "object":"response", "status":"completed", "model":model,
+            "output":[{"type":"compaction","id":format!("cmp_codey_{}", crate::uuid::Uuid::new_v4()),"encrypted_content":format!("{CODEY_SUMMARY_PREFIX}{encoded}")}]});
         validate_compaction_result(&value, true)?;
         Ok(value)
     }).await?;

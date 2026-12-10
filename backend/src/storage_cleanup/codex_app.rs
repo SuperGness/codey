@@ -56,7 +56,7 @@ fn is_electron_profile(dir: &Path) -> bool {
 
 /// 当前平台上 Codex 桌面应用的数据目录、系统缓存目录与日志目录。
 pub(crate) fn default_codex_app_dirs() -> DefaultCodexAppDirs {
-    let Some(base) = directories::BaseDirs::new() else {
+    let Some(base) = crate::directories::BaseDirs::new() else {
         return DefaultCodexAppDirs::default();
     };
     #[cfg(target_os = "macos")]

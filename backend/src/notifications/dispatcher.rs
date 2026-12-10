@@ -351,11 +351,11 @@ fn parse_retry_after_ms(value: &str) -> Option<u64> {
     if let Ok(seconds) = value.trim().parse::<u64>() {
         return Some(seconds.saturating_mul(1_000));
     }
-    chrono::DateTime::parse_from_rfc2822(value)
+    crate::chrono::DateTime::parse_from_rfc2822(value)
         .ok()
         .map(|date| {
             date.timestamp_millis()
-                .saturating_sub(chrono::Utc::now().timestamp_millis())
+                .saturating_sub(crate::chrono::Utc::now().timestamp_millis())
                 .max(0) as u64
         })
 }

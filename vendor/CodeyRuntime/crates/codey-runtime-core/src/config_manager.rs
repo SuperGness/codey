@@ -9,11 +9,10 @@ use std::time::SystemTime;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 use anyhow::{Context, Result, bail};
-use fs2::FileExt;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use crate::std_ext::sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item, Table, value};
-use uuid::Uuid;
+use crate::std_ext::uuid::Uuid;
 
 use crate::diagnostic_log::append_diagnostic_log;
 
@@ -250,7 +249,7 @@ impl ConfigFileSystem for OsConfigFileSystem {
         #[cfg(unix)]
         options.mode(0o600);
         let file = options.open(path)?;
-        file.lock_exclusive()?;
+        file.lock()?;
         Ok(Box::new(OsFileLockGuard(file)))
     }
 }

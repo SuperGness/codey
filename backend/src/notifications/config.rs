@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 pub const MAX_NOTIFICATION_CHANNELS: usize = 32;
 

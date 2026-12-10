@@ -14,7 +14,7 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 use crate::codex_config::current_model_provider;
 use crate::fs_util::timestamp_millis;
@@ -1404,9 +1404,9 @@ fn transfer_file_lock_contended(path: &Path) -> bool {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(false);
     match options.open(path) {
-        Ok(file) => match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(file) => match (&file).try_lock() {
             Ok(()) => {
-                let _ = fs2::FileExt::unlock(&file);
+                let _ = (&file).unlock();
                 false
             }
             Err(_) => true,

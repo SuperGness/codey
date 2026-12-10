@@ -393,9 +393,9 @@ async fn long_response_tail_preserves_events_tools_and_errors() {
     if let Ok(path) = std::env::var("CODEY_TAIL_SNAPSHOT") {
         std::fs::write(path, &encoded).unwrap();
     }
-    use sha2::Digest;
+    use crate::sha2::Digest;
     assert_eq!(
-        format!("{:x}", sha2::Sha256::digest(&encoded)),
+        format!("{:x}", crate::sha2::Sha256::digest(&encoded)),
         "8462a36796e52e6fa959bea2c8349536991fea1d9d6115b1ac99a5ab372f9f70"
     );
 }

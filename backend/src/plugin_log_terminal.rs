@@ -6,9 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 
 const HELPER_ARGUMENT: &str = "--codey-plugin-logs";
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -35,15 +34,10 @@ fn try_lock(path: &Path) -> io::Result<Option<File>> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    match FileExt::try_lock_exclusive(&file) {
+    match file.try_lock() {
         Ok(()) => Ok(Some(file)),
-        Err(error)
-            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-                || error.kind() == io::ErrorKind::WouldBlock =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
 }
 

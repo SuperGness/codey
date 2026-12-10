@@ -409,7 +409,7 @@ pub(crate) fn stable_prompt_cache_key(
         .expect("SHA-256 digest provides at least 16 bytes");
     // 缓存键以标准 UUID 形态外发，与官方客户端自行携带的会话缓存键一致，
     // 不在值里携带 Codey 标识；同一输入仍生成同一个键。
-    uuid::Builder::from_random_bytes(seed)
+    crate::uuid::Builder::from_random_bytes(seed)
         .into_uuid()
         .to_string()
 }

@@ -6,7 +6,7 @@ use super::{
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -204,7 +204,7 @@ fn cached_turn_with_canonical(
     boundary: Option<&RuntimeHistoryBoundary>,
 ) -> Option<TurnRequestTotals> {
     let session_id = normalize_session_id(session_id);
-    uuid::Uuid::parse_str(session_id).ok()?;
+    crate::uuid::Uuid::parse_str(session_id).ok()?;
     let root = codey_runtime_core::paths::default_app_state_dir();
     let key = (
         canonical_home.to_path_buf(),
@@ -327,7 +327,7 @@ fn cached_history_with_canonical(
 ) -> Option<ConversationStatsSnapshot> {
     let session_id = normalize_session_id(session_id);
     // 原生会话使用 UUID，拒绝路径形态及非本地会话标识。
-    uuid::Uuid::parse_str(session_id).ok()?;
+    crate::uuid::Uuid::parse_str(session_id).ok()?;
     let key = (home.to_path_buf(), session_id.to_string());
     let entry = {
         let mut cache = lock_unpoisoned(CACHE.get_or_init(Default::default));

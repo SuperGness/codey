@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwapOption;
+use crate::arc_swap::ArcSwapOption;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 

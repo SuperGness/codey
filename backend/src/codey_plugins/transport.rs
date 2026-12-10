@@ -7,9 +7,9 @@ use std::{
 };
 
 type Plugins = BTreeMap<String, Arc<LifecyclePlugin>>;
-static PLUGINS: OnceLock<arc_swap::ArcSwap<Plugins>> = OnceLock::new();
-fn plugins() -> &'static arc_swap::ArcSwap<Plugins> {
-    PLUGINS.get_or_init(|| arc_swap::ArcSwap::from_pointee(BTreeMap::new()))
+static PLUGINS: OnceLock<crate::arc_swap::ArcSwap<Plugins>> = OnceLock::new();
+fn plugins() -> &'static crate::arc_swap::ArcSwap<Plugins> {
+    PLUGINS.get_or_init(|| crate::arc_swap::ArcSwap::from_pointee(BTreeMap::new()))
 }
 pub(super) fn publish(next: Plugins) {
     for (id, old) in plugins().load().iter() {

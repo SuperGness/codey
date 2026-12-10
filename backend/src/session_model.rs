@@ -115,7 +115,7 @@ fn confirmed_model(home: &Path, thread_id: &str) -> Result<Option<ConfirmedModel
             .as_ref()
             .is_some_and(|v| !valid_reasoning_effort(v))
         || record.selected_at_ms
-            > chrono::Utc::now()
+            > crate::chrono::Utc::now()
                 .timestamp_millis()
                 .saturating_add(300_000)
     {
@@ -182,7 +182,7 @@ fn remember_settings_with_lock_timeout(
         bail!("无效的推理强度设置");
     }
     let home = home.canonicalize().context("找不到 Codex 数据目录")?;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::chrono::Utc::now().timestamp_millis();
     let selected_at_ms = selected_at_ms
         .filter(|v| *v > 0 && *v <= now.saturating_add(300_000))
         .unwrap_or(now);
@@ -476,7 +476,7 @@ fn read_rollout_model(path: &Path, thread_id: &str) -> Result<Option<RolloutMode
             return Ok(cached_model.clone());
         }
     }
-    let max_timestamp_ms = chrono::Utc::now()
+    let max_timestamp_ms = crate::chrono::Utc::now()
         .timestamp_millis()
         .saturating_add(300_000);
     let mut model = None;
@@ -516,7 +516,7 @@ fn read_rollout_model(path: &Path, thread_id: &str) -> Result<Option<RolloutMode
                 payload.model_provider.or_else(|| session_provider.clone()),
                 record["timestamp"]
                     .as_str()
-                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .and_then(|value| crate::chrono::DateTime::parse_from_rfc3339(value).ok())
                     .map(|value| value.timestamp_millis())
                     .filter(|value| *value > 0 && *value <= max_timestamp_ms),
                 payload
@@ -981,7 +981,7 @@ mod tests {
     #[test]
     fn applied_settings_respect_confirmed_time_and_effort_presence() {
         let home = rollout_home();
-        let confirmed_at = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+        let confirmed_at = crate::chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
             .unwrap()
             .timestamp_millis();
         remember_settings(
@@ -1229,7 +1229,7 @@ mod tests {
         )
         .unwrap();
         model_history(home.path(), Some("2026-01-01T00:00:00Z"), "old-model");
-        let selected = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+        let selected = crate::chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
             .unwrap()
             .timestamp_millis();
         remember_settings(
@@ -1272,9 +1272,9 @@ mod tests {
             ("negative", Some(-1)),
             ("future", Some(i64::MAX)),
         ] {
-            let before = chrono::Utc::now().timestamp_millis();
+            let before = crate::chrono::Utc::now().timestamp_millis();
             remember_settings(home.path(), id, "route/model", None, time).unwrap();
-            let after = chrono::Utc::now().timestamp_millis();
+            let after = crate::chrono::Utc::now().timestamp_millis();
             let record = confirmed_model(&home.path().canonicalize().unwrap(), id)
                 .unwrap()
                 .unwrap();
@@ -1427,7 +1427,7 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        fs2::FileExt::lock_exclusive(&file_lock).unwrap();
+        (&file_lock).lock().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (completed_tx, completed_rx) = mpsc::channel();
 
@@ -1456,7 +1456,7 @@ mod tests {
             }
             // 模拟本进程的慢写入超过文件锁额度，排队通知应继续等待。
             let premature = completed_rx.recv_timeout(Duration::from_millis(150));
-            fs2::FileExt::unlock(&file_lock).unwrap();
+            (&file_lock).unlock().unwrap();
             drop(local_guard);
             assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)));
             for _ in 0..2 {

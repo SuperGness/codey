@@ -7,9 +7,9 @@ use futures_util::stream::{self, StreamExt};
 use qrcode::{QrCode, render::svg};
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
-use uuid::Uuid;
+use crate::uuid::Uuid;
 
 use super::{AppState, save_config_to_store};
 use crate::config::CodeyConfig;

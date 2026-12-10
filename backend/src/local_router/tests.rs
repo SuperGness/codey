@@ -5364,7 +5364,7 @@ fn generated_prompt_cache_key_is_stable_and_scoped() {
         )
     );
     // 生成的缓存键对上游呈现为普通 UUID，不携带 Codey 标识。
-    assert!(uuid::Uuid::parse_str(&key).is_ok());
+    assert!(crate::uuid::Uuid::parse_str(&key).is_ok());
     assert!(!key.to_ascii_lowercase().contains("codey"));
 
     let mut refreshed_auth = headers.clone();

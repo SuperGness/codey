@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use semver::Version;
+use crate::semver::Version;
 use serde::Deserialize;
 
 use super::{StorageCleanupRoots, VerifiedFileTarget};
@@ -79,9 +79,9 @@ fn file_lock_or_share_busy(path: &Path) -> bool {
         options.share_mode(0);
     }
     match options.open(path) {
-        Ok(file) => match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(file) => match (&file).try_lock() {
             Ok(()) => {
-                let _ = fs2::FileExt::unlock(&file);
+                let _ = (&file).unlock();
                 false
             }
             Err(_) => true,

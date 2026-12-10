@@ -21,10 +21,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -257,7 +256,7 @@ impl OfficialAccountRecord {
             .clone()
             .map(|account_id| sanitize_id(&account_id))
             .or_else(|| email.as_deref().map(email_account_id))
-            .unwrap_or_else(|| format!("account-{}", uuid::Uuid::new_v4()));
+            .unwrap_or_else(|| format!("account-{}", crate::uuid::Uuid::new_v4()));
         let mut auth = auth;
         if let Some(object) = auth.as_object_mut() {
             object.insert("auth_mode".to_string(), json!("chatgpt"));
@@ -297,7 +296,7 @@ impl OfficialAccountRecord {
 
     fn last_refresh_age(&self, now: SystemTime) -> Option<Duration> {
         let raw = self.last_refresh()?;
-        let refreshed = chrono::DateTime::parse_from_rfc3339(&raw).ok()?;
+        let refreshed = crate::chrono::DateTime::parse_from_rfc3339(&raw).ok()?;
         let refreshed_unix = u64::try_from(refreshed.timestamp()).ok()?;
         let now_unix = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
         Some(Duration::from_secs(now_unix.saturating_sub(refreshed_unix)))
@@ -491,7 +490,7 @@ fn email_account_id(email: &str) -> String {
 /// `from_auth` 在既没有账号 ID 也没有邮箱时生成的占位 ID。
 fn is_generated_account_id(id: &str) -> bool {
     id.strip_prefix("account-")
-        .is_some_and(|rest| uuid::Uuid::parse_str(rest).is_ok())
+        .is_some_and(|rest| crate::uuid::Uuid::parse_str(rest).is_ok())
 }
 
 fn sanitize_id(value: &str) -> String {
@@ -506,7 +505,7 @@ fn sanitize_id(value: &str) -> String {
         })
         .collect::<String>();
     if cleaned.is_empty() {
-        format!("account-{}", uuid::Uuid::new_v4())
+        format!("account-{}", crate::uuid::Uuid::new_v4())
     } else {
         cleaned
     }
@@ -605,7 +604,7 @@ pub(crate) fn unix_timestamp() -> u64 {
 }
 
 fn rfc3339_now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::chrono::Utc::now().to_rfc3339_opts(crate::chrono::SecondsFormat::Millis, true)
 }
 
 /// Route overrides are stored trimmed, and a blank value means "no override".
@@ -729,7 +728,7 @@ impl OfficialAccountStore {
             options.mode(0o600);
         }
         let file = options.open(self.dir.join(".write.lock"))?;
-        file.lock_exclusive()?;
+        file.lock()?;
         Ok(StoreWriteGuard {
             _file: file,
             _thread: thread,
@@ -1346,7 +1345,7 @@ impl OfficialAccountStore {
         let parse_refresh = |auth: &Value| {
             auth.get("last_refresh")
                 .and_then(Value::as_str)
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .and_then(|value| crate::chrono::DateTime::parse_from_rfc3339(value).ok())
         };
         // 缺少可比较的刷新时间时保留 Codex 当前凭据，避免重新登录后
         // 又被账号库中的旧令牌覆盖。带时区的时间按实际时刻比较。
@@ -1539,9 +1538,12 @@ impl OfficialAccountStore {
             (None, None) => false,
             (None, Some(_)) | (Some(_), None) => true,
             (Some(credential), Some(file)) => {
-                file.access_token != credential.access_token
+                file.client_id != credential.client_id
+                    || file.access_token != credential.access_token
                     || file.refresh_token != credential.refresh_token
                     || file.expires_at != credential.expires_at
+                    || file.earliest_refresh_at != credential.earliest_refresh_at
+                    || file.proxy_url != record.upstream_proxy
                     || file.invalid_reason != credential.invalid_reason
             }
         };
@@ -1608,12 +1610,12 @@ pub(crate) fn agent_host_id(config_dir: &Path) -> Result<String> {
     if let Ok(raw) = fs::read_to_string(&path) {
         let value = raw.trim();
         if let Some(uuid) = value.strip_prefix("urn:uuid:")
-            && uuid::Uuid::parse_str(uuid).is_ok()
+            && crate::uuid::Uuid::parse_str(uuid).is_ok()
         {
             return Ok(value.to_string());
         }
     }
-    let value = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let value = format!("urn:uuid:{}", crate::uuid::Uuid::new_v4());
     crate::fs_util::atomic_write_private_with_parent(&path, value.as_bytes())
         .with_context(|| format!("保存设备标识失败：{}", path.display()))?;
     Ok(value)
@@ -2220,7 +2222,7 @@ struct PkcePair {
 fn pkce_pair() -> PkcePair {
     let mut seed = Vec::with_capacity(48);
     for _ in 0..3 {
-        seed.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        seed.extend_from_slice(crate::uuid::Uuid::new_v4().as_bytes());
     }
     let verifier = URL_SAFE_NO_PAD.encode(&seed);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -2260,7 +2262,7 @@ async fn bind_callback_listener(port: u16) -> Result<TcpListener> {
 pub async fn start_login(client: reqwest::Client) -> Result<LoginSession> {
     let listener = bind_callback_listener(OAUTH_CALLBACK_PORT).await?;
     let pkce = pkce_pair();
-    let state = uuid::Uuid::new_v4().simple().to_string();
+    let state = crate::uuid::Uuid::new_v4().simple().to_string();
     let auth_url = build_authorize_url(&state, &pkce.challenge);
     let phase = Arc::new(Mutex::new(LoginPhase::Waiting));
     let task_phase = Arc::clone(&phase);
@@ -2588,8 +2590,8 @@ pub async fn start_siwc_login(
 ) -> Result<SiwcLoginSession> {
     let listener = bind_callback_listener(SIWC_CALLBACK_PORT).await?;
     let pkce = pkce_pair();
-    let state = uuid::Uuid::new_v4().simple().to_string();
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let state = crate::uuid::Uuid::new_v4().simple().to_string();
+    let nonce = crate::uuid::Uuid::new_v4().simple().to_string();
     let saved = account.siwc.as_ref();
     let issued_client_id = saved
         .map(|siwc| siwc.client_id.trim())
