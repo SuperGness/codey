@@ -484,6 +484,7 @@
 
   const hydrateUpdateAvailability = async () => {
     const generation = updateCheckGeneration;
+    let hydratedStatus = false;
     try {
       const status = await withTimeout(
         callBridge(backendStatusPath, {}, { timeoutMs: updateCheckTimeoutMs }),
@@ -491,12 +492,20 @@
         "读取更新状态超时",
       );
       if (generation !== updateCheckGeneration || !status || status.status === "failed") return;
+      hydratedStatus = true;
       setAutomaticUpdateChecks(status.codeyUpdatePolicy ?? (status.autoCheckCodeyUpdates === false ? "off" : "stable"));
       setUpdateAvailability(status?.availableUpdate || null);
     } catch {
       if (generation === updateCheckGeneration) setUpdateAvailability(null);
     } finally {
-      if (!hasDetectedUpdate()) scheduleUpdateCheck();
+      if (!hydratedStatus && generation !== updateCheckGeneration) return;
+      if (!hasDetectedUpdate()) {
+        scheduleUpdateCheck(
+          hydratedStatus && ["stable", "experimental"].includes(codeyUpdatePolicy)
+            ? 0
+            : updateCheckIntervalMs,
+        );
+      }
     }
   };
 

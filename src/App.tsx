@@ -1386,6 +1386,8 @@ export function App({
   const isCheckingUpdate = busy === "check-update" || automaticallyChecking;
   const isDownloadingUpdate = busy === "download-update";
   const isInstallingUpdate = busy === "install-update";
+  const autoUpdateDisabled =
+    (persistedConfigRef.current?.codeyUpdatePolicy ?? config.codeyUpdatePolicy) === "off";
   const updateTooltipText = downloadedUpdate
     ? `新版本 v${downloadedUpdate.latestVersion} 已下载，点击检查更新并安装`
     : hasUpdate
@@ -1394,7 +1396,9 @@ export function App({
         ? "正在检查更新…"
         : updateResult?.text
           ? `${updateResult.text}（点击再次检查）`
-          : "检查 Codey 在线更新";
+          : autoUpdateDisabled
+            ? "自动检查已关闭，点击手动检查稳定版更新"
+            : "检查 Codey 在线更新";
 
   const codexStatusText = restartStatusError
     ? "状态未知"

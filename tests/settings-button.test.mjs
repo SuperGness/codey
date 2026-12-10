@@ -985,7 +985,7 @@ test("disabling renderer automatic checks ignores an in-flight update response",
     throw new Error(`unexpected bridge path: ${path}`);
   });
   await new Promise((resolve) => setImmediate(resolve));
-  const timer = fixture.activeTimers().find((entry) => entry.delay === 30 * 60 * 1000);
+  const timer = fixture.activeTimers().find((entry) => entry.delay === 0);
   assert.ok(timer);
   timer.cleared = true;
   timer.callback();
@@ -994,6 +994,42 @@ test("disabling renderer automatic checks ignores an in-flight update response",
   resolveUpdate({ updateAvailable: true, latestVersion: "2.0.0" });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(fixture.window.__codeyUpdateAvailability, null);
+  assert.equal(fixture.activeTimers().some((entry) => entry.delay === 30 * 60 * 1000), false);
+});
+
+test("triggers an immediate update check when startup status has no cached update yet", async () => {
+  const calls = [];
+  const fixture = createStartupUpdateFixture(async (path) => {
+    calls.push(path);
+    if (path === "/backend/status") {
+      return { status: "ok", codeyUpdatePolicy: "stable", availableUpdate: null };
+    }
+    if (path === "/backend/health") return { status: "ok" };
+    if (path === "/api/check_for_updates") {
+      return {
+        status: "ok",
+        currentVersion: "1.6.11",
+        latestVersion: "1.6.12",
+        updateAvailable: true,
+        selectedAsset: { fileName: "Codey-1.6.12.zip" },
+      };
+    }
+    throw new Error(`unexpected bridge path: ${path}`);
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+  const initialTimer = fixture.activeTimers().find((entry) => entry.delay === 0);
+  assert.ok(initialTimer);
+  assert.equal(fixture.activeTimers().some((entry) => entry.delay === 30 * 60 * 1000), false);
+
+  initialTimer.cleared = true;
+  initialTimer.callback();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const button = fixture.document.getElementById("codey-settings-button");
+  assert.equal(calls.filter((path) => path === "/api/check_for_updates").length, 1);
+  assert.equal(button.getAttribute("data-codey-update-available"), "true");
+  assert.equal(fixture.window.__codeyUpdateAvailability?.latestVersion, "1.6.12");
   assert.equal(fixture.activeTimers().some((entry) => entry.delay === 30 * 60 * 1000), false);
 });
 
@@ -1137,9 +1173,12 @@ test("pauses Codey health checks while the page is hidden and resumes immediatel
   await fixture.window.__codeyRefreshRuntimeHealth();
   assert.equal(healthCalls, 1);
 
+  const timersBeforeVisible = new Set(fixture.activeTimers());
   fixture.document.visibilityState = "visible";
   fixture.dispatchDocumentEvent("visibilitychange");
-  const immediateTimer = fixture.activeTimers().find((timer) => timer.delay === 0);
+  const immediateTimer = fixture.activeTimers().find(
+    (timer) => timer.delay === 0 && !timersBeforeVisible.has(timer),
+  );
   assert.ok(immediateTimer);
   immediateTimer.cleared = true;
   immediateTimer.callback();
