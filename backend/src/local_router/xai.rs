@@ -861,19 +861,19 @@ fn whole_float_to_json_int(number: &serde_json::Number) -> Option<serde_json::Nu
     if !float.is_finite() || float.fract() != 0.0 {
         return None;
     }
+    // IEEE-754 f64 仅在 |v| <= 2^53 (9_007_199_254_740_992) 内能无损精确表示每个整数；
+    // 超出该范围转换整数会凭空伪造出被浮点舍入破坏的假精确 ID/数值。
+    const MAX_EXACT_F64_INTEGER: f64 = (1_u64 << 53) as f64;
+    if float.abs() > MAX_EXACT_F64_INTEGER {
+        return None;
+    }
     if float >= 0.0 {
-        if float >= u64::MAX as f64 {
-            return None;
-        }
         let integer = float as u64;
         if integer as f64 != float {
             return None;
         }
         Some(serde_json::Number::from(integer))
     } else {
-        if float < i64::MIN as f64 {
-            return None;
-        }
         let integer = float as i64;
         if integer as f64 != float {
             return None;
@@ -1126,5 +1126,19 @@ mod tests {
         assert!(text.contains("\"name\":\"lookup\""), "{text}");
         assert!(text.contains("\"namespace\":\"pkg\""), "{text}");
         assert!(text.contains("\"arguments\":\"{\\\"n\\\":1}\""), "{text}");
+    }
+
+    #[test]
+    fn xai_float_rewrite_never_fabricates_integers_beyond_f64_exact_bound() {
+        let safe = serde_json::Number::from_f64(42.0).unwrap();
+        assert_eq!(whole_float_to_json_int(&safe), Some(serde_json::Number::from(42_u64)));
+
+        // 2^53 + 2 在 f64 中已丧失 1 单位整数精度，禁止强转伪造精确整数。
+        let imprecise = serde_json::Number::from_f64(((1_u64 << 53) + 2) as f64).unwrap();
+        assert_eq!(whole_float_to_json_int(&imprecise), None);
+
+        let negative_imprecise =
+            serde_json::Number::from_f64(-(((1_u64 << 53) + 2) as f64)).unwrap();
+        assert_eq!(whole_float_to_json_int(&negative_imprecise), None);
     }
 }
