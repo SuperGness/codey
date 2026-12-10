@@ -580,8 +580,14 @@ fn collect_recent_session_rollout_files(
     }
 }
 
-fn session_meta_agent_id(path: &Path) -> Option<String> {
-    let reader = BufReader::new(File::open(path).ok()?);
+/// 单次打开并解析 rollout 首行 `session_meta`，同时提取子代理身份与父会话校验字段，
+/// 消除 `rebind_provisional_reservations_from_sessions` 对每个文件两次 `canonicalize` + 两次打开解析的开销。
+fn parse_rollout_meta_once(
+    canonical_file: &Path,
+    expected_session_id: &str,
+    ledger: &SessionLedger,
+) -> Option<(String, String)> {
+    let reader = BufReader::new(File::open(canonical_file).ok()?);
     let mut limited = reader.take((MAX_TRANSCRIPT_METADATA_LINE_BYTES + 1) as u64);
     let mut first_line = Vec::new();
     let read = limited.read_until(b'\n', &mut first_line).ok()?;
@@ -593,12 +599,69 @@ fn session_meta_agent_id(path: &Path) -> Option<String> {
         return None;
     }
     let payload = value.get("payload")?.as_object()?;
-    consistent_string_field(payload, &["id"])
+    let agent_id = consistent_string_field(payload, &["id"])
         .ok()
         .flatten()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(ToOwned::to_owned)
+        .filter(|id| !id.is_empty())?;
+    let nested = payload
+        .get("source")
+        .and_then(|value| value.get("subagent"))
+        .and_then(|value| value.get("thread_spawn"))
+        .and_then(Value::as_object);
+    let direct_parent =
+        consistent_string_field(payload, &["parent_thread_id", "parentThreadId"]).ok()?;
+    let nested_parent = match nested {
+        Some(values) => {
+            consistent_string_field(values, &["parent_thread_id", "parentThreadId"]).ok()?
+        }
+        None => None,
+    };
+    if direct_parent.is_some() && nested_parent.is_some() && direct_parent != nested_parent {
+        return None;
+    }
+    if direct_parent.or(nested_parent) != Some(expected_session_id) {
+        return None;
+    }
+    let direct_path = consistent_string_field(payload, &["agent_path", "agentPath"]).ok()?;
+    let nested_path = match nested {
+        Some(values) => consistent_string_field(values, &["agent_path", "agentPath"]).ok()?,
+        None => None,
+    };
+    if direct_path.is_some() && nested_path.is_some() && direct_path != nested_path {
+        return None;
+    }
+    let agent_path = direct_path.or(nested_path)?;
+    let task_id = agent_path
+        .split('/')
+        .rfind(|component| !component.is_empty())?;
+    if agent_path != format!("/root/{task_id}") {
+        return None;
+    }
+    let reservation = ledger.reservations.get(task_id)?;
+    let active_unfenced = reservation.state.is_active() && reservation.fenced_at_ms.is_none();
+    let resumable_or_provisional_terminal = reservation.resume_requested_at_ms.is_some()
+        || (reservation.state == ReservationState::Terminal
+            && reservation
+                .agent_id_hash
+                .as_deref()
+                .or(reservation.last_agent_id_hash.as_deref())
+                .is_some_and(|hash| is_provisional_task_binding(hash, task_id)));
+    if !active_unfenced && !resumable_or_provisional_terminal {
+        return None;
+    }
+    let direct_role = consistent_string_field(payload, &["agent_role", "agentRole"]).ok()?;
+    let nested_role = match nested {
+        Some(values) => consistent_string_field(values, &["agent_role", "agentRole"]).ok()?,
+        None => None,
+    };
+    if direct_role.is_some() && nested_role.is_some() && direct_role != nested_role {
+        return None;
+    }
+    if direct_role.or(nested_role)? != reservation.role {
+        return None;
+    }
+    Some((agent_id.to_owned(), task_id.to_owned()))
 }
 
 pub(super) fn rebind_provisional_reservations_from_sessions(
@@ -607,14 +670,18 @@ pub(super) fn rebind_provisional_reservations_from_sessions(
     ledger: &mut SessionLedger,
     now_ms: u64,
 ) -> bool {
-    let has_provisional = ledger.reservations.iter().any(|(task_id, reservation)| {
-        reservation
-            .agent_id_hash
-            .as_deref()
-            .or(reservation.last_agent_id_hash.as_deref())
-            .is_some_and(|hash| is_provisional_task_binding(hash, task_id))
-    });
-    if !has_provisional {
+    let mut remaining_provisional = ledger
+        .reservations
+        .iter()
+        .filter(|(task_id, reservation)| {
+            reservation
+                .agent_id_hash
+                .as_deref()
+                .or(reservation.last_agent_id_hash.as_deref())
+                .is_some_and(|hash| is_provisional_task_binding(hash, task_id))
+        })
+        .count();
+    if remaining_provisional == 0 {
         return false;
     }
     let Some(codex_home) = state_root.parent() else {
@@ -627,20 +694,10 @@ pub(super) fn rebind_provisional_reservations_from_sessions(
     collect_recent_session_rollout_files(&sessions_root, &sessions_root, 0, 64, &mut files);
     let mut changed = false;
     for file in files {
-        let Some(agent_id) = session_meta_agent_id(&file) else {
-            continue;
-        };
-        let Some(path_str) = file.to_str() else {
-            continue;
-        };
-        let Some(task_id) = task_id_from_subagent_transcript(
-            state_root,
-            session_id,
-            &agent_id,
-            None,
-            Some(path_str),
-            ledger,
-        ) else {
+        if remaining_provisional == 0 {
+            break;
+        }
+        let Some((agent_id, task_id)) = parse_rollout_meta_once(&file, session_id, ledger) else {
             continue;
         };
         let agent_hash = hash_component(&agent_id);
@@ -667,6 +724,7 @@ pub(super) fn rebind_provisional_reservations_from_sessions(
             reservation.pending_init_observed_at_ms = None;
             reservation.updated_at_ms = now_ms;
             changed = true;
+            remaining_provisional = remaining_provisional.saturating_sub(1);
         } else if reservation.state == ReservationState::Terminal {
             if reservation.agent_id_hash.is_some() {
                 reservation.agent_id_hash = Some(agent_hash.clone());
@@ -674,6 +732,7 @@ pub(super) fn rebind_provisional_reservations_from_sessions(
             reservation.last_agent_id_hash = Some(agent_hash);
             reservation.updated_at_ms = now_ms;
             changed = true;
+            remaining_provisional = remaining_provisional.saturating_sub(1);
         }
     }
     changed
