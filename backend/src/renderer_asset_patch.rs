@@ -1465,6 +1465,8 @@ mod codex26_patch_rule_tests {
         assert!(RENDERER_ASSET_PATCH_SCRIPT.contains(
             "/*codey-browser-sidebar-dispose*/globalThis.__codeyDisposeBrowserSidebarConversation="
         ));
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-active-chat-mark-read*/"));
+        assert!(!RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-scroll-pinned-top*/"));
         assert!(!RENDERER_ASSET_PATCH_SCRIPT.contains("evictConversation("));
     }
 }

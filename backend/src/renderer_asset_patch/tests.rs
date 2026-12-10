@@ -747,6 +747,14 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(!matcher.matches("{isTurnInProgress: .phase==null&&"));
     assert!(matcher.matches("{isTurnInProgress: .phase==null&& .requestUserInputAsync==null"));
 
+    // 26.1204.51411 无 isCustomModelProvider 时的模型目录规则与 #66663 前台会话已读规则校验。
+    assert!(!matcher.matches("includeUltraReasoningEffort: teamCatalog:"));
+    assert!(matcher.matches("includeUltraReasoningEffort: teamCatalog: 1186680773"));
+    assert!(!matcher.matches("chatGptConversationQueryById$ isTranscriptVisible:"));
+    assert!(matcher.matches(
+        "chatGptConversationQueryById$ isTranscriptVisible: ?.dismissCurrent()"
+    ));
+
     // JS 与 CSS 规则互不误命中。
     assert!(!matcher.matches_asset(
         "app://-/assets/1.aaaaaaaa.js",

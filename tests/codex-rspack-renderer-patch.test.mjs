@@ -1490,5 +1490,169 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
     delete globalThis.__codeySnoozedInputRequests;
   }
 
+  // (g.4) Active ChatGPT conversation reactive mark-read guard (#66663)
+  const activeMarkReadUrl = "app://-/assets/async/282069.dc269f3623.js";
+  const activeMarkReadSource = [
+    "function createMarkReadEffect(o,a,c,u,d,h){",
+    "return function mount(y,f,v){",
+    "let marker={isTranscriptVisible:v,dismiss:()=>y.get(h.m)?.dismissCurrent()};",
+    "if(!v)return()=>{};",
+    'let e=y.watch(e=>{let{get:t}=e,n=!0===t(o.$O);if((0,d.q)(y,f,n),!n)return;let r=!1;return y.watch(e=>{let{get:t}=e;if(r)return;let n=t(d.jS,f);null!=n&&"tpp"!==t(d.uh,f)&&null!=t(c.chatGptConversationQueryById$,n).data&&(r=!0,null==y.get(a.sx,f)&&(0,u.L4)(y,n).catch(()=>{r=!1}))})});',
+    "return()=>{e(),(0,d.q)(y,f,!1)}}}",
+  ].join("");
+  const patchedMarkRead = patch(activeMarkReadSource, activeMarkReadUrl);
+  assert.ok(patchedMarkRead?.includes("/*codey-active-chat-mark-read*/"));
+  assert.equal(patch(patchedMarkRead, activeMarkReadUrl), null, "#66663 patch is idempotent");
+  new vm.Script(patchedMarkRead);
+
+  const createReactiveScope = (initialState) => {
+    const state = new Map(Object.entries(initialState));
+    const watchers = new Set();
+    const keyOf = (atom, key) => (key === undefined ? String(atom) : `${String(atom)}:${String(key)}`);
+    const get = (atom, key) => state.get(keyOf(atom, key));
+    const runWatcher = (entry) => {
+      if (entry.disposed) return;
+      if (typeof entry.childCleanup === "function") {
+        entry.childCleanup();
+        entry.childCleanup = null;
+      }
+      const deps = new Set();
+      entry.deps = deps;
+      const trackedGet = (atom, key) => {
+        const k = keyOf(atom, key);
+        deps.add(k);
+        return state.get(k);
+      };
+      const nextCleanup = entry.fn({ get: trackedGet });
+      if (typeof nextCleanup === "function") entry.childCleanup = nextCleanup;
+    };
+    const watch = (fn) => {
+      const entry = { fn, disposed: false, childCleanup: null, deps: new Set() };
+      watchers.add(entry);
+      runWatcher(entry);
+      return () => {
+        entry.disposed = true;
+        if (typeof entry.childCleanup === "function") entry.childCleanup();
+        entry.childCleanup = null;
+        watchers.delete(entry);
+      };
+    };
+    const set = (atom, key, value) => {
+      const k = keyOf(atom, key);
+      if (state.get(k) === value) return;
+      state.set(k, value);
+      for (const entry of [...watchers]) {
+        if (!entry.disposed && entry.deps.has(k)) runWatcher(entry);
+      }
+    };
+    return { get, set, watch };
+  };
+  const flushMicrotasks = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  const createMarkReadEffect = Function(`${patchedMarkRead};return createMarkReadEffect`)();
+  const focusCalls = [];
+  const markReadCalls = [];
+  let markReadImpl = async () => {};
+  const oMod = { $O: "focused" };
+  const aMod = { sx: "manualUnread" };
+  const cMod = { chatGptConversationQueryById$: "convQuery" };
+  const uMod = { L4: (scope, id) => { markReadCalls.push(id); return markReadImpl(scope, id); } };
+  const dMod = {
+    jS: "serverId",
+    uh: "origin",
+    oZ: "localUnread",
+    r4: "asyncStatus",
+    F1: "turnState",
+    Od: "currentNode",
+    QN: (s) => s === "streaming" || s === "active-async-turn" || s === "active-tpp-turn",
+    q: (_scope, id, active) => { focusCalls.push([id, active]); },
+  };
+  const hMod = { m: "toast" };
+  const mountMarkRead = createMarkReadEffect(oMod, aMod, cMod, uMod, dMod, hMod);
+
+  // 1) Active chat: open once, ignore streaming, clear on reply completion and delayed unread flip without duplicate calls.
+  const chatScope = createReactiveScope({
+    focused: true,
+    "serverId:conv-1": "srv-1",
+    "origin:conv-1": null,
+    "localUnread:conv-1": false,
+    "asyncStatus:conv-1": null,
+    "turnState:conv-1": "idle",
+    "currentNode:conv-1": "m1",
+    "manualUnread:conv-1": null,
+    "convQuery:srv-1": { data: { id: "srv-1" } },
+  });
+  markReadImpl = async (scope) => {
+    scope.set("localUnread", "conv-1", false);
+    scope.set("asyncStatus", "conv-1", null);
+  };
+  const unmountChat = mountMarkRead(chatScope, "conv-1", true);
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, ["srv-1"], "initial open marks read once");
+
+  chatScope.set("turnState", "conv-1", "streaming");
+  chatScope.set("currentNode", "conv-1", "m2-delta");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 1, "streaming tokens do not spam markRead");
+
+  chatScope.set("currentNode", "conv-1", "m2");
+  chatScope.set("turnState", "conv-1", "idle");
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, ["srv-1", "srv-1"], "reply completion marks active focused chat read");
+
+  chatScope.set("asyncStatus", "conv-1", "unread");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 3, "delayed unread flip clears active chat once without re-triggering on clear");
+
+  // Manual unread suppresses auto markRead until cleared.
+  chatScope.set("manualUnread", "conv-1", { clear() {} });
+  chatScope.set("asyncStatus", "conv-1", "unread");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 3, "manual unread blocks auto markRead");
+  chatScope.set("manualUnread", "conv-1", null);
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 4, "clearing manual unread resumes auto markRead");
+
+  // Offline rejection must not loop infinitely.
+  markReadImpl = async () => { throw Error("offline"); };
+  chatScope.set("currentNode", "conv-1", "m3");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 5, "offline rejection attempts once for the new node without looping");
+
+  // Unfocused window records focus=false and suppresses markRead.
+  chatScope.set("focused", undefined, false);
+  chatScope.set("currentNode", "conv-1", "m4");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 5, "unfocused window does not call markRead");
+  assert.deepEqual(focusCalls.at(-1), ["conv-1", false]);
+  unmountChat();
+
+  // 2) Work tpp conversation clears local unread (oZ) via L4(scope, convId) and skips when read.
+  markReadCalls.length = 0;
+  markReadImpl = async (scope, id) => {
+    scope.set("localUnread", id, false);
+  };
+  const tppScope = createReactiveScope({
+    focused: true,
+    "serverId:tpp-1": "srv-tpp-1",
+    "origin:tpp-1": "tpp",
+    "localUnread:tpp-1": false,
+    "asyncStatus:tpp-1": null,
+    "turnState:tpp-1": "idle",
+    "currentNode:tpp-1": "t1",
+    "manualUnread:tpp-1": null,
+    "convQuery:srv-tpp-1": { data: { id: "srv-tpp-1" } },
+  });
+  const unmountTpp = mountMarkRead(tppScope, "tpp-1", true);
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, [], "already-read tpp conversation does not call markRead");
+  tppScope.set("localUnread", "tpp-1", true);
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, ["tpp-1"], "unread tpp conversation clears local unread via convId");
+  unmountTpp();
+
   assert.deepEqual(logs, []);
 });

@@ -54,6 +54,7 @@
     "supportsIndependentSpeedModes",
     "includeUltraReasoningEffort",
     "isCustomModelProvider",
+    "chatGptConversationQueryById$",
     "electron-app-state-snapshot-request",
     "submitDisabledReasons:",
     "checkout-webview-presentation-changed",
@@ -248,7 +249,8 @@
     { "allOf": ["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"] },
     { "allOf": ["\"lsp-configured-languages\"", ".configuredLanguageIds(", "\"login-required\""] },
     { "allOf": ["workedCompletedAtMs:", "finalAssistantStartedAtMs:", "\"worked-for\""] },
-    { "allOf": ["{isTurnInProgress:", ".phase==null&&", ".requestUserInputAsync==null"] }
+    { "allOf": ["{isTurnInProgress:", ".phase==null&&", ".requestUserInputAsync==null"] },
+    { "allOf": ["chatGptConversationQueryById$", "isTranscriptVisible:", "?.dismissCurrent()"] }
   ]/*end-codey-renderer-patch-rules*/;
   const jsRendererPatchRules = rendererPatchRules.filter((rule) => rule.kind !== "css");
   const hostedTurnCall = "(globalThis.__codeyModelWhitelistPatch?.hostedTurnCall??((t,m,...a)=>t[m](...a)))";
@@ -756,6 +758,23 @@
           return `${prefix}/*codey-inprogress-null-phase-collapse-guard*/!${isInProgress}&&${nullBranch}`;
         },
         "in-progress null-phase collapse guard",
+      );
+    }
+    if (
+      !source.includes("/*codey-active-chat-mark-read*/")
+      && source.includes("chatGptConversationQueryById$")
+      && source.includes("isTranscriptVisible:")
+      && source.includes("?.dismissCurrent()")
+    ) {
+      // 前台当前会话收到回复或异步状态变更为未读时持续清除已读状态与 Dock 角标，避免一次性布尔锁死（#66663）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<head>if\(\([0-9]+,(?<stateMod>[$A-Z_a-z][$\w]*)\.q\)\((?<scope>[$A-Z_a-z][$\w]*),(?<convId>[$A-Z_a-z][$\w]*),(?<focused>[$A-Z_a-z][$\w]*)\),!\k<focused>\)return;)let (?<latch>[$A-Z_a-z][$\w]*)=!1;return \k<scope>\.watch\([$A-Z_a-z][$\w]*=>\{let\{get:(?<get>[$A-Z_a-z][$\w]*)\}=[$A-Z_a-z][$\w]*;if\(\k<latch>\)return;let (?<serverId>[$A-Z_a-z][$\w]*)=\k<get>\(\k<stateMod>\.jS,\k<convId>\);null!=\k<serverId>&&"tpp"!==\k<get>\(\k<stateMod>\.uh,\k<convId>\)&&null!=\k<get>\((?<queryMod>[$A-Z_a-z][$\w]*)\.chatGptConversationQueryById\$,\k<serverId>\)\.data&&\(\k<latch>=!0,null==\k<scope>\.get\((?<manualUnread>[$A-Z_a-z][$\w]*\.sx),\k<convId>\)&&(?<markRead>\(0,[$A-Z_a-z][$\w]*\.L4\))\(\k<scope>,\k<serverId>\)\.catch\(\(\)=>\{\k<latch>=!1\}\)\)\}\)/g,
+        (...args) => {
+          const { head, stateMod, scope, convId, latch, get, serverId, queryMod, manualUnread, markRead } = args.at(-1);
+          return `${head}/*codey-active-chat-mark-read*/let ${latch}=!1,__codeyReadKey;return ${scope}.watch(__e=>{let{get:${get}}=__e,__u=!0===${get}(${stateMod}.oZ,${convId})||"unread"===${get}(${stateMod}.r4,${convId}),__idle=!(0,${stateMod}.QN)(${get}(${stateMod}.F1,${convId})),__node=__idle?${get}(${stateMod}.Od,${convId}):void 0;if(${latch}||null!=${get}(${manualUnread},${convId})||!__idle&&!__u)return;let ${serverId}=${get}(${stateMod}.jS,${convId});if("tpp"===${get}(${stateMod}.uh,${convId})){if(__u){let __tk=\`tpp:\${${serverId}??${convId}}:\${__node??""}:1\`;__tk!==__codeyReadKey&&(__codeyReadKey=__tk,${latch}=!0,${markRead}(${scope},${convId}).then(()=>{__codeyReadKey=void 0}).catch(()=>{}).finally(()=>{${latch}=!1}))}return}if(null!=${serverId}&&null!=${get}(${queryMod}.chatGptConversationQueryById$,${serverId}).data){let __k=\`\${${serverId}}:\${__node??""}:\${__u?1:0}\`;__k!==__codeyReadKey&&(__codeyReadKey=__k,${latch}=!0,${markRead}(${scope},${serverId}).then(()=>{__u&&(__codeyReadKey=\`\${${serverId}}:\${__node??""}:0\`)}).catch(()=>{}).finally(()=>{${latch}=!1}))}})`;
+        },
+        "active conversation mark-read guard",
       );
     }
     if (
