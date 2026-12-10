@@ -220,13 +220,24 @@ fn anthropic_usage_count(usage: &Value, field: &str) -> u64 {
     usage.get(field).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// 记录一次上游用量并返回本次应采用的口径。缓存读取超过 `input_tokens`
-/// 只可能是标准口径，立即生效；含缓存口径只能由多次样本推断，推断前按
-/// Anthropic 规范计算。证据只存于路由进程，线路地址变化后重新判断。
+fn is_official_anthropic_upstream(url: Option<&str>) -> bool {
+    let Some(url) = url.and_then(|raw| reqwest::Url::parse(raw).ok()) else {
+        return false;
+    };
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.anthropic.com"))
+}
+
+/// 记录一次上游用量并返回本次应采用的口径。官方 `api.anthropic.com` 始终遵循标准
+/// 未含缓存口径；缓存读取+写入超过 `input_tokens` 只可能是标准口径并立即生效；
+/// 含缓存口径只能由第三方中继的多次样本推断，推断前按 Anthropic 规范计算。
 pub(crate) fn observe_anthropic_input_tokens(
     route: &RouteTarget,
     usage: &Value,
 ) -> AnthropicInputTokens {
+    if is_official_anthropic_upstream(route.upstream_url.as_deref().ok()) {
+        return AnthropicInputTokens::Uncached;
+    }
     let key = format!(
         "{}\0{}",
         route.provider_id,
@@ -235,15 +246,21 @@ pub(crate) fn observe_anthropic_input_tokens(
     let mut evidence = ANTHROPIC_INPUT_TOKENS_EVIDENCE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !evidence.contains_key(&key) && evidence.len() >= ANTHROPIC_USAGE_EVIDENCE_ROUTES {
-        evidence.clear();
+    if !evidence.contains_key(&key)
+        && evidence.len() >= ANTHROPIC_USAGE_EVIDENCE_ROUTES
+        && let Some(evict_key) = evidence.keys().next().cloned()
+    {
+        evidence.remove(&evict_key);
     }
+    let input = anthropic_usage_count(usage, "input_tokens");
+    let cache_read = anthropic_usage_count(usage, "cache_read_input_tokens");
+    let cache_creation = anthropic_usage_count(usage, "cache_creation_input_tokens");
     let state = evidence.entry(key).or_default();
-    *state = next_anthropic_input_tokens_evidence(
-        *state,
-        anthropic_usage_count(usage, "input_tokens"),
-        anthropic_usage_count(usage, "cache_read_input_tokens"),
-    );
+    if cache_read.saturating_add(cache_creation) > input {
+        *state = AnthropicInputTokensEvidence::Uncached;
+    } else {
+        *state = next_anthropic_input_tokens_evidence(*state, input, cache_read);
+    }
     if *state == AnthropicInputTokensEvidence::IncludesCache {
         AnthropicInputTokens::IncludesCache
     } else {
@@ -1108,5 +1125,32 @@ mod input_tokens_semantics_tests {
             observe_anthropic_input_tokens(&other, &usage(1_000, 990)),
             AnthropicInputTokens::Uncached
         );
+    }
+
+    #[test]
+    fn official_anthropic_48pct_cache_hit_and_cache_creation_never_flip_to_inclusive() {
+        let official = route("https://api.anthropic.com/v1/messages");
+        // 官方 Anthropic 即使连续多次出现 85%~95% cache_read / input 比例，也绝不可误判为含缓存口径。
+        for _ in 0..5 {
+            assert_eq!(
+                observe_anthropic_input_tokens(&official, &usage(10_000, 9_000)),
+                AnthropicInputTokens::Uncached
+            );
+        }
+
+        // 第三方中继若 cache_read + cache_creation > input_tokens，立即证明为标准未含缓存口径。
+        let relay = route("http://127.0.0.1:9/cache-creation-proof/v1");
+        let with_creation = json!({
+            "input_tokens": 10_000,
+            "cache_read_input_tokens": 8_500,
+            "cache_creation_input_tokens": 2_000,
+            "output_tokens": 10
+        });
+        for _ in 0..4 {
+            assert_eq!(
+                observe_anthropic_input_tokens(&relay, &with_creation),
+                AnthropicInputTokens::Uncached
+            );
+        }
     }
 }
