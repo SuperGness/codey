@@ -23,7 +23,7 @@
   const modelCatalogPath = "/codex-model-catalog";
   const fastServiceTierId = "priority";
   const fastSpeedTierId = "fast";
-  const interactionEvents = ["pointerdown", "click", "focusin", "keydown"];
+  const interactionEvents = ["pointerdown", "pointerup", "pointercancel", "click", "focusin", "keydown"];
   const routeSelectionEvents = new Set(["pointerdown", "click"]);
   const groupedMenuStyleId = "codey-model-route-menu-style";
   const groupedMenuSelector = "[role='menu'], [role='listbox']";
@@ -140,7 +140,7 @@
   const pendingThreadRequests = new Map();
   const maxTrackedThreadProviders = 2048;
   const maxPendingThreadRequests = 256;
-  const pendingRouteIntentMaxAgeMs = 5 * 60 * 1000;
+  const pendingRouteIntentMaxAgeMs = 15 * 1000;
   let pendingRouteIntent = null;
   const supersededModelMenuLabels = new Map();
   const maxSupersededModelMenuLabels = 512;
@@ -2439,13 +2439,33 @@
       : null;
   };
 
+  const resolveQuotaRoute = (model) => {
+    const key = modelKey(model);
+    if (!key) return null;
+    const direct = catalog.modelNamesByKey.get(key);
+    if (direct) {
+      const route = routeForModel(direct);
+      if (route) return { canonicalModel: direct, route };
+    }
+    const aliased = catalog.legacyAliases.get(key);
+    if (aliased) {
+      const route = routeForModel(aliased);
+      if (route) return { canonicalModel: aliased, route };
+    }
+    const candidates = catalog.routesBySourceKey.get(key);
+    if (Array.isArray(candidates) && candidates.length === 1) {
+      const route = candidates[0];
+      return { canonicalModel: route.selectorModel || model, route };
+    }
+    return null;
+  };
+
   const isThirdPartyModel = ({ hostId, model } = {}) => {
     if (hostId !== "local" || !catalog.loaded || disposed || nativeSelectionOnly
       || typeof model !== "string" || !model.trim()) return false;
-    const canonicalModel = catalog.modelNamesByKey.get(modelKey(model));
-    if (!canonicalModel) return false;
-    const route = routeForModel(canonicalModel);
-    if (!route || isOfficialRoute(route)) return false;
+    const resolved = resolveQuotaRoute(model);
+    if (!resolved || !resolved.route || isOfficialRoute(resolved.route)) return false;
+    const { canonicalModel, route } = resolved;
     return ![canonicalModel, route.routeProviderId, route.providerId].some((value) => {
       const key = modelKey(value);
       return key === "codey-official-account" || key.startsWith("codey-official-account-");
@@ -2455,11 +2475,9 @@
   const officialRouteProviderId = ({ hostId, model } = {}) => {
     if (hostId !== "local" || !catalog.loaded || disposed || nativeSelectionOnly
       || typeof model !== "string" || !model.trim()) return "";
-    const canonicalModel = catalog.modelNamesByKey.get(modelKey(model));
-    if (!canonicalModel) return "";
-    const route = routeForModel(canonicalModel);
-    if (!route || !isOfficialRoute(route)) return "";
-    return requestProviderId(route.routeProviderId);
+    const resolved = resolveQuotaRoute(model);
+    if (!resolved || !resolved.route || !isOfficialRoute(resolved.route)) return "";
+    return requestProviderId(resolved.route.routeProviderId);
   };
 
   // quota-unlock 注入在本补丁之后，最后一份 bypass 名单留在补丁上，
@@ -3556,6 +3574,20 @@
     }, interactionDeliveryDelayMs);
   };
   const handleInteraction = (event) => {
+    if (event?.type === "keydown" && event?.key === "Escape") {
+      pendingRouteIntent = null;
+      return;
+    }
+    if (event?.type === "pointercancel") {
+      pendingRouteIntent = null;
+      return;
+    }
+    if (event?.type === "pointerup") {
+      if (!event?.target?.closest?.(groupedMenuItemSelector)) {
+        pendingRouteIntent = null;
+      }
+      return;
+    }
     const pickerInteraction = Boolean(
       event?.target?.closest?.(`${groupedMenuSelector}, ${groupedMenuItemSelector}, [aria-haspopup]`),
     );

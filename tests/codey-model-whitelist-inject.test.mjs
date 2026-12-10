@@ -7410,3 +7410,54 @@ test("Statsig offline fork fallback skips real data or logged-in accounts and po
   assert.equal(pending.timerCount(), 0);
   assert.equal(disposedWhileLoading.writes.length, 0);
 });
+
+test("Escape or drag-off pointerup cancels pending menu route intent so next turn is never ghost-hijacked", async () => {
+  const catalog = {
+    status: "ok",
+    models: ["local/model-a", "remote/model-b"],
+    default_model: "local/model-a",
+    model_metadata: [
+      { model: "local/model-a", source_model: "model-a", route_provider_id: "local", provider_id: "codey_router" },
+      { model: "remote/model-b", source_model: "model-b", route_provider_id: "remote", provider_id: "codey_router" },
+    ],
+  };
+  const runtime = await loadPatch(catalog, [statsigClient()]);
+  const itemB = {
+    dataset: { codeyRouteModel: "remote/model-b" },
+    closest(selector) {
+      return selector.includes("menuitem") ? itemB : null;
+    },
+  };
+  // 按下菜单项 B 后按 Escape 取消，后续请求必须保留 local/model-a 而不被幽灵劫持到 remote/model-b。
+  runtime.dispatchDocumentEvent("pointerdown", { target: itemB });
+  runtime.dispatchDocumentEvent("keydown", { key: "Escape", target: {} });
+  const afterEscape = runtime.patch.rewriteOutgoingMessage({
+    type: "mcp-request",
+    request: { id: "r1", method: "turn/start", params: { threadId: "t-esc", model: "local/model-a" } },
+  }).request.params;
+  assert.equal(afterEscape.model, "local/model-a");
+  assert.equal(afterEscape.responsesapiClientMetadata.codey_route, "local");
+
+  // 按下菜单项 B 后拖出菜单松手，同样必须清空未确认的意图。
+  runtime.dispatchDocumentEvent("pointerdown", { target: itemB });
+  runtime.dispatchDocumentEvent("pointerup", { target: { closest: () => null } });
+  const afterDragOff = runtime.patch.rewriteOutgoingMessage({
+    type: "mcp-request",
+    request: { id: "r2", method: "turn/start", params: { threadId: "t-drag", model: "local/model-a" } },
+  }).request.params;
+  assert.equal(afterDragOff.model, "local/model-a");
+  assert.equal(afterDragOff.responsesapiClientMetadata.codey_route, "local");
+
+  // 对照：未取消的菜单点选仍正常生效，指向 remote/model-b。
+  runtime.dispatchDocumentEvent("pointerdown", { target: itemB });
+  const confirmed = runtime.patch.rewriteOutgoingMessage({
+    type: "mcp-request",
+    request: { id: "r3", method: "turn/start", params: { threadId: "t-ok", model: "local/model-a" } },
+  }).request.params;
+  assert.equal(confirmed.model, "remote/model-b");
+  assert.equal(confirmed.responsesapiClientMetadata.codey_route, "remote");
+
+  // 未加线路前缀的唯一第三方 sourceModel 也必须放行发送额度判断。
+  assert.equal(runtime.patch.isThirdPartyModel({ hostId: "local", model: "model-a" }), true);
+  runtime.patch.dispose();
+});
