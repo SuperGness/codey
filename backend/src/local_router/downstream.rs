@@ -1141,10 +1141,10 @@ impl AdaptedResponsesHistory {
         if expanded_bytes > MAX_REQUEST_BYTES {
             anyhow::bail!("展开后的会话历史超过上限，请先压缩上下文");
         }
-        self.budget.resize(
-            self.last_bytes
-                .saturating_add(expanded_bytes.saturating_mul(2)),
-        )?;
+        // RetainedMemoryBudget::resize 内部已乘以 REQUEST_MEMORY_BUDGET_MULTIPLIER (4x)，
+        // 这里不能再对 expanded_bytes 额外乘 2（否则 8x 会误杀合法的 40~64 MiB 续接请求）。
+        self.budget
+            .resize(self.last_bytes.saturating_add(expanded_bytes))?;
         let input = match object.get("input") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(input)) => input.clone(),
