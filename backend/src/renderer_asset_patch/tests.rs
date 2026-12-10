@@ -751,9 +751,9 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(!matcher.matches("includeUltraReasoningEffort: teamCatalog:"));
     assert!(matcher.matches("includeUltraReasoningEffort: teamCatalog: 1186680773"));
     assert!(!matcher.matches("chatGptConversationQueryById$ isTranscriptVisible:"));
-    assert!(matcher.matches(
-        "chatGptConversationQueryById$ isTranscriptVisible: ?.dismissCurrent()"
-    ));
+    assert!(
+        matcher.matches("chatGptConversationQueryById$ isTranscriptVisible: ?.dismissCurrent()")
+    );
 
     // JS 与 CSS 规则互不误命中。
     assert!(!matcher.matches_asset(
