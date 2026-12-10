@@ -57,15 +57,29 @@ impl GlobalContextBudget {
     }
 
     pub(crate) fn apply(self, model: &mut serde_json::Map<String, JsonValue>) {
+        let mut effective_window = model.get("context_window").and_then(JsonValue::as_i64);
+        let maximum = model.get("max_context_window").and_then(JsonValue::as_i64);
         if let Some(window) = self.window {
-            let maximum = model.get("max_context_window").and_then(JsonValue::as_i64);
-            model.insert(
-                "context_window".into(),
-                maximum.map_or(window, |max| window.min(max)).into(),
-            );
+            let clamped = maximum.map_or(window, |max| window.min(max));
+            model.insert("context_window".into(), clamped.into());
+            effective_window = Some(clamped);
         }
         if let Some(threshold) = self.threshold {
-            model.insert("auto_compact_token_limit".into(), threshold.into());
+            // 当 context_window 被模型最大容量钳制时，必须同步按比例/上限钳制自动压缩阈值，
+            // 避免出现 auto_compact_token_limit >= context_window 导致自动压缩永远不触发。
+            let effective_threshold = match (self.window, effective_window) {
+                (Some(configured), Some(clamped)) if configured > 0 && clamped < configured => {
+                    ((i128::from(threshold) * i128::from(clamped)) / i128::from(configured))
+                        .clamp(1, i128::from(clamped.saturating_sub(1).max(1)))
+                        as i64
+                }
+                (_, Some(window)) if window > 1 && threshold >= window => window.saturating_sub(1),
+                _ => threshold,
+            };
+            model.insert(
+                "auto_compact_token_limit".into(),
+                effective_threshold.into(),
+            );
         }
     }
 }
@@ -331,5 +345,31 @@ mod tests {
             fs::read_to_string(temp.path().join("config.toml")).unwrap(),
             concurrent
         );
+    }
+
+    #[test]
+    fn clamped_context_window_scales_auto_compact_threshold() {
+        let mut model = serde_json::Map::new();
+        model.insert("context_window".into(), 200_000.into());
+        model.insert("max_context_window".into(), 200_000.into());
+
+        GlobalContextBudget {
+            window: Some(1_000_000),
+            threshold: Some(800_000),
+        }
+        .apply(&mut model);
+
+        assert_eq!(model["context_window"], 200_000);
+        // 80% of 1M scaled proportionally to 200k => 160k (< 200k), never 800k.
+        assert_eq!(model["auto_compact_token_limit"], 160_000);
+
+        let mut threshold_only = serde_json::Map::new();
+        threshold_only.insert("context_window".into(), 128_000.into());
+        GlobalContextBudget {
+            window: None,
+            threshold: Some(300_000),
+        }
+        .apply(&mut threshold_only);
+        assert_eq!(threshold_only["auto_compact_token_limit"], 127_999);
     }
 }
