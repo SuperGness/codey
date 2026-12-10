@@ -269,7 +269,7 @@
       // 该额度原因，保留共享订阅、其他禁用原因与 React Compiler 缓存失效。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<prefix>\{activeMode:(?<mode>[$A-Z_a-z][$\w]*),modelSettings:[\s\S]{0,8000}?resolvedHostId:(?<host>[$A-Z_a-z][$\w]*),[\s\S]{0,8000}?)(?<reasons>let [$A-Z_a-z][$\w]*=void 0!==[$A-Z_a-z][$\w]*&&[$A-Z_a-z][$\w]*&&[`"]caller-disabled[`"][\s\S]{0,2000}?\[(?:[$A-Z_a-z][$\w]*,)+(?<quota>[$A-Z_a-z][$\w]*)\]\.filter\(Boolean\)[\s\S]{0,4000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
+        /(?<prefix>\{activeMode:(?<mode>[$A-Z_a-z][$\w]*),modelSettings:[\s\S]{0,16000}?resolvedHostId:(?<host>[$A-Z_a-z][$\w]*),[\s\S]{0,16000}?)(?<reasons>let [$A-Z_a-z][$\w]*=(?:void 0!==[$A-Z_a-z][$\w]*&&)?[$A-Z_a-z][$\w]*&&[`"]caller-disabled[`"][\s\S]{0,2400}?\[(?:(?:[$A-Z_a-z][$\w]*|![01]|null|void 0),)+(?<quota>[$A-Z_a-z][$\w]*)\]\.filter\(Boolean\)[\s\S]{0,8000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
         (...args) => {
           const { prefix, reasons, host, mode, quota } = args.at(-1);
           return `${prefix}/*codey-local-quota-gate*/if(${quota}&&(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${mode}?.settings?.model})===true}catch{return false}})())${quota}="";${reasons}`;

@@ -237,3 +237,38 @@ test("suppresses composer usage and upsell banners at the hCPT controller while 
   assert.ok(reorderedPatched.includes("/*codey-composer-usage-banner-skip*/f=!1,h=null,g=null;"));
   assert.deepEqual(h.failures, []);
 });
+
+test("matches 26.1204 composer quota gate without void 0 guard, with boolean literal reason slot, and >9KB span", () => {
+  const padA = `/*${"a".repeat(5500)}*/`;
+  const padB = `/*${"b".repeat(4200)}*/`;
+  const composer261204 = `function createRender261204(){
+const tL=Array(240).fill(Symbol.for("react.memo_cache_sentinel"));
+return function render(model,host,quotaReason,otherDisabled=false){
+let nd=host,tB=otherDisabled,nc=false,nm=quotaReason;
+const{activeMode:nx,modelSettings:nI}={activeMode:{settings:{model}},modelSettings:null};
+let{agentMode:ov}={agentMode:"default"};
+${padA}
+const submission={activeCollaborationMode:nx,agentMode:ov,resolvedHostId:nd,useAsbDirect:false};
+${padB}
+let tw;
+let ru=tB&&"caller-disabled",r_=nc&&"read-only-ssh-chat";tL[210]!==ru||!1!==tL[211]||tL[212]!==r_||tL[220]!==nm?(tw=[ru,!1,r_,nm].filter(Boolean),tL[210]=ru,tL[211]=!1,tL[212]=r_,tL[220]=nm,tL[221]=tw):tw=tL[221];let rh=tw.join(",");
+const view={submitDisabledReasons:rh,onSubmitLocal:null};
+return view.submitDisabledReasons;
+};
+}
+// CodexComposerAdapter
+`;
+  const helper = { allowsLocalSend: ({ hostId, model }) => hostId === "local" && model === "third-party" };
+  const h = harness(helper);
+  const patched = h.patch(composer261204, "app://-/assets/async/389536.20acb53619.js");
+  assert.equal(patched.split(marker).length - 1, 1);
+  assert.equal(h.patch(patched, "app://-/assets/async/389536.20acb53619.js"), patched);
+  assert.deepEqual(h.failures, []);
+
+  vm.runInContext(patched, h.context);
+  const render = h.context.createRender261204();
+  assert.equal(render("third-party", "local", "usage-limit", false), "");
+  assert.equal(render("third-party", "local", "usage-limit", true), "caller-disabled");
+  assert.equal(render("gpt-official", "local", "usage-limit", false), "usage-limit");
+  assert.equal(render("third-party", "remote", "usage-limit", false), "usage-limit");
+});
