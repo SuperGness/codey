@@ -4971,21 +4971,90 @@
     return true;
   };
   const trimDeferredMutationQueue = () => {
-    while (
+    const needsTrim = () => (
       deferredMutationBatches.length > maxDeferredMutationBatches
       || deferredMutationTaskCount > maxDeferredMutationTasks
       || deferredMutationNodeCount > maxDeferredMutationNodes
-    ) {
-      // Recomputable optional UI work goes first. For keyed work, retain the
-      // newest task of each identity and evict one older task at a time so a
-      // crowded batch cannot take unrelated identities with it.
-      const task = oldestDeferredMutationTask((pending) => !pending.critical)
-        || oldestDeferredMutationTask((pending) => (
-          deferredMutationIdentityIndex.get(deferredMutationEntryIdentity(pending)) !== pending
-        ))
-        || oldestDeferredMutationTask();
-      if (!task) break;
-      removeDeferredMutationTask(task);
+    );
+    if (!needsTrim()) {
+      updateSessionMutationPending();
+      return;
+    }
+    // O(Q log Q) 单次排序 + 线性批压缩，替代原先 while 循环内反复全量遍历 O(Q^2) 与逐条 splice。
+    const nonCritical = [];
+    const supersededCritical = [];
+    const newestCritical = [];
+    forEachDeferredMutationTask((task) => {
+      if (!task.critical) {
+        nonCritical.push(task);
+      } else if (
+        deferredMutationIdentityIndex.get(deferredMutationEntryIdentity(task)) !== task
+      ) {
+        supersededCritical.push(task);
+      } else {
+        newestCritical.push(task);
+      }
+    });
+    const byOldest = (a, b) => Number(a.sequence) - Number(b.sequence);
+    nonCritical.sort(byOldest);
+    supersededCritical.sort(byOldest);
+    newestCritical.sort(byOldest);
+    const evicted = new Set();
+    const batchRemaining = new Map();
+    for (const batch of deferredMutationBatches) {
+      batchRemaining.set(batch, batch.length);
+    }
+    let liveBatches = deferredMutationBatches.length;
+    const evictList = (list) => {
+      for (const task of list) {
+        if (!needsTrim() && liveBatches <= maxDeferredMutationBatches) break;
+        if (
+          liveBatches <= maxDeferredMutationBatches
+          && deferredMutationTaskCount <= maxDeferredMutationTasks
+          && deferredMutationNodeCount <= maxDeferredMutationNodes
+        ) {
+          break;
+        }
+        evicted.add(task);
+        deferredMutationTaskCount = Math.max(0, deferredMutationTaskCount - 1);
+        deferredMutationNodeCount = Math.max(
+          0,
+          deferredMutationNodeCount - mutationTaskNodeCount(task),
+        );
+        const batch = task.deferredBatch;
+        if (batch && batchRemaining.has(batch)) {
+          const left = batchRemaining.get(batch) - 1;
+          batchRemaining.set(batch, left);
+          if (left <= 0) liveBatches -= 1;
+        }
+        task.deferredBatch = null;
+      }
+    };
+    evictList(nonCritical);
+    evictList(supersededCritical);
+    evictList(newestCritical);
+    if (evicted.size > 0) {
+      const compactArray = (arr) => {
+        let write = 0;
+        for (let read = 0; read < arr.length; read += 1) {
+          if (!evicted.has(arr[read])) {
+            arr[write] = arr[read];
+            write += 1;
+          }
+        }
+        arr.length = write;
+      };
+      compactArray(deferredMutationSourceQueue);
+      let writeBatch = 0;
+      for (let i = 0; i < deferredMutationBatches.length; i += 1) {
+        const batch = deferredMutationBatches[i];
+        compactArray(batch);
+        if (batch.length > 0) {
+          deferredMutationBatches[writeBatch] = batch;
+          writeBatch += 1;
+        }
+      }
+      deferredMutationBatches.length = writeBatch;
     }
     rebuildDeferredMutationIdentityIndex();
     updateSessionMutationPending();
