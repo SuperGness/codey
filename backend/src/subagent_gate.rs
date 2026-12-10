@@ -22,7 +22,9 @@ mod sweep;
 #[cfg(test)]
 mod tests;
 
-use runtime_policy::{RuntimeSubagentPolicy, read_optional_runtime_policy_file};
+use runtime_policy::{
+    RuntimeSubagentPolicy, is_active_runtime_policy_update, read_optional_runtime_policy_file,
+};
 pub(crate) use runtime_policy::{
     begin_runtime_subagent_policy_update, clear_runtime_subagent_policy,
     commit_runtime_subagent_policy, runtime_subagent_policy_matches, runtime_subagent_policy_paths,
@@ -663,7 +665,7 @@ fn runtime_subagent_attestation_denial(
         state_root.join(RUNTIME_SUBAGENT_POLICY_FILE),
         state_root.join(RUNTIME_SUBAGENT_POLICY_PENDING_FILE),
     );
-    if read_optional_runtime_policy_file(&pending_path)?.is_some() {
+    if is_active_runtime_policy_update(&pending_path)? {
         return Ok(Some(
             "CODEY_SUBAGENT_RUNTIME_UPDATE_IN_PROGRESS: 子代理角色策略正在切换；当前 child 尚未完成运行配置证明，已暂停工具调用。请向根代理回报并等待设置保存完成；若 Codey 在保存时退出，请重新打开 Codey 并保存子代理设置，或通过 Codey 重启 Codex，以校验并恢复完整策略。"
                 .to_string(),
@@ -1176,7 +1178,7 @@ fn requested_spawn_role(tool_input: Option<&Value>) -> Option<&str> {
 
 fn runtime_role_admission_denial(state_root: &Path, role: &str) -> Result<Option<String>> {
     let pending_path = state_root.join(RUNTIME_SUBAGENT_POLICY_PENDING_FILE);
-    if read_optional_runtime_policy_file(&pending_path)?.is_some() {
+    if is_active_runtime_policy_update(&pending_path)? {
         return Ok(Some(
             "CODEY_SUBAGENT_RUNTIME_UPDATE_IN_PROGRESS: 子代理角色策略正在切换；请等待设置保存完成后重新派发。如果 Codey 在保存时退出，请重新打开 Codey 并保存子代理设置，或通过 Codey 重启 Codex，以校验并恢复完整策略。未创建调度账本记录。"
                 .to_string(),

@@ -37,19 +37,34 @@ impl ConfigRepairFailure {
 
 type RepairResult<T> = std::result::Result<T, ConfigRepairFailure>;
 
-// TOML errors may contain source lines, including credentials. Only filesystem
-// causes are safe to include; never format arbitrary parser error chains here.
+// TOML errors may contain source lines, including credentials. Never print raw
+// TOML source snippets, but DO preserve safe structural diagnostics (I/O cause
+// or TOML byte span) so a 3AM P0 on-call engineer can locate syntax faults fast.
 fn safe_error(
     stage: &'static str,
     path: &Path,
     action: &str,
     error: anyhow::Error,
 ) -> ConfigRepairFailure {
-    let detail = error
+    let detail = if let Some(io_err) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .map(|error| format!("{action}：{error}"))
-        .unwrap_or_else(|| format!("{action}；请检查配置内容或重试，原有用户配置未被清空"));
+    {
+        format!("{action}：{io_err}")
+    } else if let Some(toml_err) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<toml_edit::TomlError>())
+    {
+        match toml_err.span() {
+            Some(span) => format!(
+                "{action}（TOML 语法错误位于字节范围 {}..{}；原有用户配置未被清空）",
+                span.start, span.end
+            ),
+            None => format!("{action}（TOML 语法解析失败；原有用户配置未被清空）"),
+        }
+    } else {
+        format!("{action}；请检查配置内容或重试，原有用户配置未被清空")
+    };
     ConfigRepairFailure::new(stage, path, detail)
 }
 

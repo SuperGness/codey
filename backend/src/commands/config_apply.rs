@@ -1,12 +1,60 @@
 //! Persisting settings must never wait for renderer delivery or the lifecycle lock.
 use super::*;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ConfigApplyStatus {
+    #[default]
+    None,
+    Pending {
+        revision: u64,
+    },
+    Saved {
+        revision: u64,
+    },
+    Applied {
+        revision: u64,
+    },
+    RestartRequired {
+        revision: u64,
+    },
+    Failed {
+        revision: u64,
+        error: String,
+    },
+}
+
+impl ConfigApplyStatus {
+    fn to_value(&self) -> Value {
+        match self {
+            Self::None => Value::Null,
+            Self::Pending { revision } => json!({ "revision": revision, "state": "pending" }),
+            Self::Saved { revision } => json!({ "revision": revision, "state": "saved" }),
+            Self::Applied { revision } => json!({ "revision": revision, "state": "applied" }),
+            Self::RestartRequired { revision } => {
+                json!({ "revision": revision, "state": "restart_required" })
+            }
+            Self::Failed { revision, error } => {
+                json!({ "revision": revision, "state": "failed", "error": error })
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ApplyQueue {
     revision: u64,
     running: bool,
     reconcile: bool,
-    status: Value,
+    status: ConfigApplyStatus,
+}
+
+fn is_current_revision(state: &AppState, revision: u64) -> bool {
+    state
+        .config_apply
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .revision
+        == revision
 }
 
 pub(super) fn status(state: &AppState) -> Value {
@@ -15,7 +63,7 @@ pub(super) fn status(state: &AppState) -> Value {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .status
-        .clone()
+        .to_value()
 }
 
 /// Called only after a successful launch while holding runtime_operation.
@@ -25,11 +73,18 @@ pub(super) async fn confirm_launch(state: &AppState, launched_config: &CodeyConf
         return;
     }
     let mut queue = state.config_apply.lock().unwrap_or_else(|e| e.into_inner());
-    if !queue.running && !queue.status.is_null() && queue.status["state"] != "applied" {
+    if !queue.running
+        && !matches!(
+            queue.status,
+            ConfigApplyStatus::None | ConfigApplyStatus::Applied { .. }
+        )
+    {
         // A launch resolves an earlier terminal result. Advance the revision so
         // clients can accept it without allowing stale terminal replies to win.
         queue.revision += 1;
-        queue.status = json!({"revision":queue.revision,"state":"applied"});
+        queue.status = ConfigApplyStatus::Applied {
+            revision: queue.revision,
+        };
     }
 }
 
@@ -38,17 +93,22 @@ pub(super) fn enqueue(state: &Arc<AppState>, reconcile: bool) -> Value {
     let mut queue = state.config_apply.lock().unwrap_or_else(|e| e.into_inner());
     queue.revision += 1;
     queue.reconcile |= reconcile;
-    queue.status = json!({"revision":queue.revision,"state":"pending"});
+    queue.status = ConfigApplyStatus::Pending {
+        revision: queue.revision,
+    };
     if !queue.running {
         if let Some(handle) = state.runtime_handle.as_ref() {
             queue.running = true;
             let state = state.clone();
             handle.spawn(async move { run(state).await });
         } else {
-            queue.status = json!({"revision":queue.revision,"state":"failed","error":"配置已保存，后台应用服务不可用，请重启 Codey"});
+            queue.status = ConfigApplyStatus::Failed {
+                revision: queue.revision,
+                error: "配置已保存，后台应用服务不可用，请重启 Codey".to_string(),
+            };
         }
     }
-    queue.status.clone()
+    queue.status.to_value()
 }
 
 async fn run(state: Arc<AppState>) {
@@ -70,11 +130,10 @@ async fn run(state: Arc<AppState>) {
             let mut queue = state.config_apply.lock().unwrap_or_else(|e| e.into_inner());
             (queue.revision, std::mem::take(&mut queue.reconcile), config)
         };
-        let result = apply(&state, &config, reconcile).await;
+        let result = apply(&state, revision, &config, reconcile).await;
         let mut queue = state.config_apply.lock().unwrap_or_else(|e| e.into_inner());
         if queue.revision == revision {
             queue.status = result;
-            queue.status["revision"] = json!(revision);
             queue.running = false;
             return;
         }
@@ -83,22 +142,40 @@ async fn run(state: Arc<AppState>) {
     }
 }
 
-async fn apply(state: &Arc<AppState>, config: &CodeyConfig, reconcile: bool) -> Value {
+async fn apply(
+    state: &Arc<AppState>,
+    revision: u64,
+    config: &CodeyConfig,
+    reconcile: bool,
+) -> ConfigApplyStatus {
     if state.is_shutting_down() {
-        return json!({"state":"saved"});
+        return ConfigApplyStatus::Saved { revision };
     }
     sync_waiting_webhook_watcher(state).await;
     sync_wechat_claw_service(state).await;
     let Some(runtime) = state.runtime.lock().await.clone() else {
-        return json!({"state":"saved"});
+        return ConfigApplyStatus::Saved { revision };
     };
-    let models = models::hot_reload_runtime_models_locked(state, true).await;
-    if models.error.is_none() {
-        let _ = crate::codex_startup_patch::write_runtime_misc_model(
+    let models = models::hot_reload_runtime_models_for_config_locked(state, config, true).await;
+    if !is_current_revision(state, revision) {
+        return ConfigApplyStatus::Pending { revision };
+    }
+    if models.error.is_none()
+        && let Err(error) = crate::codex_startup_patch::write_runtime_misc_model(
             config.misc_model_catalog_id().as_deref(),
+        )
+    {
+        error_log::record_failure(
+            "config_apply_misc_model_failed",
+            "write_runtime_misc_model",
+            format!("{error:#}"),
+            json!({ "revision": revision }),
         );
     }
     let logs = hot_reload_runtime_request_log_locked(state, config).await;
+    if !is_current_revision(state, revision) {
+        return ConfigApplyStatus::Pending { revision };
+    }
     let has_routable_subagent_models =
         !config.local_router_enabled || !config.runtime_model_targets().is_empty();
     let subagents = if config.subagent_optimization
@@ -118,12 +195,15 @@ async fn apply(state: &Arc<AppState>, config: &CodeyConfig, reconcile: bool) -> 
             "config_apply_failed",
             "apply_saved_config",
             error.to_string(),
-            json!({}),
+            json!({ "revision": revision }),
         );
-        return json!({"state":"failed","error":error});
+        return ConfigApplyStatus::Failed {
+            revision,
+            error: error.to_string(),
+        };
     }
     if subagents.requires_restart() || runtime_config_requires_restart(state, config).await {
-        return json!({"state":"restart_required"});
+        return ConfigApplyStatus::RestartRequired { revision };
     }
     let models = runtime.applied_model_config().await;
     let subagents = runtime.applied_subagent_config().await;
@@ -132,9 +212,12 @@ async fn apply(state: &Arc<AppState>, config: &CodeyConfig, reconcile: bool) -> 
             && (runtime.applied_config.subagent_optimization || config.subagent_optimization)
             && !subagents.matches(config))
     {
-        return json!({"state":"failed","error":"配置已保存，但当前 Codex 实例尚未完成热更新；可重新应用配置"});
+        return ConfigApplyStatus::Failed {
+            revision,
+            error: "配置已保存，但当前 Codex 实例尚未完成热更新；可重新应用配置".to_string(),
+        };
     }
-    json!({"state":"applied"})
+    ConfigApplyStatus::Applied { revision }
 }
 
 #[cfg(test)]
@@ -243,11 +326,18 @@ mod tests {
     async fn successful_launch_confirms_only_the_same_config_without_pending_work() {
         let state = Arc::new(AppState::default());
         let config = state.config.read().await.clone();
-        for terminal in ["failed", "restart_required", "saved"] {
+        for terminal in [
+            ConfigApplyStatus::Failed {
+                revision: 7,
+                error: "previous failure".into(),
+            },
+            ConfigApplyStatus::RestartRequired { revision: 7 },
+            ConfigApplyStatus::Saved { revision: 7 },
+        ] {
             {
                 let mut queue = state.config_apply.lock().unwrap();
                 queue.revision = 7;
-                queue.status = json!({"revision":7,"state":terminal,"error":"previous failure"});
+                queue.status = terminal;
             }
             confirm_launch(&state, &config).await;
             assert_eq!(status(&state), json!({"revision":8,"state":"applied"}));

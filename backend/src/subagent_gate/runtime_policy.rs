@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,16 @@ use super::{
     RUNTIME_SUBAGENT_POLICY_FILE, RUNTIME_SUBAGENT_POLICY_PENDING_FILE,
     RUNTIME_SUBAGENT_POLICY_SCHEMA_VERSION, STATE_DIRECTORY,
 };
+
+const PENDING_POLICY_TTL_MS: u64 = 60_000;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +39,10 @@ pub(super) struct RuntimeSubagentPolicy {
 struct RuntimeSubagentPolicyUpdate {
     schema_version: u32,
     target_policy_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at_ms: Option<u64>,
 }
 
 pub(crate) fn runtime_subagent_policy_paths(home: &Path) -> (PathBuf, PathBuf) {
@@ -60,6 +75,8 @@ pub(crate) fn begin_runtime_subagent_policy_update(
     let pending = serde_json::to_vec_pretty(&RuntimeSubagentPolicyUpdate {
         schema_version: RUNTIME_SUBAGENT_POLICY_SCHEMA_VERSION,
         target_policy_sha256: crate::fs_util::sha256_hex(&target),
+        owner_pid: Some(std::process::id()),
+        created_at_ms: Some(now_unix_ms()),
     })
     .context("序列化 Codey 子代理运行时更新标记失败")?;
     crate::fs_util::atomic_write_private_with_parent(&pending_path, &pending).with_context(|| {
@@ -82,13 +99,34 @@ pub(crate) fn commit_runtime_subagent_policy(
     remove_optional_runtime_policy_file(&pending_path)
 }
 
+/// 判断策略更新标记是否仍由存活进程在 TTL 内持有；若写进程已崩溃或超时，
+/// 自动清理孤儿标记以免永久锁死所有子代理派发。
+pub(super) fn is_active_runtime_policy_update(pending_path: &Path) -> Result<bool> {
+    let Some(bytes) = read_optional_runtime_policy_file(pending_path)? else {
+        return Ok(false);
+    };
+    if let Ok(update) = serde_json::from_slice::<RuntimeSubagentPolicyUpdate>(&bytes) {
+        let owner_dead = update
+            .owner_pid
+            .is_some_and(|pid| !crate::maintenance_lock::process_is_running(pid));
+        let expired = update
+            .created_at_ms
+            .is_some_and(|ts| now_unix_ms().saturating_sub(ts) > PENDING_POLICY_TTL_MS);
+        if owner_dead || expired {
+            let _ = remove_optional_runtime_policy_file(pending_path);
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn runtime_subagent_policy_matches(
     home: &Path,
     roles: &BTreeMap<String, crate::config::SubagentRoleConfig>,
     runtime_agent_hashes: &BTreeMap<String, String>,
 ) -> Result<bool> {
     let (policy_path, pending_path) = runtime_subagent_policy_paths(home);
-    if read_optional_runtime_policy_file(&pending_path)?.is_some() {
+    if is_active_runtime_policy_update(&pending_path)? {
         return Ok(false);
     }
     let Some(actual) = read_optional_runtime_policy_file(&policy_path)? else {

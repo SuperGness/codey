@@ -148,6 +148,23 @@ pub(crate) async fn hot_reload_runtime_models_locked(
     state: &Arc<AppState>,
     skip_unchanged: bool,
 ) -> ModelHotReloadOutcome {
+    hot_reload_runtime_models_inner(state, None, skip_unchanged).await
+}
+
+/// 使用调用方锁定的配置快照执行模型热更新，避免跨锁重读新版配置导致新旧版本交错覆盖。
+pub(crate) async fn hot_reload_runtime_models_for_config_locked(
+    state: &Arc<AppState>,
+    config: &CodeyConfig,
+    skip_unchanged: bool,
+) -> ModelHotReloadOutcome {
+    hot_reload_runtime_models_inner(state, Some(config), skip_unchanged).await
+}
+
+async fn hot_reload_runtime_models_inner(
+    state: &Arc<AppState>,
+    pinned_config: Option<&CodeyConfig>,
+    skip_unchanged: bool,
+) -> ModelHotReloadOutcome {
     let _delivery = state.model_delivery_lock.lock().await;
     if state.is_shutting_down() {
         return ModelHotReloadOutcome::default();
@@ -155,15 +172,22 @@ pub(crate) async fn hot_reload_runtime_models_locked(
     let Some(runtime) = state.runtime.lock().await.clone() else {
         return ModelHotReloadOutcome::default();
     };
-    let config = state.config.read().await.clone();
+    let owned_config;
+    let config = match pinned_config {
+        Some(cfg) => cfg,
+        None => {
+            owned_config = state.config.read().await.clone();
+            &owned_config
+        }
+    };
     if runtime.applied_config.local_router_enabled != config.local_router_enabled {
         return ModelHotReloadOutcome::default();
     }
     let delivered =
-        if runtime_supports_current_routes_for_hot_reload(&runtime.applied_config, &config) {
-            config
+        if runtime_supports_current_routes_for_hot_reload(&runtime.applied_config, config) {
+            config.clone()
         } else {
-            config_with_launch_pinned_transport(&runtime.applied_config, &config)
+            config_with_launch_pinned_transport(&runtime.applied_config, config)
         };
     let mut expected_catalog =
         match renderer_catalog_with_official_send_bypass(state, &delivered).await {

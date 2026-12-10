@@ -890,7 +890,9 @@ fn plan_runtime_agent_files(
     fastctx_instructions: Option<&str>,
     remote_compaction_models: Option<&HashSet<String>>,
 ) -> Result<Vec<RuntimeAgentPlan>> {
-    let mut plans = Vec::with_capacity(roles.len());
+    // 第一步（纯内存零副作用预检）：所有角色模板解析、模型与思考深度校验必须 100% 通过后
+    // 才允许创建目录或写盘，彻底消灭“名叫预检却已落盘半截文件”的副作用。
+    let mut prepared = Vec::with_capacity(roles.len());
     for role in SUBAGENT_ROLE_IDS {
         let Some(selection) = roles.get(role) else {
             continue;
@@ -904,10 +906,6 @@ fn plan_runtime_agent_files(
                 .join(CODEY_SUBAGENT_SOURCES_DIR)
                 .join(format!("{role}.toml"))
         };
-        if let Some(parent) = source_path.parent() {
-            create_private_dir_all(parent)?;
-        }
-        rebuild_constraint_file(&source_path, source)?;
         let runtime_path = runtime_agent_path(constraints_dir, role);
         let (contents, description) = render_runtime_agent(
             source,
@@ -917,15 +915,29 @@ fn plan_runtime_agent_files(
             remote_compaction_models,
         )?;
         let content_sha256 = crate::fs_util::sha256_hex(&contents);
-        plans.push(RuntimeAgentPlan {
-            registration: RuntimeAgentRegistration {
-                role: role.to_string(),
-                description,
-                config_file: runtime_path,
-                content_sha256,
+        prepared.push((
+            source_path,
+            source,
+            RuntimeAgentPlan {
+                registration: RuntimeAgentRegistration {
+                    role: role.to_string(),
+                    description,
+                    config_file: runtime_path,
+                    content_sha256,
+                },
+                contents,
             },
-            contents,
-        });
+        ));
+    }
+
+    // 第二步（全部预检通过后才执行磁盘物化）。
+    let mut plans = Vec::with_capacity(prepared.len());
+    for (source_path, source, plan) in prepared {
+        if let Some(parent) = source_path.parent() {
+            create_private_dir_all(parent)?;
+        }
+        rebuild_constraint_file(&source_path, source)?;
+        plans.push(plan);
     }
     Ok(plans)
 }
