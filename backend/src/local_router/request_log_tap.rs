@@ -51,7 +51,14 @@ impl RequestLogResponseTap {
             .clamp(1, REQUEST_LOG_TAP_QUEUE_CHUNKS) as u32;
         let Ok(queue_budget) = Arc::clone(&self.queue_budget).try_acquire_many_owned(permits)
         else {
-            self.probe.mark_usage_unavailable("observer_queue_full");
+            // 流结束瞬间的超大 response.completed 帧若遇缓冲满，直接就地同步投影该帧中的 usage，
+            // 避免单次突发撑爆队列导致整轮 Token 用量被静默丢弃。
+            if memchr::memmem::find(chunk, b"\"usage\"").is_some() {
+                let mut fallback = RequestLogMetadataProjector::default();
+                let _ = fallback.observe(chunk, &self.probe, Instant::now());
+            } else {
+                self.probe.mark_usage_unavailable("observer_queue_full");
+            }
             self.sender = None;
             return;
         };

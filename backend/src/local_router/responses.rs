@@ -147,6 +147,24 @@ impl RouterServer {
             .await?;
             return Ok(());
         }
+        if !Self::is_known_authenticated_endpoint(
+            pending.request.method.as_str(),
+            pending.request.path.as_str(),
+        ) {
+            self.record_rejected_request(&pending.request, "http_rejected", 404, "not_found");
+            write_error_response(
+                &mut stream,
+                404,
+                "route_not_found",
+                format!(
+                    "Codey 本地路由不支持 {} {}；常用入口为 POST /v1/responses、POST /v1/responses/compact、GET /v1/models",
+                    pending.request.method, pending.request.path
+                ),
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
         let Some(request) = self
             .read_admitted_request_body(&mut stream, pending)
             .await?
@@ -241,14 +259,25 @@ impl RouterServer {
                             .filter(|auth| !auth.accepts_incoming_authorization)
                         {
                             let client = self.default_client(&route).await;
-                            let _ = maybe_refresh_non_default_official_account(
+                            if let Err(error) = maybe_refresh_non_default_official_account(
                                 route_auth,
                                 route.upstream_proxy.as_deref(),
                                 &self.official_auth_cache,
                                 &client,
                                 &self.proxied_clients,
                             )
-                            .await;
+                            .await
+                            {
+                                record_router_failure_nonblocking(
+                                    "official_account_usage_refresh_failed",
+                                    "query_official_account_usage",
+                                    format!("{error:#}"),
+                                    json!({
+                                        "routeId": route.provider_id.as_str(),
+                                        "requestId": current_router_request_id(),
+                                    }),
+                                );
+                            }
                         }
                         let auth_path = route
                             .official_auth
@@ -469,6 +498,31 @@ impl RouterServer {
             }
         }
         Ok(())
+    }
+
+    fn is_known_authenticated_endpoint(method: &str, path: &str) -> bool {
+        matches!(
+            (method, path),
+            ("GET", "/codey/concurrency" | "/v1/models" | "/models")
+                | (
+                    "POST",
+                    "/codey/api/query_official_account_usage"
+                        | "/codey/api/list_official_accounts"
+                        | "/codey/api/load_codey_config"
+                        | "/codey/api/query_route_request_log_models"
+                        | "/codey/api/query_route_request_logs"
+                        | "/codey/api/query_route_request_log_stats"
+                        | "/codey/api/clear_route_request_logs"
+                        | "/v1/responses"
+                        | "/responses"
+                        | "/v1/images/generations"
+                        | "/images/generations"
+                        | "/v1/images/edits"
+                        | "/images/edits"
+                        | "/v1/responses/compact"
+                        | "/responses/compact"
+                )
+        )
     }
 
     /// Waits briefly for request-buffer budget, then reads the body under the

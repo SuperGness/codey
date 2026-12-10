@@ -673,14 +673,34 @@ async fn run_router_listener(
                                             .await;
                                         }).await;
                                     });
+                                } else {
+                                    // 并发与拒绝槽位双满时不得无声断连：限频记录精确水位快照便于 P0 五分钟定位。
+                                    static OVERLOAD_DROP_COUNT: std::sync::atomic::AtomicU64 =
+                                        std::sync::atomic::AtomicU64::new(0);
+                                    let dropped = OVERLOAD_DROP_COUNT
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        + 1;
+                                    if dropped == 1 || dropped.is_multiple_of(64) {
+                                        record_router_failure_nonblocking(
+                                            "local_router_overload_dropped",
+                                            "accept_local_router_connection",
+                                            "并发连接与 503 拒绝槽位同时耗尽，已直接丢弃新连接",
+                                            serde_json::json!({
+                                                "droppedTotal": dropped,
+                                                "availableConnections": server.admitted_connections.available_permits(),
+                                                "availableRejectionSlots": server.rejection_limit.available_permits(),
+                                            }),
+                                        );
+                                    }
                                 }
                                 continue;
                             }
                         };
                         let request_id = Uuid::new_v4().simple().to_string();
+                        let started_at = Instant::now();
                         connections.spawn(ROUTER_REQUEST_ID.scope(
                             request_id.clone(),
-                            ROUTER_REQUEST_STARTED_AT.scope(Instant::now(), async move {
+                            ROUTER_REQUEST_STARTED_AT.scope(started_at, async move {
                                 let _admitted = admitted;
                                 // 客户端提前断开（取消请求、关闭会话）是正常结束，不记为失败。
                                 if let Err(error) = server.handle_connection(stream).await
@@ -691,7 +711,12 @@ async fn run_router_listener(
                                         "local_router_request_failed",
                                         "handle_local_router_connection",
                                         format!("{error:#}"),
-                                        serde_json::json!({ "requestId": request_id }),
+                                        serde_json::json!({
+                                            "requestId": request_id,
+                                            "elapsedMs": started_at.elapsed().as_millis() as u64,
+                                            "availableConnections": server.admitted_connections.available_permits(),
+                                            "timedOut": is_upstream_timeout_error(&error),
+                                        }),
                                     );
                                 }
                             }),
@@ -1032,8 +1057,11 @@ impl RouterServer {
                     route.route_name
                 )
             })?;
-        if clients.len() >= MAX_PROXIED_CLIENTS {
-            clients.clear();
+        if clients.len() >= MAX_PROXIED_CLIENTS
+            && let Some(evict_key) = clients.keys().next().cloned()
+        {
+            // 仅淘汰单条旧代理客户端，避免 clear() 一次性踩踏销毁全部 8 条活跃 HTTP/2 连接池。
+            clients.remove(&evict_key);
         }
         clients.insert(proxy.to_string(), client.clone());
         Ok(client)

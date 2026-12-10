@@ -266,9 +266,20 @@ pub(crate) use xai::*;
 pub(crate) async fn load_runtime_context_metadata()
 -> BTreeMap<String, serde_json::Map<String, Value>> {
     let home = crate::codex_config::codex_home().to_path_buf();
-    tokio::task::spawn_blocking(move || crate::model_catalog::runtime_context_metadata(&home))
+    match tokio::task::spawn_blocking(move || crate::model_catalog::runtime_context_metadata(&home))
         .await
-        .unwrap_or_default()
+    {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            record_router_failure_nonblocking(
+                "local_router_context_metadata_load_failed",
+                "load_runtime_context_metadata",
+                error.to_string(),
+                json!({ "requestId": current_router_request_id() }),
+            );
+            BTreeMap::new()
+        }
+    }
 }
 
 #[cfg(test)]

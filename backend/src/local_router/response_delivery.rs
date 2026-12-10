@@ -138,11 +138,23 @@ pub(super) async fn finish_upstream_response_result<D: ResponsesDownstream + ?Si
         && downstream.is_websocket()
         && !error.is::<DownstreamClosed>()
     {
+        let elapsed_ms = ROUTER_REQUEST_STARTED_AT
+            .try_with(|started| started.elapsed().as_millis() as u64)
+            .ok();
         record_router_failure_nonblocking(
             "local_router_upstream_response_failed",
             "proxy_local_router_request",
             format!("{error:#}"),
-            json!({"routeId": resolved.provider_id, "requestId": current_router_request_id()}),
+            json!({
+                "routeId": resolved.provider_id,
+                "routeName": resolved.route.route_name,
+                "upstreamAuthority": resolved.route.upstream_authority,
+                "protocol": format!("{:?}", resolved.route.protocol),
+                "transport": if downstream.is_websocket() { "websocket" } else { "http" },
+                "timedOut": is_upstream_timeout_error(error),
+                "elapsedMs": elapsed_ms,
+                "requestId": current_router_request_id(),
+            }),
         );
         let detail = sanitize_upstream_error_text(&format!("{error:#}"), &resolved.route, 512)
             .unwrap_or_else(|| "上游响应未能完成".to_string());

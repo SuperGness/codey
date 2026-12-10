@@ -549,23 +549,31 @@ impl WebSocketResponsesDownstream {
         evict: &mut oneshot::Receiver<()>,
         idle_deadline: tokio::time::Instant,
     ) -> Result<Option<WebSocketMessage>> {
-        // 合成 previous_response_id 只存在这条 socket 的历史里，空闲超时不能
-        // 关掉它，否则 Codex 复用连接时会丢掉续接。连接数超出上限时另有回收。
+        // 合成 previous_response_id 存在这条 socket 的历史里，给有状态连接保留与
+        // NATIVE_HISTORY_TTL 一致的 30 分钟空闲上限，防止空闲连接永久占死并发与内存许可。
         let stateful = self.adapted_history.last.is_some() || self.native_history.has_history();
+        let effective_deadline = if stateful {
+            tokio::time::Instant::now() + Duration::from_secs(30 * 60)
+        } else {
+            idle_deadline
+        };
         let outcome = {
             let read = self.socket.next();
             tokio::pin!(read);
-            let idle = tokio::time::sleep_until(idle_deadline);
+            let idle = tokio::time::sleep_until(effective_deadline);
             tokio::pin!(idle);
             tokio::select! {
                 biased;
                 _ = &mut *evict => IdleDownstreamWait::Evicted,
                 message = &mut read => IdleDownstreamWait::Message(message),
-                _ = &mut idle, if !stateful => IdleDownstreamWait::TimedOut,
+                _ = &mut idle => IdleDownstreamWait::TimedOut,
             }
         };
         match outcome {
-            IdleDownstreamWait::Evicted => Ok(None),
+            IdleDownstreamWait::Evicted => {
+                let _ = self.close(None).await;
+                Ok(None)
+            }
             IdleDownstreamWait::Message(message) => idle_downstream_message(message),
             IdleDownstreamWait::TimedOut => {
                 let _ = self.close(None).await;
@@ -611,6 +619,18 @@ impl WebSocketResponsesDownstream {
             .proxy_upstream_websocket_impl(route, headers, body, discard_opaque_reasoning, probe)
             .await;
         self.interrupt_forwarding = false;
+        if let Ok(UpstreamWebSocketAttempt::UseHttp(reason)) = &result {
+            let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+                "local_router.ws_fallback_http",
+                json!({
+                    "routeId": route.provider_id.as_str(),
+                    "routeName": route.route_name.as_str(),
+                    "upstreamAuthority": route.upstream_authority.as_str(),
+                    "reason": reason,
+                    "requestId": current_router_request_id(),
+                }),
+            );
+        }
         result
     }
 
@@ -735,7 +755,17 @@ impl WebSocketResponsesDownstream {
         }
         let collaboration_alias = current_collaboration_alias();
         if restored_history {
-            let _ = restore_codey_compaction_summaries(body);
+            if let Err(error) = restore_codey_compaction_summaries(body) {
+                record_router_failure_nonblocking(
+                    "local_router_ws_compaction_summary_restore_failed",
+                    "proxy_upstream_websocket_impl",
+                    format!("{error:#}"),
+                    json!({
+                        "routeId": route.provider_id.as_str(),
+                        "requestId": current_router_request_id(),
+                    }),
+                );
+            }
             if !route.official_account {
                 normalize_responses_tool_parameter_roots(body);
             }
@@ -1832,9 +1862,10 @@ impl WebSocketResponsesDownstream {
                                 }
                                 if self.interrupt_forwarding {
                                     self.pending_interrupt = Some(message);
-                                    return Err(DownstreamResponseInterrupt.into());
                                 }
-                                continue;
+                                // HTTP/SSE 回退、Chat/Anthropic 适配、xAI 及插件线路也必须立即响应
+                                // 下游 response.interrupt，避免静默吞掉中断让上游继续空跑烧额度。
+                                return Err(DownstreamResponseInterrupt.into());
                             }
                             if self.pending_messages.len() >= MAX_PENDING_WEBSOCKET_MESSAGES {
                                 drop(message);
