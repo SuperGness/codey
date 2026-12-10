@@ -681,11 +681,23 @@
       // 侧边栏切换为按最近更新排序（updated_at）时，同步按组内最新会话时间排列未固定项目组（#31836）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<groupsMap>\b(?<groups>[$A-Z_a-z][$\w]*)=\k<groups>\.map\([$A-Z_a-z][$\w]*=>\{let [$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\(\{getRecencyAt:(?<recency>[$A-Z_a-z][$\w]*),items:[\s\S]{0,320}?,sortMode:(?<sortMode>[$A-Z_a-z][$\w]*)\}\),[$A-Z_a-z][$\w]*=\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\([$A-Z_a-z][$\w]*\.threadKeys,[$A-Z_a-z][$\w]*\);return [$A-Z_a-z][$\w]*===[$A-Z_a-z][$\w]*\.threadKeys\?[$A-Z_a-z][$\w]*:\{\.\.\.[$A-Z_a-z][$\w]*,threadKeys:[$A-Z_a-z][$\w]*\}\}\))(?=;)/g,
-        (...args) => {
-          const { groupsMap, groups, recency, sortMode } = args.at(-1);
-          return `${groupsMap},/*codey-project-groups-updated-sort*/("updated_at"===${sortMode}&&(${groups}=${groups}.map((__g,__i)=>({__g,__i,__r:__g.threadKeys.length>0?${recency}(__g.threadKeys[0]):-1/0})).sort((__a,__b)=>__b.__r-__a.__r||__a.__i-__b.__i).map(__e=>__e.__g)))`;
-        },
+        [
+          {
+            pattern: /(?<helperHead>\b(?<helper>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*=>\(function\(\{getRecencyAt:[$A-Z_a-z][$\w]*,items:[$A-Z_a-z][$\w]*,manualThreadIds:[$A-Z_a-z][$\w]*,sortMode:[$A-Z_a-z][$\w]*\}\)[\s\S]{0,240}?\)\(\{getRecencyAt:(?<recency>[$A-Z_a-z][$\w]*),items:[\s\S]{0,1200}?,sortMode:(?<sortMode>[$A-Z_a-z][$\w]*)\}\),(?<outGroups>[$A-Z_a-z][$\w]*)=)(?<groupsExpr>[$A-Z_a-z][$\w]*\.map\((?<item>[$A-Z_a-z][$\w]*)=>\{let (?<sorted>[$A-Z_a-z][$\w]*)=\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\(\k<item>\.threadKeys,\k<helper>\(\k<item>\)\);return \k<sorted>===\k<item>\.threadKeys\?\k<item>:\{\.\.\.\k<item>,threadKeys:\k<sorted>\}\}\))(?=[,;])/g,
+            replacement: (...args) => {
+              const { helperHead, recency, sortMode, groupsExpr } = args.at(-1);
+              return `${helperHead}((__codeyGroups)=>/*codey-project-groups-updated-sort*/"updated_at"===${sortMode}?__codeyGroups.map((__g,__i)=>({__g,__i,__r:__g.threadKeys.length>0?${recency}(__g.threadKeys[0]):-1/0})).sort((__a,__b)=>__b.__r-__a.__r||__a.__i-__b.__i).map(__e=>__e.__g):__codeyGroups)(${groupsExpr})`;
+            },
+          },
+          {
+            pattern: /(?<groupsMap>\b(?<groups>[$A-Z_a-z][$\w]*)=\k<groups>\.map\([$A-Z_a-z][$\w]*=>\{let [$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\(\{getRecencyAt:(?<recency>[$A-Z_a-z][$\w]*),items:[\s\S]{0,320}?,sortMode:(?<sortMode>[$A-Z_a-z][$\w]*)\}\),[$A-Z_a-z][$\w]*=\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\([$A-Z_a-z][$\w]*\.threadKeys,[$A-Z_a-z][$\w]*\);return [$A-Z_a-z][$\w]*===[$A-Z_a-z][$\w]*\.threadKeys\?[$A-Z_a-z][$\w]*:\{\.\.\.[$A-Z_a-z][$\w]*,threadKeys:[$A-Z_a-z][$\w]*\}\}\))(?=;)/g,
+            replacement: (...args) => {
+              const { groupsMap, groups, recency, sortMode } = args.at(-1);
+              return `${groupsMap},/*codey-project-groups-updated-sort*/("updated_at"===${sortMode}&&(${groups}=${groups}.map((__g,__i)=>({__g,__i,__r:__g.threadKeys.length>0?${recency}(__g.threadKeys[0]):-1/0})).sort((__a,__b)=>__b.__r-__a.__r||__a.__i-__b.__i).map(__e=>__e.__g)))`;
+            },
+          },
+        ],
+        null,
         "sidebar project groups updated_at sort",
       );
     }

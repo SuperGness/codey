@@ -1155,6 +1155,45 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
     ["older", "empty-a", "newest", "empty-b"],
   );
 
+  // (f.2) 26.1204 hoisted-helper let-declarator sidebar projectGroups updated_at sort (#31836)
+  const projectSort261204Source = [
+    'const U_KEY="chatgpt-work-flat-project-sidebar-mode-v2",ORDER_KEY="SIDEBAR_PROJECT_THREAD_ORDERS";',
+    "function buildSidebar261204({groups:V,recencyByKey,projectSortMode:C,mode:K}){",
+    "const O=e=>recencyByKey[e]??0;",
+    "const Z=new Map(Object.keys(recencyByKey).map(k=>[k,{key:k}]));",
+    "const ee=(items,getAt)=>[...items].sort((a,b)=>getAt(b.key)-getAt(a.key));",
+    "const et=(items)=>items;",
+    "const R={vJ:(prev,next)=>next};",
+    'let er={},ei=e=>(function({getRecencyAt:e,items:t,manualThreadIds:n,sortMode:r}){return"manual"===r?et(t,n).map(e=>e.key):ee(t,e).map(e=>e.key)})({getRecencyAt:O,items:e.threadKeys.flatMap(e=>{let t=Z.get(e);return null==t?[]:[t]}),manualThreadIds:er?.[e.projectId]?.threadIds??[],sortMode:C}),ea=V.map(e=>{let t=(0,R.vJ)(e.threadKeys,ei(e));return t===e.threadKeys?e:{...e,threadKeys:t}}),es="connection"===K?[]:void 0;',
+    "return{connectionGroups:es,projectGroups:ea}}",
+  ].join("");
+  const patchedProjectSort261204 = patch(projectSort261204Source, mainChunkUrl);
+  assert.ok(patchedProjectSort261204?.includes("/*codey-project-groups-updated-sort*/"));
+  assert.equal(patch(patchedProjectSort261204, mainChunkUrl), null);
+  new vm.Script(patchedProjectSort261204);
+  const buildSidebar261204 = Function(`${patchedProjectSort261204};return buildSidebar261204`)();
+  const updated261204 = buildSidebar261204({
+    groups: sampleGroups,
+    recencyByKey,
+    projectSortMode: "updated_at",
+    mode: "project",
+  });
+  assert.deepEqual(
+    updated261204.projectGroups.map((g) => g.projectId),
+    ["newest", "older", "empty-a", "empty-b"],
+  );
+  assert.deepEqual(updated261204.projectGroups[0].threadKeys, ["t-latest", "t-mid"]);
+  const manual261204 = buildSidebar261204({
+    groups: sampleGroups,
+    recencyByKey,
+    projectSortMode: "manual",
+    mode: "project",
+  });
+  assert.deepEqual(
+    manual261204.projectGroups.map((g) => g.projectId),
+    ["older", "empty-a", "newest", "empty-b"],
+  );
+
   // (g.1) AirPods dictation clock=stopped fallback (#63267)
   const btUrl = "app://-/assets/async/992791.40802be9c4.js";
   const btSource = [
