@@ -107,71 +107,103 @@ impl ChatReasoningReplay {
 /// 中间的独立 `developer`/`user` 提示（如 `<image_resize_notice>`）若打断工具结果序列，
 /// Kimi/DeepSeek/Anthropic 等严格上游会判定工具配对不完整而返回 400。
 /// 这里把辅助消息和尚未收齐同批工具结果时穿插的提示统一推迟到该批紧邻工具结果之后。
+///
+/// 算法优化：先按 assistant 分段逆序预扫计算每条非工具消息之后是否仍有未配对的后续工具结果
+///（`O(M)` 单趟，替代原先 `O(M^2)` 尾部重复扫描），再以 `into_iter()` 原地转移所有权，
+/// 彻底消灭对多 MB 对话历史与内联 Base64 大图的整列 `.clone()`。
 fn move_tool_auxiliary_messages_after_tool_results(
     messages: &mut Vec<Value>,
     deferred_user_indices: &HashSet<usize>,
 ) {
     let drained = std::mem::take(messages);
-    let mut ordered = Vec::with_capacity(drained.len());
+    let len = drained.len();
+    // 第一趟 O(M)：按相邻 assistant 边界分段，精确计算每个下标之后是否仍有尚未收齐的同批 tool_call_id。
+    let mut has_remaining_matching_tool = vec![false; len];
+    let mut seg_start = 0usize;
+    while seg_start < len {
+        let mut seg_end = seg_start + 1;
+        while seg_end < len
+            && drained[seg_end].get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            seg_end += 1;
+        }
+        if drained[seg_start].get("role").and_then(Value::as_str) == Some("assistant")
+            && let Some(tool_calls) = drained[seg_start].get("tool_calls").and_then(Value::as_array)
+        {
+            let mut open_ids: HashSet<&str> = HashSet::with_capacity(tool_calls.len());
+            for call in tool_calls {
+                if let Some(id) = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    open_ids.insert(id);
+                }
+            }
+            if !open_ids.is_empty() {
+                // 仅收录本段内实际出现的 open_id：正向走过首条匹配 tool 即移除，
+                // 任意位置 `!matched_remaining.is_empty()` 与原 `O(M^2)` 尾部扫描 100% 等价。
+                let mut matched_remaining: HashSet<&str> = HashSet::new();
+                for msg in &drained[seg_start + 1..seg_end] {
+                    if msg.get("role").and_then(Value::as_str) == Some("tool")
+                        && let Some(id) = msg.get("tool_call_id").and_then(Value::as_str)
+                        && open_ids.contains(id)
+                    {
+                        matched_remaining.insert(id);
+                    }
+                }
+                if !matched_remaining.is_empty() {
+                    for idx in (seg_start + 1)..seg_end {
+                        let role = drained[idx].get("role").and_then(Value::as_str);
+                        if role == Some("tool") {
+                            if let Some(id) = drained[idx].get("tool_call_id").and_then(Value::as_str)
+                            {
+                                matched_remaining.remove(id);
+                            }
+                        } else {
+                            has_remaining_matching_tool[idx] = !matched_remaining.is_empty();
+                        }
+                    }
+                }
+            }
+        }
+        seg_start = seg_end;
+    }
+
+    // 第二趟 O(M) 零拷贝原地移动元素，不再 clone 任何消息或大图。
+    let mut ordered = Vec::with_capacity(len);
     let mut pending = Vec::new();
-    let mut open_call_ids: HashSet<String> = HashSet::new();
     let mut in_tool_turn = false;
-    for (index, message) in drained.iter().enumerate() {
+    for (index, message) in drained.into_iter().enumerate() {
         let role = message.get("role").and_then(Value::as_str);
         if role == Some("assistant") {
             if !pending.is_empty() {
                 ordered.append(&mut pending);
             }
-            open_call_ids.clear();
-            if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-                for call in tool_calls {
-                    if let Some(id) = call
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty())
-                    {
-                        open_call_ids.insert(id.to_string());
-                    }
-                }
-                in_tool_turn = true;
-            } else {
-                in_tool_turn = false;
-            }
-            ordered.push(message.clone());
+            in_tool_turn = message
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some();
+            ordered.push(message);
             continue;
         }
         if role == Some("tool") {
             in_tool_turn = true;
-            if let Some(call_id) = message.get("tool_call_id").and_then(Value::as_str) {
-                open_call_ids.remove(call_id);
-            }
-            ordered.push(message.clone());
+            ordered.push(message);
             continue;
         }
-        let has_remaining_matching_tool = !open_call_ids.is_empty()
-            && drained[index + 1..]
-                .iter()
-                .take_while(|next| next.get("role").and_then(Value::as_str) != Some("assistant"))
-                .any(|next| {
-                    next.get("role").and_then(Value::as_str) == Some("tool")
-                        && next
-                            .get("tool_call_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| open_call_ids.contains(id))
-                });
         if in_tool_turn
             && (deferred_user_indices.contains(&index)
-                || (matches!(role, Some("user" | "system")) && has_remaining_matching_tool))
+                || (matches!(role, Some("user" | "system")) && has_remaining_matching_tool[index]))
         {
-            pending.push(message.clone());
+            pending.push(message);
             continue;
         }
         if !pending.is_empty() {
             ordered.append(&mut pending);
         }
         in_tool_turn = false;
-        open_call_ids.clear();
-        ordered.push(message.clone());
+        ordered.push(message);
     }
     if !pending.is_empty() {
         ordered.append(&mut pending);
@@ -274,24 +306,54 @@ fn compute_reordered_tool_pairing_indices(
     if items.len() < 3 {
         return None;
     }
-    let has_later_matching_output = |rest: &[&Value], open_call_ids: &HashSet<&str>| -> bool {
-        if open_call_ids.is_empty() {
-            return false;
+    let len = items.len();
+    // O(M) 预计算每个非 assistant 元素之后（至下一轮 assistant 前）是否仍有未闭合的同批工具输出，
+    // 消除原先每步调用 `has_later_matching_output(&items[index + 1..])` 的 O(M^2) 扫描。
+    let mut has_later_output = vec![false; len];
+    let mut cursor = 0usize;
+    let mut opened_buf: Vec<&str> = Vec::new();
+    while cursor < len {
+        if !is_responses_assistant_turn_item(items[cursor]) {
+            cursor += 1;
+            continue;
         }
-        for candidate in rest {
-            if is_responses_assistant_turn_item(candidate) {
-                return false;
+        let mut open_ids: HashSet<&str> = HashSet::new();
+        while cursor < len && is_responses_assistant_turn_item(items[cursor]) {
+            opened_buf.clear();
+            responses_item_opened_call_ids(items[cursor], &mut opened_buf);
+            for &id in &opened_buf {
+                open_ids.insert(id);
             }
-            if responses_item_tool_output_call_id(candidate)
-                .is_some_and(|call_id| open_call_ids.contains(call_id))
+            cursor += 1;
+        }
+        let seg_start = cursor;
+        while cursor < len && !is_responses_assistant_turn_item(items[cursor]) {
+            cursor += 1;
+        }
+        let seg_end = cursor;
+        if open_ids.is_empty() || seg_start >= seg_end {
+            continue;
+        }
+        let mut remaining_matched: HashSet<&str> = HashSet::new();
+        for &candidate in &items[seg_start..seg_end] {
+            if let Some(call_id) = responses_item_tool_output_call_id(candidate)
+                && open_ids.contains(call_id)
             {
-                return true;
+                remaining_matched.insert(call_id);
             }
         }
-        false
-    };
+        if remaining_matched.is_empty() {
+            continue;
+        }
+        for idx in seg_start..seg_end {
+            if let Some(call_id) = responses_item_tool_output_call_id(items[idx]) {
+                remaining_matched.remove(call_id);
+            }
+            has_later_output[idx] = !remaining_matched.is_empty();
+        }
+    }
 
-    let mut order = Vec::with_capacity(items.len());
+    let mut order = Vec::with_capacity(len);
     let mut deferred = Vec::new();
     let mut open_call_ids: HashSet<&str> = HashSet::new();
     let mut in_assistant_turn = false;
@@ -308,9 +370,9 @@ fn compute_reordered_tool_pairing_indices(
                 saw_tool_output_in_batch = false;
                 in_assistant_turn = true;
             }
-            let mut opened = Vec::new();
-            responses_item_opened_call_ids(item, &mut opened);
-            for call_id in opened {
+            opened_buf.clear();
+            responses_item_opened_call_ids(item, &mut opened_buf);
+            for &call_id in &opened_buf {
                 open_call_ids.insert(call_id);
             }
             order.push(index);
@@ -323,9 +385,7 @@ fn compute_reordered_tool_pairing_indices(
                 saw_tool_output_in_batch = true;
             }
             order.push(index);
-            if !deferred.is_empty()
-                && !has_later_matching_output(&items[index + 1..], &open_call_ids)
-            {
+            if !deferred.is_empty() && !has_later_output[index] {
                 order.append(&mut deferred);
                 saw_tool_output_in_batch = false;
             }
@@ -334,7 +394,7 @@ fn compute_reordered_tool_pairing_indices(
 
         if (!require_started_output_batch || saw_tool_output_in_batch)
             && is_deferrable_interleaved_prompt_item(item)
-            && has_later_matching_output(&items[index + 1..], &open_call_ids)
+            && has_later_output[index]
         {
             deferred.push(index);
             changed = true;
@@ -1869,10 +1929,11 @@ fn collect_schema_properties(
         return Vec::new();
     };
     let mut names: Vec<String> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
     if let Some(properties) = object.get("properties").and_then(Value::as_object) {
         for (name, value) in properties {
             push_property_definition(property_defs, property_index, name, value.clone());
-            if !names.contains(name) {
+            if seen_names.insert(name.clone()) {
                 names.push(name.clone());
             }
         }
@@ -1896,10 +1957,11 @@ fn collect_schema_properties(
                 degraded,
             );
             for name in nested_names {
-                *counts.entry(name.clone()).or_insert(0) += 1;
-                if !union_names.contains(&name) {
+                let entry = counts.entry(name.clone()).or_insert(0);
+                if *entry == 0 {
                     union_names.push(name);
                 }
+                *entry += 1;
             }
         }
         // allOf 所有分支同时生效，缺少不构成放宽；anyOf/oneOf 的其它分支不约束该属性。
@@ -1911,7 +1973,7 @@ fn collect_schema_properties(
             }
         }
         for name in union_names {
-            if !names.contains(&name) {
+            if seen_names.insert(name.clone()) {
                 names.push(name);
             }
         }
@@ -1980,7 +2042,8 @@ fn collect_required_keys(
                 continue;
             };
             for required in intersection {
-                common.retain(|key| required.contains(key));
+                let required_set: HashSet<&str> = required.iter().map(String::as_str).collect();
+                common.retain(|key| required_set.contains(key.as_str()));
             }
             extend_unique(&mut keys, common);
         }
@@ -1989,8 +2052,12 @@ fn collect_required_keys(
 }
 
 fn extend_unique(target: &mut Vec<String>, items: Vec<String>) {
+    if items.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = target.iter().cloned().collect();
     for item in items {
-        if !target.contains(&item) {
+        if seen.insert(item.clone()) {
             target.push(item);
         }
     }
@@ -2976,9 +3043,19 @@ impl Iterator for JsonEscapedChars<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let first = *self.bytes.get(self.pos)?;
         if first != b'\\' {
-            let tail = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
-            let ch = tail.chars().next()?;
-            self.pos += ch.len_utf8();
+            if first < 0x80 {
+                self.pos += 1;
+                return Some(u32::from(first));
+            }
+            let width = match first {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => return None,
+            };
+            let slice = self.bytes.get(self.pos..self.pos + width)?;
+            let ch = std::str::from_utf8(slice).ok()?.chars().next()?;
+            self.pos += width;
             return Some(u32::from(ch));
         }
         self.pos += 1;
@@ -3089,21 +3166,24 @@ fn scan_json_for_duplicate_keys(bytes: &[u8], pos: &mut usize, depth: usize) -> 
                 escaped: false,
             }; INLINE_OBJECT_KEY_CAPACITY];
             let mut count = 0_usize;
+            let mut overflow_keys: Vec<JsonKeySpan> = Vec::new();
             loop {
                 skip_json_ws(bytes, pos);
                 let key = scan_json_string_span(bytes, pos)?;
                 if keys[..count]
                     .iter()
+                    .chain(overflow_keys.iter())
                     .any(|&existing| json_key_spans_equal(bytes, existing, key))
                 {
                     return Some(true);
                 }
-                if count >= INLINE_OBJECT_KEY_CAPACITY {
-                    // 超出栈上固定槽位的超大对象交由 serde_json 归一化，保持预检零堆分配。
-                    return Some(true);
+                if count < INLINE_OBJECT_KEY_CAPACITY {
+                    keys[count] = key;
+                    count += 1;
+                } else {
+                    // 超过 64 键的对象溢写至堆精确查重，严禁假阳性误判触发破坏性重序列化。
+                    overflow_keys.push(key);
                 }
-                keys[count] = key;
-                count += 1;
                 skip_json_ws(bytes, pos);
                 if bytes.get(*pos) != Some(&b':') {
                     return None;
@@ -3972,8 +4052,10 @@ mod tests {
         );
         assert_eq!(messages[7]["content"], "now summarize");
 
-        // Anthropic Messages：同一 user 回合中两个 tool_result 紧邻排列，且各自保留归属该调用的图片块。
+        // Anthropic Messages：同一 user 回合中两个 tool_result 紧邻排列，且中途 developer 通知留在原时序
+        // 不得提升到顶层 system 破坏整段对话 Prompt Cache。
         let anthropic = responses_to_anthropic_messages_body(&responses_body).unwrap();
+        assert!(anthropic.get("system").is_none());
         let blocks = anthropic["messages"][2]["content"].as_array().unwrap();
         assert_eq!(blocks[0]["type"], "tool_result");
         assert_eq!(blocks[0]["tool_use_id"], "call_img");
@@ -3987,10 +4069,15 @@ mod tests {
         assert_eq!(blocks[2]["type"], "text");
         assert_eq!(
             blocks[2]["text"],
-            "<system-reminder>mid-batch</system-reminder>"
+            "<image_resize_notice>resized</image_resize_notice>"
         );
         assert_eq!(blocks[3]["type"], "text");
-        assert_eq!(blocks[3]["text"], "now summarize");
+        assert_eq!(
+            blocks[3]["text"],
+            "<system-reminder>mid-batch</system-reminder>"
+        );
+        assert_eq!(blocks[4]["type"], "text");
+        assert_eq!(blocks[4]["text"], "now summarize");
 
         // 第三方原生 Responses（compaction 准备路径）同样推迟穿插项，官方账号保持原样。
         let mut third_party_native = responses_body.clone();
@@ -4120,5 +4207,73 @@ mod tests {
             false,
             None
         ));
+    }
+
+    #[test]
+    fn tool_args_with_80_unique_keys_preserve_exact_bytes_and_detect_real_duplicates() {
+        let mut unique = String::from("{ ");
+        for i in 0..80 {
+            if i > 0 {
+                unique.push_str(", ");
+            }
+            unique.push_str(&format!("\"k{i}\": {i}"));
+        }
+        unique.push_str(" }");
+        assert!(!json_str_has_duplicate_object_keys(&unique));
+        assert!(matches!(
+            deduplicate_json_object_keys(&unique),
+            Cow::Borrowed(s) if s == unique
+        ));
+
+        let dup = unique.replace("\"k79\": 79", "\"k0\": 999");
+        assert!(json_str_has_duplicate_object_keys(&dup));
+    }
+
+    #[test]
+    #[ignore = "opt-in O(M) zero-clone tool pairing & O(L) escaped-key microbenchmark"]
+    fn tool_pairing_and_escaped_key_microbenchmark() {
+        use std::time::Instant;
+        // 构造含 1 个未闭合工具调用 + 600 条带大载荷消息的长对话，检验 O(M) 零拷贝重排耗时。
+        let big_payload = "A".repeat(4096);
+        let mut base = Vec::with_capacity(605);
+        base.push(json!({
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_open", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "call_end", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]
+        }));
+        for i in 0..600 {
+            base.push(json!({"role": "user", "content": format!("{big_payload}-{i}")}));
+        }
+        base.push(json!({"role": "tool", "tool_call_id": "call_end", "content": "done"}));
+
+        let deferred = HashSet::new();
+        let mut total_us = 0.0;
+        for _ in 0..10 {
+            let mut msgs = base.clone();
+            let t0 = Instant::now();
+            move_tool_auxiliary_messages_after_tool_results(
+                std::hint::black_box(&mut msgs),
+                &deferred,
+            );
+            total_us += t0.elapsed().as_secs_f64() * 1_000_000.0;
+            assert_eq!(msgs[1]["role"], "tool");
+        }
+        // 校验长转义键 O(L) 解码速度（修复前为 O(L^2)）。
+        let long_key = format!("prefix\\n{}", "k".repeat(16_384));
+        let long_json = format!("{{\"{long_key}\":1,\"other\":2}}");
+        let t1 = Instant::now();
+        for _ in 0..20 {
+            assert!(!json_str_has_duplicate_object_keys(std::hint::black_box(
+                &long_json
+            )));
+        }
+        let key_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / 20.0;
+        println!(
+            "CHAT_TOOLS_BENCH move_600_big_msgs_avg_us={:.1} escaped_16k_key_avg_us={:.1}",
+            total_us / 10.0,
+            key_us
+        );
     }
 }

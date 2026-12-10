@@ -555,6 +555,13 @@ impl ChatSseAccumulator {
                 .with_context(|| {
                     format!("转换 Chat Completions 流式结果失败（finish_reason={finish_reason}）")
                 })?;
+            } else if (!has_finish_reason || self.finish_reason.as_deref() == Some("length"))
+                && !tool_call.arguments.trim().is_empty()
+                && serde_json::from_str::<serde::de::IgnoredAny>(&tool_call.arguments).is_err()
+            {
+                anyhow::bail!(
+                    "Chat Completions 流式工具参数被截断或未闭合（finish_reason={finish_reason}）"
+                );
             }
         }
         let incomplete_reason = match self.finish_reason.as_deref() {
