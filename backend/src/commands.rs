@@ -501,6 +501,23 @@ impl AppState {
                 .await
             }
             "/session/stats" => {
+                if payload.get("sessionId").is_none() && payload.get("threadId").is_some() {
+                    return json!({
+                        "status": "failed",
+                        "code": "invalid_argument",
+                        "message": "/session/stats 参数错误：需要字段 \"sessionId\"，检测到误传了 \"threadId\"",
+                    });
+                }
+                if let Some(raw) = payload.get("sessionId")
+                    && !raw.is_null()
+                    && !raw.is_string()
+                {
+                    return json!({
+                        "status": "failed",
+                        "code": "invalid_argument",
+                        "message": "/session/stats 参数错误：\"sessionId\" 必须是字符串",
+                    });
+                }
                 let session_id = bridge_string(&payload, "sessionId");
                 if session_id.is_empty() {
                     return json!({"status":"ok", "stats": null});
@@ -517,6 +534,13 @@ impl AppState {
                 json!({"status":"ok", "stats": stats})
             }
             "/session/model" => {
+                if payload.get("threadId").is_none() && payload.get("sessionId").is_some() {
+                    return json!({
+                        "status": "failed",
+                        "code": "invalid_argument",
+                        "message": "/session/model 参数错误：需要字段 \"threadId\"，检测到误传了 \"sessionId\"",
+                    });
+                }
                 let thread_id = bridge_string(&payload, "threadId");
                 let home = codex_home();
                 blocking_value("读取会话模型", move || {
@@ -612,17 +636,32 @@ impl AppState {
             }
             "/session/delete-messages" => {
                 let session_id = bridge_string(&payload, "sessionId");
-                let message_ids = payload
-                    .get("messageIds")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                let message_ids = match payload.get("messageIds") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => {
+                        let mut parsed = Vec::with_capacity(items.len());
+                        for (idx, item) in items.iter().enumerate() {
+                            let Some(id) = item.as_str() else {
+                                return json!({
+                                    "status": "failed",
+                                    "code": "invalid_argument",
+                                    "message": format!(
+                                        "/session/delete-messages 参数错误：messageIds[{idx}] 必须是字符串"
+                                    ),
+                                });
+                            };
+                            parsed.push(id.to_string());
+                        }
+                        parsed
+                    }
+                    Some(_) => {
+                        return json!({
+                            "status": "failed",
+                            "code": "invalid_argument",
+                            "message": "/session/delete-messages 参数错误：\"messageIds\" 必须是字符串数组",
+                        });
+                    }
+                };
                 delete_selected_messages(session_id, message_ids)
                     .await
                     .unwrap_or_else(api_error_message)
