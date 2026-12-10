@@ -1485,6 +1485,16 @@ async fn verify_injection(
             .map_err(|error| VerifyFailure::retain(error.context("确认页面注入就绪失败")))?,
     };
     let probe = ReadinessProbe::from_response(&response).map_err(VerifyFailure::retain)?;
+    // 若冷启动时 Page.enable 超时跳过了 addScriptToEvaluateOnNewDocument，而页面仍停在 about:blank，
+    // 不能盲目保留该桥接（主文档提交后脚本将完全不执行），必须触发重装以补齐持久注册。
+    let href = probe.href.trim();
+    if !bridge.pump.persistent_scripts_registered()
+        && (href.is_empty() || href.eq_ignore_ascii_case("about:blank"))
+    {
+        return Err(VerifyFailure::reinstall(anyhow::anyhow!(
+            "Page.enable 降级导致空白文档缺少持久新文档脚本，需重新安装桥接"
+        )));
+    }
     judge_readiness(probe)
 }
 
