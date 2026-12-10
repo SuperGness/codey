@@ -283,11 +283,18 @@ impl<'a> ResponsesSseState<'a> {
             self.output_order
                 .push(StreamOutputKind::Reasoning(reasoning_index));
         }
-        self.reasonings
-            .last_mut()
-            .expect("reasoning exists")
-            .text
-            .push_str(delta);
+        let active = self.reasonings.last_mut().expect("reasoning exists");
+        active.text.push_str(delta);
+        if !delta.is_empty() {
+            events.push(json!({
+                "type": "response.reasoning_summary_text.delta",
+                "response_id": self.response_id,
+                "item_id": active.item_id,
+                "output_index": active.output_index,
+                "summary_index": 0,
+                "delta": delta,
+            }));
+        }
         Ok(events)
     }
 

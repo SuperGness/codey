@@ -160,6 +160,70 @@ fn is_passthrough_responses_sse_event(kind: &str) -> bool {
     )
 }
 
+/// 零分配快速嗅探标准 Responses SSE JSON 帧的首字段 `"type"`。
+/// 仅对首字段为无转义 ASCII `"type"`、外层以 `{...}` 闭合且属于无状态透传增量事件的帧走快路径，
+/// 避免在 64 KiB~4 MiB 增量帧上通过 `serde_json::IgnoredAny` 逐字节重复扫描整段正文；
+/// 任何终态/错误/转义/畸形帧一律回落完整 `serde_json` 反序列化校验。
+fn fast_passthrough_sse_event_kind(data: &str) -> Option<&str> {
+    let bytes = data.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let mut end = bytes.len();
+    while end > i && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if bytes.get(end.checked_sub(1)?) != Some(&b'}') {
+        return None;
+    }
+    i += 1;
+    while i < end && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if !bytes.get(i..end)?.starts_with(b"\"type\"") {
+        return None;
+    }
+    i += 6;
+    while i < end && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    while i < end && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < end {
+        match bytes[i] {
+            b'"' => break,
+            b'\\' | 0x00..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    let kind = &data[start..i];
+    i += 1;
+    while i < end && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if !matches!(bytes.get(i), Some(b',' | b'}')) {
+        return None;
+    }
+    is_passthrough_responses_sse_event(kind).then_some(kind)
+}
+
 fn is_terminal_responses_sse_event(kind: &str) -> bool {
     matches!(
         kind,
@@ -343,6 +407,11 @@ impl<'a> ResponsesSseRewriter<'a> {
         let observe_failures =
             self.normalize_failures || self.rejected_reasoning_recorder.is_some();
         if !check_terminal && !observe_failures && self.response_fix.is_none() {
+            return passthrough();
+        }
+        // 高频文本/推理/参数增量帧占流量的 99% 以上：首字段快速命中无状态透传事件时
+        // 直接放行，省掉对 64 KiB+ delta 正文的整帧 JSON 反序列化扫描。
+        if fast_passthrough_sse_event_kind(&data).is_some() {
             return passthrough();
         }
         let event_kind = match serde_json::from_str::<ResponsesEventKind<'_>>(&data) {
