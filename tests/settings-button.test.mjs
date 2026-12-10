@@ -481,8 +481,11 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   assert.ok(usage);
   assert.ok(settingsButton);
   assert.ok(injectedStyle);
-  assert.match(injectedStyle.textContent, /#codey-account-usage \{[^}]*border: 0;[^}]*background: light-dark\(#ffffff/);
-  assert.doesNotMatch(injectedStyle.textContent, /#codey-account-usage \{[^}]*background:[^;}]*Canvas/);
+  const usageStyle = injectedStyle.textContent.match(/#codey-account-usage \{([^}]+)\}/)?.[1];
+  assert.ok(usageStyle);
+  assert.match(usageStyle, /\bborder: 0;/);
+  assert.match(usageStyle, /--codey-usage-surface: light-dark\(#ffffff, #222226\);/);
+  assert.match(usageStyle, /background: linear-gradient\(180deg, var\(--codey-usage-surface\) 0%, var\(--codey-usage-surface\) calc\(100% - 16px\), color-mix\(in srgb, var\(--codey-usage-surface\) 0%, transparent\) 100%\);/);
   assert.doesNotMatch(injectedStyle.textContent, /backdrop-filter/);
   assert.match(injectedStyle.textContent, /\.codey-usage-meter \{ display: block;[^}]*height: 3px;[^}]*max-height: 3px;/);
   assert.match(injectedStyle.textContent, /data-tone="normal"[^}]*--codey-usage-accent: light-dark\(/);
