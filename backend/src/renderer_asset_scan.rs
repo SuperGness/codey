@@ -398,14 +398,20 @@ fn scan_directory_slice(
     paths: &[String],
     matcher: &PatchAnchorMatcher,
 ) -> Result<Vec<String>> {
+    use std::io::Read as _;
     let mut matched = Vec::new();
+    // 复用单块缓冲消除数千个资产文件的重复堆分配。
+    let mut buffer = Vec::with_capacity(256 * 1024);
     for relative in paths {
         let path = assets.join(relative);
         let size = std::fs::metadata(&path)?.len();
         ensure!(size <= MAX_SCANNED_ASSET_BYTES, "资源文件过大：{relative}");
-        let bytes = std::fs::read(&path)
+        buffer.clear();
+        let mut file = std::fs::File::open(&path)
             .with_context(|| format!("无法读取资源文件：{}", path.display()))?;
-        if matcher.matches_asset_bytes(is_css_path(relative), &bytes) {
+        file.read_to_end(&mut buffer)
+            .with_context(|| format!("无法读取资源文件：{}", path.display()))?;
+        if matcher.matches_asset_bytes(is_css_path(relative), &buffer) {
             matched.push(relative.clone());
         }
     }

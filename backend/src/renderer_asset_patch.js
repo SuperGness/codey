@@ -224,7 +224,7 @@
     { "allOf": ["totalASTLRUCacheSize:", "workerFactory:", "poolSize:"] },
     { "allOf": ["previousViewportHeightPx:", "threadScroll.initialRead", "threadScroll.restore"] },
     { "allOf": ["orbit-character-preloaded", "allow-same-origin"] },
-    { "allOf": ["\"general-settings\",\"appearance\",\"keyboard-shortcuts\""] },
+    { "allOf": ["general-settings", "appearance", "keyboard-shortcuts"] },
     { "allOf": ["ensureObserver(\"long-animation-frame\")", "ensureObserver(\"longtask\")"] },
     { "allOf": ["_pending_observations", "pending_age_ms", "setInterval("] },
     { "allOf": ["PerformanceEventTiming", "durationThreshold:16", "eventsSupported:"] },

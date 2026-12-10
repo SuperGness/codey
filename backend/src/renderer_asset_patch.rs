@@ -157,6 +157,8 @@ pub(crate) struct PageStats {
     pub(crate) patched: u64,
     pub(crate) cache_hits: u64,
     pub(crate) skipped: u64,
+    /// 补丁执行期上报失配/失败门禁的次数（含部分成功块，禁止写入持久化缓存）。
+    pub(crate) failed_gates: u64,
     /// 关闭宠物时拦下的未选中宠物精灵图。
     pub(crate) blocked: u64,
 }
@@ -1132,17 +1134,23 @@ async fn on_request_paused(
             .unwrap_or_default(),
     );
     match patch_response(&connection, &context, &session_id, request_id, url).await {
-        Ok(Some(patched)) => {
+        Ok(PatchResponseResult {
+            patched: Some(patched),
+            failed_gates,
+        }) => {
+            if failed_gates > 0 {
+                context.update_page(&session_id, |stats| stats.failed_gates += failed_gates);
+            }
             let body_base64 = base64::engine::general_purpose::STANDARD.encode(patched.as_bytes());
             drop(patched);
             let mut params = json!({
                 "requestId": request_id,
                 "responseCode": status,
                 "responseHeaders": headers,
+                "body": body_base64,
             });
-            params["body"] = Value::String(body_base64.clone());
             let fulfilled = connection
-                .call("Fetch.fulfillRequest", params, session)
+                .call_ref("Fetch.fulfillRequest", &params, session)
                 .await;
             drop(permit);
             if let Err(error) = fulfilled {
@@ -1152,17 +1160,37 @@ async fn on_request_paused(
                 return;
             }
             context.update_page(&session_id, |stats| stats.patched += 1);
-            let patch = StoredPatch {
-                status,
-                headers,
-                body_base64,
-            };
-            context.cache.store_background(url, Some(patch));
+            // 只要该资源内存在任意失配门禁，禁止持久化写入 PatchCache，防止下次启动直接把破损块当绿色命中放行；
+            // 且直接从 params 移出 20 MB body_base64 字符串，消灭一次整包克隆。
+            if failed_gates == 0 {
+                let body_base64 = match params["body"].take() {
+                    Value::String(s) => s,
+                    _ => String::new(),
+                };
+                let headers = match params["responseHeaders"].take() {
+                    Value::Array(h) => h,
+                    _ => Vec::new(),
+                };
+                let patch = StoredPatch {
+                    status,
+                    headers,
+                    body_base64,
+                };
+                context.cache.store_background(url, Some(patch));
+            }
         }
-        Ok(None) => {
+        Ok(PatchResponseResult {
+            patched: None,
+            failed_gates,
+        }) => {
+            if failed_gates > 0 {
+                context.update_page(&session_id, |stats| stats.failed_gates += failed_gates);
+            }
             drop(permit);
             pass_through();
-            context.cache.store_background(url, None);
+            if failed_gates == 0 {
+                context.cache.store_background(url, None);
+            }
         }
         Err(error) => {
             drop(permit);
@@ -1250,13 +1278,18 @@ fn parse_patch_outcome(mut response: Value) -> Result<PatchOutcome> {
 
 /// 读取暂停响应的正文并在请求它的页面里跑补丁入口。`Ok(None)` 表示补丁确认
 /// 不需要改写；页面里没装上入口或求值失败返回错误，结果不进缓存。
+struct PatchResponseResult {
+    patched: Option<String>,
+    failed_gates: u64,
+}
+
 async fn patch_response(
     connection: &BrowserConnection,
     context: &ServiceContext,
     session_id: &str,
     request_id: &str,
     url: &str,
-) -> Result<Option<String>> {
+) -> Result<PatchResponseResult> {
     let session = Some(session_id);
     let body = connection
         .call(
@@ -1268,7 +1301,10 @@ async fn patch_response(
     let source = take_response_source(body)?;
     // 数字 chunk 大多与补丁无关：先按预编译复合前置规则预筛，免得把源码送进页面求值。
     if !context.matcher.matches_asset(url, &source) {
-        return Ok(None);
+        return Ok(PatchResponseResult {
+            patched: None,
+            failed_gates: 0,
+        });
     }
     let (object_id, reused) = ensure_patch_object_id(connection, context, session_id, None).await?;
     let mut call_params = json!({
@@ -1311,13 +1347,17 @@ async fn patch_response(
         Ok(outcome) => outcome,
         Err(error) => return Err(error),
     };
+    let failed_gates = outcome.logs.len() as u64;
     for record in &outcome.logs {
         record_patch_log(record);
     }
     if !outcome.installed {
         bail!("页面未能装上补丁入口");
     }
-    Ok(outcome.patched)
+    Ok(PatchResponseResult {
+        patched: outcome.patched,
+        failed_gates,
+    })
 }
 
 fn take_response_source(mut body: Value) -> Result<String> {
