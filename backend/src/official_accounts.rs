@@ -128,6 +128,9 @@ impl SiwcCredential {
         if self.expires_at == 0 {
             return true;
         }
+        if self.refresh_token.trim().is_empty() {
+            return false;
+        }
         if self.expires_at <= now_unix_seconds.saturating_add(margin_seconds) {
             return true;
         }
@@ -904,7 +907,12 @@ impl OfficialAccountStore {
             .with_context(|| format!("找不到官方账号：{id}"))?;
         anyhow::ensure!(!record.invalid(), "官方账号已失效，无法设为默认：{id}");
         // 默认记录不可读时直接失败，保留现有登录文件。
-        self.default_account_id()?;
+        let previous_default_id = self.default_account_id()?;
+        if previous_default_id.as_deref().is_some_and(|current| current != id) {
+            // Codex 在运行期原地轮换当前默认账号的 auth.json；切换离开前必须在同一写锁内
+            // 回写其最新令牌，防止旧账号已轮换的 refresh_token 被随手覆盖销毁。
+            self.sync_default_from_codex_home_unlocked(codex_home)?;
+        }
         let path = codex_home.join(CODEX_AUTH_FILE_NAME);
         let bytes = serde_json::to_vec_pretty(&record.auth)?;
         if fs::read(&path).is_ok_and(|current| current == bytes) {
@@ -1055,6 +1063,49 @@ impl OfficialAccountStore {
         )
     }
 
+fn validate_optional_route_proxy(raw: Option<&str>) -> Result<()> {
+    let Some(proxy) = raw else {
+        return Ok(());
+    };
+    let parsed = reqwest::Url::parse(proxy).map_err(|_| {
+        anyhow!(
+            "upstreamProxy ({proxy:?}) 格式无效：请输入完整代理地址，例如 \"http://127.0.0.1:7890\" 或 \"socks5://127.0.0.1:1080\""
+        )
+    })?;
+    let scheme = parsed.scheme();
+    anyhow::ensure!(
+        matches!(scheme, "http" | "https" | "socks5" | "socks5h"),
+        "upstreamProxy ({proxy:?}) 协议不受支持：仅支持 http/https/socks5/socks5h，例如 \"http://127.0.0.1:7890\""
+    );
+    anyhow::ensure!(
+        parsed.host_str().is_some(),
+        "upstreamProxy ({proxy:?}) 缺少主机名，例如 \"http://127.0.0.1:7890\""
+    );
+    if matches!(scheme, "socks5" | "socks5h") {
+        anyhow::ensure!(
+            parsed.port().is_some(),
+            "upstreamProxy ({proxy:?}) 缺少端口：SOCKS5 代理必须显式指定端口，例如 \"socks5://127.0.0.1:1080\""
+        );
+    }
+    Ok(())
+}
+
+fn validate_optional_route_base_url(raw: Option<&str>) -> Result<()> {
+    let Some(base_url) = raw else {
+        return Ok(());
+    };
+    let parsed = reqwest::Url::parse(base_url).map_err(|_| {
+        anyhow!(
+            "baseUrl ({base_url:?}) 格式无效：请输入完整的 http(s) 地址，例如 \"https://chatgpt.com/backend-api/codex\""
+        )
+    })?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+        "baseUrl ({base_url:?}) 必须是带主机名的 http/https 地址"
+    );
+    Ok(())
+}
+
     /// 未提供并发值时保留当前设置，显式传入 0 才解除限制。
     pub fn update_route_settings_with_concurrency(
         &self,
@@ -1065,18 +1116,26 @@ impl OfficialAccountStore {
         base_url: Option<String>,
         max_concurrency: Option<u32>,
     ) -> Result<()> {
+        let normalized_proxy = route_setting(upstream_proxy);
+        let normalized_base_url = route_setting(base_url);
+        Self::validate_optional_route_proxy(normalized_proxy.as_deref())?;
+        Self::validate_optional_route_base_url(normalized_base_url.as_deref())?;
         let _guard = self.lock_writes()?;
         let mut record = self
             .get(id)?
             .ok_or_else(|| anyhow!("找不到官方账号：{id}"))?;
         record.route_name = route_name.map(|name| name.trim().to_string());
         record.route_short_name = route_setting(route_short_name);
-        record.upstream_proxy = route_setting(upstream_proxy);
-        record.base_url = route_setting(base_url);
+        record.upstream_proxy = normalized_proxy;
+        record.base_url = normalized_base_url;
         if let Some(max_concurrency) = max_concurrency {
             record.max_concurrency = max_concurrency;
         }
-        self.write(&record)
+        self.write(&record)?;
+        if record.siwc.is_some() {
+            self.write_siwc_file(id, &record)?;
+        }
+        Ok(())
     }
 
     /// 模型同步只改明确提供的运行设置，避免覆盖同时更新的账号元数据。
@@ -1087,20 +1146,32 @@ impl OfficialAccountStore {
         base_url: Option<Option<String>>,
         max_concurrency: Option<u32>,
     ) -> Result<()> {
+        let normalized_proxy = upstream_proxy.map(|v| route_setting(Some(v)));
+        let normalized_base_url = base_url.map(route_setting);
+        if let Some(proxy) = &normalized_proxy {
+            Self::validate_optional_route_proxy(proxy.as_deref())?;
+        }
+        if let Some(url) = &normalized_base_url {
+            Self::validate_optional_route_base_url(url.as_deref())?;
+        }
         let _guard = self.lock_writes()?;
         let mut record = self
             .get(id)?
             .ok_or_else(|| anyhow!("找不到官方账号：{id}"))?;
-        if let Some(upstream_proxy) = upstream_proxy {
-            record.upstream_proxy = route_setting(Some(upstream_proxy));
+        if let Some(upstream_proxy) = normalized_proxy {
+            record.upstream_proxy = upstream_proxy;
         }
-        if let Some(base_url) = base_url {
-            record.base_url = route_setting(base_url);
+        if let Some(base_url) = normalized_base_url {
+            record.base_url = base_url;
         }
         if let Some(max_concurrency) = max_concurrency {
             record.max_concurrency = max_concurrency;
         }
-        self.write(&record)
+        self.write(&record)?;
+        if record.siwc.is_some() {
+            self.write_siwc_file(id, &record)?;
+        }
+        Ok(())
     }
 
     /// 只回写运行时派生后的短名称：官方与第三方线路共用短名称命名空间，
@@ -1320,6 +1391,46 @@ impl OfficialAccountStore {
         }
         crate::fs_util::atomic_write_private_with_parent(&path, &bytes)
             .with_context(|| format!("写入 Codex 登录信息失败：{}", path.display()))
+    }
+
+    /// 在调用方已持有 `lock_writes()` 时将 `codex_home/auth.json` 中较新的默认账号令牌回写至账号库。
+    fn sync_default_from_codex_home_unlocked(&self, codex_home: &Path) -> Result<()> {
+        let Some(mut record) = self.default_account()? else {
+            return Ok(());
+        };
+        let path = codex_home.join(CODEX_AUTH_FILE_NAME);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("读取 Codex 登录信息失败：{}", path.display()));
+            }
+        };
+        let Ok(auth) = serde_json::from_slice::<Value>(&bytes) else {
+            // 原 auth.json 已损坏时不阻止用户切换到有效账号。
+            return Ok(());
+        };
+        if !auth_is_chatgpt_login(&auth) || !record.matches_auth(&auth) || auth == record.auth {
+            return Ok(());
+        }
+        let parse_refresh = |auth: &Value| {
+            auth.get("last_refresh")
+                .and_then(Value::as_str)
+                .and_then(|value| crate::chrono::DateTime::parse_from_rfc3339(value).ok())
+        };
+        let newer = match (parse_refresh(&auth), parse_refresh(&record.auth)) {
+            (Some(theirs), Some(mine)) => theirs >= mine,
+            _ => true,
+        };
+        if !newer {
+            return Ok(());
+        }
+        let plan_type = plan_type_from_auth(&auth);
+        record.auth = auth;
+        record.set_plan_type(plan_type.as_deref());
+        record.clear_invalid();
+        self.write(&record)
     }
 
     /// Codex refreshes tokens in place; pull a newer copy of the default
@@ -2174,29 +2285,49 @@ impl LoginSession {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct LoginSessions {
-    sessions: HashMap<String, LoginSession>,
+pub trait OAuthSessionHandle {
+    fn expired(&self) -> bool;
+    fn cancel(&self);
+    fn into_task(self) -> tokio::task::JoinHandle<()>;
 }
 
-impl LoginSessions {
-    pub fn insert(&mut self, id: String, session: LoginSession) {
+/// 统一管理官方 OAuth 与 SIWC 回调登录会话，消除两套复制粘贴的会话容器与超时清理逻辑。
+#[derive(Debug)]
+pub struct OAuthLoginSessions<S> {
+    sessions: HashMap<String, S>,
+}
+
+impl<S> Default for OAuthLoginSessions<S> {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+        }
+    }
+}
+
+impl<S: OAuthSessionHandle> OAuthLoginSessions<S> {
+    pub fn insert(&mut self, id: String, session: S) {
         self.sessions.insert(id, session);
     }
 
-    pub fn get(&self, id: &str) -> Option<&LoginSession> {
+    pub fn get(&self, id: &str) -> Option<&S> {
         self.sessions.get(id)
     }
 
-    pub fn remove(&mut self, id: &str) -> Option<LoginSession> {
+    pub fn remove(&mut self, id: &str) -> Option<S> {
         self.sessions.remove(id)
     }
 
-    /// Aborts every pending login so a new one can claim the callback port.
-    pub fn cancel_all(&mut self) {
-        for (_, session) in self.sessions.drain() {
-            session.cancel();
-        }
+    /// Aborts every pending login and returns their join handles so callers can
+    /// await port release before rebinding the shared OAuth callback listener.
+    pub fn drain_and_abort(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
+        self.sessions
+            .drain()
+            .map(|(_, session)| {
+                session.cancel();
+                session.into_task()
+            })
+            .collect()
     }
 
     pub fn remove_expired(&mut self) {
@@ -2213,6 +2344,22 @@ impl LoginSessions {
         }
     }
 }
+
+impl OAuthSessionHandle for LoginSession {
+    fn expired(&self) -> bool {
+        self.expired()
+    }
+
+    fn cancel(&self) {
+        self.cancel();
+    }
+
+    fn into_task(self) -> tokio::task::JoinHandle<()> {
+        self.task
+    }
+}
+
+pub type LoginSessions = OAuthLoginSessions<LoginSession>;
 
 struct PkcePair {
     verifier: String,
@@ -2540,45 +2687,21 @@ impl SiwcLoginSession {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct SiwcLoginSessions {
-    sessions: HashMap<String, SiwcLoginSession>,
-}
-
-impl SiwcLoginSessions {
-    pub fn insert(&mut self, id: String, session: SiwcLoginSession) {
-        self.sessions.insert(id, session);
+impl OAuthSessionHandle for SiwcLoginSession {
+    fn expired(&self) -> bool {
+        self.expired()
     }
 
-    pub fn get(&self, id: &str) -> Option<&SiwcLoginSession> {
-        self.sessions.get(id)
+    fn cancel(&self) {
+        self.cancel();
     }
 
-    pub fn remove(&mut self, id: &str) -> Option<SiwcLoginSession> {
-        self.sessions.remove(id)
-    }
-
-    /// SIWC 与 Codex 登录共用回调端口，新会话开始前必须停掉旧监听。
-    pub fn cancel_all(&mut self) {
-        for (_, session) in self.sessions.drain() {
-            session.cancel();
-        }
-    }
-
-    pub fn remove_expired(&mut self) {
-        let expired = self
-            .sessions
-            .iter()
-            .filter(|(_, session)| session.expired())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        for id in expired {
-            if let Some(session) = self.sessions.remove(&id) {
-                session.cancel();
-            }
-        }
+    fn into_task(self) -> tokio::task::JoinHandle<()> {
+        self.task
     }
 }
+
+pub type SiwcLoginSessions = OAuthLoginSessions<SiwcLoginSession>;
 
 /// 为既有账号启动 SIWC 授权。已有 SIWC 凭据时走重授权：复用签发的
 /// client_id，带 `id_token_hint` 跳过账号选择页；否则用
@@ -2896,9 +3019,8 @@ fn apply_siwc_token_response(credential: &mut SiwcCredential, payload: &Value) -
     if let Some(seconds) = payload.get("expires_in").and_then(Value::as_u64) {
         credential.expires_at = unix_timestamp().saturating_add(seconds);
     }
-    if let Some(earliest) = payload.get("earliest_refresh_at").and_then(Value::as_u64) {
-        credential.earliest_refresh_at = Some(earliest);
-    }
+    // 响应未携带 earliest_refresh_at 时必须清掉旧时间戳，否则旧过期值会让每次请求陷入无限刷新循环。
+    credential.earliest_refresh_at = payload.get("earliest_refresh_at").and_then(Value::as_u64);
     if let Some(scope) = payload.get("scope").and_then(Value::as_str) {
         credential.scopes = scope
             .split_whitespace()
@@ -3229,8 +3351,26 @@ pub(crate) async fn refresh_non_default_account_for_router(
 
 async fn store_sync_siwc_file(store: &OfficialAccountStore, account_id: &str) {
     let store = store.clone();
-    let account_id = account_id.to_string();
-    let _ = tokio::task::spawn_blocking(move || store.sync_siwc_file(&account_id)).await;
+    let id = account_id.to_string();
+    match tokio::task::spawn_blocking(move || store.sync_siwc_file(&id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            crate::error_log::record_failure(
+                "official_account_siwc_sync_failed",
+                "sync_siwc_file",
+                format!("{error:#}"),
+                serde_json::json!({ "accountId": account_id }),
+            );
+        }
+        Err(error) => {
+            crate::error_log::record_failure(
+                "official_account_siwc_sync_panicked",
+                "sync_siwc_file",
+                error.to_string(),
+                serde_json::json!({ "accountId": account_id }),
+            );
+        }
+    }
 }
 
 /// 停用/移除账号时撤销 SIWC 的可续期会话。返回 Err 表示远端撤销未被确认，
@@ -5609,5 +5749,114 @@ mod tests {
         assert!(!text.contains("siwc-refresh"));
         assert!(!text.contains("siwc-id-token"));
         assert!(payload.get("siwc").is_none());
+    }
+
+    #[test]
+    fn switch_default_account_preserves_codex_rotated_refresh_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OfficialAccountStore::new(dir.path().join("accounts"));
+        let codex_home = dir.path().join("codex-home");
+        let a_old = OfficialAccountRecord::from_auth(
+            chatgpt_auth("acct_a", "a@example.com", "2026-01-01T00:00:00Z"),
+            1,
+        )
+        .unwrap();
+        let b = OfficialAccountRecord::from_auth(
+            chatgpt_auth("acct_b", "b@example.com", "2026-01-01T00:00:00Z"),
+            2,
+        )
+        .unwrap();
+        store.upsert(&a_old).unwrap();
+        store.upsert(&b).unwrap();
+        store.activate(&a_old.id, &codex_home).unwrap();
+
+        // 模拟 Codex 运行期原地轮换账号 A 的 refresh_token。
+        let mut rotated_auth = chatgpt_auth("acct_a", "a@example.com", "2026-01-02T00:00:00Z");
+        rotated_auth["tokens"]["refresh_token"] = json!("rotated-refresh-token-a");
+        fs::write(
+            codex_home.join(CODEX_AUTH_FILE_NAME),
+            serde_json::to_vec_pretty(&rotated_auth).unwrap(),
+        )
+        .unwrap();
+
+        // 切换到账号 B 前，账号 A 的新 refresh_token 必须先被同步回库，绝不能随旧 auth.json 销毁。
+        store.activate(&b.id, &codex_home).unwrap();
+        let persisted_a = store.get(&a_old.id).unwrap().unwrap();
+        assert_eq!(persisted_a.refresh_token(), Some("rotated-refresh-token-a"));
+    }
+
+    #[test]
+    fn siwc_refresh_omitting_earliest_timestamp_does_not_loop_and_proxy_update_syncs_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OfficialAccountStore::new(dir.path().join("accounts"));
+        let record = OfficialAccountRecord::from_auth(
+            chatgpt_auth("acct_1", "a@example.com", "2026-01-01T00:00:00Z"),
+            1,
+        )
+        .unwrap();
+        store.upsert(&record).unwrap();
+
+        let now = unix_timestamp();
+        let mut cred = siwc_credential("oaiapp_a", &[SIWC_PLAN_SCOPE]);
+        cred.earliest_refresh_at = Some(now.saturating_sub(60));
+        assert!(cred.needs_refresh(now, SIWC_REFRESH_MARGIN_SECONDS));
+
+        // 刷新回包未带 earliest_refresh_at，必须清除旧截止时间避免每次请求无限刷新。
+        apply_siwc_token_response(
+            &mut cred,
+            &json!({
+                "access_token": "siwc-new-access",
+                "refresh_token": "siwc-new-refresh",
+                "expires_in": 7200,
+                "scope": SIWC_PLAN_SCOPE,
+            }),
+        )
+        .unwrap();
+        assert_eq!(cred.earliest_refresh_at, None);
+        assert!(!cred.needs_refresh(now, SIWC_REFRESH_MARGIN_SECONDS));
+
+        // 同步检验：更新账号代理设置必须立刻刷新物化的 .siwc.json，不能继续走旧代理或裸连。
+        store.attach_siwc(&record.id, &cred).unwrap();
+        store
+            .update_route_settings_with_concurrency(
+                &record.id,
+                None,
+                None,
+                Some("http://127.0.0.1:7890".into()),
+                None,
+                None,
+            )
+            .unwrap();
+        let materialized = read_siwc_credential_file(&store.siwc_path(&record.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            materialized.proxy_url.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // 第一步暴露错误：缺端口的 SOCKS5 代理或非法 baseUrl 在保存入口立即拒收，不得落盘。
+        let bad_socks = store
+            .update_route_settings_with_concurrency(
+                &record.id,
+                None,
+                None,
+                Some("socks5://127.0.0.1".into()),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(bad_socks.to_string().contains("显式指定端口"), "{bad_socks}");
+        let bad_url = store
+            .update_route_settings_with_concurrency(
+                &record.id,
+                None,
+                None,
+                None,
+                Some("not-a-url".into()),
+                None,
+            )
+            .unwrap_err();
+        assert!(bad_url.to_string().contains("baseUrl"), "{bad_url}");
     }
 }

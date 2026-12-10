@@ -159,15 +159,28 @@ pub(super) async fn list_official_accounts(state: &Arc<AppState>) -> Result<Valu
     ))
 }
 
-pub(super) async fn start_official_account_login(state: &Arc<AppState>) -> Result<Value, String> {
-    {
+static OAUTH_CALLBACK_HANDOFF_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+async fn cancel_pending_oauth_callbacks(state: &Arc<AppState>) {
+    let mut handles = {
         let mut logins = state.official_account_logins.lock().await;
-        logins.cancel_all();
-        // SIWC 授权与 Codex 登录共用同一回调端口，开始前把另一边也停掉。
-        state.official_siwc_logins.lock().await.cancel_all();
+        let mut handles = logins.drain_and_abort();
+        // SIWC 授权与 Codex 登录共用同一回调端口，开始前把另一边也停掉并等待任务释放监听端口。
+        handles.extend(state.official_siwc_logins.lock().await.drain_and_abort());
+        handles
+    };
+    for handle in handles.drain(..) {
+        let _ = handle.await;
     }
-    // Give the aborted listener a moment to release the callback port.
-    tokio::task::yield_now().await;
+}
+
+pub(super) async fn start_official_account_login(state: &Arc<AppState>) -> Result<Value, String> {
+    let _port_guard = OAUTH_CALLBACK_HANDOFF_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    cancel_pending_oauth_callbacks(state).await;
     let session = start_login(
         state
             .http_client()
@@ -270,13 +283,11 @@ pub(super) async fn start_official_account_siwc(
     if record.invalid() {
         return Err("该官方账号凭据已失效，请先重新添加账号再启用官方直连".to_string());
     }
-    {
-        // 两条 OAuth 流程共用同一回调端口，开始前互相清场。
-        let mut logins = state.official_account_logins.lock().await;
-        logins.cancel_all();
-        state.official_siwc_logins.lock().await.cancel_all();
-    }
-    tokio::task::yield_now().await;
+    let _port_guard = OAUTH_CALLBACK_HANDOFF_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    cancel_pending_oauth_callbacks(state).await;
     let session = start_siwc_login(
         state
             .http_client()
