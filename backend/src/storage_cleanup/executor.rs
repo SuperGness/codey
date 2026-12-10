@@ -88,7 +88,7 @@ pub(crate) fn execute_storage_cleanup_with_options(
             continue;
         }
         execute_single_entry(
-            &snapshot.roots,
+            &snapshot,
             entry,
             request_log_backend,
             &mut cleaned,
@@ -111,19 +111,43 @@ pub(crate) fn execute_storage_cleanup_with_options(
     }
 }
 
+fn push_root_verify_skipped(
+    entry: &SnapshotActionEntry,
+    affected_count: usize,
+    paths: Vec<String>,
+    reason: String,
+    skipped: &mut Vec<ExecutionItemOutcome>,
+) {
+    skipped.push(ExecutionItemOutcome {
+        id: format!("{}:skipped", entry.id),
+        category: entry.category,
+        title: entry.title.clone(),
+        freed_bytes: 0,
+        affected_count,
+        paths: cap_outcome_paths(paths),
+        reason: Some(format!("路径安全核验未通过：{reason}")),
+    });
+}
+
 fn execute_single_entry(
-    roots: &StorageCleanupRoots,
+    snapshot: &ScanSnapshot,
     entry: &SnapshotActionEntry,
     request_log_backend: &dyn RequestLogClearBackend,
     cleaned: &mut Vec<ExecutionItemOutcome>,
     skipped: &mut Vec<ExecutionItemOutcome>,
     failed: &mut Vec<ExecutionItemOutcome>,
 ) {
+    let roots = &snapshot.roots;
     match &entry.action {
         SnapshotTargetAction::Updates {
             files,
             version_dirs,
         } => {
+            if let Err(reason) = snapshot.verify_root(&roots.codey_config_dir) {
+                let paths = files.iter().map(|t| t.path.display().to_string()).collect();
+                push_root_verify_skipped(entry, files.len(), paths, reason, skipped);
+                return;
+            }
             let mut cleaned_paths = Vec::new();
             let mut cleaned_bytes = 0u64;
             let mut skipped_paths = Vec::new();
@@ -167,9 +191,24 @@ fn execute_single_entry(
             );
         }
         SnapshotTargetAction::PatchCache { cache_dir, files } => {
+            if let Err(reason) = snapshot.verify_root(&roots.codey_state_dir) {
+                push_root_verify_skipped(
+                    entry,
+                    files.len(),
+                    vec![cache_dir.display().to_string()],
+                    reason,
+                    skipped,
+                );
+                return;
+            }
             execute_patch_cache_action(roots, entry, cache_dir, files, cleaned, skipped, failed);
         }
         SnapshotTargetAction::SessionTransfers { files } => {
+            if let Err(reason) = snapshot.verify_root(&roots.codex_home) {
+                let paths = files.iter().map(|t| t.path.display().to_string()).collect();
+                push_root_verify_skipped(entry, files.len(), paths, reason, skipped);
+                return;
+            }
             let mut cleaned_paths = Vec::new();
             let mut cleaned_bytes = 0u64;
             let mut skipped_paths = Vec::new();
@@ -221,6 +260,16 @@ fn execute_single_entry(
             expected_files,
             ..
         } => {
+            if let Err(reason) = snapshot.verify_root(&roots.codey_config_dir) {
+                push_root_verify_skipped(
+                    entry,
+                    1,
+                    vec![backup_dir.display().to_string()],
+                    reason,
+                    skipped,
+                );
+                return;
+            }
             match delete_verified_startup_backup_at(
                 &roots.codey_config_dir,
                 backup_dir,
@@ -269,20 +318,30 @@ fn execute_single_entry(
             root,
             targets,
             lock_file,
-        } => execute_tree_action(
-            entry,
-            root,
-            targets,
-            lock_file.as_deref(),
-            cleaned,
-            skipped,
-            failed,
-        ),
+        } => {
+            if let Err(reason) = snapshot.verify_root(root) {
+                let paths = targets
+                    .iter()
+                    .map(|t| t.path.display().to_string())
+                    .collect();
+                push_root_verify_skipped(entry, targets.len(), paths, reason, skipped);
+                return;
+            }
+            execute_tree_action(
+                entry,
+                root,
+                targets,
+                lock_file.as_deref(),
+                cleaned,
+                skipped,
+                failed,
+            );
+        }
         SnapshotTargetAction::ForceTrees { targets } => run_tree_targets(
             entry,
             targets
                 .iter()
-                .map(|force| (&force.target, force_delete(roots, force))),
+                .map(|force| (&force.target, force_delete(snapshot, force))),
             cleaned,
             skipped,
             failed,
@@ -291,32 +350,42 @@ fn execute_single_entry(
             db,
             identity,
             thread_ids,
-        } => push_database_outcome(
-            entry,
-            db,
-            delete_orphan_history(&roots.codex_home, db, identity, thread_ids),
-            cleaned,
-            skipped,
-        ),
+        } => {
+            let result = match snapshot.verify_root(&roots.codex_home) {
+                Ok(()) => delete_orphan_history(&roots.codex_home, db, identity, thread_ids),
+                Err(reason) => Err(format!("路径安全核验未通过：{reason}")),
+            };
+            push_database_outcome(entry, db, result, cleaned, skipped);
+        }
         SnapshotTargetAction::OrphanStateThreads {
             db,
             identity,
             thread_ids,
-        } => push_database_outcome(
-            entry,
-            db,
-            delete_orphan_state_threads(&roots.codex_home, db, identity, thread_ids),
-            cleaned,
-            skipped,
-        ),
-        SnapshotTargetAction::CompactDatabase { root, db, identity } => push_database_outcome(
-            entry,
-            db,
-            compact_database(root, db, identity),
-            cleaned,
-            skipped,
-        ),
+        } => {
+            let result = match snapshot.verify_root(&roots.codex_home) {
+                Ok(()) => delete_orphan_state_threads(&roots.codex_home, db, identity, thread_ids),
+                Err(reason) => Err(format!("路径安全核验未通过：{reason}")),
+            };
+            push_database_outcome(entry, db, result, cleaned, skipped);
+        }
+        SnapshotTargetAction::CompactDatabase { root, db, identity } => {
+            let result = match snapshot.verify_root(root) {
+                Ok(()) => compact_database(root, db, identity),
+                Err(reason) => Err(format!("路径安全核验未通过：{reason}")),
+            };
+            push_database_outcome(entry, db, result, cleaned, skipped);
+        }
         SnapshotTargetAction::TruncateActiveLog { kind, root, path } => {
+            if let Err(reason) = snapshot.verify_root(root) {
+                push_root_verify_skipped(
+                    entry,
+                    1,
+                    vec![path.display().to_string()],
+                    reason,
+                    skipped,
+                );
+                return;
+            }
             execute_truncate_active_log(roots, entry, *kind, root, path, cleaned, skipped, failed);
         }
         SnapshotTargetAction::PluginLogs {
@@ -330,6 +399,10 @@ fn execute_single_entry(
                 .join("logs")
                 .display()
                 .to_string();
+            if let Err(reason) = snapshot.verify_root(&roots.codey_state_dir) {
+                push_root_verify_skipped(entry, 1, vec![log_dir_display], reason, skipped);
+                return;
+            }
             match clear_logs_for_cleanup(&plugins_root, plugin_id) {
                 Ok(PluginLogClearOutcome::Cleared { freed_bytes, paths }) => {
                     if paths.is_empty() && freed_bytes == 0 {
@@ -396,6 +469,16 @@ fn execute_single_entry(
             }
         }
         SnapshotTargetAction::RequestLogs => {
+            if let Err(reason) = snapshot.verify_root(&roots.codey_state_dir) {
+                push_root_verify_skipped(
+                    entry,
+                    1,
+                    vec![roots.codey_state_dir.display().to_string()],
+                    reason,
+                    skipped,
+                );
+                return;
+            }
             let clear_res = request_log_backend.clear_all_request_logs(roots);
             let root_display = roots.codey_state_dir.display().to_string();
             let removed_paths: Vec<String> = clear_res
@@ -785,10 +868,11 @@ fn execute_tree_action(
 }
 
 /// 强制删除前按目标重新检查保护条件；条件不再满足（例如更新开始安装、备份被恢复流程引用）时跳过。
-fn force_delete(
-    roots: &StorageCleanupRoots,
-    force: &ForceTarget,
-) -> Result<TreeDeleteOutcome, String> {
+fn force_delete(snapshot: &ScanSnapshot, force: &ForceTarget) -> Result<TreeDeleteOutcome, String> {
+    let roots = &snapshot.roots;
+    snapshot
+        .verify_root(&force.root)
+        .map_err(|reason| format!("路径安全核验未通过：{reason}"))?;
     let delete = || delete_tree(&force.root, &force.target);
     match &force.guard {
         ForceGuard::None => delete(),
@@ -945,17 +1029,19 @@ pub(crate) fn reveal_verified_storage_path(
     let Some(managed_root) = snapshot.revealable_paths.get(&target) else {
         return Err("只能打开当前扫描结果中出现的受管路径".to_string());
     };
+    snapshot
+        .verify_root(managed_root)
+        .map_err(|error| format!("路径安全核验失败：{error}"))?;
     let meta = ensure_managed_non_symlink_path(managed_root, &target)
         .map_err(|error| format!("路径安全核验失败：{error}"))?;
-    let clean_target = strip_extended_windows_prefix(&target);
 
     #[cfg(target_os = "macos")]
     {
         let mut cmd = Command::new("open");
         if meta.is_file() {
-            cmd.arg("-R").arg(&clean_target);
+            cmd.arg("-R").arg(&target);
         } else if meta.is_dir() {
-            cmd.arg(&clean_target);
+            cmd.arg(&target);
         } else {
             return Err("目标不是普通文件或目录".to_string());
         }
@@ -965,9 +1051,16 @@ pub(crate) fn reveal_verified_storage_path(
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+
+        let clean_target = normalize_windows_explorer_path(&target);
+        let clean_text = clean_target.to_string_lossy();
+        if clean_text.contains('"') {
+            return Err("目标路径包含非法引号字符".to_string());
+        }
         let mut cmd = Command::new("explorer.exe");
         if meta.is_file() {
-            cmd.arg(format!("/select,{}", clean_target.display()));
+            cmd.raw_arg(format!("/select,\"{clean_text}\""));
         } else if meta.is_dir() {
             cmd.arg(&clean_target);
         } else {
@@ -980,9 +1073,9 @@ pub(crate) fn reveal_verified_storage_path(
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let dir = if meta.is_dir() {
-            clean_target.as_path()
+            target.as_path()
         } else {
-            clean_target
+            target
                 .parent()
                 .ok_or_else(|| "文件路径无父目录".to_string())?
         };
@@ -994,13 +1087,17 @@ pub(crate) fn reveal_verified_storage_path(
     }
 }
 
-fn strip_extended_windows_prefix(path: &Path) -> PathBuf {
+#[cfg(any(windows, all(test, feature = "unit-tests")))]
+pub(super) fn normalize_windows_explorer_path(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
+    let stripped = if let Some(rest) = text.strip_prefix(r"\\?\") {
         if let Some(unc) = rest.strip_prefix(r"UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
+            format!(r"\\{unc}")
+        } else {
+            rest.to_string()
         }
-        return PathBuf::from(rest);
-    }
-    path.to_path_buf()
+    } else {
+        text.into_owned()
+    };
+    PathBuf::from(stripped.replace('/', r"\"))
 }

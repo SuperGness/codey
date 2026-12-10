@@ -2065,3 +2065,264 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
         "嵌套在 codex-app 内部的日志目录不得在空间概览中重复计算"
     );
 }
+
+#[cfg(any(unix, windows))]
+fn create_test_dir_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn remove_test_dir_link(link: &Path) {
+    #[cfg(unix)]
+    {
+        fs::remove_file(link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        fs::remove_dir(link).unwrap();
+    }
+}
+
+// 受管根目录本身是符号链接或 Windows Junction 时可正常扫描、查看核验与清理；
+// 目录内部链接仍拒绝跟随，且扫描后根目录链接被改向时阻止查看与删除。
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_managed_roots_scan_reveal_clean_and_block_retarget_or_inner_links() {
+    let mut sb = TestSandbox::new("0.5.0");
+    let real_codex = sb._temp.path().join("drive-d-codex");
+    let real_state = sb._temp.path().join("drive-d-state");
+    fs::create_dir_all(&real_codex).unwrap();
+    fs::create_dir_all(&real_state).unwrap();
+
+    // 将 codex_home 与 codey_state_dir 替换为指向真实目录的符号链接 / Windows 目录 Junction
+    fs::remove_dir_all(&sb.roots.codex_home).unwrap();
+    fs::remove_dir_all(&sb.roots.codey_state_dir).unwrap();
+    create_test_dir_link(&real_codex, &sb.roots.codex_home);
+    create_test_dir_link(&real_state, &sb.roots.codey_state_dir);
+
+    // 指向 codey_state_dir 的 legacy_codey 链接应被识别为重合目录
+    let legacy_alias = sb._temp.path().join("legacy-codey-alias");
+    create_test_dir_link(&real_state, &legacy_alias);
+    assert!(crate::fs_util::managed_paths_overlap(
+        &legacy_alias,
+        &sb.roots.codey_state_dir
+    ));
+
+    // 在 linked codex_home 内准备：会话表 + 线程历史残留、旧版遗留目录、模型缓存、超 64 KiB 追踪日志，
+    // 以及一个试图逃逸到 user_project_dir 的目录内链接。
+    let codex = &sb.roots.codex_home;
+    let state_db = rusqlite::Connection::open(codex.join("state_5.sqlite")).unwrap();
+    state_db
+        .execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);")
+        .unwrap();
+    state_db
+        .execute("INSERT INTO threads VALUES (?1, '')", [LIVE_ID])
+        .unwrap();
+    drop(state_db);
+
+    let history_db = codex.join("thread_history_1.sqlite");
+    let history = rusqlite::Connection::open(&history_db).unwrap();
+    history
+        .execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;\
+             CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, item_json TEXT);\
+             CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT);",
+        )
+        .unwrap();
+    let payload = "x".repeat(4096);
+    for idx in 0..8 {
+        history
+            .execute(
+                "INSERT INTO thread_items VALUES (?1, 't1', ?2, ?3)",
+                rusqlite::params![DELETED_ID, format!("del-{idx}"), payload],
+            )
+            .unwrap();
+    }
+    history
+        .execute(
+            "INSERT INTO thread_items VALUES (?1, 't1', 'live-1', 'keep')",
+            [LIVE_ID],
+        )
+        .unwrap();
+    drop(history);
+
+    let legacy_file = codex.join("codey-main/old-inject.js");
+    write_aged(&legacy_file, b"legacy-inject", LEGACY_AGE);
+    let models_cache = codex.join("models_cache.json");
+    write_aged(&models_cache, b"{\"models\":[]}", Duration::from_secs(60));
+    let gate_dir = codex.join(crate::subagent_gate::STATE_DIRECTORY);
+    let trace_log = gate_dir.join("subagent-traces-v1.jsonl");
+    fs::create_dir_all(&gate_dir).unwrap();
+    fs::write(&trace_log, vec![b't'; 70 * 1024]).unwrap();
+
+    // 目录内链接必须继续受保护且绝不跟随删除外部文件
+    let outside_secret = sb.user_project_dir.join("must-keep.txt");
+    fs::write(&outside_secret, b"KEEP_ME").unwrap();
+    let legacy_with_link = codex.join("codey-conversation-git-v2");
+    fs::create_dir_all(&legacy_with_link).unwrap();
+    create_test_dir_link(&sb.user_project_dir, &legacy_with_link.join("escape"));
+
+    // 在 linked codey_state_dir 内准备补丁缓存与请求日志
+    let patch_file = sb
+        .roots
+        .codey_state_dir
+        .join("renderer-patch-cache/abcdef0123456789-100.11111111.js");
+    write_aged(&patch_file, b"cached-patch", Duration::from_secs(60));
+    let request_log = sb.roots.codey_state_dir.join("route-requests.ndjson");
+    fs::write(&request_log, b"{\"id\":\"req-1\"}\n").unwrap();
+
+    // 传入重合的 legacy_alias 验证概览去重
+    sb.roots.legacy_codey_dir = Some(legacy_alias);
+
+    let (report, snapshot) = scan_storage_cleanup(
+        "scan-linked-roots".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+
+    // 概览中重合的 legacy_alias 不得重复统计
+    assert!(
+        !report.overview.iter().any(|root| root.id == "codey-legacy"),
+        "指向同一真实目录的 legacy 别名不得在概览重复统计"
+    );
+    assert!(report.overview.iter().any(|root| root.id == "codex-home"));
+
+    // 各受管范围均正常进入可清理列表，而非因“受管理根目录不能是链接”落入受保护
+    assert!(
+        report
+            .recommended
+            .iter()
+            .any(|i| i.id == "deleted-sessions")
+    );
+    assert!(report.recommended.iter().any(|i| i.id == "legacy-residues"));
+    assert!(report.recommended.iter().any(|i| i.id == "patch-cache"));
+    assert!(report.manual.iter().any(|i| i.id == "codex-caches"));
+    assert!(report.manual.iter().any(|i| i.id == "active-logs"));
+    assert!(report.manual.iter().any(|i| i.id == "request-logs"));
+    for item in &report.protected {
+        for detail in &item.paths {
+            assert!(
+                !detail
+                    .note
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("受管理根目录不能是链接"),
+                "不应再将合法链接根目录下的条目误报为根目录链接错误：{:?}",
+                detail
+            );
+        }
+    }
+
+    // 查看位置前置安全核验：根目录本身与线程历史库均应通过
+    assert!(snapshot.verify_root(codex).is_ok());
+    assert!(
+        crate::fs_util::ensure_managed_non_symlink_path(codex, codex)
+            .unwrap()
+            .is_dir()
+    );
+    assert!(
+        crate::fs_util::ensure_managed_non_symlink_path(codex, &history_db)
+            .unwrap()
+            .is_file()
+    );
+
+    let exec = execute_storage_cleanup_with_options(
+        snapshot,
+        &[
+            "deleted-sessions".to_string(),
+            "legacy-residues".to_string(),
+            "patch-cache".to_string(),
+            "codex-caches".to_string(),
+            "active-logs".to_string(),
+            "request-logs".to_string(),
+        ],
+        &DirectRequestLogBackend {
+            recording_enabled: false,
+        },
+        false,
+    );
+    assert!(exec.failed.is_empty(), "failed: {:?}", exec.failed);
+    assert!(exec.skipped.is_empty(), "skipped: {:?}", exec.skipped);
+    assert_eq!(history_rows(&history_db, DELETED_ID), 0);
+    assert_eq!(history_rows(&history_db, LIVE_ID), 1);
+    assert!(!legacy_file.exists());
+    assert!(!models_cache.exists());
+    assert_eq!(fs::metadata(&trace_log).unwrap().len(), 0);
+    assert!(!patch_file.exists());
+    assert!(!request_log.exists());
+    assert_eq!(fs::read(&outside_secret).unwrap(), b"KEEP_ME");
+
+    // TOCTOU 根目录改向测试：扫描后将 codex_home 改向到其他目录，查看位置与执行清理都必须拒绝/跳过
+    write_aged(
+        &models_cache,
+        b"{\"models\":[\"v2\"]}",
+        Duration::from_secs(60),
+    );
+    let (_rescan, retarget_snapshot) = scan_storage_cleanup(
+        "scan-before-retarget".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    let retargeted_dir = sb._temp.path().join("retargeted-codex");
+    fs::create_dir_all(&retargeted_dir).unwrap();
+    let retargeted_cache = retargeted_dir.join("models_cache.json");
+    fs::write(&retargeted_cache, b"DO_NOT_DELETE_RETARGETED").unwrap();
+
+    remove_test_dir_link(&sb.roots.codex_home);
+    create_test_dir_link(&retargeted_dir, &sb.roots.codex_home);
+
+    let reveal_err =
+        reveal_verified_storage_path(&retarget_snapshot, &models_cache.display().to_string())
+            .unwrap_err();
+    assert!(
+        reveal_err.contains("指向已变化"),
+        "expected retarget error, got: {reveal_err}"
+    );
+
+    let retarget_exec = execute_storage_cleanup(
+        retarget_snapshot,
+        &["codex-caches".to_string()],
+        &PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused")),
+    );
+    assert!(retarget_exec.cleaned.is_empty());
+    assert!(!retarget_exec.skipped.is_empty());
+    assert_eq!(
+        fs::read(&retargeted_cache).unwrap(),
+        b"DO_NOT_DELETE_RETARGETED"
+    );
+}
+
+#[test]
+fn normalize_windows_explorer_path_strips_extended_prefix_and_normalizes_slashes() {
+    assert_eq!(
+        executor::normalize_windows_explorer_path(Path::new(
+            r"\\?\C:\Users\15747\.codex\tmp/arg0/file"
+        )),
+        PathBuf::from(r"C:\Users\15747\.codex\tmp\arg0\file")
+    );
+    assert_eq!(
+        executor::normalize_windows_explorer_path(Path::new(r"\\?\UNC\srv\share\dir/file")),
+        PathBuf::from(r"\\srv\share\dir\file")
+    );
+    assert_eq!(
+        executor::normalize_windows_explorer_path(Path::new(
+            r"C:\Users\John Doe\.codex\Default/Code Cache/entry.bin"
+        )),
+        PathBuf::from(r"C:\Users\John Doe\.codex\Default\Code Cache\entry.bin")
+    );
+}

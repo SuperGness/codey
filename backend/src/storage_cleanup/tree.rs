@@ -82,7 +82,10 @@ pub(super) fn collect_tree(
             let child_meta = fs::symlink_metadata(&child).map_err(|error| {
                 TreeScanError::Rejected(format!("无法读取 {}：{error}", child.display()))
             })?;
-            if is_symlink_or_reparse_point(&child_meta) && allow_link_leaves && !child_meta.is_dir()
+            if is_symlink_or_reparse_point(&child_meta)
+                && allow_link_leaves
+                && !child_meta.is_dir()
+                && !crate::fs_util::is_directory_symlink(&child_meta)
             {
                 newest_file = newer(newest_file, &child_meta);
                 files.push((child, FileFingerprint::from_metadata(&child_meta)));

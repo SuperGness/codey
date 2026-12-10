@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use super::{
     CancelFlag, StorageCleanupRoots, StorageOverviewEntry, StorageOverviewRoot, UnscannedScope,
 };
-use crate::fs_util::is_symlink_or_reparse_point;
+use crate::fs_util::{is_symlink_or_reparse_point, same_managed_dir};
 
 const MAX_OVERVIEW_ENTRIES: usize = 16;
 const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -347,16 +347,25 @@ pub(super) fn scan_storage_overview(
         ),
         ("fastctx", "FastCtx 数据目录", roots.fastctx_dir.as_ref()),
     ];
-    let active_paths: Vec<&PathBuf> = candidates.iter().filter_map(|(_, _, root)| *root).collect();
+    let active_paths: Vec<(&PathBuf, Option<PathBuf>)> = candidates
+        .iter()
+        .filter_map(|(_, _, root)| root.map(|path| (path, fs::canonicalize(path).ok())))
+        .collect();
     for (id, label, root) in candidates {
         let Some(root) = root else {
             continue;
         };
-        if seen.contains(&root)
-            || active_paths
-                .iter()
-                .any(|other| *other != root && root.starts_with(other))
-        {
+        let canon_root = fs::canonicalize(root).ok();
+        let nested_in_other = active_paths.iter().any(|(other, canon_other)| {
+            if *other == root || same_managed_dir(other, root) {
+                return false;
+            }
+            if root.starts_with(other) {
+                return true;
+            }
+            matches!((&canon_root, canon_other), (Some(cr), Some(co)) if cr != co && cr.starts_with(co))
+        });
+        if seen.iter().any(|existing| same_managed_dir(existing, root)) || nested_in_other {
             continue;
         }
         seen.push(root);

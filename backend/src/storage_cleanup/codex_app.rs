@@ -9,6 +9,8 @@ use super::extra_scopes::{
 use super::scanner::ScanCollector;
 use super::{CancelFlag, CleanupCategory, CleanupGroupKind, StorageCleanupRoots};
 use crate::fs_util::is_symlink_or_reparse_point;
+#[cfg(not(target_os = "macos"))]
+use crate::fs_util::same_managed_dir;
 
 /// Chromium 可随时重建的缓存目录名；Cookie、本地存储、IndexedDB 等用户数据不在其中。
 const CHROMIUM_CACHE_DIRS: [&str; 16] = [
@@ -38,7 +40,17 @@ pub(crate) struct DefaultCodexAppDirs {
     pub logs_dir: Option<PathBuf>,
 }
 
-fn real_dir(path: PathBuf) -> Option<PathBuf> {
+/// 顶层受管目录允许本身是用户指向真实目录的符号链接或 Windows Junction。
+fn managed_root_dir(path: PathBuf) -> Option<PathBuf> {
+    fs::metadata(&path)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .map(|_| path)
+}
+
+/// 位于受管目录内部的子目录（如 Linux/Windows 的 `Codex/logs`）不跟随符号链接或 Junction。
+#[cfg(not(target_os = "macos"))]
+fn real_child_dir(path: PathBuf) -> Option<PathBuf> {
     fs::symlink_metadata(&path)
         .ok()
         .filter(|meta| meta.is_dir() && !is_symlink_or_reparse_point(meta))
@@ -46,9 +58,7 @@ fn real_dir(path: PathBuf) -> Option<PathBuf> {
 }
 
 fn is_electron_profile(dir: &Path) -> bool {
-    fs::symlink_metadata(dir)
-        .ok()
-        .is_some_and(|meta| meta.is_dir() && !is_symlink_or_reparse_point(&meta))
+    fs::metadata(dir).ok().is_some_and(|meta| meta.is_dir())
         && fs::symlink_metadata(dir.join("Local State"))
             .ok()
             .is_some_and(|meta| meta.is_file() && !is_symlink_or_reparse_point(&meta))
@@ -62,9 +72,10 @@ pub(crate) fn default_codex_app_dirs() -> DefaultCodexAppDirs {
     #[cfg(target_os = "macos")]
     {
         let data_dir = Some(base.data_dir().join("Codex")).filter(|dir| is_electron_profile(dir));
-        let cache_dir = real_dir(base.home_dir().join("Library/Caches/Codex"));
-        let bundle_cache_dir = real_dir(base.home_dir().join("Library/Caches/com.openai.codex"));
-        let logs_dir = real_dir(base.home_dir().join("Library/Logs/com.openai.codex"));
+        let cache_dir = managed_root_dir(base.home_dir().join("Library/Caches/Codex"));
+        let bundle_cache_dir =
+            managed_root_dir(base.home_dir().join("Library/Caches/com.openai.codex"));
+        let logs_dir = managed_root_dir(base.home_dir().join("Library/Logs/com.openai.codex"));
         DefaultCodexAppDirs {
             data_dir,
             cache_dir,
@@ -75,11 +86,14 @@ pub(crate) fn default_codex_app_dirs() -> DefaultCodexAppDirs {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let data_dir = Some(base.config_dir().join("Codex")).filter(|dir| is_electron_profile(dir));
-        let cache_dir =
-            real_dir(base.cache_dir().join("Codex")).filter(|dir| data_dir.as_ref() != Some(dir));
+        let cache_dir = managed_root_dir(base.cache_dir().join("Codex")).filter(|dir| {
+            !data_dir
+                .as_ref()
+                .is_some_and(|data| same_managed_dir(data, dir))
+        });
         let logs_dir = data_dir
             .as_ref()
-            .and_then(|data| real_dir(data.join("logs")));
+            .and_then(|data| real_child_dir(data.join("logs")));
         DefaultCodexAppDirs {
             data_dir,
             cache_dir,
@@ -90,11 +104,15 @@ pub(crate) fn default_codex_app_dirs() -> DefaultCodexAppDirs {
     #[cfg(windows)]
     {
         let data_dir = Some(base.config_dir().join("Codex")).filter(|dir| is_electron_profile(dir));
-        let cache_dir = real_dir(base.data_local_dir().join("Codex"))
-            .filter(|dir| data_dir.as_ref() != Some(dir) && !chromium_cache_dirs(dir).is_empty());
+        let cache_dir = managed_root_dir(base.data_local_dir().join("Codex")).filter(|dir| {
+            !data_dir
+                .as_ref()
+                .is_some_and(|data| same_managed_dir(data, dir))
+                && !chromium_cache_dirs(dir).is_empty()
+        });
         let logs_dir = data_dir
             .as_ref()
-            .and_then(|data| real_dir(data.join("logs")));
+            .and_then(|data| real_child_dir(data.join("logs")));
         DefaultCodexAppDirs {
             data_dir,
             cache_dir,

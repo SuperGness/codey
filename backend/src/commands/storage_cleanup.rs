@@ -69,13 +69,13 @@ async fn build_roots_from_state(state: &AppState) -> Result<StorageCleanupRoots,
     let codey_state_dir = codey_runtime_core::paths::default_app_state_dir();
     let app_dirs = default_codex_app_dirs();
     let distinct_real_dir = |candidate: std::path::PathBuf| -> Option<std::path::PathBuf> {
-        let meta = std::fs::symlink_metadata(&candidate).ok()?;
-        if !meta.is_dir() || crate::fs_util::is_symlink_or_reparse_point(&meta) {
+        let meta = std::fs::metadata(&candidate).ok()?;
+        if !meta.is_dir() {
             return None;
         }
         let overlaps = [&codex_home_dir, &codey_config_dir, &codey_state_dir]
             .into_iter()
-            .any(|existing| candidate.starts_with(existing) || existing.starts_with(&candidate));
+            .any(|existing| crate::fs_util::managed_paths_overlap(&candidate, existing));
         (!overlaps).then_some(candidate)
     };
     let (legacy_codey_dir, fastctx_dir) = crate::directories::BaseDirs::new()
@@ -220,7 +220,13 @@ async fn execute_cleanup(state: &Arc<AppState>, args: &Value) -> Result<Value, S
     let wants_request_logs = selected_item_ids.iter().any(|id| id == "request-logs")
         && snapshot.actions.contains_key("request-logs");
     let precomputed_request_logs = if wants_request_logs {
-        Some(super::clear_route_request_logs_raw(state).await)
+        match snapshot.verify_root(&snapshot.roots.codey_state_dir) {
+            Ok(()) => Some(super::clear_route_request_logs_raw(state).await),
+            Err(reason) => Some(RouteRequestLogClearResult::failed(
+                false,
+                format!("路径安全核验未通过：{reason}"),
+            )),
+        }
     } else {
         None
     };

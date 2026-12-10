@@ -308,22 +308,52 @@ impl FileFingerprint {
     }
 }
 
-/// 检查元数据是否为符号链接或 Windows 重解析点（含目录 Junction）。
+/// 检查元数据是否为符号链接或路径重定向类重解析点（含 Windows 目录 Junction 与卷挂载点）。
+/// Rust 标准库在 Windows 上仅将 Name Surrogate 重解析点（`reparse_tag & 0x2000_0000 != 0`，
+/// 覆盖符号链接、目录 Junction、卷挂载点与 WSL 链接）判为 `is_symlink()`，不会误伤
+/// OneDrive 云同步、WOF 透明压缩或数据去重等非链接重解析属性。
 pub(crate) fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
-    let is_symlink = metadata.file_type().is_symlink();
+    metadata.file_type().is_symlink()
+}
+
+/// 检查元数据是否为 Windows 目录符号链接或目录 Junction（不能由 `fs::remove_file` 移除）。
+pub(crate) fn is_directory_symlink(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        is_symlink || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        use std::os::windows::fs::FileTypeExt;
+        metadata.file_type().is_symlink_dir()
     }
     #[cfg(not(windows))]
     {
-        is_symlink
+        let _ = metadata;
+        false
     }
 }
 
-/// 逐级校验 `target` 位于受管理根目录 `root` 内，且从 `root` 本身到目标的每一级组件均非符号链接或重解析点。
+/// 判断两个受管目录路径是否指向同一目录（优先词法比较，必要时按规范路径比较）。
+pub(crate) fn same_managed_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
+/// 判断两个受管目录是否存在相等或父子包含关系（同时覆盖链接/Junction 指向同一目标的情况）。
+pub(crate) fn managed_paths_overlap(a: &Path, b: &Path) -> bool {
+    if a.starts_with(b) || b.starts_with(a) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca.starts_with(&cb) || cb.starts_with(&ca);
+    }
+    false
+}
+
+/// 逐级校验 `target` 位于受管理根目录 `root` 内：允许 `root` 本身是用户重定向到有效目录的链接或
+/// Junction，但从 `root` 往下的每一级子路径组件均不得为符号链接或路径重定向类重解析点。
 pub(crate) fn ensure_managed_non_symlink_path(
     root: &Path,
     target: &Path,
@@ -336,11 +366,11 @@ pub(crate) fn ensure_managed_non_symlink_path(
             format!("路径超出受管理根目录：{}", target.display()),
         )
     })?;
-    let root_meta = fs::symlink_metadata(root)?;
-    if is_symlink_or_reparse_point(&root_meta) {
+    let root_meta = fs::metadata(root)?;
+    if !root_meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("受管理根目录不能是链接：{}", root.display()),
+            format!("受管理根目录不是有效目录：{}", root.display()),
         ));
     }
     let mut current = root.to_path_buf();
@@ -564,5 +594,91 @@ mod tests {
 
         let mode = fs::metadata(destination).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn create_test_dir_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn managed_path_allows_linked_root_but_rejects_inner_links_and_invalid_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let real_root = directory.path().join("real-root");
+        let outside_dir = directory.path().join("outside");
+        fs::create_dir_all(real_root.join("sub")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(real_root.join("sub/data.sqlite"), b"ok").unwrap();
+        fs::write(outside_dir.join("secret.txt"), b"keep").unwrap();
+
+        let linked_root = directory.path().join("linked-root");
+        create_test_dir_link(&real_root, &linked_root);
+
+        // 根目录本身为符号链接或 Windows Junction 时允许访问根目录及其下普通文件
+        assert!(
+            ensure_managed_non_symlink_path(&linked_root, &linked_root)
+                .unwrap()
+                .is_dir()
+        );
+        assert!(
+            ensure_managed_non_symlink_path(&linked_root, &linked_root.join("sub/data.sqlite"))
+                .unwrap()
+                .is_file()
+        );
+        assert!(same_managed_dir(&linked_root, &real_root));
+        assert!(managed_paths_overlap(&linked_root, &real_root));
+
+        // 目录内部的目录链接/Junction 必须继续被拒绝
+        let inner_dir_link = real_root.join("escape-dir");
+        create_test_dir_link(&outside_dir, &inner_dir_link);
+        let err = ensure_managed_non_symlink_path(
+            &linked_root,
+            &linked_root.join("escape-dir/secret.txt"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("拒绝跟随受管理目录内的链接"));
+
+        // 悬空根目录链接返回 NotFound
+        let broken_target = directory.path().join("vanished");
+        fs::create_dir_all(&broken_target).unwrap();
+        let broken_root = directory.path().join("broken-root");
+        create_test_dir_link(&broken_target, &broken_root);
+        fs::remove_dir(&broken_target).unwrap();
+        let err = ensure_managed_non_symlink_path(&broken_root, &broken_root).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        // 指向普通文件的根目录链接或内部文件链接必须拒绝（Unix 无需管理员权限）
+        #[cfg(unix)]
+        {
+            let plain_file = directory.path().join("not-a-dir.txt");
+            fs::write(&plain_file, b"file").unwrap();
+            let file_root = directory.path().join("file-root");
+            std::os::unix::fs::symlink(&plain_file, &file_root).unwrap();
+            let err = ensure_managed_non_symlink_path(&file_root, &file_root).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("受管理根目录不是有效目录"));
+
+            let inner_file_link = real_root.join("sub/escape.txt");
+            std::os::unix::fs::symlink(outside_dir.join("secret.txt"), &inner_file_link).unwrap();
+            let err =
+                ensure_managed_non_symlink_path(&linked_root, &linked_root.join("sub/escape.txt"))
+                    .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 }

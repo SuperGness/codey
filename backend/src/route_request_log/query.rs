@@ -1355,10 +1355,7 @@ fn candidate_route_request_log_names(root: &Path) -> Result<Vec<OsString>, Strin
 pub(crate) fn inspect_route_request_log_files(
     root: &Path,
 ) -> Result<RouteRequestLogInspection, String> {
-    match fs::symlink_metadata(root) {
-        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) => {
-            return Err("请求日志目录不能是符号链接".to_string());
-        }
+    match fs::metadata(root) {
         Ok(meta) if !meta.is_dir() => {
             return Err("请求日志根路径不是目录".to_string());
         }
@@ -1427,12 +1424,9 @@ pub(crate) fn clear_route_request_log_files(
     recording_enabled: bool,
 ) -> RouteRequestLogClearResult {
     let mut result = RouteRequestLogClearResult::empty(recording_enabled);
-    match fs::symlink_metadata(root) {
-        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) => {
-            append_clear_error(
-                &mut result.error,
-                "请求日志目录是符号链接，已拒绝删除".to_string(),
-            );
+    match fs::metadata(root) {
+        Ok(meta) if !meta.is_dir() => {
+            append_clear_error(&mut result.error, "请求日志根路径不是目录".to_string());
             result.refresh_status();
             return result;
         }

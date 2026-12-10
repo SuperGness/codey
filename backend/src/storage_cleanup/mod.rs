@@ -13,7 +13,7 @@ mod tree;
 mod updates_cleaner;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -501,13 +501,78 @@ pub(crate) struct SnapshotActionEntry {
     pub action: SnapshotTargetAction,
 }
 
+/// 扫描时固定下来的受管根目录身份：支持根目录自身为符号链接/Windows Junction，
+/// 执行清理或查看位置前核对其真实目录指向未发生 TOCTOU 变更。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinnedManagedRoot {
+    pub canonical: Option<PathBuf>,
+    pub link_target: Option<PathBuf>,
+    pub identity: FileFingerprint,
+}
+
+impl PinnedManagedRoot {
+    pub(crate) fn capture(root: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(root).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        let link_target = std::fs::symlink_metadata(root)
+            .ok()
+            .filter(crate::fs_util::is_symlink_or_reparse_point)
+            .and_then(|_| std::fs::read_link(root).ok());
+        Some(Self {
+            canonical: std::fs::canonicalize(root).ok(),
+            link_target,
+            identity: FileFingerprint::from_metadata(&meta),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ScanSnapshot {
     pub scan_id: String,
     pub roots: StorageCleanupRoots,
+    pub pinned_roots: HashMap<PathBuf, PinnedManagedRoot>,
     pub actions: HashMap<String, SnapshotActionEntry>,
     pub action_order: Vec<String>,
     pub revealable_paths: HashMap<PathBuf, PathBuf>,
+}
+
+impl ScanSnapshot {
+    pub(crate) fn verify_root(&self, root: &Path) -> Result<(), String> {
+        let Some(pinned) = self.pinned_roots.get(root) else {
+            return Err(format!(
+                "受管理根目录未在本次扫描中核验：{}",
+                root.display()
+            ));
+        };
+        let meta = match std::fs::metadata(root) {
+            Ok(meta) => meta,
+            // 根目录整体已不存在时，交由下游逐级核验按 NotFound 归类跳过。
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("无法核验受管理根目录 {}：{error}", root.display())),
+        };
+        if !meta.is_dir() {
+            return Err(format!("受管理根目录已不再是有效目录：{}", root.display()));
+        }
+        if !FileFingerprint::from_metadata(&meta).same_identity(&pinned.identity) {
+            return Err(format!("扫描后受管理根目录指向已变化：{}", root.display()));
+        }
+        if let Some(expected_canonical) = &pinned.canonical {
+            if std::fs::canonicalize(root).ok().as_ref() != Some(expected_canonical) {
+                return Err(format!("扫描后受管理根目录指向已变化：{}", root.display()));
+            }
+        } else {
+            let current_link_target = std::fs::symlink_metadata(root)
+                .ok()
+                .filter(crate::fs_util::is_symlink_or_reparse_point)
+                .and_then(|_| std::fs::read_link(root).ok());
+            if current_link_target != pinned.link_target {
+                return Err(format!("扫描后受管理根目录指向已变化：{}", root.display()));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -247,6 +247,20 @@ pub(crate) fn trace_file(state_root: &Path) -> PathBuf {
 }
 
 pub(crate) fn clear_trace_log_at(state_root: &Path) -> std::result::Result<u64, String> {
+    let check_state_root = || -> std::result::Result<bool, String> {
+        let root_meta = match fs::symlink_metadata(state_root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("路径核验未通过：{error}")),
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+            return Err("路径核验未通过：子代理状态目录不是普通目录".to_string());
+        }
+        Ok(true)
+    };
+    if !check_state_root()? {
+        return Ok(0);
+    }
     let trace_path = state_root.join(TRACE_FILE);
     let initial = match crate::fs_util::ensure_managed_non_symlink_path(state_root, &trace_path) {
         Ok(meta) => meta,
@@ -279,6 +293,9 @@ pub(crate) fn clear_trace_log_at(state_root: &Path) -> std::result::Result<u64, 
     )
     .map_err(|error| error.to_string())?;
     let result = (|| -> std::result::Result<u64, String> {
+        if !check_state_root()? {
+            return Ok(0);
+        }
         let meta = match crate::fs_util::ensure_managed_non_symlink_path(state_root, &trace_path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),

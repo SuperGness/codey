@@ -16,8 +16,9 @@ use super::updates_cleaner::scan_updates_directory;
 use super::{
     CancelFlag, CleanupCategory, CleanupGroupKind, CleanupPathDetail, CleanupScanItem,
     CleanupSubItem, ForceGuard, ForceTarget, MAX_INLINE_PATHS_PER_ITEM, OrphanSessionMeta,
-    ScanProgress, ScanSnapshot, SnapshotActionEntry, SnapshotTargetAction, StorageCleanupRoots,
-    StorageOverviewRoot, StorageScanReport, UnscannedScope, VerifiedFileTarget,
+    PinnedManagedRoot, ScanProgress, ScanSnapshot, SnapshotActionEntry, SnapshotTargetAction,
+    StorageCleanupRoots, StorageOverviewRoot, StorageScanReport, UnscannedScope,
+    VerifiedFileTarget,
 };
 use crate::codex_config::{StartupBackupDirState, inspect_startup_backups_at};
 use crate::codey_plugins::{inspect_logs_for_cleanup, logs::PluginLogScanState};
@@ -293,6 +294,11 @@ pub(crate) fn scan_storage_cleanup_with_progress(
         return None;
     }
     progress.set_total(STAGE_COUNT);
+    let pinned_roots: HashMap<PathBuf, PinnedManagedRoot> = roots
+        .managed_roots()
+        .into_iter()
+        .filter_map(|root| PinnedManagedRoot::capture(root).map(|pinned| (root.clone(), pinned)))
+        .collect();
 
     // 会话核对与空间统计需要遍历较大的目录，与其余阶段并行执行。
     let (mut collector, sessions, overview) = std::thread::scope(|scope| {
@@ -407,6 +413,7 @@ pub(crate) fn scan_storage_cleanup_with_progress(
     let snapshot = ScanSnapshot {
         scan_id,
         roots,
+        pinned_roots,
         actions,
         action_order,
         revealable_paths,
@@ -436,7 +443,7 @@ fn collect_revealable_paths<'a>(
         }
     };
     for root in roots.managed_roots() {
-        if root.exists() {
+        if fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
             register(root.clone());
         }
     }
