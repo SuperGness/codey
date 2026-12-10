@@ -274,6 +274,15 @@ pub fn run_desktop_application() -> Result<()> {
     result
 }
 
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn __test_only_run_macos_application<F>(run: F) -> Result<()>
+where
+    F: FnOnce() -> Result<()> + Send + 'static,
+{
+    native_update_ui::run_macos_application(move |_ui| run())
+}
+
 fn run_desktop_application_inner(lifecycle: Arc<DesktopLifecycle>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {

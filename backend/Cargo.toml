@@ -60,6 +60,10 @@ zstd = { version = "0.13", default-features = false }
 flate2 = "1"
 tokio = { workspace = true, features = ["test-util"] }
 
+[[test]]
+name = "macos_app_loop_exit"
+harness = false
+
 [[bench]]
 name = "fastctx_protocol"
 harness = false
@@ -96,6 +100,7 @@ windows = { version = "0.58", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3.1", default-features = false, features = ["objc2", "std"] }
 objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
@@ -106,8 +111,10 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSButton",
   "NSColor",
   "NSControl",
+  "NSEvent",
   "NSFont",
   "NSGraphics",
+  "NSGraphicsContext",
   "NSLayoutManager",
   "NSPanel",
   "NSParagraphStyle",
@@ -130,6 +137,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSGeometry",
   "NSObject",
   "NSRange",
+  "NSRunLoop",
   "NSString",
+  "block2",
 ] }
 rfd = { version = "0.15", default-features = false }

@@ -315,9 +315,7 @@ fn compact_update_notes(notes: &[NoteLine]) -> String {
 
 #[cfg(target_os = "macos")]
 async fn show_update_prompt(prompt: UpdatePrompt) -> Result<bool, String> {
-    tokio::task::spawn_blocking(move || platform::confirm_update(prompt))
-        .await
-        .map_err(|error| format!("原生更新对话框任务异常退出：{error}"))
+    platform::confirm_update(prompt).await
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -493,7 +491,18 @@ fn dialog_result_for_label(
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
+async fn show_dialog(
+    title: String,
+    description: String,
+    kind: DialogKind,
+    primary_label: String,
+    secondary_label: Option<String>,
+) -> Result<DialogResult, String> {
+    platform::show_dialog(title, description, kind, primary_label, secondary_label).await
+}
+
+#[cfg(windows)]
 async fn show_dialog(
     title: String,
     description: String,
@@ -757,26 +766,32 @@ mod platform {
 mod platform {
     use std::cell::RefCell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::{Arc, mpsc};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
 
-    use dispatch2::MainThreadBound;
+    use block2::RcBlock;
+    use dispatch2::{DispatchQueue, MainThreadBound};
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::AnyObject;
     use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication,
+        NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
         NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType,
-        NSColor, NSFloatingWindowLevel, NSFont, NSFontAttributeName,
-        NSForegroundColorAttributeName, NSMutableParagraphStyle, NSPanel,
-        NSParagraphStyleAttributeName, NSScrollView, NSTextField, NSTextView, NSWindowStyleMask,
+        NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSFont,
+        NSFontAttributeName, NSForegroundColorAttributeName, NSModalPanelWindowLevel,
+        NSModalResponse, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName,
+        NSScrollView, NSTextField, NSTextView, NSWindowCollectionBehavior, NSWindowStyleMask,
     };
     use objc2_foundation::{
         NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary,
-        NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString,
+        NSMutableAttributedString, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString,
     };
 
-    use super::{NativeUpdateUi, NoteLine, UPDATE_LATER_LABEL, UpdatePrompt, version_label};
+    use super::{
+        DialogKind, DialogResult, NativeUpdateUi, NoteLine, UPDATE_LATER_LABEL, UpdatePrompt,
+        dialog_result_for_label, version_label,
+    };
 
     struct MacStatusWindow {
         panel: Retained<NSPanel>,
@@ -790,6 +805,43 @@ mod platform {
 
     pub struct PlatformUi {
         state: Arc<MainThreadBound<RefCell<MacUiState>>>,
+    }
+
+    fn wakeup_event() -> Option<Retained<NSEvent>> {
+        NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        )
+    }
+
+    fn stop_and_wake_app(app: &NSApplication) {
+        app.stop(None);
+        if let Some(event) = wakeup_event() {
+            app.postEvent_atStart(&event, true);
+        }
+    }
+
+    fn schedule_on_main_runloop<F>(work: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let slot = Mutex::new(Some(work));
+        let block = RcBlock::new(move || {
+            if let Some(work) = slot.lock().ok().and_then(|mut guard| guard.take()) {
+                work();
+            }
+        });
+        // SAFETY: `slot` wraps a `Send + 'static` closure inside a `Mutex`, so the block is sendable.
+        unsafe {
+            NSRunLoop::mainRunLoop().performBlock(&block);
+        }
     }
 
     impl PlatformUi {
@@ -811,6 +863,10 @@ mod platform {
             panel.setTitle(&NSString::from_str("Codey"));
             panel.setFloatingPanel(true);
             panel.setHidesOnDeactivate(false);
+            panel.setCollectionBehavior(
+                NSWindowCollectionBehavior::MoveToActiveSpace
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
             panel.setLevel(NSFloatingWindowLevel);
 
             let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
@@ -857,13 +913,118 @@ mod platform {
 
         pub fn shutdown(&self) {
             self.state.get_on_main(|state| {
-                let state = state.borrow();
-                if let Ok(status) = &state.status {
-                    status.panel.orderOut(None);
+                let app = {
+                    let state = state.borrow();
+                    if let Ok(status) = &state.status {
+                        status.panel.orderOut(None);
+                    }
+                    state.app.clone()
+                };
+                let had_modal = app.modalWindow().is_some();
+                stop_and_wake_app(&app);
+                if had_modal {
+                    schedule_on_main_runloop(|| {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            let app = NSApplication::sharedApplication(mtm);
+                            stop_and_wake_app(&app);
+                        }
+                    });
+                    app.abortModal();
                 }
-                state.app.stop(None);
             });
         }
+    }
+
+    struct CancelAlertOnDrop {
+        cancelled: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    }
+
+    impl Drop for CancelAlertOnDrop {
+        fn drop(&mut self) {
+            if self.finished.load(Ordering::Acquire) {
+                return;
+            }
+            self.cancelled.store(true, Ordering::Release);
+            DispatchQueue::main().exec_async(|| {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let app = NSApplication::sharedApplication(mtm);
+                    if app.modalWindow().is_some() {
+                        app.abortModal();
+                    }
+                }
+            });
+        }
+    }
+
+    struct AlertSpec {
+        title: String,
+        description: String,
+        style: NSAlertStyle,
+        primary_label: String,
+        secondary_label: Option<String>,
+        notes: Vec<NoteLine>,
+    }
+
+    async fn present_alert(spec: AlertSpec) -> Result<NSModalResponse, String> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let cancel_guard = CancelAlertOnDrop {
+            cancelled: Arc::clone(&cancelled),
+            finished: Arc::clone(&finished),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        schedule_on_main_runloop(move || {
+            let result = if cancelled.load(Ordering::Acquire) {
+                Err("原生对话框已取消".to_string())
+            } else if let Some(mtm) = MainThreadMarker::new() {
+                autoreleasepool(|_| {
+                    let app = NSApplication::sharedApplication(mtm);
+                    let alert = NSAlert::new(mtm);
+                    alert.setAlertStyle(spec.style);
+                    alert.setMessageText(&NSString::from_str(&spec.title));
+                    alert.setInformativeText(&NSString::from_str(&spec.description));
+                    alert.addButtonWithTitle(&NSString::from_str(&spec.primary_label));
+                    if let Some(secondary_label) = &spec.secondary_label {
+                        let secondary =
+                            alert.addButtonWithTitle(&NSString::from_str(secondary_label));
+                        secondary.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+                    }
+                    let notes = (!spec.notes.is_empty()).then(|| notes_view(&spec.notes, mtm));
+                    if let Some((scroll, _)) = &notes {
+                        alert.setAccessoryView(Some(scroll));
+                    }
+                    alert.layout();
+                    // 布局会调整文本视图尺寸并改变滚动位置，布局后再回到开头，先展示最新版本。
+                    if let Some((_, text_view)) = &notes {
+                        text_view.setSelectedRange(NSRange::new(0, 0));
+                        text_view.scrollPoint(NSPoint::new(0.0, 0.0));
+                    }
+                    let window = alert.window();
+                    window.setHidesOnDeactivate(false);
+                    window.setCollectionBehavior(
+                        NSWindowCollectionBehavior::MoveToActiveSpace
+                            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+                    );
+                    window.setLevel(NSModalPanelWindowLevel);
+                    window.center();
+                    app.activate();
+                    window.orderFrontRegardless();
+                    let response = alert.runModal();
+                    window.orderOut(None);
+                    Ok(response)
+                })
+            } else {
+                Err("macOS 原生对话框必须在主线程展示".to_string())
+            };
+            finished.store(true, Ordering::Release);
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .await
+            .map_err(|_| "原生对话框未返回结果".to_string())?;
+        drop(cancel_guard);
+        result
     }
 
     const NOTES_WIDTH: f64 = 420.0;
@@ -872,32 +1033,50 @@ mod platform {
     const ITEM_INDENT: f64 = 14.0;
 
     /// 更新确认使用带滚动区的 NSAlert：说明再长，按钮也始终留在屏幕内。
-    pub(super) fn confirm_update(prompt: UpdatePrompt) -> bool {
-        dispatch2::run_on_main(move |mtm| {
-            autoreleasepool(|_| {
-                let app = NSApplication::sharedApplication(mtm);
-                let alert = NSAlert::new(mtm);
-                alert.setAlertStyle(NSAlertStyle::Informational);
-                alert.setMessageText(&NSString::from_str(&prompt.title));
-                alert.setInformativeText(&NSString::from_str(&prompt.description));
-                alert.addButtonWithTitle(&NSString::from_str(&prompt.primary_label));
-                let later = alert.addButtonWithTitle(&NSString::from_str(UPDATE_LATER_LABEL));
-                later.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-                let notes = (!prompt.notes.is_empty()).then(|| notes_view(&prompt.notes, mtm));
-                if let Some((scroll, _)) = &notes {
-                    alert.setAccessoryView(Some(scroll));
-                }
-                alert.layout();
-                // 布局会调整文本视图尺寸并改变滚动位置，布局后再回到开头，先展示最新版本。
-                if let Some((_, text_view)) = &notes {
-                    text_view.setSelectedRange(NSRange::new(0, 0));
-                    text_view.scrollPoint(NSPoint::new(0.0, 0.0));
-                }
-                #[allow(deprecated)]
-                app.activateIgnoringOtherApps(true);
-                alert.runModal() == NSAlertFirstButtonReturn
-            })
+    pub(super) async fn confirm_update(prompt: UpdatePrompt) -> Result<bool, String> {
+        let response = present_alert(AlertSpec {
+            title: prompt.title,
+            description: prompt.description,
+            style: NSAlertStyle::Informational,
+            primary_label: prompt.primary_label,
+            secondary_label: Some(UPDATE_LATER_LABEL.to_string()),
+            notes: prompt.notes,
         })
+        .await?;
+        Ok(response == NSAlertFirstButtonReturn)
+    }
+
+    pub(super) async fn show_dialog(
+        title: String,
+        description: String,
+        kind: DialogKind,
+        primary_label: String,
+        secondary_label: Option<String>,
+    ) -> Result<DialogResult, String> {
+        let style = match kind {
+            DialogKind::Confirm => NSAlertStyle::Informational,
+            DialogKind::Failure => NSAlertStyle::Critical,
+            DialogKind::RestoreContext => NSAlertStyle::Warning,
+        };
+        let primary_for_result = primary_label.clone();
+        let secondary_for_result = secondary_label.clone();
+        let response = present_alert(AlertSpec {
+            title,
+            description,
+            style,
+            primary_label,
+            secondary_label,
+            notes: Vec::new(),
+        })
+        .await?;
+        let label = if response == NSAlertFirstButtonReturn {
+            Some(primary_for_result.as_str())
+        } else if response == NSAlertSecondButtonReturn {
+            secondary_for_result.as_deref()
+        } else {
+            None
+        };
+        Ok(dialog_result_for_label(kind, label, &primary_for_result))
     }
 
     fn notes_view(
@@ -1046,6 +1225,17 @@ mod platform {
             .map_err(|_| anyhow::anyhow!("Codey 运行线程回收失败"))?;
         drop(ui);
         result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wakeup_event_uses_application_defined_type() {
+            let event = wakeup_event().expect("wakeup event should be constructed");
+            assert_eq!(event.r#type(), NSEventType::ApplicationDefined);
+        }
     }
 }
 
