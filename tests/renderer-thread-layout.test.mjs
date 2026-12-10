@@ -22,7 +22,7 @@ const scrollController = [
   'let t=null!=prev&&(!prev.active||"top"===prev.scrollOrigin),l=null==saved?fallback:Math.max(0,r.scrollHeight-r.clientHeight-saved);',
   '"top"===mode?l=Math.max(0,r.scrollHeight-r.clientHeight):t&&null!=anchor.current&&(l=anchor.current+(footer()?.getHeightPx()??0));let n=r.scrollTop;(0,tracer.S)("threadScroll.restore",()=>(0,k.it)(r,l)),n!==r.scrollTop&&onChanged("auto"),readBack((0,k.IA)(r))}',
   'function resize(view,previous,mode,pinned,follow,k,scroll){let s=previous!==view.clientHeight;if(previous=view.clientHeight,s&&0===previous)return "zero";',
-  'let p=(0,k.IA)(view);if("top"===mode&&pinned.current[mode])return void scroll(Math.max(0,view.scrollHeight-view.clientHeight),"instant");',
+  'if("top"===mode&&pinned.current[mode])return void scroll(Math.max(0,view.scrollHeight-view.clientHeight),"instant");let p=(0,k.IA)(view);',
   'if("bottom"===mode&&!follow)return [s,previous,p];return p}const fields={previousViewportHeightPx:"threadScroll.initialRead"};',
 ].join("");
 
@@ -67,7 +67,10 @@ test("scroll restoration selects the native distance before reading dimensions a
 });
 
 test("resize reads viewport height once per comparison and preserves pinned scrolling and zero-height handling", () => {
-  const resize = runInNewContext(`${patch(scrollController)};resize`);
+  const patched = patch(scrollController);
+  assert.equal(patched.includes("/*codey-scroll-pinned-top*/"), false);
+  assert.equal(patched.includes("__codeyViewportHeight"), true);
+  const resize = runInNewContext(`${patched};resize`);
   let height = 80;
   let reads = 0;
   let distanceReads = 0;

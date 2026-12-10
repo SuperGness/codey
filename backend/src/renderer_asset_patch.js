@@ -335,16 +335,6 @@
         "thread resize viewport height",
       );
     }
-    if (!source.includes("/*codey-scroll-pinned-top*/")) {
-      // 顶部固定时直接按可滚动范围定位，不先读取只在其他分支使用的距底距离。
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(let [$\w]+=\(0,[$\w]+\.IA\)\(([$\w]+)\);)(if\("top"===([$\w]+)&&[$\w]+\.current\[\4\]\)return void [$\w]+\(Math\.max\(0,\2\.scrollHeight-\2\.clientHeight\),"instant"\);)(?=if\("bottom"===\4&&)/g,
-        (_match, distanceRead, _viewport, pinnedTop) =>
-          `/*codey-scroll-pinned-top*/${pinnedTop}${distanceRead}`,
-        "thread resize pinned top",
-      );
-    }
     return patched;
   };
 
