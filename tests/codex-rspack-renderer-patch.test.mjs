@@ -308,6 +308,73 @@ test("rspack hosted model/list query rewrites local catalog replies before cachi
   assert.deepEqual(logs, []);
 });
 
+test("rspack 26.1204 Ultra reasoning and hosted model/list gates work without isCustomModelProvider", async () => {
+  const { logs, patch } = await installPatch();
+  const url = "app://-/assets/async/130707.947216d3b0.js";
+  const source = [
+    'const q=({additionalAvailableModels:e,authMethod:t,enabledReasoningEfforts:n,hostId:r,includeUltraReasoningEffort:o=!0,limit:l,teamCatalog:a,conversationId:d},{get:m,queryClient:p,scope:h})=>{',
+    'let{data:g}=m(S.I2,r,{enabled:!1}),w=null==g?null:(0,f.Y$)(g.config),M=null==d||null!=a?void 0:d.provider,T=null==M&&(0,f.cc)(w),L="string"==typeof w?.model_catalog_json?w.model_catalog_json:null,z=o&&m(j.JW,"1186680773");',
+    'return{queryKey:["models","list",r],queryFn:async({queryKey:e,signal:t})=>{',
+    'let o=(0,s.V)(h,r),i=[],a=null;',
+    'do{t.throwIfAborted();let e=await o.sendRequest("model/list",{modelProvider:M,includeHidden:!0,cursor:a,limit:l??100},{priority:"interactive"});',
+    'if(null!=l)return e;i.push(...e.data),a=e.nextCursor}while(null!=a)return{data:i,nextCursor:null}},',
+    'select:({data:n,isTeamCatalog:r=!1})=>({includeUltraReasoningEffort:z,models:n,isTeamCatalog:r})}};',
+  ].join("");
+  const patched = patch(source, url);
+  assert.ok(patched?.includes("/*codey-third-party-ultra*/"));
+  assert.ok(patched?.includes("/*codey-hosted-model-list*/"));
+  assert.equal(patch(patched, url), null, "26.1204 model/list + ultra patch is idempotent");
+  assert.deepEqual(logs, []);
+
+  const rewrites = [];
+  globalThis.__codeyModelWhitelistPatch = {
+    rewriteIncomingResult: (method, value, hostId) => {
+      rewrites.push({ method, hostId, count: value.data.length });
+      return { ...value, data: value.data.map((entry) => ({ ...entry, displayName: `[custom] ${entry.model}` })) };
+    },
+  };
+  let pages = [{ data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: null }];
+  const makeQuery = Function("S", "f", "j", "s", `${patched};return q`)(
+    { I2: "cfgAtom" },
+    { Y$: (cfg) => cfg, cc: (cfg) => Boolean(cfg?.custom) },
+    { JW: "gate" },
+    { V: () => ({ sendRequest: async () => pages.shift() }) },
+  );
+  const makeGet = ({ customCfg = false, gateVal = false } = {}) => (atom) =>
+    atom === "cfgAtom" ? { data: { config: { custom: customCfg } } } : gateVal;
+
+  assert.equal(
+    makeQuery({ hostId: "local", includeUltraReasoningEffort: true, teamCatalog: null, conversationId: { provider: "codey_router" } }, { get: makeGet() }).select({ data: [] }).includeUltraReasoningEffort,
+    true,
+    "thread custom modelProvider unlocks Ultra",
+  );
+  assert.equal(
+    makeQuery({ hostId: "local", includeUltraReasoningEffort: true, teamCatalog: null, conversationId: null }, { get: makeGet({ customCfg: true }) }).select({ data: [] }).includeUltraReasoningEffort,
+    true,
+    "config custom provider unlocks Ultra",
+  );
+  assert.equal(
+    makeQuery({ hostId: "local", includeUltraReasoningEffort: true, teamCatalog: null, conversationId: null }, { get: makeGet({ customCfg: false, gateVal: false }) }).select({ data: [] }).includeUltraReasoningEffort,
+    false,
+    "official provider still obeys Statsig gate",
+  );
+  assert.equal(
+    makeQuery({ hostId: "local", includeUltraReasoningEffort: false, teamCatalog: null, conversationId: { provider: "codey_router" } }, { get: makeGet({ customCfg: true, gateVal: true }) }).select({ data: [] }).includeUltraReasoningEffort,
+    false,
+    "explicit includeUltraReasoningEffort=false is respected",
+  );
+
+  const signal = { throwIfAborted() {} };
+  const localRes = await makeQuery({ hostId: "local", limit: null, teamCatalog: null, conversationId: null }, { get: makeGet() }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(localRes.data.map((m) => m.displayName), ["[custom] gpt-6.2-sol"]);
+
+  pages = [{ data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: null }];
+  const teamRes = await makeQuery({ hostId: "local", limit: 100, teamCatalog: "team-1", conversationId: null }, { get: makeGet() }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(teamRes.data.map((m) => m.displayName), ["GPT-6.2-Sol"], "teamCatalog skips rewrite");
+  assert.equal(rewrites.length, 1);
+  assert.deepEqual(logs, []);
+});
+
 test("rspack telemetry patches skip heartbeat snapshots and interaction sampling", async () => {
   const { logs, patch } = await installPatch();
   const snapshot = 'async function h(e,t){switch(e.type){case"electron-app-state-snapshot-request":{let a=await t.collectAppStateSnapshot(e.hostId,e.reason);if(null==a)break;t.dispatchMessage("electron-app-state-snapshot-response",{requestId:e.requestId,snapshot:a});break}default:return"other"}return"replied"}';

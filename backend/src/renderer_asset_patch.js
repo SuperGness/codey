@@ -215,7 +215,7 @@
     { "allOf": ["Desktop host did not provide its AppServerManager service"] },
     { "allOf": ["useUserMessageAdmission:", ".sendFollowUpMessage("] },
     { "allOf": ["onRequestDispatched:", ".startTurn("] },
-    { "allOf": ["includeUltraReasoningEffort:", "isCustomModelProvider:", "teamCatalog:", "1186680773"] },
+    { "allOf": ["includeUltraReasoningEffort:", "teamCatalog:", "1186680773"] },
     { "allOf": ["supportsIndependentSpeedModes", "ultrafast_mode"] },
     { "allOf": ["={serviceTierAccess:", "isLoading:"] },
     { "allOf": ["electron-app-state-snapshot-request", "collectAppStateSnapshot("] },
@@ -931,26 +931,37 @@
     if (
       !source.includes("/*codey-third-party-ultra*/") &&
       source.includes("includeUltraReasoningEffort:") &&
-      source.includes("isCustomModelProvider:") &&
       source.includes("teamCatalog:") &&
-      source.includes("1186680773")
+      source.includes("1186680773") &&
+      (source.includes("isCustomModelProvider:") || source.includes("model_catalog_json"))
     ) {
       // 第三方线路按模型目录显示 Ultra，保留调用方和用户的推理等级设置。
       // 宿主服务 chunk 不含 teamCatalog 模型目录查询，不在此改写。
       patched = replaceUniqueRendererGate(
         patched,
-        /(\(\{[^{}]*\bincludeUltraReasoningEffort\s*:\s*(?<ultra>[$A-Z_a-z][$\w]*)(?:=!0)?[^{}]*\}\s*,\s*\{[^{}]*\bget\s*:\s*(?<get>[$A-Z_a-z][$\w]*)[^{}]*\}\)\s*=>\s*\{[\s\S]{0,1600}?\b(?<flag>[$A-Z_a-z][$\w]*)\s*=\s*\k<ultra>\s*&&\s*)(?<gate>\k<get>\(\s*[$A-Z_a-z][$\w]*(?:\.[$A-Z_a-z][$\w]*)?\s*,\s*(?<quote>["'`])1186680773\k<quote>\s*\))(?=[\s\S]{0,2000}?\bincludeUltraReasoningEffort\s*:\s*\k<flag>\s*,\s*isCustomModelProvider\s*:\s*(?<custom>[$A-Z_a-z][$\w]*)\b)/g,
-        (_match, prefix, ...rest) => {
-          const { custom, gate } = rest.at(-1);
-          return `${prefix}(${custom}||${gate})/*codey-third-party-ultra*/`;
-        },
+        [
+          {
+            pattern: /(?<prefix>\(\{[^{}]*\bincludeUltraReasoningEffort\s*:\s*(?<ultra>[$A-Z_a-z][$\w]*)(?:=!0)?[^{}]*\}\s*,\s*\{[^{}]*\bget\s*:\s*(?<get>[$A-Z_a-z][$\w]*)[^{}]*\}\)\s*=>\s*\{[\s\S]{0,900}?,(?<customCfg>[$A-Z_a-z][$\w]*)=null==(?<prov>[$A-Z_a-z][$\w]*)&&\(0,[$A-Z_a-z][$\w]*\.cc\)\([$A-Z_a-z][$\w]*\),[\s\S]{0,900}?\b(?<flag>[$A-Z_a-z][$\w]*)\s*=\s*\k<ultra>\s*&&\s*)(?<gate>\k<get>\(\s*[$A-Z_a-z][$\w]*(?:\.[$A-Z_a-z][$\w]*)?\s*,\s*(?<quote>["'`])1186680773\k<quote>\s*\))(?=[\s\S]{0,2200}?\bincludeUltraReasoningEffort\s*:\s*\k<flag>\b)/g,
+            replacement: (...args) => {
+              const { prefix, prov, customCfg, gate } = args.at(-1);
+              return `${prefix}(null!=${prov}||${customCfg}||${gate})/*codey-third-party-ultra*/`;
+            },
+          },
+          {
+            pattern: /(?<prefix>\(\{[^{}]*\bincludeUltraReasoningEffort\s*:\s*(?<ultra>[$A-Z_a-z][$\w]*)(?:=!0)?[^{}]*\}\s*,\s*\{[^{}]*\bget\s*:\s*(?<get>[$A-Z_a-z][$\w]*)[^{}]*\}\)\s*=>\s*\{[\s\S]{0,1600}?\b(?<flag>[$A-Z_a-z][$\w]*)\s*=\s*\k<ultra>\s*&&\s*)(?<gate>\k<get>\(\s*[$A-Z_a-z][$\w]*(?:\.[$A-Z_a-z][$\w]*)?\s*,\s*(?<quote>["'`])1186680773\k<quote>\s*\))(?=[\s\S]{0,2000}?\bincludeUltraReasoningEffort\s*:\s*\k<flag>\s*,\s*isCustomModelProvider\s*:\s*(?<custom>[$A-Z_a-z][$\w]*)\b)/g,
+            replacement: (...args) => {
+              const { prefix, custom, gate } = args.at(-1);
+              return `${prefix}(${custom}||${gate})/*codey-third-party-ultra*/`;
+            },
+          },
+        ],
+        null,
         "third-party Ultra reasoning",
       );
     }
     if (
       !source.includes("/*codey-hosted-model-list*/") &&
       source.includes("includeUltraReasoningEffort:") &&
-      source.includes("isCustomModelProvider:") &&
       source.includes("teamCatalog:") &&
       source.includes("1186680773") &&
       source.includes("model/list")
