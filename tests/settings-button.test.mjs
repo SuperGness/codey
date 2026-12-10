@@ -1715,3 +1715,292 @@ test("never misidentifies the scrollable primary destination rail as a footer", 
   );
 });
 
+const createSidebarFooterFixture = ({
+  profileLabel = "打开个人资料菜单",
+  profileReactId = null,
+  quotaLabel = "用量",
+  quotaDescription = "5 小时用量：剩余 48%。每周用量：剩余 37%",
+  quotaReactId = null,
+  withQuota = true,
+  withQuotaSvg = true,
+  withSuspenseFallback = false,
+  withUpdatePill = false,
+} = {}) => {
+  const navRoot = new FakeElement("div", { right: 320, width: 320, height: 800 });
+  navRoot.setAttribute("data-sidebar-navigation-root", "");
+  const contents = new FakeElement("div", { right: 320, width: 320, height: 800 });
+  contents.classList.add("contents");
+  const sidebarNav = new FakeElement("nav", { right: 320, width: 320, height: 720 });
+  const sidebarScroll = new FakeElement("div", { right: 320, width: 320, height: 620 });
+  sidebarScroll.setAttribute("data-app-action-sidebar-scroll", "");
+  sidebarNav.appendChild(sidebarScroll);
+
+  const footerSlot = new FakeElement("div", { right: 320, width: 320, height: 56, top: 744 });
+  footerSlot.classList.add("relative", "z-20", "shrink-0");
+  const footerCard = new FakeElement("div", { right: 320, width: 320, height: 46, top: 754 });
+  footerCard.classList.add("relative", "shrink-0", "w-full");
+  const divider = new FakeElement("div", { right: 320, width: 320, height: 1, top: 754 });
+  divider.setAttribute("aria-hidden", "true");
+  const row = new FakeElement("div", { right: 320, width: 320, height: 46, top: 754 });
+  row.classList.add("flex", "items-center", "h-toolbar", "gap-2", "px-row-x");
+
+  const leading = new FakeElement("div", { right: 260, width: 240, height: 36, top: 759 });
+  leading.classList.add("min-w-0", "flex-1");
+  const sidebarItem = new FakeElement("div", { right: 260, width: 240, height: 36, top: 759 });
+  sidebarItem.classList.add("flex", "min-w-0", "flex-1", "items-center", "gap-0", "sidebar-item");
+  const profileButton = new FakeElement("button", { right: 240, width: 220, height: 36, top: 759 });
+  if (profileLabel) profileButton.setAttribute("aria-label", profileLabel);
+  if (profileReactId) {
+    profileButton.__reactFiber$test = {
+      memoizedProps: {},
+      return: { memoizedProps: { messageId: profileReactId } },
+    };
+  }
+  sidebarItem.appendChild(profileButton);
+  leading.appendChild(sidebarItem);
+
+  const trailing = new FakeElement("div", { right: 312, width: 36, height: 36, top: 759 });
+  trailing.classList.add("flex", "items-center", "empty:hidden", "gap-1", "pe-row-x");
+
+  let quotaButton = null;
+  if (withSuspenseFallback) {
+    quotaButton = new FakeElement("button", { right: 312, width: 36, height: 36, top: 759 });
+    quotaButton.setAttribute("aria-hidden", "true");
+    quotaButton.setAttribute("data-uniform", "");
+    quotaButton.disabled = true;
+    trailing.appendChild(quotaButton);
+  } else if (withQuota) {
+    quotaButton = new FakeElement("button", { right: 312, width: 36, height: 36, top: 759 });
+    quotaButton.setAttribute("data-uniform", "");
+    if (quotaLabel) quotaButton.setAttribute("aria-label", quotaLabel);
+    if (quotaDescription) quotaButton.setAttribute("aria-description", quotaDescription);
+    if (quotaReactId) {
+      quotaButton.__reactFiber$test = {
+        memoizedProps: {},
+        return: { memoizedProps: { messageId: quotaReactId } },
+      };
+    }
+    if (withQuotaSvg) {
+      const svg = new FakeElement("svg", { right: 306, width: 24, height: 24, top: 765 });
+      svg.setAttribute("viewBox", "2.5 2.5 27 27");
+      quotaButton.appendChild(svg);
+    }
+    trailing.appendChild(quotaButton);
+  }
+
+  let updatePill = null;
+  if (withUpdatePill) {
+    updatePill = new FakeElement("button", { right: 312, width: 20, height: 20, top: 767 });
+    updatePill.classList.add("rounded-full", "bg-accent-solid", "h-5");
+    updatePill.setAttribute("aria-label", "更新可用");
+    trailing.appendChild(updatePill);
+  }
+
+  row.append(leading, trailing);
+  footerCard.append(divider, row);
+  footerSlot.appendChild(footerCard);
+  contents.append(sidebarNav, footerSlot);
+  navRoot.appendChild(contents);
+
+  const documentElement = new FakeElement("html", { right: 1200, width: 1200, height: 800 });
+  documentElement.appendChild(navRoot);
+  const timers = new Map();
+  let timerSequence = 0;
+  const document = {
+    body: new FakeElement("body"),
+    documentElement,
+    visibilityState: "visible",
+    createElement: (tag) => new FakeElement(tag),
+    getElementById: (id) => documentElement.querySelector(`#${id}`),
+    querySelector: (selector) => documentElement.querySelector(selector),
+    querySelectorAll: (selector) => documentElement.querySelectorAll(selector),
+  };
+  const window = {
+    addEventListener() {},
+    clearTimeout: (id) => timers.delete(id),
+    dispatchEvent() {},
+    getComputedStyle: (element) => ({
+      display: element.visible ? "flex" : "none",
+      visibility: element.visible ? "visible" : "hidden",
+      position: element === footerSlot ? "relative" : "static",
+      bottom: "auto",
+      flexShrink: element === footerSlot ? "0" : "1",
+    }),
+    localStorage: { getItem: () => null, key: () => null, length: 0, setItem() {} },
+    setTimeout: (handler) => {
+      timerSequence += 1;
+      timers.set(timerSequence, handler);
+      return timerSequence;
+    },
+  };
+  window.window = window;
+  return {
+    document,
+    documentElement,
+    footerCard,
+    footerSlot,
+    navRoot,
+    profileButton,
+    quotaButton,
+    row,
+    timers,
+    trailing,
+    updatePill,
+    window,
+  };
+};
+
+test("mounts left of the right-side quota icon in the 26.1204 single-sidebar footer and coexists with account usage", async () => {
+  const fixture = createSidebarFooterFixture({ withUpdatePill: true });
+  const resetsAt = Math.floor(Date.now() / 1000) + 4 * 3600;
+  fixture.window.__codeyReadAccountRateLimits = async () => ({ status: "unavailable" });
+  fixture.window.__codexSessionDeleteBridge = async (path) => (
+    path === "/account/usage"
+      ? {
+          status: "ok",
+          planType: "plus",
+          fetchedAt: Math.floor(Date.now() / 1000),
+          primary: { usedPercent: 52, windowMinutes: 300, resetsAt },
+          secondary: { usedPercent: 63, windowMinutes: 10080, resetsAt },
+        }
+      : { status: "ok" }
+  );
+
+  runRendererInShell(fixture);
+
+  const button = fixture.document.getElementById("codey-settings-button");
+  assert.ok(button, "Codey button should mount in single-sidebar footer");
+  assert.equal(button.parentElement, fixture.trailing);
+  assert.equal(button.nextElementSibling, fixture.quotaButton);
+  assert.deepEqual(fixture.trailing.children, [button, fixture.quotaButton, fixture.updatePill]);
+  assert.equal(button.dataset.codeySidebarSlot, "true");
+  assert.equal(button.dataset.codeyRailSlot, undefined);
+  assert.equal(button.hasAttribute("data-codey-rail-slot"), false);
+
+  const injectedStyle = fixture.document.getElementById("codey-core-injected-style");
+  assert.match(
+    injectedStyle.textContent,
+    /#codey-settings-button\[data-codey-sidebar-slot="true"\] \{[^}]*width: var\(--control-size-lg, 36px\);/,
+  );
+
+  // Stable repeat scans must skip geometry reads.
+  fixture.navRoot.rectReads = 0;
+  fixture.trailing.rectReads = 0;
+  fixture.quotaButton.rectReads = 0;
+  fixture.window.__codeyRendererScan();
+  assert.equal(fixture.navRoot.rectReads, 0);
+  assert.equal(fixture.trailing.rectReads, 0);
+  assert.equal(fixture.quotaButton.rectReads, 0);
+
+  // Account usage mounts in the same footer slot above the profile/quota row without disturbing the button.
+  await fixture.window.__codeyRefreshAccountUsage();
+  const usage = fixture.document.getElementById("codey-account-usage");
+  assert.ok(usage);
+  assert.equal(usage.parentElement, fixture.footerSlot);
+  assert.deepEqual(fixture.footerSlot.children, [usage, fixture.footerCard]);
+  assert.deepEqual(fixture.trailing.children, [button, fixture.quotaButton, fixture.updatePill]);
+
+  // Modal aria-hidden keeps the button mounted; [hidden] or detaching unmounts it until restored.
+  fixture.navRoot.setAttribute("aria-hidden", "true");
+  fixture.window.__codeyRendererScan();
+  assert.equal(fixture.document.getElementById("codey-settings-button"), button);
+  fixture.navRoot.removeAttribute("aria-hidden");
+
+  fixture.navRoot.setAttribute("hidden", "");
+  fixture.window.__codeyRendererScan();
+  assert.equal(fixture.document.getElementById("codey-settings-button"), null);
+  fixture.navRoot.removeAttribute("hidden");
+  fixture.window.__codeyRendererScan();
+  assert.equal(fixture.document.getElementById("codey-settings-button").parentElement, fixture.trailing);
+
+  fixture.navRoot.remove();
+  fixture.window.__codeyRendererScan();
+  assert.equal(fixture.document.getElementById("codey-settings-button"), null);
+  fixture.documentElement.appendChild(fixture.navRoot);
+  fixture.window.__codeyRendererScan();
+  assert.equal(fixture.document.getElementById("codey-settings-button").nextElementSibling, fixture.quotaButton);
+});
+
+test("detects sidebar footer quota icons locale-independently via React ID, SVG viewBox, Suspense fallback, and empty trailing transitions", () => {
+  // 1. React internal ID with non-EN/zh labels
+  {
+    const fixture = createSidebarFooterFixture({
+      profileLabel: "プロフィールメニューを開く",
+      profileReactId: "codex.profileFooter.openProfileMenu",
+      quotaLabel: "使用状況",
+      quotaDescription: "",
+      quotaReactId: "codex.ambientUsage.railMenu.usage",
+      withQuotaSvg: false,
+      withUpdatePill: true,
+    });
+    runRendererInShell(fixture);
+    const button = fixture.document.getElementById("codey-settings-button");
+    assert.ok(button);
+    assert.deepEqual(fixture.trailing.children, [button, fixture.quotaButton, fixture.updatePill]);
+  }
+
+  // 2. Double-arc gauge SVG viewBox with arbitrary locale label and no React fiber
+  {
+    const fixture = createSidebarFooterFixture({
+      profileLabel: "Profilmenü öffnen",
+      quotaLabel: "Kontingent",
+      quotaDescription: "",
+      withQuotaSvg: true,
+    });
+    runRendererInShell(fixture);
+    const button = fixture.document.getElementById("codey-settings-button");
+    assert.ok(button);
+    assert.equal(button.parentElement, fixture.trailing);
+    assert.equal(button.nextElementSibling, fixture.quotaButton);
+  }
+
+  // 3. Suspense fallback -> resolved AmbientUsageRailMenu button transition
+  {
+    const fixture = createSidebarFooterFixture({
+      withQuota: false,
+      withSuspenseFallback: true,
+    });
+    runRendererInShell(fixture);
+    const button = fixture.document.getElementById("codey-settings-button");
+    assert.ok(button);
+    assert.deepEqual(fixture.trailing.children, [button, fixture.quotaButton]);
+
+    const resolvedQuota = new FakeElement("button", { right: 312, width: 36, height: 36, top: 759 });
+    resolvedQuota.setAttribute("aria-label", "Usage");
+    resolvedQuota.setAttribute("data-uniform", "");
+    fixture.quotaButton.remove();
+    fixture.trailing.appendChild(resolvedQuota);
+    fixture.window.__codeyRendererScan();
+    assert.deepEqual(fixture.trailing.children, [button, resolvedQuota]);
+
+    resolvedQuota.rectReads = 0;
+    fixture.window.__codeyRendererScan();
+    assert.equal(resolvedQuota.rectReads, 0, "re-anchored sidebar button fast-paths subsequent scans");
+  }
+
+  // 4. Initially empty trailing slot -> native quota button prepended or appended later
+  {
+    const fixture = createSidebarFooterFixture({
+      withQuota: false,
+      withSuspenseFallback: false,
+    });
+    runRendererInShell(fixture);
+    const button = fixture.document.getElementById("codey-settings-button");
+    assert.ok(button, "Codey button still mounts in trailing slot when quota icon is absent");
+    assert.deepEqual(fixture.trailing.children, [button]);
+
+    const lateQuota = new FakeElement("button", { right: 312, width: 36, height: 36, top: 759 });
+    lateQuota.setAttribute("aria-label", "用量");
+    lateQuota.setAttribute("data-uniform", "");
+    fixture.trailing.insertBefore(lateQuota, button);
+    assert.deepEqual(fixture.trailing.children, [lateQuota, button]);
+
+    fixture.window.__codeyRendererScan();
+    assert.deepEqual(
+      fixture.trailing.children,
+      [button, lateQuota],
+      "prepended native quota button must re-anchor Codey button back to its left",
+    );
+  }
+});
+

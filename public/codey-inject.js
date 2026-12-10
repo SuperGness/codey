@@ -4611,7 +4611,10 @@
     if (!(root instanceof HTMLElement)) return false;
     // Header mounts must stay fresh even while the root budget is saturated,
     // otherwise the settings button can go stale for a whole mutation storm.
-    if (root.matches?.("header, nav")) {
+    if (
+      root.matches?.("header, nav, [data-sidebar-navigation-root]")
+      || root.querySelector?.("nav, [data-sidebar-navigation-root]")
+    ) {
       window.__codeyRendererInvalidateHeaderMount?.(root);
     }
     // Unknown/new Codex DOM shapes must degrade by skipping optional controls,

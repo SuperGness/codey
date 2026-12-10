@@ -837,5 +837,97 @@ test("climbs single-child wrapper around sidebar nav to locate sibling footer sl
   assert.equal(footerSlot.getAttribute("data-codey-usage-host"), "true");
 });
 
+test("sidebar footer mutations ignore self-inserted #codey-settings-button and rescan native quota changes before and after session tools load", async () => {
+  const runtime = createRuntime();
+  const navRoot = runtime.documentElement.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
+  }));
+  const contents = navRoot.appendChild(new FakeElement("div", {
+    attributes: { class: "contents" },
+  }));
+  const sidebarNav = contents.appendChild(new FakeElement("nav"));
+  sidebarNav.appendChild(new FakeElement("div", {
+    attributes: { "data-app-action-sidebar-scroll": "" },
+  }));
+  const footerSlot = contents.appendChild(new FakeElement("div", {
+    attributes: { class: "relative z-20 shrink-0" },
+  }));
+  const footerCard = footerSlot.appendChild(new FakeElement("div", {
+    attributes: { class: "relative shrink-0 w-full" },
+  }));
+  const row = footerCard.appendChild(new FakeElement("div", {
+    attributes: { class: "flex items-center h-toolbar gap-2 px-row-x" },
+  }));
+  const leading = row.appendChild(new FakeElement("div", {
+    attributes: { class: "min-w-0 flex-1" },
+  }));
+  const sidebarItem = leading.appendChild(new FakeElement("div", {
+    attributes: { class: "flex min-w-0 flex-1 items-center sidebar-item" },
+  }));
+  const profileButton = sidebarItem.appendChild(new FakeElement("button", {
+    attributes: { "aria-label": "打开个人资料菜单" },
+  }));
+  assert.ok(profileButton);
+  const trailing = row.appendChild(new FakeElement("div", {
+    attributes: { class: "flex items-center empty:hidden gap-1 pe-row-x" },
+  }));
+
+  const resetsAt = Math.floor(Date.now() / 1000) + 4 * 3600;
+  runtime.window.__codeyReadAccountRateLimits = async () => ({ status: "unavailable" });
+  runtime.window.__codexSessionDeleteBridge = async (path) => (
+    path === "/account/usage"
+      ? {
+          status: "ok",
+          planType: "plus",
+          fetchedAt: Math.floor(Date.now() / 1000),
+          primary: { usedPercent: 35, windowMinutes: 10080, resetsAt },
+        }
+      : { status: "ok" }
+  );
+
+  await runtime.window.__codeyRefreshAccountUsage();
+  runtime.window.__codeyRendererScan();
+  const button = runtime.document.getElementById("codey-settings-button");
+  assert.ok(button);
+  assert.equal(button.parentElement, trailing);
+  assert.equal(footerSlot.getAttribute("data-codey-usage-host"), "true");
+
+  // Self-inserting #codey-settings-button inside [data-codey-usage-host] must not trigger a remount timer.
+  runtime.timers.clear();
+  runtime.bootstrap.handler([childListMutation(trailing, [button])]);
+  assert.equal(runtime.timers.size, 0, "self-inserted #codey-settings-button in sidebar footer must not schedule a scan");
+
+  // Native Suspense fallback inserted into trailing during bootstrap schedules a scan and anchors to its left.
+  const quotaFallback = new FakeElement("button", {
+    attributes: { "aria-hidden": "true", "data-uniform": "" },
+  });
+  trailing.insertBefore(quotaFallback, button);
+  runtime.bootstrap.handler([childListMutation(trailing, [quotaFallback])]);
+  assert.equal(runtime.timers.size, 1, "native quota fallback added to sidebar footer must schedule a scan");
+  for (const timer of [...runtime.timers.values()]) timer.callback();
+  runtime.timers.clear();
+  assert.deepEqual(trailing.children, [button, quotaFallback]);
+
+  // After session tools disconnect bootstrap, openStateObserver still re-anchors when Suspense swaps to the real quota button.
+  await runtime.window.__codeyLoadSessionTools();
+  assert.equal(runtime.bootstrap.disconnected, true);
+  const openStateSubscriber = runtime.subscribers.find(
+    (entry) => entry !== runtime.bootstrap && !entry.disconnected,
+  );
+  assert.ok(openStateSubscriber);
+
+  const resolvedQuota = new FakeElement("button", {
+    attributes: { "aria-label": "用量", "data-uniform": "" },
+  });
+  quotaFallback.remove();
+  trailing.insertBefore(resolvedQuota, button);
+  runtime.timers.clear();
+  openStateSubscriber.handler([childListMutation(trailing, [resolvedQuota], [quotaFallback])]);
+  assert.equal(runtime.timers.size, 1, "post-bootstrap sidebar footer quota swap must schedule a scan");
+  for (const timer of [...runtime.timers.values()]) timer.callback();
+  runtime.timers.clear();
+  assert.deepEqual(trailing.children, [button, resolvedQuota]);
+});
+
 
 
