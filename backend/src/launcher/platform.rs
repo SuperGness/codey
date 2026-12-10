@@ -941,10 +941,11 @@ pub(super) fn owned_unix_codex_process_ids(
     launch_marker: Option<&str>,
 ) -> HashSet<u32> {
     let current_process_id = std::process::id();
+    let path_matcher = crate::process_tree::CanonicalPathMatcher::new(app_dir);
     let roots = processes.iter().filter_map(|process| {
         let matches_root = Some(process.process_id) == process_id
             || Some(process.process_group_id) == process_group_id
-            || crate::process_tree::command_uses_path(&process.command, app_dir)
+            || path_matcher.matches_command(&process.command)
             || launch_marker.is_some_and(|marker| {
                 crate::process_tree::command_has_argument(&process.command, marker)
             });
@@ -962,12 +963,13 @@ fn owned_unix_process_group(
     launch_marker: Option<&str>,
 ) -> Option<u32> {
     let process_group_id = process_group_id?;
+    let path_matcher = crate::process_tree::CanonicalPathMatcher::new(app_dir);
     processes
         .iter()
         .any(|process| {
             process.process_group_id == process_group_id
                 && (Some(process.process_id) == process_id
-                    || crate::process_tree::command_uses_path(&process.command, app_dir)
+                    || path_matcher.matches_command(&process.command)
                     || launch_marker.is_some_and(|marker| {
                         crate::process_tree::command_has_argument(&process.command, marker)
                     }))
@@ -1081,9 +1083,10 @@ pub(super) fn macos_main_executable_is_running(
     processes: &[crate::process_tree::UnixProcessInfo],
     executable: &std::path::Path,
 ) -> bool {
+    let matcher = crate::process_tree::CanonicalPathMatcher::new(executable);
     processes
         .iter()
-        .any(|process| crate::process_tree::command_uses_path(&process.command, executable))
+        .any(|process| matcher.matches_command(&process.command))
 }
 
 #[cfg(target_os = "macos")]

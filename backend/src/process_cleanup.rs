@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 #[cfg(any(unix, windows, test))]
 use std::collections::HashSet;
-#[cfg(unix)]
-use std::path::Path;
+#[cfg(any(unix, windows, test))]
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::Duration;
 use std::time::SystemTime;
@@ -70,17 +70,40 @@ async fn terminate_other_unix_codey_processes() -> Result<usize> {
     Ok(targets.len())
 }
 
+#[cfg(any(unix, windows, test))]
+fn codey_owned_executable_paths(executable_path: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![executable_path.to_path_buf()];
+    let sibling_name = if cfg!(windows) {
+        "codey-fastctx.exe"
+    } else {
+        "codey-fastctx"
+    };
+    if let Some(parent) = executable_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let fastctx_path = parent.join(sibling_name);
+        if !paths.contains(&fastctx_path) {
+            paths.push(fastctx_path);
+        }
+    }
+    paths
+}
+
 #[cfg(unix)]
 fn unix_codey_root_process_ids(
     processes: &[crate::process_tree::UnixProcessInfo],
     executable_path: &Path,
     current_pid: u32,
 ) -> HashSet<u32> {
+    let owned_paths = codey_owned_executable_paths(executable_path);
     processes
         .iter()
         .filter(|process| {
             process.process_id != current_pid
-                && crate::process_tree::command_uses_path(&process.command, executable_path)
+                && owned_paths
+                    .iter()
+                    .any(|path| crate::process_tree::command_uses_path(&process.command, path))
         })
         .map(|process| process.process_id)
         .collect()
@@ -92,6 +115,7 @@ async fn terminate_other_windows_codey_processes(shutdown_started_at: SystemTime
     let current_session = codey_runtime_core::windows_process_session_id(current_pid);
     let shutdown_started_at = windows_filetime(shutdown_started_at);
     let executable_path = std::env::current_exe().context("读取当前 Codey 可执行文件路径失败")?;
+    let owned_paths = codey_owned_executable_paths(&executable_path);
     let processes = codey_runtime_core::windows_enumerate_processes()
         .context("检测待清理的 Windows Codey 进程失败")?;
     let roots = processes
@@ -99,7 +123,9 @@ async fn terminate_other_windows_codey_processes(shutdown_started_at: SystemTime
         .filter(|process| {
             process.process_id != current_pid
                 && process.executable_path.as_deref().is_some_and(|path| {
-                    codey_runtime_core::windows_process_paths_equal(path, &executable_path)
+                    owned_paths.iter().any(|owned_path| {
+                        codey_runtime_core::windows_process_paths_equal(path, owned_path)
+                    })
                 })
                 && process.creation_time.is_some_and(|creation_time| {
                     started_before_shutdown(creation_time, shutdown_started_at)
@@ -222,6 +248,25 @@ mod tests {
                 100,
             ),
             HashSet::from([300])
+        );
+    }
+
+    #[test]
+    fn unix_root_filter_includes_sibling_codey_fastctx_processes() {
+        let processes = parse_unix_process_snapshot(
+            b"100 1 100 Thu Jul 23 19:23:12 2026 /Applications/Codey.app/Contents/MacOS/codey\n\
+              200 1 200 Thu Jul 23 19:23:13 2026 /Applications/Codey.app/Contents/MacOS/codey-fastctx runtime-host\n\
+              300 1 300 Thu Jul 23 19:23:14 2026 /Applications/Codey.app/Contents/MacOS/codey-fastctx --codey-fastctx-mcp\n\
+              400 1 400 Thu Jul 23 19:23:15 2026 /tmp/other/codey-fastctx runtime-host\n",
+        );
+
+        assert_eq!(
+            unix_codey_root_process_ids(
+                &processes,
+                Path::new("/Applications/Codey.app/Contents/MacOS/codey"),
+                100,
+            ),
+            HashSet::from([200, 300])
         );
     }
 

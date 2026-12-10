@@ -86,22 +86,31 @@ pub fn process_ids_with_descendants(
     roots: impl IntoIterator<Item = u32>,
     excluded_process_id: u32,
 ) -> HashSet<u32> {
-    let mut process_ids = roots
+    let mut process_ids: HashSet<u32> = roots
         .into_iter()
         .filter(|process_id| *process_id > 1 && *process_id != excluded_process_id)
-        .collect::<HashSet<_>>();
-    loop {
-        let previous_len = process_ids.len();
-        for process in processes {
-            if process.process_id != excluded_process_id
-                && process.process_id > 1
-                && process_ids.contains(&process.parent_process_id)
-            {
-                process_ids.insert(process.process_id);
-            }
+        .collect();
+    if process_ids.is_empty() {
+        return process_ids;
+    }
+    // 单趟构建 ppid -> children 邻接表后做队列 BFS，将 O(D * P) 固定点循环降为 O(P)。
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::with_capacity(processes.len());
+    for process in processes {
+        if process.process_id > 1 && process.process_id != excluded_process_id {
+            children_by_ppid
+                .entry(process.parent_process_id)
+                .or_default()
+                .push(process.process_id);
         }
-        if process_ids.len() == previous_len {
-            break;
+    }
+    let mut queue: std::collections::VecDeque<u32> = process_ids.iter().copied().collect();
+    while let Some(pid) = queue.pop_front() {
+        if let Some(children) = children_by_ppid.get(&pid) {
+            for &child in children {
+                if process_ids.insert(child) {
+                    queue.push_back(child);
+                }
+            }
         }
     }
     process_ids
@@ -142,24 +151,40 @@ pub fn matching_process_ids(
         .collect()
 }
 
+/// 在进程列表循环外预解析一次 `fs::canonicalize`，消除遍历全系统进程表时的数千次重复系统调用。
+#[cfg(unix)]
+pub struct CanonicalPathMatcher {
+    candidates: Vec<String>,
+}
+
+#[cfg(unix)]
+impl CanonicalPathMatcher {
+    pub fn new(path: &Path) -> Self {
+        let mut candidates = vec![path.to_string_lossy().into_owned()];
+        if let Ok(canonical) = std::fs::canonicalize(path)
+            && canonical != path
+        {
+            candidates.push(canonical.to_string_lossy().into_owned());
+        }
+        Self { candidates }
+    }
+
+    pub fn matches_command(&self, command: &str) -> bool {
+        self.candidates.iter().any(|candidate| {
+            command == candidate
+                || command
+                    .strip_prefix(candidate.as_str())
+                    .is_some_and(|rest| {
+                        rest.starts_with(std::path::MAIN_SEPARATOR)
+                            || rest.chars().next().is_some_and(char::is_whitespace)
+                    })
+        })
+    }
+}
+
 #[cfg(unix)]
 pub fn command_uses_path(command: &str, path: &Path) -> bool {
-    let mut candidates = vec![path.to_path_buf()];
-    if let Ok(canonical) = std::fs::canonicalize(path)
-        && canonical != path
-    {
-        candidates.push(canonical);
-    }
-    candidates.iter().any(|candidate| {
-        let candidate = candidate.to_string_lossy();
-        command == candidate
-            || command
-                .strip_prefix(candidate.as_ref())
-                .is_some_and(|rest| {
-                    rest.starts_with(std::path::MAIN_SEPARATOR)
-                        || rest.chars().next().is_some_and(char::is_whitespace)
-                })
-    })
+    CanonicalPathMatcher::new(path).matches_command(command)
 }
 
 #[cfg(unix)]
@@ -303,5 +328,49 @@ mod tests {
         let identities = identities_for_process_ids(&original, &HashSet::from([100]));
         let reused = parse_unix_process_snapshot(b"100 1 100 Thu Jul 23 19:24:12 2026 unrelated\n");
         assert!(matching_process_ids(&reused, &identities).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "opt-in process tree O(P) + single canonicalize microbenchmark"]
+    fn process_tree_scan_microbenchmark() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path();
+        let mut processes = Vec::with_capacity(1000);
+        for i in 0..1000u32 {
+            processes.push(UnixProcessInfo {
+                process_id: 1000 + i,
+                parent_process_id: if i == 0 { 1 } else { 1000 + i - 1 },
+                process_group_id: 1000,
+                start_time: "Thu Jul 23 19:23:12 2026".into(),
+                command: format!("/usr/bin/worker-{i}"),
+            });
+        }
+        let t0 = Instant::now();
+        let mut old_hits = 0usize;
+        for _ in 0..6 {
+            for p in &processes {
+                old_hits += usize::from(command_uses_path(&p.command, target));
+            }
+        }
+        let old_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let t1 = Instant::now();
+        let mut new_hits = 0usize;
+        for _ in 0..6 {
+            let matcher = CanonicalPathMatcher::new(target);
+            for p in &processes {
+                new_hits += usize::from(matcher.matches_command(&p.command));
+            }
+            let ids = process_ids_with_descendants(&processes, [1000], 99999);
+            assert_eq!(ids.len(), 1000);
+        }
+        let new_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+        assert_eq!(old_hits, new_hits);
+        println!(
+            "PROCESS_TREE_BENCH per_proc_canonicalize_us={old_us:.1} hoisted_bfs_us={new_us:.1} speedup={:.2}x",
+            old_us / new_us.max(0.1)
+        );
     }
 }
