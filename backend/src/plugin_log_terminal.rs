@@ -5,9 +5,9 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use crate::sha2::{Digest, Sha256};
 
 const HELPER_ARGUMENT: &str = "--codey-plugin-logs";
 const POLL_INTERVAL: Duration = Duration::from_millis(250);

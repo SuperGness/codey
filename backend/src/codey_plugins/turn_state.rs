@@ -1,7 +1,7 @@
+use crate::uuid::Uuid;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::json;
 use std::time::{Duration, SystemTime};
-use crate::uuid::Uuid;
 
 pub(crate) const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 const TURN_STATE_HEADER: &str = "x-codex-turn-state";
@@ -117,15 +117,16 @@ fn parse_headers(headers: &HeaderMap) -> Result<State, &'static str> {
                             .unwrap_or(true),
                     );
                 } else if key.eq_ignore_ascii_case("expires") {
-                    expires_expired = crate::chrono::DateTime::parse_from_rfc2822(attr_value.trim())
-                        .map(|date| {
-                            date.timestamp()
-                                <= SystemTime::now()
-                                    .duration_since(SystemTime::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs() as i64
-                        })
-                        .unwrap_or(true);
+                    expires_expired =
+                        crate::chrono::DateTime::parse_from_rfc2822(attr_value.trim())
+                            .map(|date| {
+                                date.timestamp()
+                                    <= SystemTime::now()
+                                        .duration_since(SystemTime::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs() as i64
+                            })
+                            .unwrap_or(true);
                 } else if key.eq_ignore_ascii_case("domain") {
                     if !attr_value
                         .trim()

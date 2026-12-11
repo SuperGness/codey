@@ -436,7 +436,8 @@ mod tests {
         };
         assert!((1900..=2000).contains(&advice("2").unwrap().remaining_ms()));
         assert_eq!(advice("0").unwrap().remaining_ms(), 0);
-        let future = (crate::chrono::Utc::now() + crate::chrono::Duration::seconds(30)).to_rfc2822();
+        let future =
+            (crate::chrono::Utc::now() + crate::chrono::Duration::seconds(30)).to_rfc2822();
         assert!((28000..=30000).contains(&advice(&future).unwrap().remaining_ms()));
         assert_eq!(
             advice("Wed, 21 Oct 2015 07:28:00 GMT")

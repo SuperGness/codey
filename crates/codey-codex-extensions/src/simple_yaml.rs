@@ -23,7 +23,11 @@ pub(crate) fn parse_yaml_to_json(input: &str) -> Result<Value> {
             "YAML 缩进不支持制表符"
         );
         let trimmed = raw[indent..].trim_end();
-        lines.push(Line { indent, raw, trimmed });
+        lines.push(Line {
+            indent,
+            raw,
+            trimmed,
+        });
     }
     let mut idx = 0;
     skip_blank_and_comments(&lines, &mut idx);
@@ -98,7 +102,12 @@ fn parse_sequence(lines: &[Line<'_>], idx: &mut usize, seq_indent: usize) -> Res
             parse_mapping_into(lines, idx, rest_indent, &mut map)?;
             items.push(Value::Object(map));
         } else if is_block_scalar_header(rest_trimmed) {
-            items.push(Value::String(parse_block_scalar(lines, idx, seq_indent, rest_trimmed)?));
+            items.push(Value::String(parse_block_scalar(
+                lines,
+                idx,
+                seq_indent,
+                rest_trimmed,
+            )?));
         } else {
             items.push(parse_scalar(rest_trimmed)?);
         }
@@ -333,10 +342,7 @@ fn parse_scalar(raw: &str) -> Result<Value> {
     if s.starts_with('{') && s.ends_with('}') {
         return serde_json::from_str(s).or_else(|_| bail!("不支持的 YAML 内联对象语法：{s}"));
     }
-    ensure!(
-        !s.starts_with(['[', '{']),
-        "YAML 流式集合未闭合：{s}"
-    );
+    ensure!(!s.starts_with(['[', '{']), "YAML 流式集合未闭合：{s}");
     if matches!(s, "true" | "True" | "TRUE") {
         return Ok(Value::Bool(true));
     }
@@ -349,7 +355,9 @@ fn parse_scalar(raw: &str) -> Result<Value> {
     if let Ok(n) = s.parse::<u64>() {
         return Ok(Value::Number(Number::from(n)));
     }
-    if s.contains('.') && let Ok(f) = s.parse::<f64>() && f.is_finite()
+    if s.contains('.')
+        && let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
         && let Some(num) = Number::from_f64(f)
     {
         return Ok(Value::Number(num));
@@ -445,12 +453,18 @@ fn strip_inline_comment(s: &str) -> &str {
 }
 
 fn parse_double_quoted(s: &str) -> Result<String> {
-    ensure!(s.len() >= 2 && s.starts_with('"') && s.ends_with('"'), "双引号字符串未闭合");
+    ensure!(
+        s.len() >= 2 && s.starts_with('"') && s.ends_with('"'),
+        "双引号字符串未闭合"
+    );
     serde_json::from_str::<String>(s).map_err(|e| anyhow::anyhow!("双引号 YAML 字符串无效: {e}"))
 }
 
 fn parse_single_quoted(s: &str) -> Result<String> {
-    ensure!(s.len() >= 2 && s.starts_with('\'') && s.ends_with('\''), "单引号字符串未闭合");
+    ensure!(
+        s.len() >= 2 && s.starts_with('\'') && s.ends_with('\''),
+        "单引号字符串未闭合"
+    );
     let inner = &s[1..s.len() - 1];
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars().peekable();

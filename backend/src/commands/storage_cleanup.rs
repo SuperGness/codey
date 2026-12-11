@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use serde_json::{Value, json};
 use crate::uuid::Uuid;
+use serde_json::{Value, json};
 
 use super::{AppShutdownReason, AppState, argument, optional_argument, string_argument};
 use crate::codex_config::codex_home;

@@ -285,7 +285,8 @@ pub mod uuid {
                     .as_nanos();
                 let seq = SEQ.fetch_add(1, Ordering::Relaxed);
                 b[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
-                b[8..].copy_from_slice(&(seq ^ (u64::from(std::process::id()) << 32)).to_le_bytes());
+                b[8..]
+                    .copy_from_slice(&(seq ^ (u64::from(std::process::id()) << 32)).to_le_bytes());
             }
             b[6] = (b[6] & 0x0f) | 0x40;
             b[8] = (b[8] & 0x3f) | 0x80;
@@ -370,8 +371,22 @@ pub mod uuid {
             write!(
                 f,
                 "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
-                b[13], b[14], b[15]
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+                b[8],
+                b[9],
+                b[10],
+                b[11],
+                b[12],
+                b[13],
+                b[14],
+                b[15]
             )
         }
     }
@@ -555,10 +570,7 @@ pub mod semver {
                     return Err(Error("empty prerelease".into()));
                 }
                 for id in pre.split('.') {
-                    if id.is_empty()
-                        || !id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                     {
                         return Err(Error(format!("invalid prerelease identifier: {id}")));
                     }
@@ -576,10 +588,7 @@ pub mod semver {
                     return Err(Error("empty build metadata".into()));
                 }
                 for id in build.split('.') {
-                    if id.is_empty()
-                        || !id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                     {
                         return Err(Error(format!("invalid build identifier: {id}")));
                     }
@@ -959,7 +968,10 @@ pub mod chrono {
             if self.secs < 0 || self.nanos < 0 {
                 return Err(OutOfRangeError);
             }
-            Ok(std::time::Duration::new(self.secs as u64, self.nanos as u32))
+            Ok(std::time::Duration::new(
+                self.secs as u64,
+                self.nanos as u32,
+            ))
         }
     }
 
@@ -1110,7 +1122,10 @@ pub mod chrono {
             let extra_secs = total_nanos.div_euclid(1_000_000_000);
             let nanos = total_nanos.rem_euclid(1_000_000_000) as u32;
             Self {
-                utc_secs: self.utc_secs.saturating_add(rhs.secs).saturating_add(extra_secs),
+                utc_secs: self
+                    .utc_secs
+                    .saturating_add(rhs.secs)
+                    .saturating_add(extra_secs),
                 nanos,
                 offset_secs: self.offset_secs,
                 _tz: PhantomData,
@@ -1125,7 +1140,10 @@ pub mod chrono {
             let carry = diff_nanos.div_euclid(1_000_000_000);
             let nanos = diff_nanos.rem_euclid(1_000_000_000) as i32;
             Duration {
-                secs: self.utc_secs.saturating_sub(rhs.utc_secs).saturating_add(carry),
+                secs: self
+                    .utc_secs
+                    .saturating_sub(rhs.utc_secs)
+                    .saturating_add(carry),
                 nanos,
             }
         }
@@ -1160,7 +1178,14 @@ pub mod chrono {
             let days = local_secs.div_euclid(86_400);
             let sec_of_day = local_secs.rem_euclid(86_400) as u32;
             let (y, m, d) = civil_from_days(days);
-            (y, m, d, sec_of_day / 3600, (sec_of_day % 3600) / 60, sec_of_day % 60)
+            (
+                y,
+                m,
+                d,
+                sec_of_day / 3600,
+                (sec_of_day % 3600) / 60,
+                sec_of_day % 60,
+            )
         }
 
         pub fn date_naive(&self) -> NaiveDate {
@@ -1247,7 +1272,10 @@ pub mod chrono {
                         .replace("%M", &format!("{mm:02}"))
                         .replace("%S", &format!("{ss:02}"))
                         .replace("%.3f", &format!(".{:03}", self.nanos / 1_000_000))
-                        .replace("%:z", &format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60))
+                        .replace(
+                            "%:z",
+                            &format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60),
+                        )
                 }
             }
         }
@@ -1290,12 +1318,24 @@ pub mod chrono {
             {
                 return Err(ParseError(format!("invalid rfc3339: {input}")));
             }
-            let year: i32 = input[0..4].parse().map_err(|_| ParseError("bad year".into()))?;
-            let month: u32 = input[5..7].parse().map_err(|_| ParseError("bad month".into()))?;
-            let day: u32 = input[8..10].parse().map_err(|_| ParseError("bad day".into()))?;
-            let hour: u32 = input[11..13].parse().map_err(|_| ParseError("bad hour".into()))?;
-            let min: u32 = input[14..16].parse().map_err(|_| ParseError("bad min".into()))?;
-            let sec: u32 = input[17..19].parse().map_err(|_| ParseError("bad sec".into()))?;
+            let year: i32 = input[0..4]
+                .parse()
+                .map_err(|_| ParseError("bad year".into()))?;
+            let month: u32 = input[5..7]
+                .parse()
+                .map_err(|_| ParseError("bad month".into()))?;
+            let day: u32 = input[8..10]
+                .parse()
+                .map_err(|_| ParseError("bad day".into()))?;
+            let hour: u32 = input[11..13]
+                .parse()
+                .map_err(|_| ParseError("bad hour".into()))?;
+            let min: u32 = input[14..16]
+                .parse()
+                .map_err(|_| ParseError("bad min".into()))?;
+            let sec: u32 = input[17..19]
+                .parse()
+                .map_err(|_| ParseError("bad sec".into()))?;
             if !(1..=12).contains(&month)
                 || day == 0
                 || day > days_in_month(year, month)
@@ -1377,7 +1417,9 @@ pub mod chrono {
                 "dec" => 12,
                 _ => return Err(ParseError(format!("bad month: {}", parts[1]))),
             };
-            let year: i32 = parts[2].parse().map_err(|_| ParseError("bad year".into()))?;
+            let year: i32 = parts[2]
+                .parse()
+                .map_err(|_| ParseError("bad year".into()))?;
             let mut hms = parts[3].split(':');
             let hour: u32 = hms
                 .next()
@@ -1425,13 +1467,21 @@ pub mod chrono {
         };
         let (hh, mm) = if b.len() == 6 && b[3] == b':' {
             (
-                tz[1..3].parse::<i32>().map_err(|_| ParseError("bad tz hour".into()))?,
-                tz[4..6].parse::<i32>().map_err(|_| ParseError("bad tz min".into()))?,
+                tz[1..3]
+                    .parse::<i32>()
+                    .map_err(|_| ParseError("bad tz hour".into()))?,
+                tz[4..6]
+                    .parse::<i32>()
+                    .map_err(|_| ParseError("bad tz min".into()))?,
             )
         } else if b.len() == 5 {
             (
-                tz[1..3].parse::<i32>().map_err(|_| ParseError("bad tz hour".into()))?,
-                tz[3..5].parse::<i32>().map_err(|_| ParseError("bad tz min".into()))?,
+                tz[1..3]
+                    .parse::<i32>()
+                    .map_err(|_| ParseError("bad tz hour".into()))?,
+                tz[3..5]
+                    .parse::<i32>()
+                    .map_err(|_| ParseError("bad tz min".into()))?,
             )
         } else {
             return Err(ParseError(format!("invalid timezone offset: {tz}")));

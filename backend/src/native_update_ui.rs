@@ -1020,9 +1020,7 @@ mod platform {
             finished.store(true, Ordering::Release);
             let _ = tx.send(result);
         });
-        let result = rx
-            .await
-            .map_err(|_| "原生对话框未返回结果".to_string())?;
+        let result = rx.await.map_err(|_| "原生对话框未返回结果".to_string())?;
         drop(cancel_guard);
         result
     }

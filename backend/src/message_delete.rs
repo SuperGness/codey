@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result};
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use crate::sha2::{Digest, Sha256};
 
 // Rollout JSONL lives under date-sharded folders; archived threads move to the
 // sibling folder but keep the same rollout-<timestamp>-<thread-id>.jsonl name.

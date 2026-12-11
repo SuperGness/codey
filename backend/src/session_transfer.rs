@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
+use crate::uuid::Uuid;
 use anyhow::{Context, Result};
 use base64::Engine;
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
@@ -14,7 +15,6 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use crate::uuid::Uuid;
 
 use crate::codex_config::current_model_provider;
 use crate::fs_util::timestamp_millis;

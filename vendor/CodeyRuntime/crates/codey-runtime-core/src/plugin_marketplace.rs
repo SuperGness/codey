@@ -303,7 +303,10 @@ fn install_openai_curated_remote_marketplace_zip(home: &Path, bytes: &[u8]) -> a
     ensure_managed_remote_directory(home)?;
     std::fs::create_dir_all(&staging_parent)
         .with_context(|| format!("failed to create {}", staging_parent.display()))?;
-    let staging = staging_parent.join(format!("plugins-remote-embedded-{}", crate::std_ext::uuid::Uuid::new_v4()));
+    let staging = staging_parent.join(format!(
+        "plugins-remote-embedded-{}",
+        crate::std_ext::uuid::Uuid::new_v4()
+    ));
     std::fs::create_dir(&staging)
         .with_context(|| format!("failed to create {}", staging.display()))?;
 
@@ -387,7 +390,10 @@ fn replace_directory_with_backup_name(
     destination: &Path,
     backup_name: &str,
 ) -> anyhow::Result<()> {
-    let backup = destination.with_file_name(format!("{backup_name}-{}", crate::std_ext::uuid::Uuid::new_v4()));
+    let backup = destination.with_file_name(format!(
+        "{backup_name}-{}",
+        crate::std_ext::uuid::Uuid::new_v4()
+    ));
     if destination.exists() {
         std::fs::rename(destination, &backup).with_context(|| {
             format!(
@@ -897,7 +903,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "marketplace".to_string());
-    let temp_path = path.with_file_name(format!(".{file_name}.{}.tmp", crate::std_ext::uuid::Uuid::new_v4()));
+    let temp_path = path.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        crate::std_ext::uuid::Uuid::new_v4()
+    ));
     fs::write(&temp_path, bytes)
         .with_context(|| format!("failed to write temp file {}", temp_path.display()))?;
     if let Err(error) = fs::rename(&temp_path, path) {

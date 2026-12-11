@@ -3,10 +3,10 @@ use super::{
     ConversationStatsRegistry, ConversationStatsSnapshot, RuntimeHistoryBoundary,
     TurnRequestTotals, TurnWindow, lock_unpoisoned, normalize_session_id,
 };
+use crate::sha2::{Digest, Sha256};
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
-use crate::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

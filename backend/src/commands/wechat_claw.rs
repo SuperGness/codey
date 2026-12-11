@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::sha2::{Digest, Sha256};
+use crate::uuid::Uuid;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::stream::{self, StreamExt};
 use qrcode::{QrCode, render::svg};
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect};
 use serde_json::{Value, json};
-use crate::sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
-use crate::uuid::Uuid;
 
 use super::{AppState, save_config_to_store};
 use crate::config::CodeyConfig;

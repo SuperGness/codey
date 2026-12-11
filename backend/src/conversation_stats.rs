@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use crate::sha2::{Digest, Sha256};
+use serde::Serialize;
 
 use crate::route_request_log::{RouteRequestLogEntry, SessionGenerationTotals};
 

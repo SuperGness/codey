@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::semver::Version;
+use crate::sha2::{Digest, Sha256};
 use futures_util::StreamExt;
 use reqwest::header::USER_AGENT;
-use crate::semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use crate::sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::AppState;
@@ -575,7 +575,11 @@ async fn load_or_register_device(
         Some(identity) => identity,
         None => {
             let identity = DeviceIdentity {
-                install_key: format!("{}:{}", crate::uuid::Uuid::new_v4(), crate::uuid::Uuid::new_v4()),
+                install_key: format!(
+                    "{}:{}",
+                    crate::uuid::Uuid::new_v4(),
+                    crate::uuid::Uuid::new_v4()
+                ),
                 machine_no: String::new(),
                 pending: true,
             };

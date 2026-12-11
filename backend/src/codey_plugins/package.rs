@@ -144,7 +144,8 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     {
         return Err("插件版本无效".into());
     }
-    crate::semver::Version::parse(&manifest.version).map_err(|e| format!("插件版本必须是 semver: {e}"))?;
+    crate::semver::Version::parse(&manifest.version)
+        .map_err(|e| format!("插件版本必须是 semver: {e}"))?;
     if manifest.abi_version != codey_plugin_sdk::ABI_VERSION {
         return Err("不支持该插件 ABI 版本".into());
     }

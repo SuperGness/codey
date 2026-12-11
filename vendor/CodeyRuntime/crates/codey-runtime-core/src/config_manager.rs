@@ -8,11 +8,11 @@ use std::time::SystemTime;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
+use crate::std_ext::sha2::{Digest, Sha256};
+use crate::std_ext::uuid::Uuid;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use crate::std_ext::sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item, Table, value};
-use crate::std_ext::uuid::Uuid;
 
 use crate::diagnostic_log::append_diagnostic_log;
 

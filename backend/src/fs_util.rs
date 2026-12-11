@@ -5,8 +5,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Context;
 use crate::sha2::{Digest, Sha256};
+use anyhow::Context;
 
 pub(crate) fn timestamp_millis() -> u128 {
     SystemTime::now()
@@ -72,7 +72,9 @@ pub(crate) fn acquire_exclusive_lock_with_timeout(
                 }
                 std::thread::sleep(retry.min(timeout.saturating_sub(elapsed)));
             }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error).with_context(&lock_err_msg),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(&lock_err_msg);
+            }
         }
     }
 }
@@ -156,7 +158,10 @@ pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codey".to_string());
-    parent.join(format!(".{file_name}.codey-{}.tmp", crate::uuid::Uuid::new_v4()))
+    parent.join(format!(
+        ".{file_name}.codey-{}.tmp",
+        crate::uuid::Uuid::new_v4()
+    ))
 }
 
 /// 把写好的同目录临时文件替换到目标位置。Windows 文件占用导致替换失败时，

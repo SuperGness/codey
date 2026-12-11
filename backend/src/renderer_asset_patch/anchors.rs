@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result, bail};
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
-use crate::sha2::{Digest, Sha256};
 
 pub(super) const PATCH_RULES_START: &str = "/*codey-renderer-patch-rules*/";
 pub(super) const PATCH_RULES_END: &str = "/*end-codey-renderer-patch-rules*/";
@@ -129,14 +129,12 @@ impl WuManberRuleSet {
         }
         let m = self.min_primary_len;
         if m == 0 {
-            return self
-                .rules
-                .iter()
-                .zip(self.fallback_finders.iter())
-                .any(|(rule, primary_finder)| {
+            return self.rules.iter().zip(self.fallback_finders.iter()).any(
+                |(rule, primary_finder)| {
                     primary_finder.find(bytes).is_some()
                         && rule.rest.iter().all(|finder| finder.find(bytes).is_some())
-                });
+                },
+            );
         }
         if bytes.len() < m {
             return false;
@@ -285,7 +283,12 @@ mod bench_tests {
         let legacy_rules: Vec<Vec<Finder<'static>>> = raw_rules
             .iter()
             .filter(|r| r.kind == AssetRuleKind::Js)
-            .map(|r| r.all_of.iter().map(|s| Finder::new(s.as_bytes()).into_owned()).collect())
+            .map(|r| {
+                r.all_of
+                    .iter()
+                    .map(|s| Finder::new(s.as_bytes()).into_owned())
+                    .collect()
+            })
             .collect();
 
         // 模拟 200 个真实大小的未命中 rspack JS chunk（共 20 MiB）。
@@ -299,9 +302,10 @@ mod bench_tests {
         let t0 = Instant::now();
         let mut legacy_hits = 0usize;
         for _ in 0..chunks {
-            let hit = legacy_rules
-                .iter()
-                .any(|r| r.iter().all(|f| f.find(std::hint::black_box(&chunk)).is_some()));
+            let hit = legacy_rules.iter().any(|r| {
+                r.iter()
+                    .all(|f| f.find(std::hint::black_box(&chunk)).is_some())
+            });
             legacy_hits += usize::from(hit);
         }
         let legacy_us = t0.elapsed().as_secs_f64() * 1_000_000.0;

@@ -3,10 +3,10 @@
 //! Keeping them here guarantees login, sync and delivery send the same
 //! protocol headers.
 
+use crate::uuid::Uuid;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
-use crate::uuid::Uuid;
 
 pub(crate) fn random_wechat_uin() -> String {
     let uuid = Uuid::new_v4();

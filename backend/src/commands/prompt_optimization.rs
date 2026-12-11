@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::{fs, path::Path};
 
+use crate::uuid::Uuid;
 use reqwest::Client;
 use serde_json::{Value, json};
-use crate::uuid::Uuid;
 
 use super::AppState;
 use crate::codex_config::codex_home;

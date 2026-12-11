@@ -1168,7 +1168,9 @@ fn windows_local_app_data(value: Option<std::ffi::OsString>) -> Result<PathBuf> 
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         // 浏览器辅助进程可能过滤 LOCALAPPDATA；Windows 已知文件夹查询不依赖该变量。
-        .or_else(|| crate::directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf()))
+        .or_else(|| {
+            crate::directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf())
+        })
         .context("无法定位 Windows 本地应用数据目录，无法准备 Codex 用户运行目录")
 }
 

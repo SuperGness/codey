@@ -128,7 +128,9 @@ fn move_tool_auxiliary_messages_after_tool_results(
             seg_end += 1;
         }
         if drained[seg_start].get("role").and_then(Value::as_str) == Some("assistant")
-            && let Some(tool_calls) = drained[seg_start].get("tool_calls").and_then(Value::as_array)
+            && let Some(tool_calls) = drained[seg_start]
+                .get("tool_calls")
+                .and_then(Value::as_array)
         {
             let mut open_ids: HashSet<&str> = HashSet::with_capacity(tool_calls.len());
             for call in tool_calls {
@@ -156,7 +158,8 @@ fn move_tool_auxiliary_messages_after_tool_results(
                     for idx in (seg_start + 1)..seg_end {
                         let role = drained[idx].get("role").and_then(Value::as_str);
                         if role == Some("tool") {
-                            if let Some(id) = drained[idx].get("tool_call_id").and_then(Value::as_str)
+                            if let Some(id) =
+                                drained[idx].get("tool_call_id").and_then(Value::as_str)
                             {
                                 matched_remaining.remove(id);
                             }

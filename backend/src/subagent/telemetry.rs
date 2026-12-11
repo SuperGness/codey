@@ -6,10 +6,10 @@ use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 
+use crate::uuid::Uuid;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use crate::uuid::Uuid;
 
 use super::api::{TokenUsage, TraceContext};
 

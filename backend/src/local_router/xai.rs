@@ -1131,7 +1131,10 @@ mod tests {
     #[test]
     fn xai_float_rewrite_never_fabricates_integers_beyond_f64_exact_bound() {
         let safe = serde_json::Number::from_f64(42.0).unwrap();
-        assert_eq!(whole_float_to_json_int(&safe), Some(serde_json::Number::from(42_u64)));
+        assert_eq!(
+            whole_float_to_json_int(&safe),
+            Some(serde_json::Number::from(42_u64))
+        );
 
         // 2^53 + 2 在 f64 中已丧失 1 单位整数精度，禁止强转伪造精确整数。
         let imprecise = serde_json::Number::from_f64(((1_u64 << 53) + 2) as f64).unwrap();

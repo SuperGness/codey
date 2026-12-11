@@ -3,9 +3,9 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::uuid::Uuid;
 use serde_json::json;
 use tempfile::TempDir;
-use crate::uuid::Uuid;
 
 use super::*;
 use crate::config::RouteRequestLogConfig;
@@ -1162,7 +1162,6 @@ fn deleted_session_history_is_removed_and_database_space_reclaimed() {
 #[cfg(unix)]
 #[test]
 fn codex_alias_dirs_respect_process_locks_and_never_follow_links() {
-
     let sb = TestSandbox::new("0.5.0");
     let target = sb.user_project_dir.join("codex-binary");
     fs::write(&target, b"binary").unwrap();

@@ -997,7 +997,8 @@ impl Manager {
         let old = self.state.plugins.get(&id);
         if let Some(old) = old
             && crate::semver::Version::parse(&inspection.manifest.version).unwrap()
-                <= crate::semver::Version::parse(&old.manifest.version).map_err(|e| e.to_string())?
+                <= crate::semver::Version::parse(&old.manifest.version)
+                    .map_err(|e| e.to_string())?
         {
             return Err("仅允许安装更高版本；相同版本不可覆盖".into());
         }
@@ -1005,7 +1006,11 @@ impl Manager {
         // 升级成功后清理旧版本目录，先取成 owned 值，避免状态借用跨过后续提交。
         let previous_directory = old.map(|record| record.directory.clone());
         // Unique paths prevent dlopen from reusing a retained mapping after reinstall.
-        let version_directory = format!("{}-{}", inspection.manifest.version, crate::uuid::Uuid::new_v4());
+        let version_directory = format!(
+            "{}-{}",
+            inspection.manifest.version,
+            crate::uuid::Uuid::new_v4()
+        );
         let directory = format!("versions/{version_directory}");
         // Validate existing parents before staging or moving package contents.
         let root = checked_directory(&self.root)?;

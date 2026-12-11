@@ -243,7 +243,11 @@ pub(crate) fn append_anthropic_message_from_chat(
             } else {
                 // 对话中途插入的 developer/system 通知必须留在原时序位置，
                 // 避免提升到顶层 system[0] 导致整个历史 Prompt Cache 失效并篡改上下文时序。
-                push_anthropic_message(messages, "user", vec![json!({"type": "text", "text": text})])?;
+                push_anthropic_message(
+                    messages,
+                    "user",
+                    vec![json!({"type": "text", "text": text})],
+                )?;
             }
         }
         return Ok(());

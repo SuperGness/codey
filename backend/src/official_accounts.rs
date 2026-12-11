@@ -18,12 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use crate::sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -908,7 +908,10 @@ impl OfficialAccountStore {
         anyhow::ensure!(!record.invalid(), "官方账号已失效，无法设为默认：{id}");
         // 默认记录不可读时直接失败，保留现有登录文件。
         let previous_default_id = self.default_account_id()?;
-        if previous_default_id.as_deref().is_some_and(|current| current != id) {
+        if previous_default_id
+            .as_deref()
+            .is_some_and(|current| current != id)
+        {
             // Codex 在运行期原地轮换当前默认账号的 auth.json；切换离开前必须在同一写锁内
             // 回写其最新令牌，防止旧账号已轮换的 refresh_token 被随手覆盖销毁。
             self.sync_default_from_codex_home_unlocked(codex_home)?;
@@ -1063,48 +1066,48 @@ impl OfficialAccountStore {
         )
     }
 
-fn validate_optional_route_proxy(raw: Option<&str>) -> Result<()> {
-    let Some(proxy) = raw else {
-        return Ok(());
-    };
-    let parsed = reqwest::Url::parse(proxy).map_err(|_| {
+    fn validate_optional_route_proxy(raw: Option<&str>) -> Result<()> {
+        let Some(proxy) = raw else {
+            return Ok(());
+        };
+        let parsed = reqwest::Url::parse(proxy).map_err(|_| {
         anyhow!(
             "upstreamProxy ({proxy:?}) 格式无效：请输入完整代理地址，例如 \"http://127.0.0.1:7890\" 或 \"socks5://127.0.0.1:1080\""
         )
     })?;
-    let scheme = parsed.scheme();
-    anyhow::ensure!(
-        matches!(scheme, "http" | "https" | "socks5" | "socks5h"),
-        "upstreamProxy ({proxy:?}) 协议不受支持：仅支持 http/https/socks5/socks5h，例如 \"http://127.0.0.1:7890\""
-    );
-    anyhow::ensure!(
-        parsed.host_str().is_some(),
-        "upstreamProxy ({proxy:?}) 缺少主机名，例如 \"http://127.0.0.1:7890\""
-    );
-    if matches!(scheme, "socks5" | "socks5h") {
+        let scheme = parsed.scheme();
         anyhow::ensure!(
-            parsed.port().is_some(),
-            "upstreamProxy ({proxy:?}) 缺少端口：SOCKS5 代理必须显式指定端口，例如 \"socks5://127.0.0.1:1080\""
+            matches!(scheme, "http" | "https" | "socks5" | "socks5h"),
+            "upstreamProxy ({proxy:?}) 协议不受支持：仅支持 http/https/socks5/socks5h，例如 \"http://127.0.0.1:7890\""
         );
+        anyhow::ensure!(
+            parsed.host_str().is_some(),
+            "upstreamProxy ({proxy:?}) 缺少主机名，例如 \"http://127.0.0.1:7890\""
+        );
+        if matches!(scheme, "socks5" | "socks5h") {
+            anyhow::ensure!(
+                parsed.port().is_some(),
+                "upstreamProxy ({proxy:?}) 缺少端口：SOCKS5 代理必须显式指定端口，例如 \"socks5://127.0.0.1:1080\""
+            );
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-fn validate_optional_route_base_url(raw: Option<&str>) -> Result<()> {
-    let Some(base_url) = raw else {
-        return Ok(());
-    };
-    let parsed = reqwest::Url::parse(base_url).map_err(|_| {
+    fn validate_optional_route_base_url(raw: Option<&str>) -> Result<()> {
+        let Some(base_url) = raw else {
+            return Ok(());
+        };
+        let parsed = reqwest::Url::parse(base_url).map_err(|_| {
         anyhow!(
             "baseUrl ({base_url:?}) 格式无效：请输入完整的 http(s) 地址，例如 \"https://chatgpt.com/backend-api/codex\""
         )
     })?;
-    anyhow::ensure!(
-        matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
-        "baseUrl ({base_url:?}) 必须是带主机名的 http/https 地址"
-    );
-    Ok(())
-}
+        anyhow::ensure!(
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+            "baseUrl ({base_url:?}) 必须是带主机名的 http/https 地址"
+        );
+        Ok(())
+    }
 
     /// 未提供并发值时保留当前设置，显式传入 0 才解除限制。
     pub fn update_route_settings_with_concurrency(
@@ -5846,7 +5849,10 @@ mod tests {
                 None,
             )
             .unwrap_err();
-        assert!(bad_socks.to_string().contains("显式指定端口"), "{bad_socks}");
+        assert!(
+            bad_socks.to_string().contains("显式指定端口"),
+            "{bad_socks}"
+        );
         let bad_url = store
             .update_route_settings_with_concurrency(
                 &record.id,

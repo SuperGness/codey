@@ -1,7 +1,7 @@
 //! 原生事件中的轮次、生成步骤和工具计时。按追加位置读取，避免轮询重复扫描历史。
 use super::{ConversationStatsSnapshot, LastTurnStatsSnapshot, normalize_session_id};
-use serde_json::Value;
 use crate::sha2::{Digest, Sha256};
+use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
@@ -67,12 +67,14 @@ struct TurnActivity {
 }
 
 fn record_timestamp(record: &Value) -> Option<u64> {
-    let timestamp = crate::chrono::DateTime::parse_from_rfc3339(record["timestamp"].as_str()?).ok()?;
+    let timestamp =
+        crate::chrono::DateTime::parse_from_rfc3339(record["timestamp"].as_str()?).ok()?;
     u64::try_from(timestamp.timestamp_millis()).ok()
 }
 
 fn record_turn_time(record: &Value) -> Option<TurnStartTime> {
-    let timestamp = crate::chrono::DateTime::parse_from_rfc3339(record["timestamp"].as_str()?).ok()?;
+    let timestamp =
+        crate::chrono::DateTime::parse_from_rfc3339(record["timestamp"].as_str()?).ok()?;
     Some((
         u64::try_from(timestamp.timestamp()).ok()?,
         timestamp.timestamp_subsec_nanos(),

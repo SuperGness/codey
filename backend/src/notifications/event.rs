@@ -1,6 +1,6 @@
 use crate::chrono::Local;
-use serde::{Deserialize, Serialize};
 use crate::uuid::Uuid;
+use serde::{Deserialize, Serialize};
 
 use super::formatting::DISPLAY_TIMESTAMP_FORMAT;
 
