@@ -19,7 +19,7 @@ pub(crate) fn parse_yaml_to_json(input: &str) -> Result<Value> {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
         let indent = raw.bytes().take_while(|&b| b == b' ').count();
         ensure!(
-            !raw[..indent].contains('\t') && !raw.as_bytes().get(indent).is_some_and(|&b| b == b'\t'),
+            !raw[..indent].contains('\t') && raw.as_bytes().get(indent).is_none_or(|&b| b != b'\t'),
             "YAML 缩进不支持制表符"
         );
         let trimmed = raw[indent..].trim_end();
@@ -276,7 +276,7 @@ fn split_mapping_entry(s: &str) -> Option<(&str, &str)> {
             b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return None,
             b':' => {
                 let next = bytes.get(i + 1);
-                if next.is_none() || next.is_some_and(|c| c.is_ascii_whitespace()) {
+                if next.is_none_or(u8::is_ascii_whitespace) {
                     let key = s[..i].trim();
                     if key.is_empty() {
                         return None;
