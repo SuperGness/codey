@@ -772,6 +772,7 @@ pub mod directories {
             };
             #[cfg(windows)]
             let (config, data, data_local, cache) = {
+                let _ = qualifier;
                 let mut rel = PathBuf::new();
                 if !organization.is_empty() {
                     rel.push(organization);
@@ -790,6 +791,7 @@ pub mod directories {
             };
             #[cfg(not(any(target_os = "macos", windows)))]
             let (config, data, data_local, cache) = {
+                let _ = (qualifier, organization);
                 let app = application.to_ascii_lowercase().replace(' ', "");
                 (
                     base.config_dir().join(&app),
