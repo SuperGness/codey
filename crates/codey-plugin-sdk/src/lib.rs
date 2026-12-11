@@ -48,6 +48,61 @@ struct LocalDateTime {
     offset_seconds: i32,
 }
 
+#[cfg(windows)]
+fn local_now() -> LocalDateTime {
+    #[repr(C)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[repr(C)]
+    struct TzInfo {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTimeWin,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTimeWin,
+        daylight_bias: i32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        fn GetTimeZoneInformation(lp_tz: *mut TzInfo) -> u32;
+    }
+    let mut st = std::mem::MaybeUninit::<SystemTimeWin>::zeroed();
+    let mut tz = std::mem::MaybeUninit::<TzInfo>::zeroed();
+    unsafe {
+        GetLocalTime(st.as_mut_ptr());
+        let tz_id = GetTimeZoneInformation(tz.as_mut_ptr());
+        let st = st.assume_init();
+        let tz = tz.assume_init();
+        let total_bias_min = tz.bias
+            + match tz_id {
+                1 => tz.standard_bias,
+                2 => tz.daylight_bias,
+                _ => 0,
+            };
+        LocalDateTime {
+            year: i32::from(st.year),
+            month: st.month as u8,
+            day: st.day as u8,
+            hour: st.hour as u8,
+            minute: st.minute as u8,
+            second: st.second as u8,
+            millis: st.milliseconds,
+            offset_seconds: -total_bias_min * 60,
+        }
+    }
+}
+
+#[cfg(not(windows))]
 fn local_now() -> LocalDateTime {
     let dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -86,59 +141,6 @@ fn local_now() -> LocalDateTime {
                 second: tm.tm_sec.clamp(0, 59) as u8,
                 millis,
                 offset_seconds: tm.tm_gmtoff as i32,
-            };
-        }
-    }
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct SystemTimeWin {
-            year: u16,
-            month: u16,
-            day_of_week: u16,
-            day: u16,
-            hour: u16,
-            minute: u16,
-            second: u16,
-            milliseconds: u16,
-        }
-        #[repr(C)]
-        struct TzInfo {
-            bias: i32,
-            standard_name: [u16; 32],
-            standard_date: SystemTimeWin,
-            standard_bias: i32,
-            daylight_name: [u16; 32],
-            daylight_date: SystemTimeWin,
-            daylight_bias: i32,
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
-            fn GetTimeZoneInformation(lp_tz: *mut TzInfo) -> u32;
-        }
-        let mut st = std::mem::MaybeUninit::<SystemTimeWin>::zeroed();
-        let mut tz = std::mem::MaybeUninit::<TzInfo>::zeroed();
-        unsafe {
-            GetLocalTime(st.as_mut_ptr());
-            let tz_id = GetTimeZoneInformation(tz.as_mut_ptr());
-            let st = st.assume_init();
-            let tz = tz.assume_init();
-            let total_bias_min = tz.bias
-                + match tz_id {
-                    1 => tz.standard_bias,
-                    2 => tz.daylight_bias,
-                    _ => 0,
-                };
-            return LocalDateTime {
-                year: i32::from(st.year),
-                month: st.month as u8,
-                day: st.day as u8,
-                hour: st.hour as u8,
-                minute: st.minute as u8,
-                second: st.second as u8,
-                millis: st.milliseconds,
-                offset_seconds: -total_bias_min * 60,
             };
         }
     }
