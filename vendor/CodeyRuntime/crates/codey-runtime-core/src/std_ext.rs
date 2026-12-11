@@ -924,6 +924,17 @@ pub mod chrono {
         nanos: i32,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct OutOfRangeError;
+
+    impl fmt::Display for OutOfRangeError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("duration is negative")
+        }
+    }
+
+    impl std::error::Error for OutOfRangeError {}
+
     impl Duration {
         pub fn seconds(secs: i64) -> Self {
             Self { secs, nanos: 0 }
@@ -942,9 +953,9 @@ pub mod chrono {
                 .saturating_mul(1000)
                 .saturating_add(i64::from(self.nanos / 1_000_000))
         }
-        pub fn to_std(&self) -> Result<std::time::Duration, ()> {
+        pub fn to_std(&self) -> Result<std::time::Duration, OutOfRangeError> {
             if self.secs < 0 || self.nanos < 0 {
-                return Err(());
+                return Err(OutOfRangeError);
             }
             Ok(std::time::Duration::new(self.secs as u64, self.nanos as u32))
         }
@@ -1600,5 +1611,17 @@ mod tests {
         let rfc2822 = utc.to_rfc2822();
         let parsed = chrono::DateTime::parse_from_rfc2822(&rfc2822).unwrap();
         assert_eq!(parsed.timestamp(), utc.timestamp());
+    }
+
+    #[test]
+    fn chrono_duration_to_std_rejects_negative() {
+        assert_eq!(
+            chrono::Duration::milliseconds(1_500).to_std(),
+            Ok(std::time::Duration::from_millis(1_500))
+        );
+        assert_eq!(
+            chrono::Duration::milliseconds(-1).to_std(),
+            Err(chrono::OutOfRangeError)
+        );
     }
 }
