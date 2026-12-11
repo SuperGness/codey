@@ -1783,7 +1783,7 @@ export function App({
         container={popupContainer}
         appVersion={status.appVersion}
         codexAppVersion={status.codexAppVersion}
-        codexAppPath={config.codexAppPath || status.codexAppPath}
+        codexAppPath={status.codexAppPath || config.codexAppPath}
         isBusy={isBusy}
         busy={busy}
         onRepairCodexConfig={handleRepairCodexConfig}

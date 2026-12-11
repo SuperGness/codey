@@ -223,7 +223,9 @@ pub fn find_macos_codex_app(search_roots: &[PathBuf]) -> Option<PathBuf> {
 
 pub fn find_macos_codex_app_default() -> Option<PathBuf> {
     let mut roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = crate::std_ext::directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
+    if let Some(home) =
+        crate::std_ext::directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+    {
         roots.push(home.join("Applications"));
     }
     find_macos_codex_app(&roots)
@@ -231,7 +233,9 @@ pub fn find_macos_codex_app_default() -> Option<PathBuf> {
 
 pub fn resolve_codex_app_dir(app_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(app_dir) = app_dir {
-        return normalize_codex_app_path(app_dir);
+        return resolve_codex_app_dir_with_saved_checked(Some(app_dir), None)
+            .ok()
+            .flatten();
     }
     if cfg!(target_os = "macos") {
         return find_macos_codex_app_default();
@@ -293,14 +297,17 @@ pub fn resolve_codex_app_dir_with_saved_checked(
     app_dir: Option<&Path>,
     saved_app_path: Option<&str>,
 ) -> anyhow::Result<Option<PathBuf>> {
-    if let Some(app_dir) = app_dir {
-        return normalize_codex_app_path_checked(app_dir).map(Some);
-    }
-    if let Some(saved) = saved_app_path
-        .map(str::trim)
-        .filter(|saved| !saved.is_empty())
-    {
-        return normalize_codex_app_path_checked(Path::new(saved)).map(Some);
+    if let Some(selected) = app_dir.or_else(|| {
+        saved_app_path
+            .map(str::trim)
+            .filter(|saved| !saved.is_empty())
+            .map(Path::new)
+    }) {
+        #[cfg(windows)]
+        let refreshed = refresh_windows_packaged_app_dir(selected)?;
+        #[cfg(windows)]
+        let selected = refreshed.as_path();
+        return normalize_codex_app_path_checked(selected).map(Some);
     }
     #[cfg(windows)]
     {
@@ -350,6 +357,21 @@ pub fn resolve_validated_codex_app_dir_with_saved_checked(
     app_dir: Option<&Path>,
     saved_app_path: Option<&str>,
 ) -> anyhow::Result<Option<PathBuf>> {
+    resolve_validated_codex_app_dir_with_refresher(
+        app_dir,
+        saved_app_path,
+        #[cfg(windows)]
+        refresh_windows_packaged_app_dir,
+        #[cfg(not(windows))]
+        |selected| Ok(selected.to_path_buf()),
+    )
+}
+
+fn resolve_validated_codex_app_dir_with_refresher(
+    app_dir: Option<&Path>,
+    saved_app_path: Option<&str>,
+    refresh_packaged_path: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Option<PathBuf>> {
     let selected = app_dir.or_else(|| {
         saved_app_path
             .map(str::trim)
@@ -357,7 +379,8 @@ pub fn resolve_validated_codex_app_dir_with_saved_checked(
             .map(Path::new)
     });
     if let Some(selected) = selected {
-        let app = normalize_codex_app_path_checked(selected)?;
+        let refreshed = refresh_packaged_path(selected)?;
+        let app = normalize_codex_app_path_checked(&refreshed)?;
         validate_codex_app_dir(&app)?;
         return Ok(Some(app));
     }
@@ -1326,6 +1349,156 @@ pub fn packaged_app_full_name(app_dir: &Path) -> Option<String> {
     packaged_app_full_name_with_context(app_dir, &AppValidationContext::default())
         .ok()
         .flatten()
+}
+
+/// 提取已保存路径（应用目录或包内主程序文件）对应的 Windows Store 包全名。
+pub fn packaged_selection_full_name(path: &Path) -> Option<String> {
+    if let Some(name) = packaged_app_full_name(path) {
+        return Some(name);
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let (parent, file_name) = trimmed.rsplit_once('/')?;
+    if !parent.is_empty() && is_supported_app_executable_name(file_name) {
+        return packaged_app_full_name(Path::new(parent));
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn refresh_packaged_app_path_with(
+    selected: &Path,
+    find_family_packages: impl FnOnce(&str) -> anyhow::Result<Vec<String>>,
+    package_install_location: impl FnOnce(&str) -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+
+    let Some(previous) = packaged_selection_full_name(selected) else {
+        return Ok(selected.to_path_buf());
+    };
+    let packages = find_family_packages(&previous)?;
+    anyhow::ensure!(
+        !packages.is_empty(),
+        "未找到当前用户已注册的 Windows Store 版 Codex，应用可能已卸载"
+    );
+    anyhow::ensure!(
+        packages.len() == 1,
+        "无法唯一确定当前用户的 Windows Store Codex 注册包"
+    );
+    let current = &packages[0];
+    // Keep an explicit executable selection within the same registered package.
+    // Re-resolving its package root can lose that selection when layouts coexist.
+    if previous.eq_ignore_ascii_case(current) && selected.is_absolute() && selected.try_exists()? {
+        return Ok(selected.to_path_buf());
+    }
+    let install_location = package_install_location(current)?;
+    let path = normalize_codex_app_path_checked(&install_location)
+        .context("无法确定当前 Windows Store Codex 包的启动程序")?;
+    if !previous.eq_ignore_ascii_case(current) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "launcher.windows_package_refreshed",
+            serde_json::json!({ "previousPackage": previous, "package": current }),
+        );
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+pub fn registered_windows_packages(package_full_name: &str) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Storage::Packaging::Appx::{
+        FindPackagesByPackageFamily, PACKAGE_FILTER_HEAD,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let app_id = packaged_app_user_model_id(Path::new(package_full_name))
+        .context("无法识别 Windows Store Codex 包标识")?;
+    let (family, _) = app_id
+        .split_once('!')
+        .context("Windows Store Codex 包标识无效")?;
+    let family = family.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mut count = 0;
+    let mut length = 0;
+    let status = unsafe {
+        FindPackagesByPackageFamily(
+            PCWSTR(family.as_ptr()),
+            PACKAGE_FILTER_HEAD,
+            &mut count,
+            None,
+            &mut length,
+            PWSTR::null(),
+            None,
+        )
+    };
+    if status != ERROR_INSUFFICIENT_BUFFER {
+        status.ok().context("查询当前用户的 Codex 注册包失败")?;
+        return Ok(Vec::new());
+    }
+    let mut names = vec![PWSTR::null(); count as usize];
+    let mut buffer = vec![0u16; length as usize];
+    unsafe {
+        FindPackagesByPackageFamily(
+            PCWSTR(family.as_ptr()),
+            PACKAGE_FILTER_HEAD,
+            &mut count,
+            Some(names.as_mut_ptr()),
+            &mut length,
+            PWSTR(buffer.as_mut_ptr()),
+            None,
+        )
+    }
+    .ok()
+    .context("读取当前用户的 Codex 注册包失败")?;
+    names[..count as usize]
+        .iter()
+        .map(|name| unsafe { name.to_string() }.map_err(Into::into))
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_package_install_location(package_full_name: &str) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
+    use windows::core::{PCWSTR, PWSTR};
+
+    let name = package_full_name
+        .encode_utf16()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let mut length = 0;
+    let status =
+        unsafe { GetPackagePathByFullName(PCWSTR(name.as_ptr()), &mut length, PWSTR::null()) };
+    if status != ERROR_INSUFFICIENT_BUFFER {
+        status
+            .ok()
+            .context("查询 Windows Store Codex 安装路径失败")?;
+    }
+    anyhow::ensure!(length > 1, "Windows Store Codex 安装路径为空");
+    let mut buffer = vec![0u16; length as usize];
+    unsafe {
+        GetPackagePathByFullName(
+            PCWSTR(name.as_ptr()),
+            &mut length,
+            PWSTR(buffer.as_mut_ptr()),
+        )
+    }
+    .ok()
+    .context("读取 Windows Store Codex 安装路径失败")?;
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(
+        &buffer[..length as usize - 1],
+    )))
+}
+
+#[cfg(windows)]
+pub fn refresh_windows_packaged_app_dir(app_dir: &Path) -> anyhow::Result<PathBuf> {
+    refresh_packaged_app_path_with(
+        app_dir,
+        registered_windows_packages,
+        windows_package_install_location,
+    )
 }
 
 fn packaged_app_full_name_with_context(
@@ -2902,5 +3075,109 @@ mod tests {
             normalize_codex_app_path(temp.path()).as_deref(),
             Some(temp.path())
         );
+    }
+
+    #[test]
+    fn packaged_refresh_resolves_updated_store_directory_and_executable_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let old_pkg = "OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0";
+        let current_pkg = "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0";
+        let old_dir = temp.path().join(old_pkg).join("app");
+        let old_exe = old_dir.join("ChatGPT.exe");
+        let current_root = temp.path().join(current_pkg);
+        let current_app = current_root.join("app");
+        let metadata_dir = current_app.join("resources").join("app");
+        std::fs::create_dir_all(&metadata_dir).unwrap();
+        std::fs::write(current_app.join("ChatGPT.exe"), []).unwrap();
+        std::fs::write(
+            metadata_dir.join("package.json"),
+            br#"{"name":"openai-codex-electron","version":"26.1201.5006"}"#,
+        )
+        .unwrap();
+        assert!(!old_dir.exists());
+
+        for selected in [&old_dir, &old_exe] {
+            let resolved =
+                resolve_validated_codex_app_dir_with_refresher(Some(selected), None, |path| {
+                    refresh_packaged_app_path_with(
+                        path,
+                        |previous| {
+                            assert_eq!(previous, old_pkg);
+                            Ok(vec![current_pkg.to_string()])
+                        },
+                        |package| {
+                            assert_eq!(package, current_pkg);
+                            Ok(current_root.clone())
+                        },
+                    )
+                })
+                .unwrap();
+            assert_eq!(resolved.as_deref(), Some(current_app.as_path()));
+        }
+
+        // Same registered package keeps an existing explicit executable selection intact.
+        let current_exe = current_app.join("ChatGPT.exe");
+        let preserved = refresh_packaged_app_path_with(
+            &current_exe,
+            |previous| {
+                assert_eq!(previous, current_pkg);
+                Ok(vec![current_pkg.to_string()])
+            },
+            |_| panic!("existing executable within the current package should not re-query root"),
+        )
+        .unwrap();
+        assert_eq!(preserved, current_exe);
+    }
+
+    #[test]
+    fn packaged_refresh_distinguishes_uninstalled_and_ambiguous_packages_without_fallback() {
+        let old_dir = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app",
+        );
+
+        let uninstalled =
+            resolve_validated_codex_app_dir_with_refresher(Some(old_dir), None, |path| {
+                refresh_packaged_app_path_with(
+                    path,
+                    |_| Ok(Vec::new()),
+                    |_| panic!("uninstalled package must not resolve a path"),
+                )
+            })
+            .unwrap_err();
+        assert_eq!(
+            uninstalled.to_string(),
+            "未找到当前用户已注册的 Windows Store 版 Codex，应用可能已卸载"
+        );
+
+        let ambiguous =
+            resolve_validated_codex_app_dir_with_refresher(Some(old_dir), None, |path| {
+                refresh_packaged_app_path_with(
+                    path,
+                    |_| {
+                        Ok(vec![
+                            "OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0".to_string(),
+                            "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0".to_string(),
+                        ])
+                    },
+                    |_| panic!("ambiguous packages must not resolve a path"),
+                )
+            })
+            .unwrap_err();
+        assert_eq!(
+            ambiguous.to_string(),
+            "无法唯一确定当前用户的 Windows Store Codex 注册包"
+        );
+    }
+
+    #[test]
+    fn packaged_refresh_leaves_standalone_paths_unchanged() {
+        let standalone = Path::new(r"D:\OpenAI Codex\versions\current");
+        let resolved = refresh_packaged_app_path_with(
+            standalone,
+            |_| panic!("standalone paths must not query Store packages"),
+            |_| panic!("standalone paths must not query Store package paths"),
+        )
+        .unwrap();
+        assert_eq!(resolved, standalone);
     }
 }

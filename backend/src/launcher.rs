@@ -549,12 +549,6 @@ async fn resolve_configured_codex_app_dir(config: &CodeyConfig) -> Result<PathBu
     let configured_app_path =
         (!configured_app_path_is_empty).then(|| PathBuf::from(configured_app_path));
     tokio::task::spawn_blocking(move || {
-        // A Store update can remove the saved version directory entirely.
-        // Resolve that registered family before requiring the old path to exist.
-        #[cfg(windows)]
-        let configured_app_path = configured_app_path
-            .map(|path| refresh_windows_packaged_app_dir(&path))
-            .transpose()?;
         let app_dir =
             resolve_codex_app_dir_with_saved_checked(configured_app_path.as_deref(), None)
                 .map_err(|error| {
@@ -572,8 +566,6 @@ async fn resolve_configured_codex_app_dir(config: &CodeyConfig) -> Result<PathBu
         }
         let app_dir = app_dir
             .map(|path| -> Result<PathBuf> {
-                #[cfg(windows)]
-                let path = refresh_windows_packaged_app_dir(&path)?;
                 codey_runtime_core::app_paths::validate_codex_app_dir(&path)?;
                 Ok(path)
             })

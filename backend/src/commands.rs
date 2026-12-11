@@ -1697,6 +1697,51 @@ fn validate_codex_app_path(path: &str) -> Result<PathBuf, String> {
     Ok(app_dir)
 }
 
+#[cfg(any(windows, test))]
+fn refreshed_store_codex_app_path_to_persist(
+    configured_app_path: &str,
+    resolved_app_dir: &Path,
+) -> Option<String> {
+    let configured = configured_app_path.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    let configured_package =
+        codey_runtime_core::app_paths::packaged_selection_full_name(Path::new(configured))?;
+    let resolved_package = codey_runtime_core::app_paths::packaged_app_full_name(resolved_app_dir)?;
+    if configured_package.eq_ignore_ascii_case(&resolved_package)
+        && Path::new(configured).try_exists().unwrap_or(false)
+    {
+        return None;
+    }
+    let updated = resolved_app_dir.to_string_lossy().to_string();
+    (updated != configured).then_some(updated)
+}
+
+#[cfg(windows)]
+async fn persist_refreshed_windows_codex_app_path(
+    state: &Arc<AppState>,
+    expected_configured_path: &str,
+    updated_app_path: String,
+) {
+    let _config_write_guard = state.config_write_lock.lock().await;
+    let previous = state.config.read().await.clone();
+    if previous.codex_app_path.trim() != expected_configured_path {
+        return;
+    }
+    let mut next = previous;
+    next.codex_app_path = updated_app_path;
+    next.settings_revision = next.settings_revision.saturating_add(1);
+    match save_config_to_store(state, next).await {
+        Ok(saved) => {
+            *state.config.write().await = saved;
+        }
+        Err(error) => {
+            eprintln!("保存刷新后的 Windows Store Codex 应用路径失败，继续本次启动：{error}");
+        }
+    }
+}
+
 #[cfg(windows)]
 async fn ensure_windows_codex_app_path(state: &Arc<AppState>) -> Result<(), String> {
     let configured_app_path = state.config.read().await.codex_app_path.trim().to_string();
@@ -1710,7 +1755,12 @@ async fn ensure_windows_codex_app_path(state: &Arc<AppState>) -> Result<(), Stri
     })
     .await
     .map_err(|error| format!("检测 Codex 桌面应用目录的任务异常退出：{error}"))?;
-    if matches!(&resolved, Ok(Some(_))) {
+    if let Ok(Some(app_dir)) = &resolved {
+        if let Some(updated) =
+            refreshed_store_codex_app_path_to_persist(&configured_app_path, app_dir)
+        {
+            persist_refreshed_windows_codex_app_path(state, &configured_app_path, updated).await;
+        }
         return Ok(());
     }
     let diagnostic = resolved.err().map(|error| format!("{error:#}"));

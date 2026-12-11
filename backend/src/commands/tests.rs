@@ -2815,6 +2815,58 @@ fn write_codex_app_package(app_dir: &std::path::Path) {
 }
 
 #[test]
+fn refreshed_store_codex_app_path_only_persists_migrated_store_packages() {
+    let current = Path::new(
+        r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\app",
+    );
+    assert_eq!(refreshed_store_codex_app_path_to_persist("", current), None);
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(
+            r"D:\OpenAI Codex",
+            Path::new(r"D:\OpenAI Codex\versions\current"),
+        ),
+        None
+    );
+
+    let old_dir =
+        r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app";
+    let old_exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(old_dir, current).as_deref(),
+        Some(current.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(old_exe, current).as_deref(),
+        Some(current.to_string_lossy().as_ref())
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let live_dir = temp
+        .path()
+        .join("OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0")
+        .join("app");
+    let live_exe = live_dir.join("ChatGPT.exe");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    std::fs::write(&live_exe, []).unwrap();
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(&live_dir.to_string_lossy(), &live_dir),
+        None
+    );
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(&live_exe.to_string_lossy(), &live_dir),
+        None
+    );
+
+    // Same version whose saved executable path disappeared still updates to the resolved app dir.
+    std::fs::remove_file(&live_exe).unwrap();
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(&live_exe.to_string_lossy(), &live_dir)
+            .as_deref(),
+        Some(live_dir.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
 fn update_manifest_reports_a_newer_https_release() {
     let manifest = serde_json::from_value::<UpdateManifest>(json!({
         "schema_version": 1,
