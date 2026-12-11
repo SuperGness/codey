@@ -56,7 +56,7 @@ impl WuManberRuleSet {
         let mut rules = Vec::with_capacity(raw_rules.len());
         for mut literals in raw_rules {
             // 按长度降序排列：最长字面量作为主锚点，其余按最长优先验证。
-            literals.sort_by(|a, b| b.len().cmp(&a.len()));
+            literals.sort_by_key(|b| std::cmp::Reverse(b.len()));
             let primary = literals.remove(0);
             let rest = literals
                 .into_iter()
