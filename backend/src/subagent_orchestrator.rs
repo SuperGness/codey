@@ -733,7 +733,7 @@ fn cleanup_old_quarantines(session_dir: &Path) -> Result<()> {
 
 impl Drop for LedgerStore {
     fn drop(&mut self) {
-        let _ = (&self.lock).unlock();
+        let _ = self.lock.unlock();
     }
 }
 

@@ -456,7 +456,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        (&first).try_lock().unwrap();
+        first.try_lock().unwrap();
 
         let acquire = || {
             acquire_exclusive_lock_with_timeout(
@@ -469,9 +469,9 @@ mod tests {
             )
         };
         assert_eq!(acquire().unwrap_err().to_string(), "lock timeout");
-        (&first).unlock().unwrap();
+        first.unlock().unwrap();
         acquire().unwrap();
-        (&second).unlock().unwrap();
+        second.unlock().unwrap();
     }
 
     #[test]

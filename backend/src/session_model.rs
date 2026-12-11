@@ -1427,7 +1427,7 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        (&file_lock).lock().unwrap();
+        file_lock.lock().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (completed_tx, completed_rx) = mpsc::channel();
 
@@ -1456,7 +1456,7 @@ mod tests {
             }
             // 模拟本进程的慢写入超过文件锁额度，排队通知应继续等待。
             let premature = completed_rx.recv_timeout(Duration::from_millis(150));
-            (&file_lock).unlock().unwrap();
+            file_lock.unlock().unwrap();
             drop(local_guard);
             assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)));
             for _ in 0..2 {

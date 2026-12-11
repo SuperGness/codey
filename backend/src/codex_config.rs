@@ -211,7 +211,7 @@ impl RuntimeConfigLock {
 
 impl Drop for RuntimeConfigLock {
     fn drop(&mut self) {
-        let _ = (&self.file).unlock();
+        let _ = self.file.unlock();
     }
 }
 
@@ -3188,9 +3188,9 @@ fn runtime_config_lock_contended(config_dir: &Path) -> bool {
         .create(false)
         .open(&lock_path)
     {
-        Ok(file) => match (&file).try_lock() {
+        Ok(file) => match file.try_lock() {
             Ok(()) => {
-                let _ = (&file).unlock();
+                let _ = file.unlock();
                 false
             }
             Err(_) => true,

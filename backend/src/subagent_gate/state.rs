@@ -65,7 +65,7 @@ impl HookStateLock {
 
 impl Drop for HookStateLock {
     fn drop(&mut self) {
-        let _ = (&self.0).unlock();
+        let _ = self.0.unlock();
     }
 }
 

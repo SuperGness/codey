@@ -93,7 +93,7 @@ fn remove_unlocked_file(path: &Path) -> bool {
     if file.try_lock().is_err() {
         return false;
     }
-    let _ = (&file).unlock();
+    let _ = file.unlock();
     drop(file);
     fs::remove_file(path).is_ok()
 }
@@ -156,12 +156,12 @@ fn remove_unlocked_session_dir(dir: &Path) -> bool {
             // 在仍持有排他 flock 时先解除目录项链接，避免并发等待者在解锁后锁定旧 inode
             // 并在 unlink 前通过路径一致性校验导致双锁破坏互斥。
             let _ = fs::remove_file(&path);
-            let _ = (&file).unlock();
+            let _ = file.unlock();
             drop(file);
         }
         #[cfg(not(unix))]
         {
-            let _ = (&file).unlock();
+            let _ = file.unlock();
             drop(file);
             let _ = fs::remove_file(&path);
         }

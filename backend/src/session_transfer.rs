@@ -1404,9 +1404,9 @@ fn transfer_file_lock_contended(path: &Path) -> bool {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(false);
     match options.open(path) {
-        Ok(file) => match (&file).try_lock() {
+        Ok(file) => match file.try_lock() {
             Ok(()) => {
-                let _ = (&file).unlock();
+                let _ = file.unlock();
                 false
             }
             Err(_) => true,

@@ -617,9 +617,9 @@ fn with_log_file_lock<T>(
     #[cfg(unix)]
     options.mode(0o600);
     let lock_file = options.open(lock_path)?;
-    (&lock_file).lock()?;
+    lock_file.lock()?;
     let result = action();
-    let unlock_result = (&lock_file).unlock();
+    let unlock_result = lock_file.unlock();
     match (result, unlock_result) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), _) => Err(error),

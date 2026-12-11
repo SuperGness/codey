@@ -26,7 +26,7 @@ impl LaunchJournal {
             .write(true)
             .open(directory.join("environment.lock"))
             .context("打开 Windows 包启动状态锁失败")?;
-        (&lock).try_lock()
+        lock.try_lock()
             .context("另一个 Codey 会话正在处理 Windows 包启动设置，请稍后重试")?;
         Ok(Self {
             path: directory.join("pending.json"),
@@ -61,7 +61,7 @@ impl LaunchJournal {
 impl Drop for LaunchJournal {
     fn drop(&mut self) {
         // Unix 上复制或被子进程继承的句柄可能延长锁的寿命，因此主动解锁。
-        let _ = (&self.lock).unlock();
+        let _ = self.lock.unlock();
     }
 }
 

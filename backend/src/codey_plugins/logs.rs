@@ -100,9 +100,9 @@ pub(crate) fn inspect(plugin_dir: &Path) -> Result<PluginLogScanState, String> {
                     .create(false)
                     .open(&lock_path)
                 {
-                    Ok(lock) => match (&lock).try_lock() {
+                    Ok(lock) => match lock.try_lock() {
                         Ok(()) => {
-                            let _ = (&lock).unlock();
+                            let _ = lock.unlock();
                         }
                         Err(error) if crate::fs_util::file_lock_is_contended(&error) => {
                             busy = true;
@@ -148,7 +148,7 @@ pub(crate) fn clear_measuring_bytes(plugin_dir: &Path) -> Result<PluginLogClearO
             .truncate(false)
             .open(&path)
             .map_err(|error| error.to_string())?;
-        match (&lock).try_lock() {
+        match lock.try_lock() {
             Ok(()) => locks.0.push(lock),
             Err(error) if crate::fs_util::file_lock_is_contended(&error) => {
                 return Ok(PluginLogClearOutcome::Busy);
@@ -215,7 +215,7 @@ pub(super) fn clear(plugin_dir: &Path) -> Result<(), String> {
             .truncate(false)
             .open(path)
             .map_err(|error| error.to_string())?;
-        (&lock).try_lock()
+        lock.try_lock()
             .map_err(|_| "日志正在写入或无法锁定，请稍后重试".to_string())?;
         locks.0.push(lock);
     }
@@ -287,7 +287,7 @@ mod tests {
             .truncate(false)
             .open(logs.join("plugin.log.lock"))
             .unwrap();
-        (&lock).lock().unwrap();
+        lock.lock().unwrap();
         assert!(clear(root.path()).unwrap_err().contains("日志正在写入"));
         assert_eq!(fs::read(logs.join("host.log")).unwrap(), b"keep");
     }

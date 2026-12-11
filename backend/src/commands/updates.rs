@@ -1380,7 +1380,7 @@ async fn download_update_asset(
     let verified_download = async {
         let std_file = std::fs::File::create(&temporary)
             .map_err(|error| format!("创建更新缓存文件失败：{error}"))?;
-        let _ = (&std_file).try_lock();
+        let _ = std_file.try_lock();
         let mut file = tokio::fs::File::from_std(std_file);
         let mut stream = response.bytes_stream();
         let mut hasher = Sha256::new();

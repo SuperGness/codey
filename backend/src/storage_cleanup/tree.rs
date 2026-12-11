@@ -211,7 +211,7 @@ pub(super) fn lock_if_released(lock: &Path) -> Result<Option<fs::File>, String> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("无法打开进程锁：{error}")),
     };
-    match (&file).try_lock() {
+    match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(error) if crate::fs_util::file_lock_is_contended(&error) => {
             Err("所属进程仍在运行，已保留".to_string())

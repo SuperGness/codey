@@ -79,9 +79,9 @@ fn file_lock_or_share_busy(path: &Path) -> bool {
         options.share_mode(0);
     }
     match options.open(path) {
-        Ok(file) => match (&file).try_lock() {
+        Ok(file) => match file.try_lock() {
             Ok(()) => {
-                let _ = (&file).unlock();
+                let _ = file.unlock();
                 false
             }
             Err(_) => true,
