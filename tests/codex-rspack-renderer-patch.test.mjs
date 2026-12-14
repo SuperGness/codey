@@ -27,192 +27,48 @@ test.afterEach(() => {
   delete globalThis.__codeyModelWhitelistPatch;
 });
 
-test("rspack view bridge sends through the model route preflight", async () => {
+test("rspack hosted manager marker registers/cleans up RPC clients and follows reversed null checks", async () => {
   const { logs, patch } = await installPatch();
-  const source = 'const k="codex-message-from-view";function send(e,r,n){r?.sendMessageFromView&&(r.sendMessageFromView(e).catch(t=>{"log-message"!==e.type&&n.push(["Failed to send message from view",e,t])}))}';
-  const patched = patch(source);
-  assert.ok(patched, "the short-circuit bridge send is rewritten");
-  assert.equal(patch(patched), null, "the patch is idempotent");
-  const send = Function(`${patched};return send`)();
-
-  const sent = [];
-  const bridge = { sendMessageFromView: async (message) => { sent.push(message); } };
-  globalThis.__codeyModelWhitelistPatch = {
-    rewriteOutgoingMessage: (message) => ({ ...message, routed: true }),
-    isBlockedOutgoingMessage: (message) => message.type === "blocked",
-    notifyBlockedOutgoingMessage: () => sent.push("blocked-notice"),
-    guardDirectBridgeMessage: () => null,
-  };
-  send({ type: "turn" }, bridge, []);
-  send({ type: "blocked" }, bridge, []);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(sent, [{ type: "turn", routed: true }, "blocked-notice"]);
-
-  const failures = [];
-  send({ type: "turn" }, { sendMessageFromView: async () => { throw Error("transport"); } }, failures);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(failures.length, 1, "transport failures keep the native catch");
-  send({ type: "turn" }, undefined, failures);
-  assert.deepEqual(logs, []);
-});
-
-test("rspack request client keeps route, identity and model result gates in one chunk", async () => {
-  const { logs, patch } = await installPatch();
-  const source = [
-    'class C{async sendRequest(e,t,n){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");return this.enqueueRequest(e,t,n)}',
-    'enqueueRequest(e,t,n,r=t=>{this.dispatchMessage?.("mcp-request",{request:t,hostId:this.hostId,retainResponse:void 0,source:n?.source,timeoutMs:n?.timeoutMs,widget:n?.widget})},i=null,a){if(a?.aborted)return Promise.reject(new DOMException("App-server request cancelled","AbortError"));let s=1;log("mcp_request_enqueued");let{request:o,promise:l}=this.createRequest(e,t,n,i);r(o);return l}',
-    'settleRequest(e,t,n,r,i){"completed"===r.type?t.resolve(r.result):t.reject(i),this.emitRequestLifecycleEvent({...r,id:e,endedAtMs:n,hostId:this.hostId,method:t.method})}}',
+  const hosted = [
+    'function E(e,r){',
+    'let O=v.appServices.appServerManagers;if(null==O)throw Error("Desktop host did not provide its AppServerManager service");',
+    'let N=(t,n,r)=>{let i=n.connection;n.connection=null,e.set(t,{status:r,client:null}),i?.stop()};',
+    'let connect=(t,n,r)=>{let W={hostId:t,rpc:n,directPortGeneration:r};return W};',
+    'return{dup:()=>O.dup(),connect,disconnect:N}}',
   ].join("");
-  const patched = patch(source);
-  for (const marker of [
-    "let __codeyRoute=globalThis.__codeyModelWhitelistPatch?.rewriteOutgoingMessage",
-    "globalThis.__codeyModelWhitelistPatch?.trackOutgoingMessage",
-    "globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult",
-    "globalThis.__codeyModelRequestSourceGateInstalled=true",
-  ]) assert.ok(patched.includes(marker), marker);
-  assert.equal(patch(patched), null, "the patch is idempotent");
-  // Pre-aborted requests reject before running route preflight, and settleRequest rewrites both resolve and lifecycle payload.
-  let guardCalled = false;
-  const rewriteCalls = [];
-  try {
-    globalThis.__codeyModelWhitelistPatch = {
-      guardOutgoingRequest: () => { guardCalled = true; return null; },
-      rewriteIncomingResult: (method, result, hostId) => {
-        rewriteCalls.push({ method, result, hostId });
-        return { data: [{ id: "rewritten-model" }] };
-      },
-    };
-    const C = Function("log", `${patched};return C`)(() => {});
-    const client = new C();
-    client.hostId = "local";
-    const lifecycleEvents = [];
-    client.emitRequestLifecycleEvent = (event) => lifecycleEvents.push(event);
-    await assert.rejects(
-      client.enqueueRequest("model/list", {}, undefined, undefined, null, { aborted: true }),
-      /cancelled/,
-    );
-    assert.equal(guardCalled, false);
-    let resolvedValue = null;
-    client.settleRequest(
-      "req-1",
-      { method: "model/list", resolve: (value) => { resolvedValue = value; }, reject: () => { throw Error("unexpected reject"); } },
-      1234,
-      { type: "completed", result: { data: [{ id: "native-model" }] } },
-      null,
-    );
-    assert.deepEqual(rewriteCalls, [{ method: "model/list", result: { data: [{ id: "native-model" }] }, hostId: "local" }]);
-    assert.deepEqual(resolvedValue, { data: [{ id: "rewritten-model" }] });
-    assert.deepEqual(lifecycleEvents, [{
-      type: "completed",
-      result: { data: [{ id: "rewritten-model" }] },
-      id: "req-1",
-      endedAtMs: 1234,
-      hostId: "local",
-      method: "model/list",
-    }]);
-    let rejectedErr = null;
-    const failure = Error("boom");
-    client.settleRequest(
-      "req-2",
-      { method: "model/list", resolve: () => { throw Error("unexpected resolve"); }, reject: (err) => { rejectedErr = err; } },
-      1235,
-      { type: "failed" },
-      failure,
-    );
-    assert.equal(rejectedErr, failure);
-    assert.equal(rewriteCalls.length, 1);
-  } finally {
-    delete globalThis.__codeyModelWhitelistPatch;
-  }
-  assert.deepEqual(logs, []);
-
-  // Partial sub-gate mismatch: re-running patch() must not re-inject already applied sibling sub-gates.
-  const partial = await installPatch();
-  const nativeConsoleError = console.error;
-  console.error = () => {};
-  try {
-    const partialSource = [
-      'class C{async sendRequest(e,t,n){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");return this.enqueueRequest(e,t,n)}',
-      'enqueueRequest(e,t,n,r=t=>{this.dispatchMessage?.("mcp-request",{request:t,hostId:this.hostId,retainResponse:void 0,source:n?.source,timeoutMs:n?.timeoutMs,widget:n?.widget})},i=null,a){if(a?.aborted)return Promise.reject(new DOMException("App-server request cancelled","AbortError"));let s=1;log("mcp_request_enqueued");let{request:o,promise:l}=this.createRequest(e,t,n,i);r(o);return l}',
-      'settleRequest(e,t){t.resolve(e)}}',
-    ].join("");
-    const partialUrl = "app://-/assets/async/55123.deadbeef01.js";
-    const firstPass = partial.patch(partialSource, partialUrl);
-    assert.ok(firstPass);
-    assert.equal(firstPass.includes("globalThis.__codeyModelRequestSourceGateInstalled=true"), false);
-    assert.equal(firstPass.includes("globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult"), false);
-    const routeMarker = "let __codeyRoute=globalThis.__codeyModelWhitelistPatch?.rewriteOutgoingMessage";
-    const trackMarker = "globalThis.__codeyModelWhitelistPatch?.trackOutgoingMessage";
-    assert.equal(firstPass.split(routeMarker).length - 1, 1);
-    assert.equal(firstPass.split(trackMarker).length - 1, 1);
-    assert.equal(partial.patch(firstPass, partialUrl), null, "second pass must not duplicate prior sub-gates");
-    assert.equal(firstPass.split(routeMarker).length - 1, 1);
-    assert.equal(firstPass.split(trackMarker).length - 1, 1);
-    assert.ok(partial.logs.some((entry) => entry.operation === "renderer_patch:app server model result rewrite"));
-  } finally {
-    console.error = nativeConsoleError;
-  }
-});
-
-test("rspack request client retains legacy onResult model result rewrite", async () => {
-  const { logs, patch } = await installPatch();
-  const legacySource = [
-    'class C{async sendRequest(e,t,n){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");return this.enqueueRequest(e,t,n)}',
-    'enqueueRequest(e,t,n,r=t=>{this.dispatchMessage?.("mcp-request",{request:t,hostId:this.hostId,retainResponse:void 0,source:n?.source,timeoutMs:n?.timeoutMs,widget:n?.widget})},i=null,a){if(a?.aborted)return Promise.reject(new DOMException("App-server request cancelled","AbortError"));let s=1;log("mcp_request_enqueued");let{request:o,promise:l}=this.createRequest(e,t,n,i);r(o);return l}',
-    'onResult(e,t){let r=this.requestPromises.get(e);r.resolve(t),this.emitRequestLifecycleEvent({type:"completed",hostId:this.hostId,method:r.method,id:e})}}',
-  ].join("");
-  const patched = patch(legacySource);
-  for (const marker of [
-    "let __codeyRoute=globalThis.__codeyModelWhitelistPatch?.rewriteOutgoingMessage",
-    "globalThis.__codeyModelWhitelistPatch?.trackOutgoingMessage",
-    "globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult",
-    "globalThis.__codeyModelRequestSourceGateInstalled=true",
-  ]) assert.ok(patched.includes(marker), marker);
-  assert.equal(patch(patched), null, "legacy onResult patch is idempotent");
-  const rewriteCalls = [];
-  try {
-    globalThis.__codeyModelWhitelistPatch = {
-      rewriteIncomingResult: (method, result, hostId) => {
-        rewriteCalls.push({ method, result, hostId });
-        return { data: [{ id: "rewritten-legacy-model" }] };
-      },
-    };
-    const C = Function("log", `${patched};return C`)(() => {});
-    const client = new C();
-    client.hostId = "local";
-    let resolvedValue = null;
-    const lifecycleEvents = [];
-    client.requestPromises = new Map([
-      ["req-legacy", { method: "model/list", resolve: (value) => { resolvedValue = value; } }],
-    ]);
-    client.emitRequestLifecycleEvent = (event) => lifecycleEvents.push(event);
-    client.onResult("req-legacy", { data: [{ id: "native-legacy-model" }] });
-    assert.deepEqual(rewriteCalls, [{ method: "model/list", result: { data: [{ id: "native-legacy-model" }] }, hostId: "local" }]);
-    assert.deepEqual(resolvedValue, { data: [{ id: "rewritten-legacy-model" }] });
-    assert.deepEqual(lifecycleEvents, [{ type: "completed", hostId: "local", method: "model/list", id: "req-legacy" }]);
-  } finally {
-    delete globalThis.__codeyModelWhitelistPatch;
-  }
-  assert.deepEqual(logs, []);
-});
-
-test("rspack hosted manager marker follows reversed null checks", async () => {
-  const { logs, patch } = await installPatch();
-  const hosted = 'function E(e){let O=v.appServices.appServerManagers;if(null==O)throw Error("Desktop host did not provide its AppServerManager service");return O.dup()}';
   const hostedPatched = patch(hosted);
+  assert.ok(hostedPatched?.includes("globalThis.__codeyAppServerManagerHosted=true;"));
+  assert.ok(hostedPatched?.includes("__codeyAppServerRequestClients"));
+  assert.equal(patch(hostedPatched), null, "hosted manager patch is idempotent");
   delete globalThis.__codeyAppServerManagerHosted;
-  const connect = Function("v", `${hostedPatched};return E`);
-  assert.throws(() => connect({ appServices: {} })(), /did not provide/);
-  assert.equal(globalThis.__codeyAppServerManagerHosted, undefined);
-  assert.equal(connect({ appServices: { appServerManagers: { dup: () => "dup" } } })(), "dup");
-  assert.equal(globalThis.__codeyAppServerManagerHosted, true);
-  delete globalThis.__codeyAppServerManagerHosted;
+  delete globalThis.__codeyAppServerRequestClients;
+  try {
+    const init = Function("v", `${hostedPatched};return E`);
+    assert.throws(() => init({ appServices: {} })(new Map()), /did not provide/);
+    assert.equal(globalThis.__codeyAppServerManagerHosted, undefined);
+    const mgr = init({ appServices: { appServerManagers: { dup: () => "dup" } } })(new Map());
+    assert.equal(mgr.dup(), "dup");
+    assert.equal(globalThis.__codeyAppServerManagerHosted, true);
+    mgr.disconnect("local", { connection: null }, "replaced");
+    assert.equal(globalThis.__codeyAppServerRequestClients, undefined);
+    const rpc = { sendRequest: () => Promise.resolve({}) };
+    mgr.connect("local", rpc, 1);
+    assert.equal(globalThis.__codeyAppServerRequestClients?.get("local"), rpc);
+    mgr.disconnect("local", { connection: { client: {}, stop() {} } }, "replaced");
+    assert.equal(globalThis.__codeyAppServerRequestClients?.get("local"), rpc);
+    const state = { connection: { client: rpc, stop() {} } };
+    mgr.disconnect("local", state, "disconnected");
+    assert.equal(globalThis.__codeyAppServerRequestClients?.has("local"), false);
+  } finally {
+    delete globalThis.__codeyAppServerManagerHosted;
+    delete globalThis.__codeyAppServerRequestClients;
+  }
   assert.deepEqual(logs, []);
 });
 
 test("rspack service tier gates grant tiers declared by the model catalog", async () => {
   const { logs, patch } = await installPatch();
-  const access = 'let o="default";function i(e){let t=e.requirements?.featureRequirements;return{ultrafast:"supportsIndependentSpeedModes"in e?t?.ultrafast_mode!==!1:!1}}function s(e,t){if(null==e||e===o)return!0;if(null==t)return!1;let n=l(e);return"flex"===e||t[n??"fast"]}function l(e){return e}';
+  const access = 'const k="default-service-tier";let o="default";function i(e){let t=e.requirements?.featureRequirements;return{ultrafast:"supportsIndependentSpeedModes"in e?t?.ultrafast_mode!==!1:!1}}function s(e,t){if(null==e||e===o)return!0;if(null==t)return!1;let n=l(e);return"flex"===e||t[n??"fast"]}function l(e){return e}';
   const patchedAccess = patch(access);
   assert.equal(patch(patchedAccess), null, "the service tier access patch is idempotent");
   const accessCheck = Function(`${patchedAccess};return s`)();
@@ -226,32 +82,6 @@ test("rspack service tier gates grant tiers declared by the model catalog", asyn
   const result = hook([], { isLoading: false }, null, false, null, {}, { W6: () => "native" }, () => ({ data: null, isPending: false }));
   assert.deepEqual({ ...result.serviceTierAccess }, { fast: true, ultrafast: true }, "API key logins keep the speed control");
   assert.deepEqual(logs, []);
-});
-
-test("rspack Ultra reasoning gate unlocks custom providers from computed local flag", async () => {
-  const { logs, patch } = await installPatch();
-  const source = 'const q=({hostId:l,includeUltraReasoningEffort:r=!0,limit:i,teamCatalog:d},{get:h,queryClient:g})=>{let E=(0,p.cc)(l,d),W=r&&h(M.JW,"1186680773");return{queryKey:[l],select:()=>({includeUltraReasoningEffort:W,isCustomModelProvider:E})}};';
-  const patched = patch(source);
-  assert.match(patched, /W=r&&\(E\|\|h\(M\.JW,"1186680773"\)\)/);
-  const query = Function("p", "M", `${patched};return q`)(
-    { cc: (_host, custom) => Boolean(custom) },
-    { JW: "gate" },
-  );
-  const get = () => false;
-  assert.equal(query({ hostId: "local", includeUltraReasoningEffort: true, teamCatalog: true }, { get }).select().includeUltraReasoningEffort, true);
-  assert.equal(query({ hostId: "local", includeUltraReasoningEffort: true, teamCatalog: false }, { get }).select().includeUltraReasoningEffort, false);
-  assert.equal(query({ hostId: "local", includeUltraReasoningEffort: false, teamCatalog: true }, { get }).select().includeUltraReasoningEffort, false);
-
-  // Host services chunk passes the Ultra gate into dynamic tools without a teamCatalog model query; leave it untouched.
-  const hostServicesSource = [
-    "function Hs(t,e,c){return Sm({hostId:e.hostId,includeUltraReasoningEffort:Kl(t,`1186680773`),",
-    "isAuthLoading:c.isLoading,isCustomModelProvider:e.isCustomModelProvider})}",
-  ].join("");
-  assert.equal(
-    patch(hostServicesSource, "app://-/assets/async/49792.d8d33ace73.js"),
-    null,
-  );
-  assert.deepEqual(logs, [], "a gate argument without the catalog query is not a drift");
 });
 
 test("rspack hosted model/list query rewrites local catalog replies before caching", async () => {
@@ -377,16 +207,18 @@ test("rspack 26.1204 Ultra reasoning and hosted model/list gates work without is
 
 test("rspack telemetry patches skip heartbeat snapshots and interaction sampling", async () => {
   const { logs, patch } = await installPatch();
-  const snapshot = 'async function h(e,t){switch(e.type){case"electron-app-state-snapshot-request":{let a=await t.collectAppStateSnapshot(e.hostId,e.reason);if(null==a)break;t.dispatchMessage("electron-app-state-snapshot-response",{requestId:e.requestId,snapshot:a});break}default:return"other"}return"replied"}';
+  const snapshot = 'class N{constructor(h){this.host=h}async collect(e,t){let a=await this.host.collectAppStateSnapshot(e,t);return{fields:{event:"renderer_workload_snapshot",snap:a},workRoute:"/home",breadcrumbId:"b1"}}}';
   const patchedSnapshot = patch(snapshot);
+  assert.ok(patchedSnapshot?.includes("/*codey-heartbeat-snapshot-skip*/"));
   assert.equal(patch(patchedSnapshot), null, "the heartbeat snapshot patch is idempotent");
-  const handle = Function(`${patchedSnapshot};return h`)();
+  const Collector = Function(`${patchedSnapshot};return N`)();
   const calls = [];
-  const host = { collectAppStateSnapshot: async (...args) => (calls.push(args), {}), dispatchMessage: (...args) => calls.push(args) };
-  assert.equal(await handle({ type: "electron-app-state-snapshot-request", hostId: "local", reason: "heartbeat" }, host), "replied");
+  const collector = new Collector({ collectAppStateSnapshot: async (...args) => (calls.push(args), { ok: true }) });
+  assert.deepEqual(await collector.collect("local", "heartbeat"), { fields: null, workRoute: null, breadcrumbId: "" });
   assert.deepEqual(calls, [], "the 30 s heartbeat no longer collects a snapshot");
-  await handle({ type: "electron-app-state-snapshot-request", hostId: "local", reason: "feedback" }, host);
-  assert.equal(calls.length, 2, "other diagnostic reasons still reply");
+  const manual = await collector.collect("local", "feedback");
+  assert.equal(calls.length, 1, "other diagnostic reasons still collect snapshots");
+  assert.equal(manual.workRoute, "/home");
 
   const interactions = 'class R{constructor(){this.activeInteractions=new Map}begin(E,n){return{cpuSampling:"dropped"===E||!0===n.backfilled?null:this.beginCpuSampling()}}beginCpuSampling(){return"sampling"}ensureHeartbeat(){null==this.heartbeatTimer&&(this.heartbeatTimer=setInterval(()=>{let e=this.now(),t=this.wallNow();for(let n of this.activeInteractions.values())this.recordHeartbeat(n,e,t)},1e3))}}';
   const Recorder = Function(`${patch(interactions)};return R`)();
@@ -455,10 +287,9 @@ test("rspack stylesheet assets rewrite data-state :has() rules without touching 
   );
   assert.ok(markerMatch, "patched stylesheet emits open-within class metadata");
   const harvestedClasses = JSON.parse(decodeURIComponent(markerMatch[1]));
-  assert.deepEqual(harvestedClasses.d, ["threadCard-Zx98Ab"]);
   assert.deepEqual(
     harvestedClasses.a.sort(),
-    ["group", "group/project-source", "has-[[data-state=open]]:opacity-100", "threadCard-Zx98Ab"],
+    ["group", "group/project-source", "has-[[data-state=open]]:opacity-100"],
   );
   assert.deepEqual(
     harvestedClasses.b,
@@ -469,6 +300,12 @@ test("rspack stylesheet assets rewrite data-state :has() rules without touching 
     null,
     "patched stylesheet is idempotent",
   );
+
+  const modalCss = "body:has(dialog:modal,[aria-modal=true]:not([data-state=closed])) .reopen-H8WhBg:popover-open{display:none}";
+  const patchedModalCss = patch(modalCss, "app://-/assets/async/edfeaecba0db.css");
+  assert.ok(patchedModalCss, "modal :has(...[data-state=closed]) stylesheet should be patched");
+  assert.match(patchedModalCss, /body:has\(dialog:modal,\[data-codey-active-modal\]\) \.reopen-H8WhBg:popover-open\{display:none\}/);
+  assert.equal(patch(patchedModalCss, "app://-/assets/async/edfeaecba0db.css"), null, "modal stylesheet patch is idempotent");
 
   assert.equal(
     patch(".plain{color:red}[data-state=open]{opacity:1}", "app://-/assets/async/9012f383f623.css"),
@@ -486,17 +323,17 @@ test("rspack stylesheet assets rewrite data-state :has() rules without touching 
 test("rspack CheckoutPersonalWebviewHost skips background prewarm and renders only presented checkout", async () => {
   const { logs, patch } = await installPatch();
   const source = [
-    'const r={c:(n)=>Array(n).fill(Symbol.for("react.memo_cache_sentinel"))},a={Fragment:"Fragment",jsx:(type,props,key)=>({type,props,key}),jsxs:(type,props,key)=>({type,props,key})},v={O1:{dispatchMessage(){}}};',
-    'function M(searchArg,useCheckout,useCredit){let s=(0,r.c)(10),W=searchArg,N=useCheckout,z=useCredit,v="https://chatgpt.com",R="u1",k="a1";let F=JSON.stringify([R,k,v]),G=null!=W||N||z;return(0,a.jsx)(A,{chatGptOrigin:v,enabled:G,search:W},F)}',
-    'function A(e){let u=(0,r.c)(15),{chatGptOrigin:c,enabled:d,search:h}=e,m="part",f="prewarm=1";if(v.O1.dispatchMessage("checkout-webview-presentation-changed",{partition:m,url:h}),!d)return null;let i=(0,a.jsx)("div",{"aria-hidden":!0,inert:!0,className:"pointer-events-none invisible fixed inset-0",children:(0,a.jsx)(W,{isPrewarm:!0,partition:m,search:f})}),l=null==h?null:(0,a.jsx)("div",{className:"fixed inset-0 z-30",children:(0,a.jsx)(W,{partition:m,search:h},h)});return(0,a.jsxs)(a.Fragment,{children:[i,l]})}',
+    'const r={c:(n)=>Array(n).fill(Symbol.for("react.memo_cache_sentinel"))},a={Fragment:"Fragment",jsx:(type,props,key)=>({type,props,key}),jsxs:(type,props,key)=>({type,props,key})};',
+    'function CheckoutPersonalWebviewHost(searchArg,useCheckout,useCredit){let s=(0,r.c)(10),W=searchArg,N=useCheckout,z=useCredit,v="https://chatgpt.com",R="u1",k="a1";let F=JSON.stringify([R,k,v]),G=null!=W||N||z;return(0,a.jsx)(A,{chatGptOrigin:v,enabled:G,search:W},F)}',
+    'function A(e){let u=(0,r.c)(15),{chatGptOrigin:c,enabled:d,search:h}=e,m="part",f="prewarm=1";if(!d)return null;let i=(0,a.jsx)("div",{"aria-hidden":!0,inert:!0,className:"pointer-events-none invisible fixed inset-0",children:(0,a.jsx)(W,{isPrewarm:!0,partition:m,search:f})}),l=null==h?null:(0,a.jsx)("div",{className:"fixed inset-0 z-30",children:(0,a.jsx)(W,{partition:m,search:h},h)});return(0,a.jsxs)(a.Fragment,{children:[i,l]})}',
     'function W(props){return props}',
   ].join("");
-  const url = "app://-/assets/async/162421.5b98cfa6cf.js";
+  const url = "app://-/assets/async/162421.3912ed600c.js";
   const patched = patch(source, url);
   assert.ok(patched, "CheckoutPersonalWebviewHost chunk should be patched");
   assert.ok(patched.includes("/*codey-personal-checkout-prewarm*/"));
   assert.equal(patch(patched, url), null, "the patch is idempotent");
-  const { M, A } = Function(`${patched};return{M,A}`)();
+  const { CheckoutPersonalWebviewHost: M, A } = Function(`${patched};return{CheckoutPersonalWebviewHost,A}`)();
   const hiddenHost = M(null, true, true);
   assert.equal(hiddenHost.props.enabled, false, "embedded checkout experiments no longer enable background prewarm");
   assert.equal(A(hiddenHost.props), null, "disabled host mounts nothing");
@@ -873,8 +710,9 @@ test("incompatible optional renderer patches log anchor excerpts once without bl
     const incompatibleSource = [
       "supportsIndependentSpeedModes",
       "ultrafast_mode",
-      'case"electron-app-state-snapshot-request":',
-      "collectAppStateSnapshot(",
+      '"default-service-tier"',
+      '"renderer_workload_snapshot"',
+      ".collectAppStateSnapshot(",
     ].join(" ");
     const url = "app://-/assets/async/49792.d8d33ace73.js";
     assert.equal(patch(incompatibleSource, url), null);
@@ -899,7 +737,7 @@ test("incompatible optional renderer patches log anchor excerpts once without bl
       );
       assert.match(
         record.context.excerpts.join("\n"),
-        /supportsIndependentSpeedModes|electron-app-state-snapshot-request/,
+        /supportsIndependentSpeedModes|renderer_workload_snapshot/,
       );
     }
 
@@ -953,6 +791,31 @@ test("hosted composer sends pass through the portable handoff gate", async () =>
   }
   const lock = "function t(e){return!r.has(e)&&(r.add(e),!0)}";
   assert.equal(patch(lock, "app://-/assets/async/999999.be4319076981.js"), null);
+
+  // Hosted interruptConversation routes through hostedTurnCall too.
+  const interruptUrl = "app://-/assets/async/448563.52dbe3f1e8.js";
+  const interruptSource = 'async function stop(e,{conversationId:t,hostId:n,initiatedBy:s,client:o,expectedTurnId:l}){return await (o??(0,r.V)(e,n)).interruptConversation(t,"user"===s?"user-stop":"system",l)}';
+  const patchedInterrupt = patch(interruptSource, interruptUrl);
+  assert.ok(patchedInterrupt?.includes("/*codey-hosted-interrupt*/"));
+  assert.equal(patch(patchedInterrupt, interruptUrl), null, "hosted interrupt patch is idempotent");
+  const stopCalls = [];
+  const stopRpc = { interruptConversation: async (...args) => { stopCalls.push(["native", ...args]); return "turn-stop"; } };
+  const runStop = Function("r", `${patchedInterrupt};return stop`)({ V: () => stopRpc });
+  globalThis.__codeyModelWhitelistPatch = {
+    hostedTurnCall: async (target, name, threadId, reason, expectedTurnId) => {
+      stopCalls.push(["gate", name, threadId, reason, expectedTurnId]);
+      return target[name](threadId, reason, expectedTurnId);
+    },
+  };
+  try {
+    assert.equal(await runStop({}, { conversationId: "t1", hostId: "local", initiatedBy: "user", expectedTurnId: "turn-9" }), "turn-stop");
+  } finally {
+    delete globalThis.__codeyModelWhitelistPatch;
+  }
+  assert.deepEqual(stopCalls, [
+    ["gate", "interruptConversation", "t1", "user-stop", "turn-9"],
+    ["native", "t1", "user-stop", "turn-9"],
+  ]);
   assert.deepEqual(logs, []);
 });
 
@@ -960,75 +823,7 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   const { logs, patch } = await installPatch();
   const mainChunkUrl = "app://-/assets/async/400187.b2bf646938.js";
 
-  // (a) File breadcrumb ResizeObserver subpixel guard + post-recovery showRoot (#62669)
-  const breadcrumbSource = [
-    'const label="review.fileSource.breadcrumb.ariaLabel";',
-    "function compute(avail,trailWidths,ellipsisW,sepW,zoom){",
-    'let props=new Map(),e={currentCSSZoom:zoom,style:{getPropertyValue:k=>props.get(k)??"",setProperty:(k,v)=>props.set(k,v)}};',
-    "let state={first:0,showRoot:!1,empty:!1};",
-    'let d=avail,s=[...trailWidths,ellipsisW,sepW],[o,l]=s.splice(-2),u=s.at(-1)??0,p=s.reduce((x,y)=>x+y,0),f=d<Math.min(u,l),c=d+.01<p?s.length-1:0,g=d-u-o,h=c>0&&g>=0;for(;c>0&&g>=Math.min(s[c-1],o+l);)c-=1,g-=s[c];let v=s.slice(c).reduce((x,y)=>x+y,0),w=`${v/(e.currentCSSZoom||1)}px`;e.style.getPropertyValue("--path-width")!==w&&e.style.setProperty("--path-width",w),(t=>{state=t(state)})(e=>e.first===c&&e.showRoot===h&&e.empty===f?e:{first:c,showRoot:h,empty:f});',
-    "return state}",
-  ].join("");
-  const patchedBreadcrumb = patch(breadcrumbSource, mainChunkUrl);
-  assert.ok(patchedBreadcrumb?.includes("/*codey-breadcrumb-subpixel-guard*/"));
-  assert.equal(patch(patchedBreadcrumb, mainChunkUrl), null);
-  const computeBreadcrumb = Function(`${patchedBreadcrumb};return compute`)();
-  assert.deepEqual(
-    computeBreadcrumb(99.7, [40, 60], 12, 8, 1),
-    { first: 0, showRoot: false, empty: false },
-    "0.3px subpixel rounding difference does not trigger false overflow",
-  );
-  assert.deepEqual(
-    computeBreadcrumb(84, [40, 45], 12, 8, 1),
-    { first: 0, showRoot: false, empty: false },
-    "when recovery loop restores all segments (c===0), showRoot must be false",
-  );
-  assert.deepEqual(
-    computeBreadcrumb(70, [35, 30, 30], 12, 8, 1),
-    { first: 1, showRoot: false, empty: false },
-    "when restored segment borrows ellipsis space (g < 0), showRoot must turn off to prevent overflow",
-  );
-  assert.deepEqual(
-    computeBreadcrumb(75, [35, 30, 30], 12, 8, 1),
-    { first: 1, showRoot: true, empty: false },
-    "genuinely truncated path with room for ellipsis displays showRoot",
-  );
-
-  // (a.2) Legacy 26.1123 file breadcrumb paddingInlineEnd layout (#62669)
-  const legacyBreadcrumbSource = [
-    'const label="review.fileSource.breadcrumb.ariaLabel";',
-    "function compute(avail,trailWidths,ellipsisW,sepW,zoom){",
-    "let e={currentCSSZoom:zoom,style:{paddingInlineEnd:\"\"}};",
-    "let state={first:0,showRoot:!1,empty:!1};",
-    "let i=10,a=avail,s=[...trailWidths,ellipsisW,sepW],[o,l]=s.splice(-2),u=s.at(-1)??0,d=a<Math.min(u,l),c=a<s.reduce((x,y)=>x+y,0)?s.length-1:0,p=a-u-o,h=c>0&&p>=0;for(;c>0&&p>=Math.min(s[c-1],o+l);)c-=1,p-=s[c];let f=`${i/(e.currentCSSZoom||1)}px`;e.style.paddingInlineEnd!==f&&(e.style.paddingInlineEnd=f),(t=>{state=t(state)})(e=>e.first===c&&e.showRoot===h&&e.empty===d?e:{first:c,showRoot:h,empty:d});",
-    "return state}",
-  ].join("");
-  const patchedLegacyBreadcrumb = patch(legacyBreadcrumbSource, mainChunkUrl);
-  assert.ok(patchedLegacyBreadcrumb?.includes("/*codey-breadcrumb-subpixel-guard*/"));
-  assert.equal(patch(patchedLegacyBreadcrumb, mainChunkUrl), null);
-  const computeLegacyBreadcrumb = Function(`${patchedLegacyBreadcrumb};return compute`)();
-  assert.deepEqual(
-    computeLegacyBreadcrumb(99.8, [40, 60], 12, 8, 1),
-    { first: 0, showRoot: false, empty: false },
-    "legacy 26.1123 0.2px subpixel rounding difference does not trigger false overflow",
-  );
-  assert.deepEqual(
-    computeLegacyBreadcrumb(84, [40, 45], 12, 8, 1),
-    { first: 0, showRoot: false, empty: false },
-    "legacy 26.1123 recovery loop restores all segments with showRoot=false",
-  );
-  assert.deepEqual(
-    computeLegacyBreadcrumb(70, [35, 30, 30], 12, 8, 1),
-    { first: 1, showRoot: false, empty: false },
-    "legacy 26.1123 restored segment borrowing ellipsis turns showRoot off",
-  );
-  assert.deepEqual(
-    computeLegacyBreadcrumb(75, [35, 30, 30], 12, 8, 1),
-    { first: 1, showRoot: true, empty: false },
-    "legacy 26.1123 genuinely truncated path keeps showRoot=true",
-  );
-
-  // (a.3) 26.1204 CSS-grid file breadcrumb layout (#62669)
+  // (a) File breadcrumb ResizeObserver subpixel guard (#62669)
   const gridBreadcrumbSource = [
     'const label="review.fileSource.breadcrumb.ariaLabel";',
     "function compute(avail,trailWidths,ellipsisW,sepW,zoom){",
@@ -1106,23 +901,6 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   assert.equal(Function(`${patchedPaste};return exports.huD()`)(), 500_000);
 
   // (f) Sidebar projectGroups updated_at recency sort (#31836)
-  const projectSortSource = [
-    'const U_KEY="chatgpt-work-flat-project-sidebar-mode-v2",ORDER_KEY="SIDEBAR_PROJECT_THREAD_ORDERS";',
-    "function buildSidebar({groups,recencyByKey,chatSortMode:x,projectSortMode:U,mode:K}){",
-    "const F=e=>recencyByKey[e]??0;",
-    "const eu=new Map(Object.keys(recencyByKey).map(k=>[k,{key:k}]));",
-    "const B={},ep=()=>[];",
-    'const z=({getRecencyAt:e,items:t,sortMode:r})=>"manual"===r?t.map(i=>i.key):[...t].sort((a,b)=>e(b.key)-e(a.key)).map(i=>i.key);',
-    "const R={vJ:(prev,next)=>next};",
-    "let ea=groups;",
-    'ea=ea.map(e=>{let t=z({getRecencyAt:F,items:e.threadKeys.flatMap(e=>{let t=eu.get(e);return null==t?[]:[t]}),manualThreadIds:B?.[e.projectId]?.threadIds??ep(e),sortMode:U}),n=(0,R.vJ)(e.threadKeys,t);return n===e.threadKeys?e:{...e,threadKeys:n}});let eh="connection"===K?[]:void 0,eg=ea.slice(0,5).flatMap(e=>e.threadKeys);',
-    "return{chatSortMode:x,projectSortMode:U,connectionGroups:eh,projectGroups:ea,projectThreadKeys:eg}}",
-  ].join("");
-  const patchedProjectSort = patch(projectSortSource, mainChunkUrl);
-  assert.ok(patchedProjectSort?.includes("/*codey-project-groups-updated-sort*/"));
-  assert.equal(patch(patchedProjectSort, mainChunkUrl), null);
-  new vm.Script(patchedProjectSort);
-  const buildSidebar = Function(`${patchedProjectSort};return buildSidebar`)();
   const sampleGroups = [
     { projectId: "older", threadKeys: ["t-old"] },
     { projectId: "empty-a", threadKeys: [] },
@@ -1130,32 +908,6 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
     { projectId: "empty-b", threadKeys: [] },
   ];
   const recencyByKey = { "t-old": 100, "t-mid": 250, "t-latest": 900 };
-  const updatedSort = buildSidebar({
-    groups: sampleGroups,
-    recencyByKey,
-    chatSortMode: "updated_at",
-    projectSortMode: "updated_at",
-    mode: "project",
-  });
-  assert.deepEqual(
-    updatedSort.projectGroups.map((g) => g.projectId),
-    ["newest", "older", "empty-a", "empty-b"],
-  );
-  assert.deepEqual(updatedSort.projectGroups[0].threadKeys, ["t-latest", "t-mid"]);
-  assert.deepEqual(updatedSort.projectThreadKeys, ["t-latest", "t-mid", "t-old"]);
-  const manualSort = buildSidebar({
-    groups: sampleGroups,
-    recencyByKey,
-    chatSortMode: "manual",
-    projectSortMode: "manual",
-    mode: "project",
-  });
-  assert.deepEqual(
-    manualSort.projectGroups.map((g) => g.projectId),
-    ["older", "empty-a", "newest", "empty-b"],
-  );
-
-  // (f.2) 26.1204 hoisted-helper let-declarator sidebar projectGroups updated_at sort (#31836)
   const projectSort261204Source = [
     'const U_KEY="chatgpt-work-flat-project-sidebar-mode-v2",ORDER_KEY="SIDEBAR_PROJECT_THREAD_ORDERS";',
     "function buildSidebar261204({groups:V,recencyByKey,projectSortMode:C,mode:K}){",
@@ -1247,8 +999,10 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   // (g.1b) Disconnected durable host LSP configured languages skip (#65144)
   const skipToken = Symbol("skipToken");
   const lspSource = [
-    "function createLspQuery(r,a,o,l){",
-    'return(e,{get:t})=>{let n=l.appServices?.lsp,i=t(a.kA,e),s="connected"!==t(i.state$)&&((0,o.C)(e)||t(i.error$)?.code!=="login-required")?{offline:t(i.disconnectCount$)}:{connected:t(i.revision$)};return{queryKey:["lsp-configured-languages",e,s],queryFn:null==n?r.hT:()=>n.configuredLanguageIds(e),staleTime:1/0}}}',
+    "function createLspQuery(i,s,l,u){",
+    "const a={un:(_u,fn)=>fn,vU:(_u,fn)=>fn},d={u:null};",
+    'let h=(0,a.un)(d.u,(e,{get:t})=>{let n=t(s.kA,e);return"connected"===t(n.state$)||!(0,l.C)(e)&&t(n.error$)?.code==="login-required"&&null!=t(n.appServerVersion$)}),f=(0,a.vU)(d.u,(e,{get:t})=>{let n=u.appServices?.lsp,r=t(s.kA,e),a=t(h,e)?{connected:t(r.revision$)}:{offline:t(r.disconnectCount$)};return{queryKey:["lsp-configured-languages",e,a],queryFn:null==n?i.hT:()=>n.configuredLanguageIds(e),staleTime:1/0}});',
+    "return{h,f}}",
   ].join("");
   const patchedLsp = patch(lspSource, mainChunkUrl);
   assert.ok(patchedLsp?.includes("/*codey-lsp-durable-host-skip*/"));
@@ -1256,24 +1010,28 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   new vm.Script(patchedLsp);
   const lspProbes = [];
   const createLspQuery = Function(`${patchedLsp};return createLspQuery`)();
-  const buildLspQuery = createLspQuery(
+  const lspModule = createLspQuery(
     { hT: skipToken },
     { kA: "connAtom" },
     { C: (host) => host === "durable" || host.startsWith("durable:") },
     { appServices: { lsp: { configuredLanguageIds: async (host) => { lspProbes.push(host); return host.startsWith("durable") ? ["latex"] : ["typescript"]; } } } },
   );
   let disconnectReads = 0;
-  const makeGetter = (records) => (atom, host) => {
-    if (atom === "connAtom") return records[host];
-    if (atom && typeof atom === "object" && "disconnect" in atom) {
-      disconnectReads += 1;
-      return atom.disconnect;
-    }
-    return atom;
+  const makeGetter = (records, mod = lspModule) => {
+    const get = (atom, host) => {
+      if (atom === mod.h) return mod.h(host, { get });
+      if (atom === "connAtom") return records[host];
+      if (atom && typeof atom === "object" && "disconnect" in atom) {
+        disconnectReads += 1;
+        return atom.disconnect;
+      }
+      return atom;
+    };
+    return get;
   };
-  const offlineDurable = buildLspQuery("durable", {
+  const offlineDurable = lspModule.f("durable", {
     get: makeGetter({
-      durable: { state$: "disconnected", error$: { code: "auth" }, disconnectCount$: { disconnect: 9 }, revision$: 0 },
+      durable: { state$: "disconnected", error$: { code: "auth" }, disconnectCount$: { disconnect: 9 }, revision$: 0, appServerVersion$: null },
     }),
   });
   assert.deepEqual(offlineDurable.queryKey, ["lsp-configured-languages", "durable", "offline"]);
@@ -1282,9 +1040,9 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   assert.equal(disconnectReads, 0, "disconnected durable host must not subscribe to disconnectCount$");
   assert.deepEqual(lspProbes, []);
 
-  const connectedDurable = buildLspQuery("durable", {
+  const connectedDurable = lspModule.f("durable", {
     get: makeGetter({
-      durable: { state$: "connected", error$: null, disconnectCount$: { disconnect: 9 }, revision$: 3 },
+      durable: { state$: "connected", error$: null, disconnectCount$: { disconnect: 9 }, revision$: 3, appServerVersion$: "1" },
     }),
   });
   assert.deepEqual(connectedDurable.queryKey, ["lsp-configured-languages", "durable", { connected: 3 }]);
@@ -1292,34 +1050,34 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   assert.equal(disconnectReads, 0);
   assert.deepEqual(lspProbes, ["durable"]);
 
-  const offlineLocal = buildLspQuery("local", {
+  const offlineLocal = lspModule.f("local", {
     get: makeGetter({
-      local: { state$: "disconnected", error$: null, disconnectCount$: { disconnect: 2 }, revision$: 1 },
+      local: { state$: "disconnected", error$: null, disconnectCount$: { disconnect: 2 }, revision$: 1, appServerVersion$: null },
     }),
   });
   assert.deepEqual(offlineLocal.queryKey, ["lsp-configured-languages", "local", { offline: 2 }]);
   assert.deepEqual(await offlineLocal.queryFn(), ["typescript"]);
   assert.equal(disconnectReads, 1);
 
-  const connectedLocal = buildLspQuery("local", {
+  const connectedLocal = lspModule.f("local", {
     get: makeGetter({
-      local: { state$: "connected", error$: null, disconnectCount$: { disconnect: 2 }, revision$: 5 },
+      local: { state$: "connected", error$: null, disconnectCount$: { disconnect: 2 }, revision$: 5, appServerVersion$: "1" },
     }),
   });
   assert.deepEqual(connectedLocal.queryKey, ["lsp-configured-languages", "local", { connected: 5 }]);
   assert.deepEqual(await connectedLocal.queryFn(), ["typescript"]);
   assert.deepEqual(lspProbes, ["durable", "local", "local"]);
 
-  const buildNoLspQuery = createLspQuery(
+  const noLspModule = createLspQuery(
     { hT: skipToken },
     { kA: "connAtom" },
     { C: (host) => host === "durable" },
     { appServices: { lsp: null } },
   );
-  const noLspDurable = buildNoLspQuery("durable", {
+  const noLspDurable = noLspModule.f("durable", {
     get: makeGetter({
-      durable: { state$: "disconnected", error$: null, disconnectCount$: { disconnect: 1 }, revision$: 0 },
-    }),
+      durable: { state$: "disconnected", error$: null, disconnectCount$: { disconnect: 1 }, revision$: 0, appServerVersion$: null },
+    }, noLspModule),
   });
   assert.equal(noLspDurable.queryFn, skipToken, "missing lsp service preserves skipToken");
 
@@ -1353,8 +1111,9 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   );
 
   const collapseSource = [
-    "function shouldCollapse({isTurnInProgress:e,assistantItem:t,hasSteps:n}){",
-    'let r=Boolean(t?.phase==="final_answer"),i=(r||n&&t?.phase==null&&t?.delivery!=="async"&&t?.requestUserInputAsync==null)&&!0;',
+    "function shouldCollapse(input){",
+    "let e=input.isTurnInProgress,t=input.assistantItem,n=input.hasSteps,r=\"final_answer\"===t.phase;",
+    'let m=Object({isTurnInProgress:e,assistantItem:t,hasSteps:n}),i=(r||n&&null==t.phase&&"async"!==t.delivery&&null==t.requestUserInputAsync)&&!0;',
     "return i}",
   ].join("");
   const patchedCollapse = patch(collapseSource, mainChunkUrl);
@@ -1654,6 +1413,153 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   assert.deepEqual(markReadCalls, ["tpp-1"], "unread tpp conversation clears local unread via convId");
   unmountTpp();
 
+  assert.deepEqual(logs, []);
+});
+
+test("rspack virtualized turn ResizeObserver coalesces callbacks per target on next animation frame (#67514/#67738)", async () => {
+  const { logs, patch } = await installPatch();
+  const url = "app://-/assets/async/352772.4e223101e9.js";
+  const source = [
+    'const TAG="transcript.flushMeasuredHeights";',
+    'function mode(k){switch(k){case"latest-turn-follow-content":return 1}}',
+    "function makeObserver(ny,n4){",
+    "if(null!=ny.current)return ny.current;let e=new ResizeObserver(n4);return ny.current=e,e}",
+  ].join("");
+  const patched = patch(source, url);
+  assert.ok(patched?.includes("/*codey-virtual-turn-ro-raf*/"));
+  assert.equal(patch(patched, url), null, "virtualized turn ResizeObserver patch is idempotent");
+  new vm.Script(patched);
+
+  let roCallback = null;
+  const observed = new Set();
+  let disconnected = false;
+  class FakeResizeObserver {
+    constructor(cb) { roCallback = cb; }
+    observe(target) { observed.add(target); }
+    unobserve(target) { observed.delete(target); }
+    disconnect() { disconnected = true; observed.clear(); }
+    takeRecords() { return []; }
+  }
+  const rafQueue = new Map();
+  let nextRaf = 1;
+  const batches = [];
+  const makeObserver = Function("ResizeObserver", "requestAnimationFrame", "cancelAnimationFrame", `${patched};return makeObserver`)(
+    FakeResizeObserver,
+    (cb) => { const id = nextRaf++; rafQueue.set(id, cb); return id; },
+    (id) => { rafQueue.delete(id); },
+  );
+  const ro = makeObserver({ current: null }, (entries) => batches.push(entries));
+  const elA = { id: "a" };
+  const elB = { id: "b" };
+  ro.observe(elA);
+  ro.observe(elB);
+  assert.equal(observed.size, 2);
+
+  // Two bursts in the same frame coalesce to a single rAF with latest entry per target.
+  roCallback([{ target: elA, h: 10 }, { target: elB, h: 20 }]);
+  roCallback([{ target: elA, h: 35 }]);
+  assert.equal(batches.length, 0, "callback must not run synchronously inside ResizeObserver");
+  assert.equal(rafQueue.size, 1);
+
+  // Unobserving elB before the frame fires drops its pending entry.
+  ro.unobserve(elB);
+  for (const cb of [...rafQueue.values()]) cb();
+  rafQueue.clear();
+  assert.deepEqual(batches, [[{ target: elA, h: 35 }]]);
+
+  // Disconnecting cancels any scheduled frame and clears queued entries.
+  roCallback([{ target: elA, h: 50 }]);
+  assert.equal(rafQueue.size, 1);
+  ro.disconnect();
+  assert.equal(rafQueue.size, 0);
+  assert.equal(disconnected, true);
+  assert.deepEqual(logs, []);
+});
+
+test("rspack Git live-query storm guard applies exponential backoff and invalidates git metadata root (#67317)", async () => {
+  const { logs, patch } = await installPatch();
+  const url = "app://-/assets/async/448563.52dbe3f1e8.js";
+  const source = [
+    "function createGitLive(e,o,i,T){",
+    "let n=new Map,c=new Map,d={};",
+    "function S(t,r){",
+    "let a=new AbortController;",
+    'function s(s){if(a.signal.aborted||r.abortController!==a||n.get(t)!==r||null!=r.retryTimer)return;let o=(0,i.dx0)(s);r.retryTimer=setTimeout(()=>{r.retryTimer=null,n.get(t)===r&&(c.delete(r.subscriptionId),r.subscriptionId=`${t}:next`,r.generation=0,r.phase="idle",c.set(r.subscriptionId,r),S(t,r))},o?i.Nr6:1e3),o&&"review-summary"!==r.metadata.query.method?T(r):e.invalidateQueries({exact:!0,queryKey:r.query.queryKey})}',
+    'r.abortController=a,o.request({method:"subscribe-live-query"}).catch(s)}',
+    'o.subscribe("git-live-query-updated",t=>{let n=c.get(t.subscriptionId);if(null!=n&&n.metadata.query.method===t.method&&!(t.generation<n.generation)){n.phase=t.phase}});',
+    'o.subscribe("git-live-query-failed",e=>{let t=c.get(e.subscriptionId);if(null==t||e.generation<t.generation)return;t.generation=e.generation,"complete"!==t.phase&&(t.phase="failed");let{query:n}=t;if(n.invalidate(),!n.isActive()||n.isStatic())return;let r=n.fetch(void 0,{cancelRefetch:!0});return r});',
+    "return{n,c,S}}",
+  ].join("");
+  const patched = patch(source, url);
+  assert.ok(patched?.includes("/*codey-git-live-query-storm-guard*/"));
+  assert.equal(patch(patched, url), null, "#67317 Git live-query patch is idempotent");
+  new vm.Script(patched);
+
+  const timers = [];
+  const invalidations = [];
+  const idleMarked = [];
+  const subs = new Map();
+  let fetches = 0;
+  let queryInvalidates = 0;
+  const queryClient = { invalidateQueries: (arg) => invalidations.push(arg) };
+  const gitWorker = {
+    request: () => Promise.reject(new Error("spawn_failed: ENOENT")),
+    subscribe: (name, fn) => subs.set(name, fn),
+  };
+  const createGitLive = Function("setTimeout", `${patched};return createGitLive`)((fn, ms) => {
+    const id = timers.length + 1;
+    timers.push({ id, fn, ms });
+    return id;
+  });
+  const live = createGitLive(queryClient, gitWorker, { dx0: () => false, Nr6: 500 }, (entry) => idleMarked.push(entry));
+  const entry = {
+    subscriptionId: "sub-1",
+    generation: 0,
+    phase: "idle",
+    retryTimer: null,
+    metadata: { hostConfig: { id: "local" }, root: "/deleted/worktree", query: { method: "status-summary" } },
+    query: {
+      queryKey: ["git", "status-summary", "/deleted/worktree"],
+      invalidate: () => { queryInvalidates += 1; },
+      isActive: () => true,
+      isStatic: () => false,
+      fetch: () => { fetches += 1; return Promise.resolve(); },
+    },
+  };
+  live.n.set("h1", entry);
+  live.c.set("sub-1", entry);
+
+  // Consecutive subscribe-live-query rejections back off exponentially: 1s, 2s, 4s, ..., capped at 60s.
+  live.S("h1", entry);
+  await Promise.resolve();
+  assert.equal(timers[0].ms, 1000);
+  assert.equal(invalidations.length, 1, "first failure still invalidates the query");
+
+  timers[0].fn();
+  await Promise.resolve();
+  assert.equal(timers[1].ms, 2000);
+  assert.equal(idleMarked.length, 1, "second failure marks idle instead of refetching storm");
+  assert.equal(invalidations.length, 2, "second failure invalidates git metadata for the deleted root");
+  assert.deepEqual(invalidations[1].queryKey, ["git", "metadata", "local"]);
+  assert.equal(invalidations[1].predicate({ state: { data: { root: "/deleted/worktree" } } }), true);
+  assert.equal(invalidations[1].predicate({ state: { data: { root: "/other/repo" } } }), false);
+
+  timers[1].fn();
+  await Promise.resolve();
+  assert.equal(timers[2].ms, 4000);
+  assert.equal(invalidations.length, 2, "metadata invalidation runs once on 2nd failure");
+
+  // git-live-query-updated resets failure counter back to 0.
+  subs.get("git-live-query-updated")({ subscriptionId: entry.subscriptionId, method: "status-summary", generation: 1, phase: "complete" });
+  assert.equal(entry.__codeyGitFailures, 0);
+
+  // git-live-query-failed allows 1st recovery fetch, then guards against refetch storms on >=2 failures.
+  subs.get("git-live-query-failed")({ subscriptionId: entry.subscriptionId, generation: 2 });
+  assert.equal(fetches, 1);
+  subs.get("git-live-query-failed")({ subscriptionId: entry.subscriptionId, generation: 3 });
+  assert.equal(fetches, 1, "second consecutive git-live-query-failed must not trigger immediate fetch");
+  assert.equal(queryInvalidates, 2);
+  assert.equal(invalidations.length, 3, "second consecutive git-live-query-failed invalidates git metadata root via stored QueryClient");
   assert.deepEqual(logs, []);
 });
 

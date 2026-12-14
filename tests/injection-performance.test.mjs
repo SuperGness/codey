@@ -214,7 +214,7 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   assert.doesNotMatch(securityShield, /new MutationObserver/);
 });
 
-test("shared fetch wrapper returns unrelated native requests without promise or header work", async () => {
+test("shared bridge leaves native window.fetch untouched without wrapping overhead", async () => {
   const bridgeSource = await readSource("public/codey-bridge.js");
   const nativeResponse = {
     headers: {
@@ -225,13 +225,14 @@ test("shared fetch wrapper returns unrelated native requests without promise or 
   };
   const nativePromise = Promise.resolve(nativeResponse);
   const fetchCalls = [];
+  const nativeFetch = (...args) => {
+    fetchCalls.push(args);
+    return nativePromise;
+  };
   const window = {
     clearTimeout() {},
     dispatchEvent() {},
-    fetch(...args) {
-      fetchCalls.push(args);
-      return nativePromise;
-    },
+    fetch: nativeFetch,
     setTimeout() {
       return 1;
     },
@@ -244,27 +245,15 @@ test("shared fetch wrapper returns unrelated native requests without promise or 
     window,
   };
   vm.runInNewContext(bridgeSource, sandbox);
-  window.__codeySharedRuntime.registerFetchInterceptor(
-    "test-specific-endpoint",
-    (next, url) => (String(url).includes("/internal-only") ? Promise.resolve(null) : next()),
-  );
-  assert.equal(window.__codeySharedRuntime.fetchSnapshot().interceptorCount, 1);
+  assert.equal(window.fetch, nativeFetch);
 
   const result = window.fetch("https://api.example/conversation", {
     body: JSON.stringify({ message: "hello" }),
     method: "POST",
   });
-
   assert.equal(result, nativePromise);
   assert.equal(await result, nativeResponse);
-
-  const objectBodyResult = window.fetch("https://api.example/upload", {
-    body: new URLSearchParams({ message: "hello" }),
-    method: "POST",
-  });
-  assert.equal(objectBodyResult, nativePromise);
-  assert.equal(await objectBodyResult, nativeResponse);
-  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls.length, 1);
 });
 
 test("adjacent selected turns render as one continuous outline", async () => {

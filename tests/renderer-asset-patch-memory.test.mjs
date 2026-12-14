@@ -76,7 +76,7 @@ test("large rewritten assets are not retained in the patch script maps", () => {
 
 test("failed gate deduplication is isolated by source and repeated patches stay identical", () => {
   const harness = loadPatch();
-  const incompatible = "supportsIndependentSpeedModes ultrafast_mode";
+  const incompatible = "supportsIndependentSpeedModes ultrafast_mode \"default-service-tier\"";
   assert.equal(harness.patch(incompatible), incompatible);
   assert.equal(harness.patch(incompatible), incompatible);
   assert.deepEqual(

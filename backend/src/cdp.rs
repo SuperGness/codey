@@ -1652,7 +1652,12 @@ pub async fn reload_mcp_servers(websocket_url: &str) -> Result<()> {
     try {
       const client = pickClient();
       if (client) {
-        await client.sendRequest("config/mcpServer/reload", {});
+        const pending = client.sendRequest("config/mcpServer/reload", {});
+        try {
+          await pending;
+        } finally {
+          try { pending?.[Symbol.dispose]?.(); } catch {}
+        }
         return true;
       }
       if (typeof window.__codeyReloadMcpServers === "function") {
@@ -1745,10 +1750,8 @@ fn model_whitelist_refresh_script(expected_catalog: &serde_json::Value) -> Strin
     && snapshot.defaultModel === expectedDefaultModel
   );
   const catalogAccepted = (delivery) => (
-    delivery?.responsePatchInstalled === true
-    && Number(delivery.statsigClients) > 0
-    && Number(delivery.notifiedClients) > 0
-    && Number(delivery.pendingQueryEntries || 0) === 0
+    (delivery?.responsePatchInstalled === true || window.__codeyAppServerManagerHosted === true)
+    && Number(delivery?.pendingQueryEntries || 0) === 0
   );
   const reachedActiveModelPicker = (delivery) => (
     catalogAccepted(delivery)
@@ -1756,7 +1759,7 @@ fn model_whitelist_refresh_script(expected_catalog: &serde_json::Value) -> Strin
     && Number(delivery.queryEntries) > 0
   );
   const deliverySummary = (delivery) => delivery
-    ? `（statsigClients=${{Number(delivery.statsigClients)}}, notifiedClients=${{Number(delivery.notifiedClients)}}, queryClients=${{Number(delivery.queryClients)}}, queryEntries=${{Number(delivery.queryEntries)}}, pendingQueryEntries=${{Number(delivery.pendingQueryEntries || 0)}}）`
+    ? `（hostManaged=${{window.__codeyAppServerManagerHosted === true}}, queryClients=${{Number(delivery.queryClients)}}, queryEntries=${{Number(delivery.queryEntries)}}, pendingQueryEntries=${{Number(delivery.pendingQueryEntries || 0)}}）`
     : "";
   let snapshot = null;
   let delivery = null;
@@ -1789,14 +1792,12 @@ fn model_whitelist_refresh_script(expected_catalog: &serde_json::Value) -> Strin
         // Catalog is on the transport patch; waiting for a mounted picker
         // would only upgrade deferred to active while holding evaluate open.
         return JSON.stringify({{ ok: true, delivered: "deferred", snapshot, delivery }});
-      }} else if (delivery?.responsePatchInstalled !== true) {{
+      }} else if (delivery?.responsePatchInstalled !== true && window.__codeyAppServerManagerHosted !== true) {{
         lastError = "模型响应补丁未安装";
-      }} else if (Number(delivery.statsigClients) < 1) {{
-        lastError = "未找到 Codex 的 Statsig 客户端";
       }} else if (Number(delivery.pendingQueryEntries) > 0) {{
         lastError = "Codex 已有模型查询缓存尚未更新";
       }} else {{
-        lastError = "未能通知 Codex 的 Statsig 客户端";
+        lastError = "模型目录尚未送达 Codex";
       }}
     }} catch (error) {{
       lastError = error instanceof Error ? error.message : String(error);

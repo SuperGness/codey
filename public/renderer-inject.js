@@ -90,6 +90,7 @@
   let headerMountDirty = true;
   let mountedButtonHost = null;
   const openWithinAttribute = "data-codey-open-within";
+  const activeModalAttribute = "data-codey-active-modal";
   const openStateCssPatchedMarker = "--codey-css-open-state-has-patched";
   const openWithinClassesMetaPattern = /--codey-open-within-classes\s*:\s*["']([^"']*)["']/;
   const openStateCssPatchedDatasetKey = "data-codey-open-state-patched";
@@ -100,16 +101,13 @@
     "has-[[data-state=open]]:pointer-events-auto",
     "has-data-[state=open]:opacity-100",
   ];
-  const openWithinButtonAncestorClass = "has-[button[data-state=open]]:opacity-100";
   const openWithinDynamicAncestorClasses = new Set(openWithinAncestorClasses);
-  const openWithinDynamicButtonAncestorClasses = new Set([
-    openWithinButtonAncestorClass,
-  ]);
-  const openWithinDynamicDirectClasses = new Set();
-  const openWithinHashedCardClassPattern = /^card-[A-Za-z0-9_-]{4,}$/;
+  const openWithinDynamicButtonAncestorClasses = new Set();
   const boundStylesheetLinks = new WeakSet();
   const openStateCssDataStateHasPattern =
     /:has\(\s*(?::is\(\s*)?(?:button)?\[\s*data-state\s*=\s*(?:"open"|'open'|open)\s*\]\s*\)?\s*\)/g;
+  const openStateCssModalHasClosedPattern =
+    /\[aria-modal\s*=\s*(?:"true"|'true'|true)\s*\]:not\(\s*\[\s*data-state\s*=\s*(?:"closed"|'closed'|closed)\s*\]\s*\)/g;
   const openStateElements = new Set();
   const syncedOpenContainers = new Set();
 
@@ -698,11 +696,10 @@
     const style = window.getComputedStyle(element);
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
     if (!(element.getBoundingClientRect()?.width > 0)) return false;
-    return (style.position === "absolute" && style.bottom === "0px")
-      || (
-        (style.flexShrink === "0" || element.classList?.contains?.("shrink-0"))
-        && Boolean(element.closest?.("[data-sidebar-navigation-root]"))
-      );
+    return (
+      (style.flexShrink === "0" || element.classList?.contains?.("shrink-0"))
+      && Boolean(element.closest?.("[data-sidebar-navigation-root]"))
+    );
   };
 
   const findAccountUsageMount = () => {
@@ -1849,34 +1846,12 @@
       ? window.__codeySharedRuntime.codeyTimed(name, count, run)
       : run()
   );
-  const tokenMatchesOpenWithinDirectClass = (token) =>
-    Boolean(
-      token && (
-        openWithinDynamicDirectClasses.has(token)
-        || openWithinHashedCardClassPattern.test(token)
-      ),
-    );
-  const elementHasOpenWithinDirectClass = (element) => {
-    const raw = elementClassText(element);
-    if (!raw) return false;
-    for (const token of openWithinDynamicDirectClasses) {
-      if (raw.includes(token) && elementHasClass(element, token)) return true;
-    }
-    if (!raw.includes("card-")) return false;
-    return raw.trim().split(/\s+/).some((token) => {
-      if (!tokenMatchesOpenWithinDirectClass(token)) return false;
-      openWithinDynamicDirectClasses.add(token);
-      openWithinDynamicAncestorClasses.add(token);
-      return true;
-    });
-  };
   const tokenMatchesOpenWithinAncestor = (token, isButton) => {
     if (!token) return false;
     if (
       token === "group"
       || token.startsWith("group/")
       || openWithinDynamicAncestorClasses.has(token)
-      || openWithinHashedCardClassPattern.test(token)
     ) {
       openWithinDynamicAncestorClasses.add(token);
       return true;
@@ -1909,7 +1884,6 @@
       !raw.includes("group/")
       && !raw.includes("data-state=open")
       && !raw.includes("state=open")
-      && !raw.includes("card-")
     ) {
       return false;
     }
@@ -1927,6 +1901,20 @@
     }
     return true;
   };
+  const syncActiveModalElement = (element) => {
+    if (!(element instanceof HTMLElement)) return;
+    const shouldMark = (
+      element.getAttribute?.("aria-modal") === "true"
+      && element.getAttribute?.("data-state") !== "closed"
+    );
+    if (shouldMark) {
+      if (!element.hasAttribute?.(activeModalAttribute)) {
+        element.setAttribute?.(activeModalAttribute, "");
+      }
+    } else if (element.hasAttribute?.(activeModalAttribute)) {
+      element.removeAttribute?.(activeModalAttribute);
+    }
+  };
   const syncOpenWithinContainers = () => {
     const nextContainers = new Set();
     for (const element of [...openStateElements]) {
@@ -1937,18 +1925,8 @@
         openStateElements.delete(element);
         continue;
       }
-      const parent = element.parentElement;
-      if (
-        parent
-        && (
-          elementHasOpenWithinDirectClass(parent)
-          || elementHasOpenWithinDirectClass(parent.parentElement)
-        )
-      ) {
-        nextContainers.add(parent);
-      }
       const isButton = String(element.tagName || "").toUpperCase() === "BUTTON";
-      let cursor = parent;
+      let cursor = element.parentElement;
       while (cursor) {
         if (elementMatchesOpenWithinAncestor(cursor, isButton)) {
           nextContainers.add(cursor);
@@ -1977,6 +1955,9 @@
         dirty = true;
       }
     }
+    for (const element of queryWithin(root, `[aria-modal="true"], [${activeModalAttribute}]`)) {
+      syncActiveModalElement(element);
+    }
     for (const element of [...openStateElements]) {
       if (
         !isElementConnected(element)
@@ -1998,6 +1979,7 @@
       if (element.tagName === "LINK") {
         bindStylesheetPatchOnLink(element);
       }
+      syncActiveModalElement(element);
       if (
         element.getAttribute?.("data-state") === "open"
         && !openStateElements.has(element)
@@ -2012,6 +1994,9 @@
             dirty = true;
           }
         }
+        for (const modal of element.querySelectorAll('[aria-modal="true"]')) {
+          syncActiveModalElement(modal);
+        }
       }
     }
     if (dirty) {
@@ -2025,8 +2010,6 @@
         return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : "";
       })
       .replace(/\\(.)/g, "$1");
-  const openWithinDirectSelectorClassPattern =
-    /\.((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[A-Za-z0-9_-])+)\s*>\s*\*\s*\)/g;
   const openWithinAncestorSelectorClassPattern =
     /\.((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[A-Za-z0-9_-])+)(?:\)|\s)*?(?=:is\([^)]*\[data-codey-open-within\]|\[data-codey-open-within\])/g;
   const harvestOpenWithinClassesFromText = (text) => {
@@ -2034,18 +2017,6 @@
       return false;
     }
     let added = false;
-    for (const match of text.matchAll(openWithinDirectSelectorClassPattern)) {
-      const token = unescapeCssClassToken(match[1]);
-      if (!token) continue;
-      if (!openWithinDynamicDirectClasses.has(token)) {
-        openWithinDynamicDirectClasses.add(token);
-        added = true;
-      }
-      if (!openWithinDynamicAncestorClasses.has(token)) {
-        openWithinDynamicAncestorClasses.add(token);
-        added = true;
-      }
-    }
     for (const match of text.matchAll(openWithinAncestorSelectorClassPattern)) {
       const token = unescapeCssClassToken(match[1]);
       if (!token) continue;
@@ -2078,10 +2049,9 @@
     if (typeof cssText !== "string" || !cssText.includes("data-state")) {
       return cssText;
     }
-    const rewritten = cssText.replace(
-      openStateCssDataStateHasPattern,
-      `[${openWithinAttribute}]`,
-    );
+    const rewritten = cssText
+      .replace(openStateCssDataStateHasPattern, `[${openWithinAttribute}]`)
+      .replace(openStateCssModalHasClosedPattern, `[${activeModalAttribute}]`);
     harvestOpenWithinClassesFromText(rewritten);
     return rewritten;
   };
@@ -2108,17 +2078,6 @@
       const parsed = JSON.parse(decodeURIComponent(match[1]));
       if (!parsed || typeof parsed !== "object") return { found: false, added: false };
       let added = false;
-      for (const token of Array.isArray(parsed.d) ? parsed.d : []) {
-        if (typeof token !== "string" || !token) continue;
-        if (!openWithinDynamicDirectClasses.has(token)) {
-          openWithinDynamicDirectClasses.add(token);
-          added = true;
-        }
-        if (!openWithinDynamicAncestorClasses.has(token)) {
-          openWithinDynamicAncestorClasses.add(token);
-          added = true;
-        }
-      }
       for (const token of Array.isArray(parsed.a) ? parsed.a : []) {
         if (typeof token !== "string" || !token) continue;
         if (!openWithinDynamicAncestorClasses.has(token)) {
@@ -2263,6 +2222,13 @@
       if (mutation.type === "attributes") {
         if (
           mutation.attributeName === "data-state"
+          || mutation.attributeName === "aria-modal"
+          || mutation.attributeName == null
+        ) {
+          if (target) syncActiveModalElement(target);
+        }
+        if (
+          mutation.attributeName === "data-state"
           || (
             mutation.attributeName == null
             && target
@@ -2327,7 +2293,7 @@
     );
   const openStateMutationOptions = {
     attributes: true,
-    attributeFilter: ["data-state"],
+    attributeFilter: ["data-state", "aria-modal"],
     childList: true,
     subtree: true,
   };

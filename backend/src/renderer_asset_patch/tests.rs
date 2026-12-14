@@ -195,7 +195,7 @@ async fn stalled_startup_page_enable_never_blocks_fetch_source_gate_patching() {
     service
         .reply(
             &body,
-            json!({ "body": "codex-message-from-view old.sendMessageFromView Failed to send message from view" }),
+            json!({ "body": "Desktop host did not provide its AppServerManager service" }),
         )
         .await;
     let evaluate = service.expect("Runtime.evaluate").await;
@@ -312,8 +312,7 @@ async fn misses_patch_in_the_page_and_hits_fulfill_from_cache() {
         .await;
 
     let url = "app://-/assets/348410.f0081c7d18.js";
-    let asset_body =
-        "codex-message-from-view old.sendMessageFromView Failed to send message from view";
+    let asset_body = "Desktop host did not provide its AppServerManager service";
     service.send(paused("s1", "r1", url, false)).await;
     let intercept = service.expect("Fetch.continueRequest").await;
     assert_eq!(intercept["params"]["interceptResponse"], true);
@@ -404,7 +403,7 @@ async fn failed_evaluation_passes_the_original_response_through_uncached() {
     service
         .reply(
             &body,
-            json!({ "body": "codex-message-from-view old.sendMessageFromView Failed to send message from view" }),
+            json!({ "body": "Desktop host did not provide its AppServerManager service" }),
         )
         .await;
     let evaluate = service.expect("Runtime.evaluate").await;
@@ -437,8 +436,7 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service.attach_page("s1", "main", "", true).await;
     let _ = service.expect("Runtime.runIfWaitingForDebugger").await;
 
-    let body_text =
-        "codex-message-from-view old.sendMessageFromView Failed to send message from view";
+    let body_text = "Desktop host did not provide its AppServerManager service";
     let url1 = "app://-/assets/async/111111.aaaaaaaa.js";
     service.send(paused("s1", "r1", url1, true)).await;
     let b1 = service.expect("Fetch.getResponseBody").await;
@@ -598,7 +596,7 @@ async fn cold_responses_and_cached_requests_share_slots_without_holding_idle_per
     service
         .reply(
             &body,
-            json!({ "body": "codex-message-from-view old.sendMessageFromView Failed to send message from view" }),
+            json!({ "body": "Desktop host did not provide its AppServerManager service" }),
         )
         .await;
     let evaluate = service.expect("Runtime.evaluate").await;
@@ -752,11 +750,8 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(matcher.matches(".appServices.customAvatars.load() \"custom-avatars\""));
     assert!(matcher.matches("bluetooth_signal_ready hands_free Microphone input ended"));
 
-    // 26.1123 与 26.1201.41126 双版本面包屑锚点及新增 3 条 Issue 规则（#65144 / #65908）前置字面量校验。
+    // 面包屑锚点与 Issue 规则（#65144 / #65908 / #67514 / #67317）前置字面量校验。
     assert!(!matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom"));
-    assert!(
-        matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom paddingInlineEnd")
-    );
     assert!(
         matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom \"--path-width\"")
     );
@@ -766,10 +761,21 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     );
     assert!(!matcher.matches("workedCompletedAtMs: finalAssistantStartedAtMs:"));
     assert!(matcher.matches("workedCompletedAtMs: finalAssistantStartedAtMs: \"worked-for\""));
-    assert!(!matcher.matches("{isTurnInProgress: .phase==null&&"));
-    assert!(matcher.matches("{isTurnInProgress: .phase==null&& .requestUserInputAsync==null"));
+    assert!(!matcher.matches("{isTurnInProgress: .requestUserInputAsync"));
+    assert!(matcher.matches("{isTurnInProgress: assistantItem: .requestUserInputAsync"));
+    assert!(matcher.matches("CheckoutPersonalWebviewHost isPrewarm:!0"));
+    assert!(matcher.matches("\"renderer_workload_snapshot\" .collectAppStateSnapshot("));
+    assert!(matcher.matches("desktopApplication?.setFeatures( browserUseTinysky: nodeReplEnforceModelCheck: deferCuaTools:"));
+    assert!(!matcher.matches("\"transcript.flushMeasuredHeights\" new ResizeObserver("));
+    assert!(matcher.matches("\"transcript.flushMeasuredHeights\" case\"latest-turn-follow-content\": new ResizeObserver("));
+    assert!(!matcher.matches("\"subscribe-live-query\" \"git-live-query-failed\""));
+    assert!(
+        matcher.matches(
+            "\"subscribe-live-query\" \"git-live-query-updated\" \"git-live-query-failed\""
+        )
+    );
 
-    // 26.1204.51411 无 isCustomModelProvider 时的模型目录规则与 #66663 前台会话已读规则校验。
+    // 模型目录规则、#66663 前台会话已读规则及 CSS 模态规则校验。
     assert!(!matcher.matches("includeUltraReasoningEffort: teamCatalog:"));
     assert!(matcher.matches("includeUltraReasoningEffort: teamCatalog: 1186680773"));
     assert!(!matcher.matches("chatGptConversationQueryById$ isTranscriptVisible:"));
@@ -785,6 +791,10 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(matcher.matches_asset(
         "app://-/assets/e77f816560c6.css",
         ".g:has([data-state=open]){}"
+    ));
+    assert!(matcher.matches_asset(
+        "app://-/assets/edfeaecba0db.css",
+        "body:has(dialog:modal,[aria-modal=true]:not([data-state=closed])){}"
     ));
     assert!(!matcher.matches_asset(
         "app://-/assets/e77f816560c6.css",

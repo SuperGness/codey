@@ -379,8 +379,7 @@ test("harvests pre-patched open-within classes from :root metadata without walki
     },
   });
   const encodedMeta = encodeURIComponent(JSON.stringify({
-    d: ["customMetaGroup"],
-    a: ["has-meta-any"],
+    a: ["customMetaGroup", "has-meta-any"],
     b: ["has-meta-button"],
   }));
   let earlierRuleReads = 0;
@@ -425,6 +424,50 @@ test("harvests pre-patched open-within classes from :root metadata without walki
   assert.equal(card.getAttribute("data-codey-open-within"), "");
   assert.equal(anyHost.getAttribute("data-codey-open-within"), "");
   assert.equal(btnHost.getAttribute("data-codey-open-within"), "");
+});
+
+test("rewrites modal :has([aria-modal=true]:not([data-state=closed])) CSS and syncs data-codey-active-modal", () => {
+  const head = new FakeElement("head");
+  const modalLink = head.appendChild(new FakeElement("link", {
+    attributes: {
+      rel: "stylesheet",
+      href: "app://-/assets/async/edfeaecba0db.css",
+    },
+  }));
+  const modalSheet = {
+    ownerNode: modalLink,
+    disabled: false,
+    cssRules: [
+      {
+        selectorText: "body:has(dialog:modal,[aria-modal=true]:not([data-state=closed])) .reopen-H8WhBg:popover-open",
+        cssText: "body:has(dialog:modal,[aria-modal=true]:not([data-state=closed])) .reopen-H8WhBg:popover-open { display: none; }",
+      },
+    ],
+  };
+  const runtime = createRuntime({ styleSheets: [modalSheet] });
+  const replacementStyle = head.children.find(
+    (child) => child.tagName === "STYLE" && child.getAttribute("data-codey-open-state-patched") === "true",
+  );
+  assert.ok(replacementStyle);
+  assert.match(replacementStyle.textContent, /body:has\(dialog:modal,\[data-codey-active-modal\]\)/);
+
+  const modal = runtime.documentElement.appendChild(new FakeElement("div", {
+    attributes: { "aria-modal": "true", "data-state": "open" },
+  }));
+  runtime.bootstrap.handler([{ type: "childList", target: runtime.documentElement, addedNodes: [modal], removedNodes: [] }]);
+  assert.equal(modal.getAttribute("data-codey-active-modal"), "");
+
+  modal.setAttribute("data-state", "closed");
+  runtime.bootstrap.handler([attributeMutation(modal, "data-state")]);
+  assert.equal(modal.hasAttribute("data-codey-active-modal"), false);
+
+  modal.setAttribute("data-state", "open");
+  runtime.bootstrap.handler([attributeMutation(modal, "data-state")]);
+  assert.equal(modal.getAttribute("data-codey-active-modal"), "");
+
+  modal.setAttribute("aria-modal", "false");
+  runtime.bootstrap.handler([attributeMutation(modal, "aria-modal")]);
+  assert.equal(modal.hasAttribute("data-codey-active-modal"), false);
 });
 
 const mountAccountUsageSidebar = (runtime) => {

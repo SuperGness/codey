@@ -1338,12 +1338,14 @@ test("repeated scans fast-path an already mounted rail button without layout rea
 test("mounts usage into the sidebar footer container Codex renders itself", async () => {
   const visibleHeader = new FakeElement("header", { right: 1200 });
   const sidebarRoot = new FakeElement("div", { right: 320, width: 320, height: 800 });
+  sidebarRoot.setAttribute("data-sidebar-navigation-root", "");
   const sidebarContents = new FakeElement("div", { right: 320, width: 320, height: 800 });
   const sidebarNavigation = new FakeElement("nav", { right: 320, width: 320, height: 720 });
   const sidebarScroll = new FakeElement("div", { right: 320, width: 320, height: 620 });
   sidebarScroll.setAttribute("data-app-action-sidebar-scroll", "");
   sidebarNavigation.appendChild(sidebarScroll);
   const footerSlot = new FakeElement("div", { right: 320, width: 320, height: 0, top: 800 });
+  footerSlot.setAttribute("class", "shrink-0");
   const codexFooterContent = new FakeElement("div", { right: 320, width: 320, height: 0, top: 800 });
   footerSlot.appendChild(codexFooterContent);
   sidebarContents.append(sidebarNavigation, footerSlot);
@@ -1403,9 +1405,10 @@ test("mounts usage into the sidebar footer container Codex renders itself", asyn
     dispatchEvent() {},
     getComputedStyle: (element) => ({
       display: element.visible ? "flex" : "none",
-      position: element === footerSlot ? "absolute" : "static",
+      flexShrink: element === footerSlot ? "0" : "1",
+      position: "static",
       visibility: element.visible ? "visible" : "hidden",
-      bottom: element === footerSlot ? "0px" : "auto",
+      bottom: "auto",
     }),
     innerHeight: 800,
     innerWidth: 1200,

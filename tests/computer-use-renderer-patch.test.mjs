@@ -33,7 +33,7 @@ const availabilityFixture = `function evaluateComputerUse({
 }
 `;
 
-// Mirrors Codex 26.1120 gj() electron-desktop-features-changed dispatcher.
+// Mirrors Codex 26.1209 desktopApplication.setFeatures dispatcher.
 const desktopFeaturesFixture = `function syncDesktopFeatures({
   statsigLoading = false,
   chromeGateSettled = false,
@@ -45,16 +45,17 @@ const desktopFeaturesFixture = `function syncDesktopFeatures({
   enforceModelCheck = true,
 } = {}) {
   const dispatched = [];
-  const t9 = { O1: { dispatchMessage(channel, payload) { dispatched.push({ channel, payload }); } } };
-  let o = statsigLoading, c = chromeGateSettled;
-  let eo = { isLoading: false, available: false, allowed: true, reason: "statsig-disabled" };
-  let ec = { isLoading: false, available: false, allowed: true, reason: chromeReason };
-  let ed = { isLoading: computerUseLoading, available: computerUseAvailable, reason: computerUseAvailable ? "available" : "disabled" };
-  let ey = { isLoading: false, available: false };
-  let ex = { isLoading: false, available: false, reason: "unavailable" };
-  let z = "unavailable", D = { status: "allowed" }, eB = { status: "allowed" }, eH = { status: "allowed" };
-  let f = false, m = deferCua, Q = tinysky, eI = false, eg = false, ev = enforceModelCheck;
-  o||eo.isLoading||ec.isLoading||!c&&"statsig-disabled"===ec.reason||ed.isLoading||ey.isLoading||ex.isLoading||"loading"===z||"loading"===D.status||"loading"===eB.status||"loading"===eH.status||t9.O1.dispatchMessage("electron-desktop-features-changed",{deferCodexAppTools:f,deferCuaTools:m,inAppBrowserUse:eo.available,browserUseTinysky:Q,computerUse:ed.available,computerAudio:ed.available&&eI,computerUseAutoInstall:eg,nodeReplEnforceModelCheck:ev,messages:ey.available});
+  const n_ = { r(v) { return v; } };
+  const m = { appServices: { desktopApplication: { setFeatures(payload) { dispatched.push({ payload }); } } } };
+  let u = statsigLoading, c = chromeGateSettled;
+  let eb = { isLoading: false, available: false, allowed: true, reason: "statsig-disabled" };
+  let ex = { isLoading: false, available: false, allowed: true, reason: chromeReason };
+  let eI = { isLoading: computerUseLoading, available: computerUseAvailable, reason: computerUseAvailable ? "available" : "disabled" };
+  let eP = { isLoading: false, available: false };
+  let eT = { isLoading: false, available: false, reason: "unavailable" };
+  let X = "unavailable", q = { status: "allowed" }, eJ = { status: "allowed" }, e0 = { status: "allowed" };
+  let f = false, dC = deferCua, Q = tinysky, eK = false, eg = false, ev = enforceModelCheck;
+  u||eb.isLoading||ex.isLoading||!c&&"statsig-disabled"===ex.reason||eI.isLoading||eP.isLoading||eT.isLoading||"loading"===X||"loading"===q.status||"loading"===eJ.status||"loading"===e0.status||((0,n_.r)(m.appServices?.desktopApplication?.setFeatures({deferCodexAppTools:f,deferCuaTools:dC,inAppBrowserUse:eb.available,browserUseTinysky:Q,computerUse:eI.available,computerAudio:eI.available&&eK,computerUseAutoInstall:eg,nodeReplEnforceModelCheck:ev,messages:eP.available})));
   return dispatched;
 }
 `;
@@ -130,7 +131,6 @@ test("desktop features sync dispatches offline and enables cua_repl for third-pa
     enforceModelCheck: true,
   });
   assert.equal(offlineDispatched.length, 1);
-  assert.equal(offlineDispatched[0].channel, "electron-desktop-features-changed");
   assert.equal(offlineDispatched[0].payload.computerUse, true);
   assert.equal(offlineDispatched[0].payload.browserUseTinysky, true);
   assert.equal(offlineDispatched[0].payload.deferCuaTools, false);
