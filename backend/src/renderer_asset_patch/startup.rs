@@ -15,7 +15,21 @@ const INTRO: &[u8] = include_bytes!("../../resources/startup-animation/intro.mp4
 const LOOP: &[u8] = include_bytes!("../../resources/startup-animation/loop.mp4");
 
 pub(super) fn accepts_target_url(url: &str) -> bool {
-    url.is_empty() || url == "about:blank" || url == DOCUMENT_URL
+    if url.is_empty() || url == "about:blank" {
+        return true;
+    }
+    let without_fragment = url.split('#').next().unwrap_or_default();
+    let (base, query) = match without_fragment.split_once('?') {
+        Some((base, query)) => (base, query),
+        None => (without_fragment, ""),
+    };
+    if base != DOCUMENT_URL {
+        return false;
+    }
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .all(|part| part.split('=').next() == Some("restoreLastRoute"))
 }
 
 pub(super) fn asset_pattern() -> Value {
@@ -153,5 +167,31 @@ mod tests {
         assert!(
             asset_response(&format!("{ASSET_PREFIX}other.mp4"), &request("bytes=0-")).is_none()
         );
+    }
+
+    #[test]
+    fn accepts_primary_startup_urls_with_restore_last_route_and_rejects_auxiliary_windows() {
+        for url in [
+            "",
+            "about:blank",
+            "app://-/index.html",
+            "app://-/index.html?restoreLastRoute=1",
+            "app://-/index.html?restoreLastRoute=on-focus",
+            "app://-/index.html?restoreLastRoute=1#frag",
+        ] {
+            assert!(accepts_target_url(url), "expected startup player for {url}");
+        }
+        for url in [
+            "app://-/index.html?initialRoute=%2Fglobal-dictation",
+            "app://-/index.html?initialRoute=%2Fspotlight",
+            "app://-/index.html?desktopSwitch=1",
+            "app://-/index.html?restoreLastRoute=1&desktopSwitch=1",
+            "app://-/detached-window.html",
+        ] {
+            assert!(
+                !accepts_target_url(url),
+                "expected startup player skip for {url}"
+            );
+        }
     }
 }

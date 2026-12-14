@@ -148,6 +148,28 @@ async fn startup_animation_resumes_the_page_before_registering_the_player() {
         .reply(&script, json!({ "identifier": "startup" }))
         .await;
 
+    service
+        .attach_page(
+            "restore-session",
+            "restore-main",
+            "app://-/index.html?restoreLastRoute=1",
+            true,
+        )
+        .await;
+    let restore_resume = service.expect("Runtime.runIfWaitingForDebugger").await;
+    assert_eq!(restore_resume["sessionId"], "restore-session");
+    let restore_page_enable = service.expect("Page.enable").await;
+    assert_eq!(restore_page_enable["sessionId"], "restore-session");
+    service.reply(&restore_page_enable, json!({})).await;
+    let restore_script = service
+        .expect("Page.addScriptToEvaluateOnNewDocument")
+        .await;
+    assert_eq!(restore_script["sessionId"], "restore-session");
+    assert_eq!(restore_script["params"]["worldName"], "codey-startup");
+    service
+        .reply(&restore_script, json!({ "identifier": "startup-restore" }))
+        .await;
+
     service.finish().await;
 }
 

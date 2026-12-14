@@ -1656,3 +1656,109 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
 
   assert.deepEqual(logs, []);
 });
+
+test("startup_player mounts custom video on restoreLastRoute primary URLs and skips auxiliary windows", async () => {
+  const fs = await import("node:fs/promises");
+  const script = await fs.readFile(
+    new URL("../backend/src/renderer_asset_patch/startup_player.js", import.meta.url),
+    "utf8",
+  );
+  const runFor = (href, { desktopSwitchStatus } = {}) => {
+    const url = new URL(href);
+    const appended = [];
+    const storage = new Map();
+    const loader = {
+      dataset: {},
+      matches: () => false,
+      querySelector: (sel) => (
+        sel === ":scope > .startup-loader__logo" || sel === ":scope > .startup-loader__status[hidden]"
+          ? {}
+          : null
+      ),
+      append(...nodes) { appended.push(...nodes); },
+    };
+    const root = { id: "root" };
+    const documentElement = {
+      dataset: desktopSwitchStatus != null ? { desktopSwitchStatus } : {},
+    };
+    const makeEl = (tag) => ({
+      tagName: tag.toUpperCase(),
+      className: "",
+      style: {},
+      isConnected: true,
+      children: [],
+      setAttribute() {},
+      removeAttribute() {},
+      addEventListener() {},
+      removeEventListener() {},
+      append(...nodes) { this.children.push(...nodes); },
+      remove() {},
+      pause() {},
+      load() {},
+    });
+    const ctx = {
+      URL,
+      URLSearchParams,
+      location: {
+        href: url.href,
+        protocol: url.protocol,
+        host: url.host,
+        pathname: url.pathname,
+        search: url.search,
+      },
+      performance: { getEntriesByType: () => [{ type: "navigate" }] },
+      sessionStorage: {
+        getItem: (k) => storage.get(k) ?? null,
+        setItem: (k, v) => storage.set(k, String(v)),
+      },
+      matchMedia: () => ({ matches: false }),
+      MutationObserver: class { observe() {} disconnect() {} },
+      HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame() {},
+      document: {
+        readyState: "interactive",
+        hidden: false,
+        documentElement,
+        body: {},
+        getElementById: (id) => (id === "root" ? root : null),
+        querySelector: (sel) => (sel.includes(".startup-loader") ? loader : null),
+        createElement: makeEl,
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    ctx.window = ctx;
+    ctx.top = ctx;
+    vm.runInNewContext(script, ctx);
+    const stage = appended.find((node) => node.className === "codey-startup-video");
+    return {
+      mounted: Boolean(stage),
+      srcs: stage ? stage.children.map((v) => v.src) : [],
+    };
+  };
+
+  for (const href of [
+    "app://-/index.html",
+    "app://-/index.html?restoreLastRoute=1",
+    "app://-/index.html?restoreLastRoute=on-focus",
+  ]) {
+    const res = runFor(href);
+    assert.equal(res.mounted, true, `expected startup video for ${href}`);
+    assert.deepEqual(res.srcs, [
+      "app://-/__codey-startup/intro.mp4",
+      "app://-/__codey-startup/loop.mp4",
+    ]);
+  }
+  for (const [href, opts] of [
+    ["app://-/index.html?initialRoute=%2Fspotlight", {}],
+    ["app://-/index.html?desktopSwitch=1", {}],
+    ["app://-/index.html?restoreLastRoute=1", { desktopSwitchStatus: "Switching..." }],
+    ["app://-/detached-window.html", {}],
+  ]) {
+    const res = runFor(href, opts);
+    assert.equal(res.mounted, false, `expected startup video skip for ${href}`);
+  }
+});

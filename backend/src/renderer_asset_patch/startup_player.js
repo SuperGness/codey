@@ -1,7 +1,21 @@
 (() => {
+  const isPrimaryStartupLocation = () => {
+    if (
+      location.protocol !== "app:" ||
+      location.host !== "-" ||
+      location.pathname !== "/index.html" ||
+      document.documentElement?.dataset?.desktopSwitchStatus != null
+    ) {
+      return false;
+    }
+    for (const key of new URLSearchParams(location.search).keys()) {
+      if (key !== "restoreLastRoute") return false;
+    }
+    return true;
+  };
   if (
     window !== window.top ||
-    location.href !== "app://-/index.html" ||
+    !isPrimaryStartupLocation() ||
     performance.getEntriesByType("navigation")[0]?.type === "reload"
   ) return;
 
@@ -16,6 +30,7 @@
     if (
       !root || !loader ||
       loader.matches(".desktop-switch-loader") ||
+      document.documentElement?.dataset?.desktopSwitchStatus != null ||
       !loader.querySelector(":scope > .startup-loader__logo") ||
       !loader.querySelector(":scope > .startup-loader__status[hidden]")
     ) return false;
