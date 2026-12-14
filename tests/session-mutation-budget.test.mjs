@@ -712,7 +712,6 @@ test("the mutation observer watches identity attributes and excludes display-onl
     "data-message-author-role",
     "data-testid",
     "data-above-composer-conversation-id",
-    "data-conversation-id",
     "data-app-action-sidebar-thread-id",
   ]) {
     assert.equal(filter.includes(attribute), true, `missing ${attribute}`);

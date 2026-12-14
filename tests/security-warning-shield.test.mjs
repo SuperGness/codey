@@ -369,7 +369,7 @@ test("keeps a warning portal nested in a conversation turn eligible", async () =
   turn.setAttribute("data-turn-key", "turn-1");
   const host = turn.appendChild(new FakeElement("div"));
   const portal = host.appendChild(new FakeElement("section"));
-  portal.setAttribute("data-radix-portal", "true");
+  portal.setAttribute("data-radix-popper-content-wrapper", "true");
   portal.textContent = "Full access is on ChatGPT can edit any file without your approval and increases the risk of data loss.";
   portal.appendChild(new FakeElement("button", "Don’t show again"));
 
@@ -393,7 +393,7 @@ test("dismisses a mounted turn portal when its action button arrives late", asyn
   const turn = runtime.body.appendChild(new FakeElement("section"));
   turn.setAttribute("data-turn-key", "turn-1");
   const portal = turn.appendChild(new FakeElement("div"));
-  portal.setAttribute("data-radix-portal", "true");
+  portal.setAttribute("data-radix-popper-content-wrapper", "true");
   const title = portal.appendChild(new FakeElement(
     "h2",
     "Full access is on ChatGPT can edit any file without your approval and increases the risk of data loss.",
@@ -430,7 +430,7 @@ test("dismisses a mounted turn portal when its warning text arrives late", async
   const turn = runtime.body.appendChild(new FakeElement("section"));
   turn.setAttribute("data-turn-key", "turn-1");
   const portal = turn.appendChild(new FakeElement("div"));
-  portal.setAttribute("data-radix-portal", "true");
+  portal.setAttribute("data-radix-popper-content-wrapper", "true");
   const button = portal.appendChild(
     new FakeElement("button", "Don’t show again"),
   );
@@ -465,7 +465,7 @@ test("keeps unrelated turn portal child insertions ignored", async () => {
   const turn = runtime.body.appendChild(new FakeElement("section"));
   turn.setAttribute("data-turn-key", "turn-1");
   const portal = turn.appendChild(new FakeElement("div"));
-  portal.setAttribute("data-radix-portal", "true");
+  portal.setAttribute("data-radix-popper-content-wrapper", "true");
   const before = runtime.window.__codeySecurityWarningShield.snapshot();
 
   runtime.mutationCallback([{

@@ -25,7 +25,8 @@
     "codex.commandDescription.notchVoice",
     "codex.commandMenu.miniPetSearchAlias",
     "codex.localConversation.remoteHostedPip.sendToPet",
-    "desktop.remoteHostedPIP.sendToPetControlTooltip",
+    "notchVoice",
+    "openAvatarOverlay",
     "petOverlay.hideMini",
     "petOverlay.closeMini",
   ]);
@@ -41,9 +42,7 @@
     "composer.petOverlaySlashCommand.",
     "petOverlay.",
     "pets.install.",
-    "petLab.",
     "chatgpt.shared_pet.",
-    "chatgpt.codex_mode.empty_state.pet_selection.",
     "chatgpt.tpp.work_preview.card_upsell.create_pet.",
   ];
   // Guard against matching file names such as `pets.ts` or `petOverlay.tsx`
@@ -52,36 +51,26 @@
   // Matches dotted Codex intl keys for pet/mini overlay controls at strict dot
   // or camelCase boundaries so model IDs (e.g. "gpt-5.4-mini", "o4-mini") and
   // unrelated settings or shared avatar controls never match.
-  const semanticPetControlIdPattern = /^(?:(?:[a-z][a-zA-Z0-9_-]*\.)*(?:petOverlay(?:[A-Z][a-zA-Z0-9_-]*)?|miniOverlay(?:[A-Z][a-zA-Z0-9_-]*)?|petLab|sendToPet(?:[A-Z][a-zA-Z0-9_-]*)?|alwaysSendToMini|miniAndPets|miniPet[A-Z][a-zA-Z0-9_-]*|(?:show|hide|wake|tuckAway|close|open|toggle)(?:Pet|Mini)(?:Overlay)?(?:[A-Z][a-zA-Z0-9_-]*)?|shared_pet|create_pet|choose_pet|pet_selection)(?:\.[a-zA-Z0-9_-]+)*|(?:settings|codex|composer|desktop|restricted|chatgpt)(?:\.[a-zA-Z0-9_-]+)*\.pets(?:\.[a-zA-Z0-9_-]+)*)$/;
+  const semanticPetControlIdPattern = /^(?:(?:[a-z][a-zA-Z0-9_-]*\.)*(?:petOverlay(?:[A-Z][a-zA-Z0-9_-]*)?|miniOverlay(?:[A-Z][a-zA-Z0-9_-]*)?|sendToPet(?:[A-Z][a-zA-Z0-9_-]*)?|alwaysSendToMini|miniAndPets|miniPet[A-Z][a-zA-Z0-9_-]*|(?:show|hide|wake|tuckAway|close|open|toggle)(?:Pet|Mini)(?:Overlay)?(?:[A-Z][a-zA-Z0-9_-]*)?|shared_pet|create_pet|choose_pet)(?:\.[a-zA-Z0-9_-]+)*|(?:settings|codex|composer|desktop|restricted|chatgpt)(?:\.[a-zA-Z0-9_-]+)*\.pets(?:\.[a-zA-Z0-9_-]+)*)$/;
   // Exact-match only: matching "mini" as a substring would also hide model
   // options such as "GPT-5.4-Mini" in the model picker.
   const petControlLabels = [
-    "pet", "pets", "wake pet", "show pet", "tuck away pet", "hide pet",
-    "send to pet", "create pet",
-    "refresh custom pets", "create your own pet", "open custom pets folder",
-    "pet wake or tuck away the desktop pet",
-    "宠物", "唤醒宠物", "显示宠物", "收起宠物", "隐藏宠物",
-    "刷新自定义宠物", "创建自己的宠物", "打开自定义宠物文件夹",
-    "智能伙伴", "唤醒智能伙伴", "显示智能伙伴", "收起智能伙伴", "隐藏智能伙伴",
+    "pet", "pets", "show pet", "hide pet", "send to pet", "create pet", "create your own pet",
+    "宠物", "智能伙伴", "显示智能伙伴", "隐藏智能伙伴",
     "创建智能伙伴", "创建你的专属智能伙伴", "自定义智能伙伴",
-    "发送给智能伙伴", "将画中画发送至智能伙伴",
-    "唤醒或收起桌面智能伙伴", "智能伙伴 唤醒或收起桌面智能伙伴",
-    "寵物", "喚醒寵物", "顯示寵物", "收起寵物", "隱藏寵物",
-    "重新整理自訂寵物", "建立自己的寵物", "開啟自訂寵物資料夾",
-    "建立寵物", "建立你的專屬寵物", "自訂寵物", "傳送至寵物", "將子母畫面傳送至寵物",
-    "喚醒或收起桌面寵物", "寵物 喚醒或收起桌面寵物",
-    "智能拍檔", "喚醒智能拍檔", "顯示智能拍檔", "收起智能拍檔", "隱藏智能拍檔",
+    "发送给智能伙伴", "将画中画发送至智能伙伴", "唤醒或收起桌面智能伙伴",
+    "寵物", "顯示寵物", "隱藏寵物", "建立寵物", "建立你的專屬寵物", "自訂寵物",
+    "傳送至寵物", "將子母畫面傳送至寵物", "喚醒或收起桌面寵物",
+    "智能拍檔", "顯示智能拍檔", "隱藏智能拍檔",
     "建立智能拍檔", "建立你的專屬智能拍檔", "自訂智能拍檔",
-    "傳送至智能拍檔", "將畫中畫傳送至智能拍檔",
-    "喚醒或收起桌面智能拍檔", "智能拍檔 喚醒或收起桌面智能拍檔",
+    "傳送至智能拍檔", "將畫中畫傳送至智能拍檔", "喚醒或收起桌面智能拍檔",
+    "智慧精靈", "建立智慧精靈", "建立你的專屬智慧精靈", "自訂智慧精靈",
+    "選擇工作模式的智慧精靈", "領養這隻智慧精靈",
     "mini", "minis", "mini & pets", "wake mini", "show mini", "tuck away mini", "hide mini", "close mini",
-    "refresh custom minis", "create your own mini", "open custom minis folder",
-    "迷你", "唤醒 Mini", "显示 Mini", "收起 Mini", "隐藏 Mini", "关闭 Mini",
-    "刷新自定义 Mini", "创建自己的 Mini", "打开自定义 Mini 文件夹",
-    "迷你界面", "唤醒迷你界面", "显示迷你界面", "收起迷你界面", "隐藏迷你界面", "关闭迷你界面",
-    "迷你界面和智能伙伴",
-    "喚醒 Mini", "顯示 Mini", "收起 Mini", "隱藏 Mini", "關閉 Mini",
-    "重新整理自訂 Mini", "建立自己的 Mini", "開啟自訂 Mini 資料夾",
+    "voice in mini", "在 mini 中使用语音", "mini 中的聲音", "迷你介面中的語音",
+    "迷你", "唤醒 Mini", "收起 Mini", "关闭 Mini",
+    "迷你界面", "显示迷你界面", "隐藏迷你界面", "迷你界面和智能伙伴",
+    "喚醒 Mini", "顯示 Mini", "隱藏 Mini", "關閉 Mini",
     "迷你介面", "喚醒迷你介面", "顯示迷你介面", "收起迷你介面", "隱藏迷你介面", "關閉迷你介面",
     "迷你介面與寵物", "迷你介面與智能拍檔",
   ];
@@ -109,10 +98,32 @@
     return internals.map((internal) => internal?.memoizedProps ?? internal);
   };
 
+  const optionPrimaryLabel = (control) => {
+    if (control.getAttribute?.("role") !== "option") return "";
+    const stack = [...(control.children || [])].reverse();
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      const children = node.children;
+      if (children && children.length > 0) {
+        for (let index = children.length - 1; index >= 0; index -= 1) {
+          stack.push(children[index]);
+        }
+        continue;
+      }
+      const text = String(node.textContent || "").replace(/\s+/g, " ").trim();
+      if (text) return text;
+    }
+    return "";
+  };
+
   const isPetControl = (control) => {
     if (!(control instanceof HTMLElement)) return false;
     const descriptor = window.__codeyMutationDispatcher.controlDescriptor(control);
-    if (fallbackLabelPattern.test(descriptor)) return true;
+    if (
+      fallbackLabelPattern.test(descriptor)
+      || fallbackLabelPattern.test(optionPrimaryLabel(control))
+    ) return true;
 
     const payloads = reactPayloadSnapshot(control);
     if (payloads.length === 0) return false;

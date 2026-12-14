@@ -28,8 +28,7 @@
   const riskPatterns = [
     /without your approval/i,
     /risk of data loss/i,
-    /without asking/i,
-    /(?:无需|未经)你的?批准|無須(?:你的核准|經你批准)/,
+    /无需你的?批准|無須(?:你的核准|經你批准)/,
     /数据丢失|資料遺失/,
   ];
   const conversationTurnSelector = "[data-turn-key]";
@@ -44,8 +43,8 @@
     "[data-app-action-sidebar-section]",
     "[data-app-action-sidebar-thread-row]",
     "[data-app-action-sidebar-project-row]",
-    "[data-radix-portal]",
-    "[data-portal]",
+    "[data-above-composer-portal]",
+    "[data-radix-popper-content-wrapper]",
   ].join(", ");
   let enabled = false;
   let scanTimer = 0;
@@ -223,7 +222,7 @@
       return false;
     }
     const targetSurface = target.closest?.(warningSurfaceSelector);
-    const targetPortal = target.closest?.("[data-radix-portal], [data-portal]");
+    const targetPortal = target.closest?.("[data-above-composer-portal], [data-radix-popper-content-wrapper]");
     if (
       targetSurface
       && (
@@ -516,7 +515,7 @@
           : mutation.target?.parentElement;
         if (shouldSkipMountedTurnMutation(mutation, target)) continue;
         const targetSurface = target?.closest?.(warningSurfaceSelector);
-        const targetPortal = target?.closest?.("[data-radix-portal], [data-portal]");
+        const targetPortal = target?.closest?.("[data-above-composer-portal], [data-radix-popper-content-wrapper]");
         if (
           targetSurface
           && targetPortal

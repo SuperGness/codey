@@ -24,7 +24,6 @@
   const scanDelayMs = 250;
   const repositionDelayMs = 100;
   const composerAnchorSelector = "[data-above-composer-conversation-id]";
-  const conversationFallbackAttribute = "data-conversation-id";
   const prosemirrorSelector = ".ProseMirror";
   const composerCandidateSelector =
     ".ProseMirror[contenteditable='true'], [contenteditable='true'], [role='textbox']";
@@ -441,28 +440,7 @@
     if (navigationTarget === "permissions") {
       return 10_000_000 + proximityScore;
     }
-    if (
-      navigationTarget ||
-      control.hasAttribute?.("data-model-picker-view-toggle") ||
-      control.matches?.("[data-model-picker-view-toggle]")
-    ) {
-      return Number.NEGATIVE_INFINITY;
-    }
-    const descriptor = controlDescriptor(control);
-    const visibleText = (typeof control.textContent === "string" ? control.textContent : "")
-      .replace(/\s+/g, " ")
-      .trim();
-    const hasAccessHint =
-      /(^|[^a-z])(permissions?|approvals?|approve|full access|read.only)([^a-z]|$)|权限|權限|存取權|审批|批准|核准|完全访问|完全存取|只读|唯讀/i.test(
-        descriptor,
-      );
-    const hasModeLabel = /^(default|custom|默认|預設|自定义|自訂)$/i.test(
-      visibleText,
-    );
-    if (!hasAccessHint && !hasModeLabel) {
-      return Number.NEGATIVE_INFINITY;
-    }
-    return (hasAccessHint ? 1_000_000 : 0) + proximityScore;
+    return Number.NEGATIVE_INFINITY;
   };
 
   const findAccessInsertionTarget = (
@@ -646,9 +624,7 @@
           : null;
       }
     }
-    const fallbackOwner = element.closest?.(`[${conversationFallbackAttribute}]`);
-    const fallbackId = fallbackOwner?.getAttribute?.(conversationFallbackAttribute);
-    return typeof fallbackId === "string" && fallbackId ? fallbackId : null;
+    return null;
   };
 
   const currentLocationKey = () =>
@@ -997,8 +973,7 @@
     if (nodeInsideComposerRegion(mutation?.target)) return true;
     if (
       mutation?.type === "attributes" &&
-      (mutation.attributeName === "data-above-composer-conversation-id" ||
-        mutation.attributeName === conversationFallbackAttribute)
+      mutation.attributeName === "data-above-composer-conversation-id"
     ) {
       return true;
     }
@@ -1078,8 +1053,7 @@
       }
       if (
         mutation.type === "attributes" &&
-        (mutation.attributeName === "data-above-composer-conversation-id" ||
-          mutation.attributeName === conversationFallbackAttribute)
+        mutation.attributeName === "data-above-composer-conversation-id"
       ) {
         conversationChanged = true;
         continue;
@@ -1102,7 +1076,6 @@
       "class",
       "contenteditable",
       "data-above-composer-conversation-id",
-      conversationFallbackAttribute,
       "disabled",
       "hidden",
       "readonly",
@@ -1120,7 +1093,6 @@
       "aria-hidden",
       "contenteditable",
       "data-above-composer-conversation-id",
-      conversationFallbackAttribute,
       "disabled",
       "hidden",
       "readonly",

@@ -549,41 +549,54 @@ test("ignores streaming child churn and visibility flips inside conversation tur
   }
 });
 
-for (const attribute of ["data-conversation-id", "data-app-action-sidebar-thread-active"]) {
-  test(`refreshes fallback session context on ${attribute} changes`, async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const env = createEnvironment({ anchor: false, statsBySession: {
-      "conversation-1": STATS, "conversation-2": { ...STATS, totalTokens: 42 },
-    } });
-    try {
-      const marker = env.document.createElement("div");
-      if (attribute === "data-app-action-sidebar-thread-active") {
-        marker.setAttribute("data-app-action-sidebar-thread-id", "conversation-1");
-        marker.setAttribute(attribute, "true");
-      } else marker.setAttribute(attribute, "conversation-1");
-      env.scope.appendChild(marker);
-      t.mock.timers.tick(30);
-      await flushMicrotasks();
-      assert.equal(env.snapshot().sessionId, "conversation-1");
-      if (attribute === "data-app-action-sidebar-thread-active") {
-        marker.setAttribute(attribute, "false");
-        const active = env.document.createElement("div");
-        active.setAttribute("data-app-action-sidebar-thread-id", "conversation-2");
-        active.setAttribute(attribute, "true");
-        env.scope.appendChild(active);
-      } else marker.setAttribute(attribute, "conversation-2");
-      env.emitMutation([{ type: "attributes", target: marker, attributeName: attribute }]);
-      // Let the rescan finish and the immediate stats poll settle.
-      t.mock.timers.tick(120);
-      t.mock.timers.tick(40);
-      await flushMicrotasks();
-      assert.equal(env.snapshot().sessionId, "conversation-2");
-      assert.equal(env.snapshot().stats.totalTokens, 42);
-    } finally {
-      env.dispose();
-    }
+test("refreshes fallback session context on data-app-action-sidebar-thread-active changes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const env = createEnvironment({ anchor: false, statsBySession: {
+    "conversation-1": STATS, "conversation-2": { ...STATS, totalTokens: 42 },
+  } });
+  try {
+    const marker = env.document.createElement("div");
+    marker.setAttribute("data-app-action-sidebar-thread-id", "conversation-1");
+    marker.setAttribute("data-app-action-sidebar-thread-active", "true");
+    env.scope.appendChild(marker);
+    t.mock.timers.tick(30);
+    await flushMicrotasks();
+    assert.equal(env.snapshot().sessionId, "conversation-1");
+    marker.setAttribute("data-app-action-sidebar-thread-active", "false");
+    const active = env.document.createElement("div");
+    active.setAttribute("data-app-action-sidebar-thread-id", "conversation-2");
+    active.setAttribute("data-app-action-sidebar-thread-active", "true");
+    env.scope.appendChild(active);
+    env.emitMutation([{ type: "attributes", target: marker, attributeName: "data-app-action-sidebar-thread-active" }]);
+    // Let the rescan finish and the immediate stats poll settle.
+    t.mock.timers.tick(120);
+    t.mock.timers.tick(40);
+    await flushMicrotasks();
+    assert.equal(env.snapshot().sessionId, "conversation-2");
+    assert.equal(env.snapshot().stats.totalTokens, 42);
+  } finally {
+    env.dispose();
+  }
+});
+
+test("resolves /local/:id URL fallback and scopes composer bottom margin to [data-codex-composer-root]", async () => {
+  const env = createEnvironment({
+    anchor: false,
+    pathname: "/local/thread-local-9",
+    statsBySession: { "thread-local-9": STATS },
   });
-}
+  try {
+    await flushTimers(30);
+    assert.equal(env.snapshot().sessionId, "thread-local-9");
+    const style = env.document.getElementById("codey-conversation-stats-styles");
+    assert.match(
+      style.textContent,
+      /\[data-codex-composer-root\] > \[data-above-composer-conversation-id\] ~ :last-child \{ margin-bottom: 34px !important; \}/,
+    );
+  } finally {
+    env.dispose();
+  }
+});
 
 test("shows precise totals in the tooltip and avoids a rounded 1000k boundary", async () => {
   const env = createEnvironment({ statsBySession: { "conversation-1": { ...STATS, totalTokens: 999_999, cachedInputTokens: null } } });

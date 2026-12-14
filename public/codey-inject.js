@@ -87,7 +87,6 @@
   const conversationTurnSelector = "[data-turn-key]";
   const sessionIdentityAttributes = [
     "data-above-composer-conversation-id",
-    "data-conversation-id",
   ];
   const sessionIdentitySelector = sessionIdentityAttributes
     .map((attribute) => `[${attribute}]`)
@@ -103,7 +102,6 @@
   const sidebarThreadRowSelector = "[data-app-action-sidebar-thread-row]";
   const sidebarProjectListSelector = "[data-app-action-sidebar-project-list-id]";
   const sidebarProjectShowAllAttribute = "data-app-action-sidebar-project-show-all";
-  const sidebarProjectShowAllToggleSelector = "[data-app-action-sidebar-project-show-all-toggle]";
   const taskListSectionHeadings = new Set([
     "task",
     "tasks",
@@ -221,7 +219,7 @@
     const activeThread = visibleSessionElement('[data-app-action-sidebar-thread-active="true"]')
       ?.getAttribute("data-app-action-sidebar-thread-id");
     if (activeThread) return activeThread.replace(/^local:/, "");
-    const match = location.pathname.match(/(?:\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/);
+    const match = location.pathname.match(/(?:\/local\/|\/c\/|\/conversation\/)([A-Za-z0-9_-]+)/);
     if (match) return match[1];
     return new URLSearchParams(location.search).get("conversation_id") || new URLSearchParams(location.search).get("session_id") || "";
   };
@@ -570,10 +568,6 @@
     return normalized;
   };
 
-  const isHistoryTailMessageId = (value) => (
-    /(?:^|:)tail(?::|$)/i.test(String(value || ""))
-  );
-
   const reactStateKeys = (element) => Object.keys(element).filter((key) => (
     key.startsWith("__reactFiber")
     || key.startsWith("__reactProps")
@@ -670,7 +664,7 @@
     "ref",
   ]);
 
-  const messageIdFromReactState = (element, stableTurnOnly = false) => {
+  const messageIdFromReactState = (element) => {
     const visited = new WeakSet();
     const stack = reactStateKeys(element).map((key) => ({
       value: element[key],
@@ -678,12 +672,8 @@
       path: key.toLowerCase(),
     }));
     const candidates = [];
-    const addCandidate = (value, score, turnCandidate = false) => {
+    const addCandidate = (value, score) => {
       const messageId = usableMessageId(value);
-      if (
-        stableTurnOnly
-        && (!turnCandidate || isHistoryTailMessageId(messageId))
-      ) return;
       if (messageId) candidates.push({ messageId, score });
     };
     let scanned = 0;
@@ -736,31 +726,6 @@
     .replace(/[_\s-]+/g, "")
     .toLowerCase();
 
-  const continuationReferenceFromReactTurn = (entry, turn) => {
-    const fields = [
-      "resumedFromTurnId",
-      "resumed_from_turn_id",
-      "continuedFromTurnId",
-      "continued_from_turn_id",
-      "continuationOfTurnId",
-      "continuation_of_turn_id",
-    ];
-    for (const source of [turn, entry]) {
-      if (!source || typeof source !== "object") continue;
-      for (const field of fields) {
-        if (!Object.prototype.hasOwnProperty.call(source, field)) continue;
-        return {
-          continuationFromMessageId: usableMessageId(source[field]),
-          hasContinuationReference: true,
-        };
-      }
-    }
-    return {
-      continuationFromMessageId: "",
-      hasContinuationReference: false,
-    };
-  };
-
   const metadataFromReactTurnEntry = (entry, expectedMessageId) => {
     if (!entry || typeof entry !== "object") return null;
     const turn = entry.turn;
@@ -777,9 +742,7 @@
     const items = Array.isArray(turn.items) ? turn.items : null;
     const status = normalizedTurnStatus(turn.status || entry.status);
     if (!items && !status) return null;
-    const continuation = continuationReferenceFromReactTurn(entry, turn);
     return {
-      ...continuation,
       hasUserMessage: items?.length
         ? items.some((item) => item?.type === "userMessage")
         : null,
@@ -791,8 +754,6 @@
     const expectedMessageId = usableMessageId(messageId);
     if (!expectedMessageId) {
       return {
-        continuationFromMessageId: "",
-        hasContinuationReference: false,
         hasUserMessage: null,
         status: "",
       };
@@ -861,8 +822,6 @@
     }
     candidates.sort((left, right) => right.score - left.score);
     return candidates[0] || {
-      continuationFromMessageId: "",
-      hasContinuationReference: false,
       hasUserMessage: null,
       status: "",
     };
@@ -876,27 +835,18 @@
     return hasUserMessage ? { ...metadata, hasUserMessage: true } : metadata;
   };
 
-  const preferStableReactTurnId = (row, messageId) => (
-    isHistoryTailMessageId(messageId)
-      ? messageIdFromReactState(row, true) || messageId
-      : messageId
-  );
-
   const getMessageId = (row) => {
-    const direct = ["data-turn-key", "data-message-id", "data-messageid", "data-item-id", "data-id"]
+    const direct = ["data-turn-key", "data-message-id", "data-id"]
       .map((key) => row.getAttribute(key)).find(Boolean);
-    if (direct) return preferStableReactTurnId(row, usableMessageId(direct));
-    const child = row.querySelector("[data-turn-key], [data-message-id], [data-item-id], [data-id]");
+    if (direct) return usableMessageId(direct);
+    const child = row.querySelector("[data-turn-key], [data-message-id], [data-id]");
     const childMessageId = usableMessageId(
       child?.getAttribute("data-turn-key")
       || child?.getAttribute("data-message-id")
-      || child?.getAttribute("data-item-id")
       || child?.getAttribute("data-id")
       || "",
     );
-    return childMessageId
-      ? preferStableReactTurnId(row, childMessageId)
-      : messageIdFromReactState(row);
+    return childMessageId || messageIdFromReactState(row);
   };
 
   const hardDeletedMessageKey = (sessionId, messageId) => {
@@ -1029,31 +979,6 @@
     const prefix = `${normalizedSessionId}\u0000`;
     for (const key of selectedLogicalMessageIdsByKey.keys()) {
       if (key.startsWith(prefix)) selectedLogicalMessageIdsByKey.delete(key);
-    }
-  };
-
-  const replaceLogicalMessageId = (sessionId, previousMessageId, messageId) => {
-    const previousId = normalizeMessageId(previousMessageId);
-    const nextId = normalizeMessageId(messageId);
-    if (!previousId || !nextId || previousId === nextId) return;
-    const cachedIds = cachedLogicalMessageIds(sessionId, previousId);
-    if (cachedIds.length > 1) {
-      const replacedIds = [...new Set(cachedIds.map((candidate) => (
-        candidate === previousId ? nextId : candidate
-      )))];
-      forgetLogicalMessageIds(sessionId, cachedIds);
-      rememberLogicalMessageIds(sessionId, replacedIds);
-    }
-    const normalizedSessionId = String(sessionId || "").replace(/^local:/, "").trim();
-    const prefix = normalizedSessionId ? `${normalizedSessionId}\u0000` : "";
-    if (!prefix) return;
-    for (const [key, selectedIds] of [...selectedLogicalMessageIdsByKey.entries()]) {
-      if (!key.startsWith(prefix) || !selectedIds.includes(previousId)) continue;
-      selectedLogicalMessageIdsByKey.delete(key);
-      const replacedIds = [...new Set(selectedIds.map((candidate) => (
-        candidate === previousId ? nextId : candidate
-      )))];
-      rememberLogicalMessageSelection(sessionId, replacedIds, true);
     }
   };
 
@@ -1563,7 +1488,6 @@
 
   const tasksOptionsControlReactIds = new Set([
     "sidebarElectron.flatProjectSidebar.chatOptionsLabel",
-    "sidebarElectron.tasksSection.options",
     "organize-sidebar",
     "sort-sidebar",
   ]);
@@ -1802,15 +1726,30 @@
       String(child.className || "").includes("h-full w-full items-center")
     ));
     if (contentRoot) {
-      const children = [...(contentRoot.children || [])].filter((child) => child !== label);
-      const mainContentIndex = children.findIndex((child) => {
+      let mount = contentRoot;
+      let children = [...(mount.children || [])].filter((child) => child !== label);
+      let mainContentIndex = children.findIndex((child) => {
         const className = String(child.className || "");
         return className.includes("min-w-0") && className.includes("flex-1");
       });
-      const trailing = mainContentIndex >= 0 ? children.slice(mainContentIndex + 1) : [];
+      let trailing = mainContentIndex >= 0 ? children.slice(mainContentIndex + 1) : [];
+      if (mainContentIndex >= 0 && trailing.length === 0) {
+        const indentWrapper = children[mainContentIndex];
+        const innerChildren = [...(indentWrapper?.children || [])].filter((child) => child !== label);
+        const innerMainIndex = innerChildren.findIndex((child) => {
+          const className = String(child.className || "");
+          return className.includes("min-w-0") && className.includes("flex-1");
+        });
+        if (innerMainIndex >= 0) {
+          mount = indentWrapper;
+          children = innerChildren;
+          mainContentIndex = innerMainIndex;
+          trailing = innerChildren.slice(innerMainIndex + 1);
+        }
+      }
       return {
         before: mainContentIndex >= 0 ? children[mainContentIndex + 1] || null : null,
-        mount: contentRoot,
+        mount,
         statusRail: trailing[0] || null,
         trailing,
       };
@@ -2242,12 +2181,6 @@
   );
 
   const projectShowAllButton = (projectList) => {
-    const toggleMatch = queryWithin(
-      projectList,
-      sidebarProjectShowAllToggleSelector,
-    ).find(isUsableProjectShowAllCandidate);
-    if (toggleMatch) return toggleMatch;
-
     const candidates = queryWithin(
       projectList,
       "button, [role=button]",
@@ -2833,21 +2766,11 @@
     if (sessionControllerLooksUsable(window.__codeyCodexSessionController, feature)) {
       return window.__codeyCodexSessionController;
     }
-    const hostedUnsupported = () => new Error("Codex 的会话管理运行在桌面宿主进程，页面无法接管该接口");
-    // 宿主进程里的管理器只开放 RPC 方法；请求客户端与本地会话状态都不在页面里，
-    // 已确认后不再重扫 React。
-    if (ownHostedAppServerManagers.has(window.__codeyCodexSessionController?.manager)) {
-      throw hostedUnsupported();
-    }
     const cachedManager = appServerManagerFromReact(cachedAppServerManagerFromScope);
     const cachedController = cachedManager && managerSessionController(cachedManager);
     if (sessionControllerLooksUsable(cachedController, feature)) {
       window.__codeyCodexSessionController = cachedController;
       return cachedController;
-    }
-    if (cachedManager?.codeyHostedAppServerManager === true) {
-      window.__codeyCodexSessionController = cachedController;
-      throw hostedUnsupported();
     }
     throw unavailableCapability(feature);
   };
@@ -2930,7 +2853,12 @@
     capabilityProbes.delete("mcpReload");
     const sendReload = async (target) => {
       // Codex 协议要求 params 为对象；原生实现会把配置应用到已加载会话的下一轮。
-      await target.sendRequest("config/mcpServer/reload", {});
+      const pending = target.sendRequest("config/mcpServer/reload", {});
+      try {
+        await pending;
+      } finally {
+        try { pending?.[Symbol.dispose]?.(); } catch {}
+      }
       publishCapability("mcpReload", true);
       return { ok: true };
     };
@@ -3268,11 +3196,8 @@
     if (!targetIds.size) return 0;
     const matchesTargetConversation = (element) => {
       if (!element || typeof element.getAttribute !== "function") return false;
-      for (const attr of [browserSidebarConversationAttribute, "data-conversation-id"]) {
-        const candidateId = normalizeConversationIdValue(element.getAttribute(attr));
-        if (candidateId && targetIds.has(candidateId)) return true;
-      }
-      return false;
+      const candidateId = normalizeConversationIdValue(element.getAttribute(browserSidebarConversationAttribute));
+      return Boolean(candidateId && targetIds.has(candidateId));
     };
     const matchedContainers = new Set();
     const matchedWebviews = new Set();
@@ -3734,7 +3659,6 @@
   const projectActionControls = (project) => [...project.querySelectorAll("button, [role=button]")]
     .filter((control) => {
       if (!(control instanceof HTMLElement) || control.hasAttribute(projectImportAttribute)) return false;
-      if (control.hasAttribute("data-app-action-sidebar-select-project")) return false;
       const className = String(control.getAttribute("class") || "").trim();
       const classes = className.split(/\s+/);
       return Boolean(className) && !classes.includes("sr-only") && control.getClientRects().length > 0;
@@ -4046,8 +3970,6 @@
         messageId,
         metadata.status,
         metadata.hasUserMessage,
-        metadata.hasContinuationReference,
-        metadata.continuationFromMessageId,
       ]),
     };
   };
@@ -4087,17 +4009,7 @@
       const cachedIds = knownLogicalMessageIds(sessionId, record.messageId);
       const cachedIndex = cachedIds.indexOf(record.messageId);
       if (cachedIndex < 0) return;
-      const expectedPredecessorId = cachedIndex > 0 ? cachedIds[cachedIndex - 1] : "";
-      const continuationReferenceContradictsCache = (
-        record.metadata.hasContinuationReference
-        && record.metadata.continuationFromMessageId !== expectedPredecessorId
-      );
-      const newlyConfirmedUserTurn = (
-        !record.metadata.hasContinuationReference
-        && record.metadata.hasUserMessage === true
-        && cachedIndex > 0
-      );
-      if (continuationReferenceContradictsCache || newlyConfirmedUserTurn) {
+      if (record.metadata.hasUserMessage === true && cachedIndex > 0) {
         invalidateLogicalMessageGroup(sessionId, cachedIds);
       }
     });
@@ -4116,12 +4028,6 @@
         previousGroup?.messageIds[previousGroup.messageIds.length - 1]
         === previousRecord?.messageId
       );
-      const explicitlyContinuesPrevious = (
-        previousRecordClosesGroup
-        && record.metadata.hasContinuationReference
-        && Boolean(record.metadata.continuationFromMessageId)
-        && record.metadata.continuationFromMessageId === previousRecord?.messageId
-      );
       const cachedWithPrevious = (
         cachedIds.length > 1
         && Boolean(previousRecord)
@@ -4129,22 +4035,18 @@
       );
       const heuristicallyContinuesInterruptedRequest = (
         previousRecordClosesGroup
-        && !record.metadata.hasContinuationReference
         && record.metadata.hasUserMessage === false
         && previousRecord?.metadata.status === "interrupted"
         && previousGroup?.originHasUserMessage === true
       );
       if (
         previousGroup
-        && (explicitlyContinuesPrevious
-          || cachedWithPrevious
-          || heuristicallyContinuesInterruptedRequest)
+        && (cachedWithPrevious || heuristicallyContinuesInterruptedRequest)
       ) {
         previousGroup.records.push(record);
         previousGroup.messageIds = mergeMessageIds(
           previousGroup.messageIds,
           cachedIds,
-          explicitlyContinuesPrevious ? record.metadata.continuationFromMessageId : [],
           record.messageId,
         );
       } else {
@@ -4305,14 +4207,8 @@
       const previousMessageId = row.dataset.codeyMessageId || "";
       if (previousMessageId !== record.messageId) {
         const previousNormalizedMessageId = normalizeMessageId(previousMessageId);
-        const tailHydrated = isHistoryTailMessageId(previousMessageId)
-          && !isHistoryTailMessageId(record.messageId);
-        if (tailHydrated) {
-          replaceLogicalMessageId(sessionId, previousMessageId, record.messageId);
-        }
         if (
-          !tailHydrated
-          && previousNormalizedMessageId
+          previousNormalizedMessageId
           && previousNormalizedMessageId !== record.messageId
         ) {
           const previousAnchor = logicalAnchorForMessageRow(row);
@@ -5514,13 +5410,10 @@
       "class",
       "data-turn-key",
       "data-message-id",
-      "data-messageid",
-      "data-item-id",
       "data-id",
       "data-message-author-role",
       "data-testid",
       "data-above-composer-conversation-id",
-      "data-conversation-id",
       "data-app-action-sidebar-thread-active",
       "data-app-action-sidebar-thread-host-id",
       "data-app-action-sidebar-thread-id",

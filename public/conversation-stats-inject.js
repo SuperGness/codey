@@ -16,7 +16,6 @@
   // 会话元素属性、活动侧边栏项，最后退回 URL。
   const sessionIdAttributes = [
     conversationAttribute,
-    "data-conversation-id",
   ];
   const sessionAttributeSelector = sessionIdAttributes
     .map((attribute) => `[${attribute}]`)
@@ -92,10 +91,6 @@
 
   const composerInputSelector =
     "textarea, [contenteditable='true'], [role='textbox']";
-  const fallbackSessionAttributes = sessionIdAttributes.slice(1);
-  const fallbackSessionAttributeSelector = fallbackSessionAttributes
-    .map((attribute) => `[${attribute}]`)
-    .join(", ");
   const rescanNodeSelector = [
     sessionAttributeSelector,
     activeThreadSelector,
@@ -162,29 +157,10 @@
   const resolveSessionId = (anchor = findVisibleComposerAnchor()) => {
     // 可见输入框的空标识表示会话尚未建立，不从旧 URL 或侧边栏取回旧会话。
     if (anchor) return normalizeSessionId(anchor.getAttribute(conversationAttribute));
-    const candidates = [
-      ...(document.querySelectorAll?.(fallbackSessionAttributeSelector) || []),
-    ];
-    if (candidates.length) {
-      const renderedCandidates = candidates.filter(isRendered);
-      for (const attribute of fallbackSessionAttributes) {
-        const value = renderedCandidates
-          .find((element) => element.hasAttribute?.(attribute))
-          ?.getAttribute(attribute);
-        const normalized = normalizeSessionId(value);
-        if (normalized) return normalized;
-      }
-    } else {
-      for (const attribute of fallbackSessionAttributes) {
-        const value = visibleSessionElement(`[${attribute}]`)?.getAttribute(attribute);
-        const normalized = normalizeSessionId(value);
-        if (normalized) return normalized;
-      }
-    }
     const activeThread = visibleSessionElement(activeThreadSelector)
       ?.getAttribute("data-app-action-sidebar-thread-id");
     if (activeThread) return normalizeSessionId(activeThread);
-    const match = location.pathname.match(/(?:\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/);
+    const match = location.pathname.match(/(?:\/local\/|\/c\/|\/conversation\/)([A-Za-z0-9_-]+)/);
     if (match) return match[1];
     const params = new URLSearchParams(location.search);
     return normalizeSessionId(params.get("conversation_id") || params.get("session_id"));
@@ -229,7 +205,7 @@
       ${styleScope} .codey-cs-live::after { animation: none; }
       ${styleScope} .codey-cs-summary, ${styleScope} .codey-cs-icon { transition: none; }`;
     style.textContent = `
-      [${conversationAttribute}] ~ :last-child { margin-bottom: 34px !important; }
+      [data-codex-composer-root] > [${conversationAttribute}] ~ :last-child { margin-bottom: 34px !important; }
       ${styleScope} { --cs-text: var(--text-primary, CanvasText); --cs-muted: color-mix(in srgb, var(--cs-text) 58%, transparent); --cs-soft: color-mix(in srgb, var(--cs-text) 84%, transparent); --cs-line: color-mix(in srgb, var(--cs-text) 9%, transparent); --cs-line-strong: color-mix(in srgb, var(--cs-text) 14%, transparent); --cs-fill: color-mix(in srgb, var(--cs-text) 5%, transparent); --cs-platter: light-dark(color-mix(in srgb, var(--cs-text) 4.2%, #ffffff80), color-mix(in srgb, var(--cs-text) 5.5%, #ffffff05)); --cs-shine: light-dark(#ffffffb3, #ffffff1f); --cs-surface: light-dark(color-mix(in srgb, var(--bg-primary, Canvas) 82%, #ffffff), color-mix(in srgb, var(--bg-primary, Canvas) 80%, #242428)); --cs-live: light-dark(#248a3d, #30d158); --cs-accent: light-dark(#007aff, #0a84ff); --cs-cyan: light-dark(#0088a3, #32ade6); --cs-violet: light-dark(#8944ab, #bf5af2); --cs-amber: light-dark(#c46a00, #ff9f0a); --cs-seg-cached: color-mix(in srgb, var(--cs-text) 24%, transparent); --cs-seg-input: var(--cs-accent); --cs-seg-output: var(--cs-violet); --cs-seg-write: var(--cs-amber); --cs-seg-model: var(--cs-accent); --cs-seg-tool: var(--cs-cyan); -webkit-app-region: no-drag !important; pointer-events: auto !important; position: relative; box-sizing: border-box; width: 100%; min-width: 0; padding: 6px 4px 0; color: var(--cs-text); font: 12px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; font-variant-numeric: tabular-nums; }
       #${barId} { position: fixed; left: 0; bottom: 10px; z-index: 20; pointer-events: none !important; }
       ${styleScope} *, ${styleScope} *::before, ${styleScope} *::after { box-sizing: border-box; }

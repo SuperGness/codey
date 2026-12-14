@@ -81,7 +81,7 @@ function loadShield(enabled) {
     children: { props: { id: "settings.nav.pets.v2" } },
   };
   const localizedSettingsMenu = new FakeElement("宠物");
-  const localized = new FakeElement("唤醒宠物");
+  const localized = new FakeElement("显示智能伙伴");
   const semanticMini = new FakeElement();
   semanticMini.__reactProps$test = {
     children: { props: { id: "codex.command.showMiniOverlay" } },
@@ -90,12 +90,12 @@ function loadShield(enabled) {
   navMini.__reactProps$test = {
     children: { props: { id: "settings.nav.miniAndPets" } },
   };
-  const localizedMini = new FakeElement("显示 Mini");
+  const localizedMini = new FakeElement("唤醒 Mini");
   const englishMini = new FakeElement("Show mini");
   const modelOption = new FakeElement("GPT-5.4-Mini");
   const sharedAvatarControl = new FakeElement();
   sharedAvatarControl.__reactProps$test = {
-    children: { props: { id: "openAvatarOverlay" } },
+    children: { props: { id: "avatarOverlay.muteMicrophone" } },
   };
   const unrelated = new FakeElement("打开设置");
   const controls = [
@@ -350,7 +350,7 @@ test("disabling pet slim mode restores native pet controls", () => {
 
 test("pet slim mode blocks inserted menu controls before a deferred flush", () => {
   const runtime = loadShield(true);
-  const dynamic = new FakeElement("显示宠物");
+  const dynamic = new FakeElement("显示智能伙伴");
   const menu = new FakeElement("", false, [dynamic]);
 
   runtime.mutationCallback([{
@@ -514,7 +514,7 @@ test("pet control text changes are picked up without a React update", () => {
 
   // The label heuristic must stay uncached: textContent changes with no React
   // prop update at all.
-  control.textContent = "唤醒宠物";
+  control.textContent = "显示智能伙伴";
   assert.equal(runtime.window.__codeyPetControlShield.isPetControl(control), true);
 });
 
@@ -537,7 +537,7 @@ test("streaming child insertions inside a mounted turn are skipped", () => {
 test("direct pet buttons inserted in a mounted turn remain immediately eligible", () => {
   const runtime = loadShield(true);
   const turn = new FakeElement("", false, [], { "data-turn-key": "turn-1" });
-  const pet = new FakeElement("显示宠物");
+  const pet = new FakeElement("显示智能伙伴");
 
   runtime.mutationCallback([{
     addedNodes: [pet],
@@ -553,10 +553,10 @@ test("dialog and portal controls nested in a mounted turn remain eligible", () =
   const runtime = loadShield(true);
   const turn = new FakeElement("", false, [], { "data-turn-key": "turn-1" });
   const dialog = new FakeElement("", false, [], { role: "dialog" });
-  const dialogControl = new FakeElement("显示宠物");
+  const dialogControl = new FakeElement("显示智能伙伴");
   dialog.appendChild(dialogControl);
-  const portal = new FakeElement("", false, [], { "data-radix-portal": "true" });
-  const portalControl = new FakeElement("显示宠物");
+  const portal = new FakeElement("", false, [], { "data-radix-popper-content-wrapper": "true" });
+  const portalControl = new FakeElement("显示智能伙伴");
   portal.appendChild(portalControl);
   turn.appendChild(dialog);
   turn.appendChild(portal);
@@ -579,10 +579,10 @@ test("overlay, composer, and sidebar containers stay eligible inside a turn", ()
     { "data-testid": "modal" },
     { "data-testid": "composer" },
     { "data-testid": "sidebar" },
-    { "data-radix-portal": "true" },
+    { "data-radix-popper-content-wrapper": "true" },
   ].map((attributes) => {
     const container = new FakeElement("", false, [], attributes);
-    const control = new FakeElement("显示宠物");
+    const control = new FakeElement("显示智能伙伴");
     container.appendChild(control);
     turn.appendChild(container);
     return { container, control };
@@ -605,7 +605,7 @@ test("deferred pet scans have a node budget and reach the trailing pet", () => {
   for (let index = 0; index < 320; index += 1) {
     menu.appendChild(new FakeElement("普通入口" + index, false));
   }
-  const latePet = new FakeElement("显示宠物", true);
+  const latePet = new FakeElement("显示智能伙伴", true);
   menu.appendChild(latePet);
   const flushesBefore = runtime.scheduledFlushes;
   runtime.mutationCallback([{
@@ -628,7 +628,7 @@ test("fallback traversal walks live child collections to a later sibling", () =>
   const menu = new FakeElement("", false);
   const group = menu.appendChild(new FakeElement("", false));
   group.appendChild(new FakeElement("普通入口", false));
-  const latePet = menu.appendChild(new FakeElement("显示宠物", true));
+  const latePet = menu.appendChild(new FakeElement("显示智能伙伴", true));
   useLiveChildren(menu);
 
   runtime.mutationCallback([{
@@ -655,21 +655,20 @@ test("pet slim mode blocks 26.1123.92249 pet/mini IDs, future semantic intl IDs,
   const runtime = loadShield(true);
   const { isPetControl } = runtime.window.__codeyPetControlShield;
 
-  // Newly discovered Codex 26.1123.92249 IDs and future semantic intl IDs
+  // Newly discovered Codex 26.1209 pet/mini IDs and future semantic intl IDs
   for (const id of [
     "composer.petOverlaySlashCommand.title",
     "composer.petOverlaySlashCommand.description",
-    "desktop.remoteHostedPIP.sendToPetControlTooltip",
     "petOverlay.hideMini",
     "petOverlay.closeMini",
     "petOverlay.settings",
     "pets.install.usePet",
     "pets.install.install",
-    "petLab.focusQuickChat",
     "codex.command.notchVoice",
     "codex.commandDescription.notchVoice",
+    "notchVoice",
+    "openAvatarOverlay",
     "chatgpt.shared_pet.button.adopt",
-    "chatgpt.codex_mode.empty_state.pet_selection.button.label",
     "chatgpt.tpp.work_preview.card_upsell.create_pet.title",
     "codex.futureMenu.togglePetOverlay",
     "codex.futureBar.showMiniOverlay",
@@ -687,15 +686,14 @@ test("pet slim mode blocks 26.1123.92249 pet/mini IDs, future semantic intl IDs,
   // Renamed zh-CN / zh-HK / zh-TW plain-text fallback labels
   for (const label of [
     "智能伙伴",
-    "唤醒智能伙伴",
     "显示智能伙伴",
-    "收起智能伙伴",
     "隐藏智能伙伴",
     "智能拍檔",
-    "喚醒智能拍檔",
     "顯示智能拍檔",
-    "收起智能拍檔",
     "隱藏智能拍檔",
+    "智慧精靈",
+    "建立智慧精靈",
+    "領養這隻智慧精靈",
     "迷你界面",
     "显示迷你界面",
     "隐藏迷你界面",
@@ -704,11 +702,37 @@ test("pet slim mode blocks 26.1123.92249 pet/mini IDs, future semantic intl IDs,
     "隱藏迷你介面",
     "发送给智能伙伴",
     "将画中画发送至智能伙伴",
-    "智能伙伴 唤醒或收起桌面智能伙伴",
+    "唤醒或收起桌面智能伙伴",
+    "Voice in Mini",
+    "在 Mini 中使用语音",
+    "Mini 中的聲音",
+    "迷你介面中的語音",
   ]) {
     const control = new FakeElement(label);
     assert.equal(isPetControl(control), true, `expected label to be blocked: ${label}`);
   }
+
+  // Cmd+K [role=option] rows with appended shortcut badges or subtitles
+  for (const [title, shortcut] of [
+    ["Voice in Mini", "⌥Space"],
+    ["Wake Mini", "⌘⇧M"],
+    ["在 Mini 中使用语音", "⌥Space"],
+  ]) {
+    const option = new FakeElement("", true, [
+      new FakeElement(title, false),
+      new FakeElement(shortcut, false),
+    ], { role: "option" });
+    option.textContent = `${title} ${shortcut}`;
+    assert.equal(isPetControl(option), true, `expected Cmd+K option "${title}" to be blocked`);
+  }
+
+  // Cmd+K option for an unrelated mini model must remain unblocked
+  const modelCmdOption = new FakeElement("", true, [
+    new FakeElement("GPT-5.4-Mini", false),
+    new FakeElement("⌘1", false),
+  ], { role: "option" });
+  modelCmdOption.textContent = "GPT-5.4-Mini ⌘1";
+  assert.equal(isPetControl(modelCmdOption), false);
 
   // Negative cases: model names, unrelated settings, shared avatar overlay, and code file pills
   for (const label of [
@@ -733,7 +757,6 @@ test("pet slim mode blocks 26.1123.92249 pet/mini IDs, future semantic intl IDs,
     "o4-mini",
     "models.o4-mini",
     "codex-mini-latest",
-    "openAvatarOverlay",
     "avatarOverlay.muteMicrophone",
     "settings.general.theme",
     "settings.usage.creditReload.error.minimum",

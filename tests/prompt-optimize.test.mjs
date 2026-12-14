@@ -185,6 +185,7 @@ const createEnvironment = (options = {}) => {
     },
   });
   accessButton.textContent = "完全访问";
+  accessButton.setAttribute("data-composer-navigation-target", "permissions");
   const modelButton = new FakeElement("button", {
     rect: {
       bottom: 290,
@@ -784,6 +785,7 @@ test("relocates a hidden mounted button for composer replacements and geometry c
     },
   });
   replacementAccess.textContent = "完全访问";
+  replacementAccess.setAttribute("data-composer-navigation-target", "permissions");
   replacementActions.appendChild(replacementAccess);
   env.composerContainer.appendChild(replacementActions);
   env.accessButton.remove();
@@ -2126,36 +2128,21 @@ test("prefers data-composer-navigation-target='permissions' over text-matched co
   assert.equal(button.style.display, "none");
 });
 
-test("text fallback mounts on localized approval and custom labels without hijacking settings panels", async () => {
+test("does not mount beside arbitrary text-labeled controls without data-composer-navigation-target='permissions'", async () => {
   const env = createEnvironment({ enabled: true, apiKeyConfigured: true });
   await flush();
   const button = env.getElementById("codey-prompt-optimize-button");
+  assert.equal(button.style.display, "inline-flex");
 
-  for (const label of ["请求批准", "帮我批准", "Approve for me", "要求核准"]) {
-    env.accessButton.removeAttribute("data-composer-navigation-target");
-    env.accessButton.removeAttribute("aria-label");
-    env.accessButton.removeAttribute("title");
+  env.accessButton.removeAttribute("data-composer-navigation-target");
+  for (const label of ["请求批准", "Approve for me", "Custom", "自定义"]) {
     env.accessButton.textContent = label;
     env.emitMutation([{ type: "childList", target: env.toolbar }]);
     await flush(280);
-    assert.equal(button.style.display, "inline-flex", `approval fallback label "${label}" should mount`);
-    assert.equal(env.accessButton.nextElementSibling, button);
+    assert.equal(button.style.display, "none", `control without permissions target ("${label}") must not hijack mount`);
   }
 
-  // Short mode labels ("Custom"/"自定义"/"自訂"/"預設") require composer action context (e.g. model picker) so settings panels cannot hijack them.
-  env.modelButton.setAttribute("data-model-picker-view-toggle", "true");
-  for (const label of ["Custom", "自定义", "自訂", "預設"]) {
-    env.accessButton.removeAttribute("data-composer-navigation-target");
-    env.accessButton.removeAttribute("aria-label");
-    env.accessButton.removeAttribute("title");
-    env.accessButton.textContent = label;
-    env.emitMutation([{ type: "childList", target: env.toolbar }]);
-    await flush(280);
-    assert.equal(button.style.display, "inline-flex", `mode fallback label "${label}" should mount in composer context`);
-    assert.equal(env.accessButton.nextElementSibling, button);
-  }
-
-  // A standalone settings panel with a Custom/自定义 button still has no composer action context.
+  // A standalone settings panel with a Custom/自定义 button never mounts the optimize button.
   const settingsOnly = createEnvironment({
     enabled: true,
     apiKeyConfigured: true,
