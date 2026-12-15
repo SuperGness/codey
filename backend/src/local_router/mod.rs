@@ -198,6 +198,9 @@ mod http;
 mod lifecycle;
 mod native_history;
 mod native_response_fix;
+#[cfg(test)]
+pub(crate) mod plugin_transport;
+#[cfg(not(test))]
 mod plugin_transport;
 mod portable_compaction;
 mod portable_history;

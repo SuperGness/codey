@@ -98,6 +98,42 @@ impl Drop for Native {
     }
 }
 
+#[cfg(all(test, feature = "unit-tests"))]
+impl Native {
+    pub(super) fn stub_for_test() -> Self {
+        unsafe extern "C" fn stub_create(
+            _data: *const u8,
+            _len: usize,
+            _instance: *mut *mut c_void,
+            _out: *mut Buffer,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "C" fn stub_invoke(
+            _instance: *mut c_void,
+            _data: *const u8,
+            _len: usize,
+            _out: *mut Buffer,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "C" fn stub_destroy(_instance: *mut c_void) {}
+        unsafe extern "C" fn stub_free(_buf: Buffer) {}
+        Self {
+            api: PluginApiV1 {
+                abi_version: ABI_VERSION,
+                struct_size: std::mem::size_of::<PluginApiV1>() as u32,
+                create: stub_create,
+                invoke: stub_invoke,
+                destroy: stub_destroy,
+                free_buffer: stub_free,
+            },
+            instance: std::ptr::dangling_mut::<u8>().cast::<c_void>(),
+            lifetime: Arc::new(()),
+        }
+    }
+}
+
 fn catch_plugin_panic<T>(message: &str, action: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(action)).map_err(|_| message.to_owned())
 }

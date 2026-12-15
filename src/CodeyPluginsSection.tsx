@@ -975,7 +975,15 @@ function CodeyPluginsSectionComponent({ active = true, container }: CodeyPlugins
           onChanged={(data) => {
             accept(data);
             configurationSaved.current = true;
-            setNotice(`插件「${editing.name}」配置已保存`);
+            const updated = data.plugins.find((item) => item.id === editing.id);
+            if (editing.enabled) {
+              window.dispatchEvent(new CustomEvent("codey:plugin-routes-changed"));
+            }
+            setNotice(
+              editing.enabled && !updated?.restartRequired
+                ? `插件「${editing.name}」配置已保存并生效`
+                : `插件「${editing.name}」配置已保存`,
+            );
           }}
         />
       )}

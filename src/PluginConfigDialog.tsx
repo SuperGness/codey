@@ -150,7 +150,7 @@ function ConfigFileEditor({ plugin, onClose, onChanged, container }: Props) {
           <DrawerHeader>
             <DrawerTitle>{plugin.name} · 配置</DrawerTitle>
             <DrawerDescription>
-              按 JSON 格式修改值：字符串带双引号，数字和 true / false 不加引号。数值、文本等值数组可直接增删项；含对象的数组逐项修改字段值。字段名和说明只读。保存后重新启用插件生效。
+              按 JSON 格式修改值：字符串带双引号，数字和 true / false 不加引号。数值、文本等值数组可直接增删项；含对象的数组逐项修改字段值。字段名和说明只读。保存后已启用插件会自动重载生效。
             </DrawerDescription>
           </DrawerHeader>
 

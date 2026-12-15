@@ -22,6 +22,10 @@ impl Target {
     fn session(&self) -> std::result::Result<Session, String> {
         self.instance.as_ref().ok_or("plugin_disabled")?.open()
     }
+    #[cfg(test)]
+    pub(crate) fn is_live_for_test(&self) -> bool {
+        self.session().is_ok()
+    }
 }
 
 pub(super) async fn account_headers(target: &Target) -> std::result::Result<HeaderMap, String> {

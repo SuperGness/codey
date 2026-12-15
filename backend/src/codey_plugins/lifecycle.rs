@@ -961,11 +961,15 @@ async fn dispatch_one(
 #[cfg(test)]
 tokio::task_local! { static TEST_PLUGINS: Arc<Vec<Arc<LifecyclePlugin>>>; }
 #[cfg(test)]
+#[derive(Clone)]
 pub(crate) struct TestPlugin {
     pub(super) plugin: Arc<LifecyclePlugin>,
 }
 #[cfg(test)]
 impl TestPlugin {
+    pub(crate) fn deactivate(&self) {
+        self.plugin.set_active(false);
+    }
     pub(crate) fn new(
         id: &str,
         callback: impl Fn(&str, Value) -> Result<Value, String> + Send + Sync + 'static,

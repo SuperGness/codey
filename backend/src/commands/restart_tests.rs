@@ -1500,3 +1500,112 @@ async fn routed_official_catalog_budget_drift_hot_reloads_and_unleased_global_bu
     );
     assert!(runtime_config_requires_restart(&state, &with_custom).await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_transport_hot_reload_rebinds_unchanged_route_and_preflight_preserves_config() {
+    let plugin_id = "test.transport.rebind";
+    let spec = crate::codey_plugins::PluginRouteSpec {
+        name: "插件传输".into(),
+        base_url: "https://plugin.example/v1".into(),
+        upstream_protocol: crate::config::UPSTREAM_PROTOCOL_OPENAI_RESPONSES.into(),
+        models: vec!["plugin-model".into()],
+        model_reasoning_efforts: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        short_name: String::new(),
+        transport: Some(
+            serde_json::from_value(json!({"accountEmail": "user@example.com"})).unwrap(),
+        ),
+    };
+
+    let mut config = CodeyConfig {
+        local_router_enabled: true,
+        ..CodeyConfig::default()
+    };
+    let route_id = crate::plugin_routes::upsert(&mut config, plugin_id, spec.clone(), true)
+        .unwrap()
+        .expect("plugin transport route should be registered");
+    let provider_id = config
+        .profiles
+        .iter()
+        .find(|profile| profile.id == route_id)
+        .unwrap()
+        .provider_id()
+        .to_string();
+
+    let gen1 = crate::codey_plugins::lifecycle::TestPlugin::new(plugin_id, |_, _| Ok(json!({})));
+    let gen1_handle = gen1.clone();
+    let router = crate::codey_plugins::transport::with_test_transport(
+        plugin_id,
+        gen1,
+        crate::local_router::LocalRouter::start(&config),
+    )
+    .await
+    .unwrap();
+    let snapshot_handle = Arc::clone(&router.snapshot);
+    let route_live = || {
+        snapshot_handle
+            .read()
+            .unwrap()
+            .routes
+            .get(&provider_id)
+            .and_then(|route| route.plugin_transport.as_ref())
+            .is_some_and(crate::local_router::plugin_transport::Target::is_live_for_test)
+    };
+    assert!(route_live(), "初始传输路由应绑定到第一代插件实例");
+
+    let runtime = Arc::new(CodeyRuntime::for_model_delivery_test(
+        config.clone(),
+        "",
+        Some(router),
+    ));
+    let state = Arc::new(AppState {
+        config: tokio::sync::RwLock::new(config.clone()),
+        runtime: tokio::sync::Mutex::new(Some(runtime)),
+        ..Default::default()
+    });
+
+    // 1) ValidateUpsert 校验失败时（如线路名无效），不改动配置也不破坏已有路由。
+    let mut invalid_spec = spec.clone();
+    invalid_spec.name = "   ".into();
+    let validate_err = tokio::task::block_in_place(|| {
+        apply_plugin_route_change(
+            &state,
+            plugin_id,
+            crate::codey_plugins::RouteChange::ValidateUpsert {
+                spec: Box::new(invalid_spec),
+                create_if_missing: false,
+            },
+        )
+    })
+    .unwrap_err();
+    assert!(!validate_err.is_empty());
+    assert_eq!(*state.config.read().await, config);
+    assert!(route_live());
+
+    // 2) 模拟保存配置热重载：旧实例停用并替换为第二代实例，但 PluginRouteSpec 完全未变。
+    gen1_handle.deactivate();
+    assert!(!route_live(), "旧代插件停用后未重绑前路由应失效");
+
+    let gen2 = crate::codey_plugins::lifecycle::TestPlugin::new(plugin_id, |_, _| Ok(json!({})));
+    let _gen2_handle = gen2.clone();
+    crate::codey_plugins::transport::with_test_transport(plugin_id, gen2, async {
+        let (_, changed) = tokio::task::block_in_place(|| {
+            apply_plugin_route_change(
+                &state,
+                plugin_id,
+                crate::codey_plugins::RouteChange::Upsert {
+                    spec: Box::new(spec.clone()),
+                    create_if_missing: false,
+                    rebind_transport: true,
+                },
+            )
+        })
+        .unwrap();
+        assert!(!changed, "规格未变时不应重写配置文件");
+    })
+    .await;
+    assert!(
+        route_live(),
+        "rebind_transport=true 必须在规格不变时立即重绑 LocalRouter 到新一代实例"
+    );
+}

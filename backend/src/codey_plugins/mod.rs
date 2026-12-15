@@ -183,6 +183,7 @@ struct PreparedLoad {
     config: Value,
     library_path: PathBuf,
     context: codey_plugin_sdk::PluginContext,
+    create_route_if_missing: bool,
 }
 
 static MANAGER: OnceLock<Mutex<Manager>> = OnceLock::new();
@@ -561,7 +562,7 @@ fn finish_enable(id: &str, mut reservation: LoadingReservation) -> Result<Plugin
     // 保留占位直到线路登记结束，避免旧配置被发布到新一代实例。
     commit_enabled(guard, id, true)?;
     if let Some(spec) = route
-        && let Err(error) = publish_enabled_route(id, spec, true)
+        && let Err(error) = publish_enabled_route(id, spec, true, false)
     {
         if let Ok(mut guard) = manager() {
             reservation.release(&mut guard);
@@ -581,8 +582,10 @@ fn publish_enabled_route(
     id: &str,
     spec: provider::PluginRouteSpec,
     create_if_missing: bool,
+    rebind_transport: bool,
 ) -> Result<(), String> {
-    let route_id = provider::publish_route(id, spec, create_if_missing)?;
+    let route_id =
+        provider::publish_route_with_rebind(id, spec, create_if_missing, rebind_transport)?;
     let mut guard = manager()?;
     if guard.stopping
         || !guard
@@ -645,9 +648,191 @@ pub fn save_config_file(
     content: &str,
     expected_sha256: &str,
 ) -> Result<PluginList, String> {
-    let mut manager = manager()?;
-    manager.save_config_file(id, content, expected_sha256)?;
-    Ok(manager.list())
+    let (prepared, mut reservation) = {
+        let mut guard = manager()?;
+        let Some(prepared) = guard.prepare_config_reload(id, content, expected_sha256)? else {
+            return Ok(guard.list());
+        };
+        (
+            prepared,
+            LoadingReservation {
+                id: id.to_owned(),
+                armed: true,
+            },
+        )
+    };
+    // 锁外完成原生初始化与线路描述校验：新配置被插件拒绝时不改动原配置文件，也不打断运行中实例。
+    let mut native = match Native::load(
+        &prepared.library_path,
+        prepared.config.clone(),
+        prepared.context.clone(),
+    ) {
+        Ok(native) => native,
+        Err(error) => {
+            if let Ok(mut guard) = manager() {
+                reservation.release(&mut guard);
+            }
+            return Err(error);
+        }
+    };
+    let route = match provider::describe_if_declared(&prepared.manifest, &mut native) {
+        Ok(route) => route,
+        Err(error) => {
+            drop(native);
+            if let Ok(mut guard) = manager() {
+                reservation.release(&mut guard);
+            }
+            return Err(error);
+        }
+    };
+    if let Some(spec) = &route
+        && let Err(error) =
+            provider::validate_route(id, spec.clone(), prepared.create_route_if_missing)
+    {
+        drop(native);
+        if let Ok(mut guard) = manager() {
+            reservation.release(&mut guard);
+        }
+        return Err(error);
+    }
+    let has_transport = prepared
+        .manifest
+        .capabilities
+        .iter()
+        .any(|cap| cap == codey_plugin_sdk::transport::CAPABILITY);
+    let (previous_active, previous_content, previous_config, create_if_missing) = {
+        let mut guard = match manager() {
+            Ok(guard) => guard,
+            Err(error) => {
+                drop(native);
+                return Err(error);
+            }
+        };
+        if guard.stopping
+            || !guard
+                .state
+                .plugins
+                .get(id)
+                .is_some_and(|record| record.enabled)
+        {
+            let error = if guard.stopping {
+                "插件管理器正在关闭"
+            } else {
+                "插件已停用"
+            };
+            reservation.release(&mut guard);
+            drop(guard);
+            drop(native);
+            return Err(error.into());
+        }
+        if let Err(error) = guard.manifest_and_directory_match(&prepared) {
+            reservation.release(&mut guard);
+            drop(guard);
+            drop(native);
+            return Err(error);
+        }
+        let previous_file = match guard.get_config_file(id) {
+            Ok(file) => file,
+            Err(error) => {
+                reservation.release(&mut guard);
+                drop(guard);
+                drop(native);
+                return Err(error);
+            }
+        };
+        if previous_file.sha256 != expected_sha256 {
+            reservation.release(&mut guard);
+            drop(guard);
+            drop(native);
+            return Err("配置文件已被外部修改，请重新读取后再保存".into());
+        }
+        let previous_config = parse_config(&previous_file.content).unwrap_or_else(|_| {
+            guard
+                .live
+                .get(id)
+                .map(|active| active.config.clone())
+                .unwrap_or(Value::Null)
+        });
+        if let Err(error) = guard.save_config_file_loaded(id, content, expected_sha256) {
+            reservation.release(&mut guard);
+            drop(guard);
+            drop(native);
+            return Err(error);
+        }
+        let previous_active = guard.live.remove(id);
+        if let Err((native, error)) = guard.publish_prepared(&prepared, native) {
+            if let Some(previous) = previous_active {
+                guard.live.insert(id.to_owned(), previous);
+            }
+            let _ = guard.restore_config_file_content(id, &previous_file.content);
+            reservation.release(&mut guard);
+            drop(guard);
+            drop(native);
+            return Err(error);
+        }
+        guard.errors.remove(id);
+        guard.log_event(id, "reloaded");
+        guard.update_fast_path();
+        let create_if_missing = guard
+            .state
+            .plugins
+            .get(id)
+            .is_none_or(|record| record.route_profile_id.is_none());
+        (
+            previous_active,
+            previous_file.content,
+            previous_config,
+            create_if_missing,
+        )
+    };
+    // 在全局管理锁外释放旧实例，避免慢插件 destroy 阻塞其他插件管理操作。
+    drop(previous_active);
+    if let Some(spec) = route
+        && let Err(error) = publish_enabled_route(id, spec, create_if_missing, has_transport)
+    {
+        // 线路发布失败时恢复原配置文件并尽可能重新拉起旧配置实例，避免半提交状态。
+        let mut rollback_native = Native::load(
+            &prepared.library_path,
+            previous_config.clone(),
+            prepared.context.clone(),
+        )
+        .ok();
+        let rollback_route = rollback_native.as_mut().and_then(|native| {
+            provider::describe_if_declared(&prepared.manifest, native)
+                .ok()
+                .flatten()
+        });
+        let failed_active = if let Ok(mut guard) = manager() {
+            let _ = guard.restore_config_file_content(id, &previous_content);
+            let removed = guard.live.remove(id);
+            if let Some(restored_native) = rollback_native {
+                let mut rollback_prepared = prepared;
+                rollback_prepared.config = previous_config;
+                if let Err((restored_native, _)) =
+                    guard.publish_prepared(&rollback_prepared, restored_native)
+                {
+                    drop(restored_native);
+                }
+            }
+            guard.update_fast_path();
+            guard.note_enable_failure(id, &error);
+            removed
+        } else {
+            drop(rollback_native);
+            None
+        };
+        drop(failed_active);
+        if has_transport && let Some(prev_spec) = rollback_route {
+            let _ = provider::publish_route_with_rebind(id, prev_spec, false, true);
+        }
+        if let Ok(mut guard) = manager() {
+            reservation.release(&mut guard);
+        }
+        return Err(error);
+    }
+    let mut guard = manager()?;
+    reservation.release(&mut guard);
+    Ok(guard.list())
 }
 
 pub fn uninstall(id: &str, remove_data: bool) -> Result<PluginList, String> {
@@ -1115,6 +1300,7 @@ impl Manager {
         })
     }
 
+    #[cfg(test)]
     fn save_config_file(
         &mut self,
         id: &str,
@@ -1125,6 +1311,18 @@ impl Manager {
             return Err("插件管理器正在关闭".into());
         }
         self.reject_if_loading(id)?;
+        self.save_config_file_loaded(id, content, expected_sha256)
+    }
+
+    fn save_config_file_loaded(
+        &mut self,
+        id: &str,
+        content: &str,
+        expected_sha256: &str,
+    ) -> Result<(), String> {
+        if self.stopping {
+            return Err("插件管理器正在关闭".into());
+        }
         parse_config(content)?;
         let current = self.get_config_file(id)?;
         if current.sha256 != expected_sha256 {
@@ -1139,6 +1337,47 @@ impl Manager {
         temp.persist(&current.path).map_err(|e| e.to_string())?;
         self.log_event(id, "configuration_saved");
         Ok(())
+    }
+
+    fn restore_config_file_content(&mut self, id: &str, content: &str) -> Result<(), String> {
+        let path = self.config_path(id)?;
+        let temp = config_temp_file(&path, content)?;
+        temp.persist(&path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 若插件已启用且运行版本与当前安装清单一致、且配置解析值发生变化，返回待锁外预加载的
+    /// `PreparedLoad` 并登记占位；否则直接落盘配置（不执行未显式重新启用的新版本二进制）。
+    fn prepare_config_reload(
+        &mut self,
+        id: &str,
+        content: &str,
+        expected_sha256: &str,
+    ) -> Result<Option<PreparedLoad>, String> {
+        if self.stopping {
+            return Err("插件管理器正在关闭".into());
+        }
+        self.reject_if_loading(id)?;
+        let new_config = parse_config(content)?;
+        let current = self.get_config_file(id)?;
+        if current.sha256 != expected_sha256 {
+            return Err("配置文件已被外部修改，请重新读取后再保存".into());
+        }
+        let should_reload = self.state.plugins.get(id).is_some_and(|record| {
+            record.enabled
+                && self.live.get(id).is_some_and(|active| {
+                    active.config != new_config
+                        && serde_json::to_value(&active.manifest).ok()
+                            == serde_json::to_value(&record.manifest).ok()
+                })
+        });
+        if !should_reload {
+            self.save_config_file_loaded(id, content, expected_sha256)?;
+            return Ok(None);
+        }
+        let prepared = self.prepare_load_with_config(id, new_config)?;
+        self.loading.insert(id.to_owned());
+        Ok(Some(prepared))
     }
 
     fn reject_if_loading(&self, id: &str) -> Result<(), String> {
@@ -1202,12 +1441,16 @@ impl Manager {
     }
 
     fn prepare_load(&self, id: &str) -> Result<PreparedLoad, String> {
+        let config = parse_config(&self.get_config_file(id)?.content)?;
+        self.prepare_load_with_config(id, config)
+    }
+
+    fn prepare_load_with_config(&self, id: &str, config: Value) -> Result<PreparedLoad, String> {
         let record = self.state.plugins.get(id).ok_or("插件未安装")?;
         package::validate_manifest(&record.manifest)?;
         if record.manifest.id != id {
             return Err("插件状态 ID 不一致".into());
         }
-        let config = parse_config(&self.get_config_file(id)?.content)?;
         let host_root = checked_directory(&self.root)?;
         let installed = checked_child_directory(&host_root, "installed", false)?;
         let plugin_directory = checked_child_directory(&installed, id, false)?;
@@ -1227,10 +1470,11 @@ impl Manager {
             config,
             library_path,
             context,
+            create_route_if_missing: record.route_profile_id.is_none(),
         })
     }
 
-    fn activation_matches(&self, prepared: &PreparedLoad) -> Result<(), String> {
+    fn manifest_and_directory_match(&self, prepared: &PreparedLoad) -> Result<(), String> {
         let record = self.state.plugins.get(&prepared.id).ok_or("插件未安装")?;
         if record.directory != prepared.directory
             || serde_json::to_value(&record.manifest).map_err(|error| error.to_string())?
@@ -1239,6 +1483,11 @@ impl Manager {
             return Err("插件在启用过程中发生变化，请重试".into());
         }
         verify_library(&prepared.library_path, &prepared.manifest.library_sha256)?;
+        Ok(())
+    }
+
+    fn activation_matches(&self, prepared: &PreparedLoad) -> Result<(), String> {
+        self.manifest_and_directory_match(prepared)?;
         let config = parse_config(&self.get_config_file(&prepared.id)?.content)?;
         if config != prepared.config {
             return Err("插件配置在启用过程中发生变化，请重试".into());
@@ -2390,5 +2639,124 @@ mod tests {
             assert!(Manager::open(root.path().into()).is_err(), "{invalid}");
             assert!(context.plugin_dir.join(&old).exists());
         }
+    }
+
+    #[test]
+    fn config_save_prepares_atomic_reload_only_for_enabled_same_version_plugins() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(root.path().into()).unwrap();
+        let id = "test.boundary";
+        let mut pkg = fixture_package();
+        pkg.default_config =
+            "{\n  \"_comments\": {\"value\": \"初始\"},\n  \"value\": 1\n}\n".into();
+        manager.install(pkg).unwrap();
+
+        // 准备可校验的伪动态库字节以便 prepare_load_with_config 通过 SHA-256 校验。
+        let directory = manager.state.plugins[id].directory.clone();
+        let entry = manager.state.plugins[id].manifest.entry.clone();
+        let library = manager
+            .plugin_directory(id)
+            .unwrap()
+            .join(&directory)
+            .join(&entry);
+        let lib_bytes = b"stub-dylib-v1";
+        fs::write(&library, lib_bytes).unwrap();
+        let mut state = manager.state.clone();
+        state.plugins.get_mut(id).unwrap().manifest.library_sha256 = package::digest(lib_bytes);
+        manager.commit(state).unwrap();
+
+        // 1) 未启用插件保存配置：直接写盘且不进入 loading 占位。
+        let initial = manager.get_config_file(id).unwrap();
+        let disabled_edit = "{\n  \"_comments\": {\"value\": \"未启用修改\"},\n  \"value\": 1\n}\n";
+        assert!(
+            manager
+                .prepare_config_reload(id, disabled_edit, &initial.sha256)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!manager.loading.contains(id));
+        assert_eq!(fs::read_to_string(&initial.path).unwrap(), disabled_edit);
+
+        // 模拟插件已显式启用并运行 1.0.0 实例。
+        let prepared_v1 = manager.prepare_load(id).unwrap();
+        manager
+            .publish_prepared(&prepared_v1, Native::stub_for_test())
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let mut enabled_state = manager.state.clone();
+        enabled_state.plugins.get_mut(id).unwrap().enabled = true;
+        manager.commit(enabled_state).unwrap();
+        assert!(!manager.list().plugins[0].restart_required);
+
+        // 2) 已启用同版本插件仅修改 _comments / 空白（解析配置不变）：直接写盘、不触发重载。
+        let before_comment = manager.get_config_file(id).unwrap();
+        let comment_only = "{\n  \"_comments\": {\"value\": \"仅改说明\"},\n  \"value\": 1\n}\n";
+        assert!(
+            manager
+                .prepare_config_reload(id, comment_only, &before_comment.sha256)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!manager.loading.contains(id));
+        assert_eq!(
+            fs::read_to_string(&before_comment.path).unwrap(),
+            comment_only
+        );
+        assert!(!manager.list().plugins[0].restart_required);
+
+        // 3) 已启用同版本插件修改有效配置值：返回 PreparedLoad 并登记 loading，且原配置文件尚未被改写。
+        let before_reload = manager.get_config_file(id).unwrap();
+        let value_changed = "{\n  \"_comments\": {\"value\": \"热重载\"},\n  \"value\": 2\n}\n";
+        let prepared = manager
+            .prepare_config_reload(id, value_changed, &before_reload.sha256)
+            .unwrap()
+            .expect("enabled same-version config change should trigger atomic reload");
+        assert_eq!(prepared.config, json!({"value": 2}));
+        assert!(manager.loading.contains(id));
+        // 若锁外 Native::load 失败：磁盘文件与 sha256 未改动，释放占位后运行状态保持健康。
+        assert_eq!(
+            fs::read_to_string(&before_reload.path).unwrap(),
+            before_reload.content
+        );
+        assert_eq!(
+            manager.get_config_file(id).unwrap().sha256,
+            before_reload.sha256
+        );
+        // 模拟锁外初始化成功后的原子落盘与实例替换。
+        manager
+            .save_config_file_loaded(id, value_changed, &before_reload.sha256)
+            .unwrap();
+        let previous = manager.live.remove(id);
+        manager
+            .publish_prepared(&prepared, Native::stub_for_test())
+            .map_err(|(_, e)| e)
+            .unwrap();
+        drop(previous);
+        manager.loading.remove(id);
+        assert_eq!(
+            fs::read_to_string(&before_reload.path).unwrap(),
+            value_changed
+        );
+        assert!(!manager.list().plugins[0].restart_required);
+
+        // 4) 安装 2.0.0 升级包但用户尚未点击“重新启用”：保存配置绝不触发新版本二进制加载。
+        let mut upgrade = fixture_package();
+        upgrade.inspection.manifest.version = "2.0.0".into();
+        manager.install(upgrade).unwrap();
+        let before_upgrade_edit = manager.get_config_file(id).unwrap();
+        let after_upgrade_edit =
+            "{\n  \"_comments\": {\"value\": \"升级后保存\"},\n  \"value\": 3\n}\n";
+        assert!(
+            manager
+                .prepare_config_reload(id, after_upgrade_edit, &before_upgrade_edit.sha256)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!manager.loading.contains(id));
+        assert_eq!(
+            fs::read_to_string(&before_upgrade_edit.path).unwrap(),
+            after_upgrade_edit
+        );
+        assert!(manager.list().plugins[0].restart_required);
     }
 }

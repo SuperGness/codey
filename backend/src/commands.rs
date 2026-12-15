@@ -2217,17 +2217,39 @@ fn apply_plugin_route_change(
     let _write_guard = state.config_write_lock.blocking_lock();
     let current = state.config.blocking_read().clone();
     let mut next = current.clone();
+    let mut rebind_transport = false;
     let route_id = match change {
+        crate::codey_plugins::RouteChange::ValidateUpsert {
+            spec,
+            create_if_missing,
+        } => {
+            crate::plugin_routes::upsert(&mut next, plugin_id, *spec, create_if_missing)?;
+            return Ok((None, false));
+        }
         crate::codey_plugins::RouteChange::Upsert {
             spec,
             create_if_missing,
-        } => crate::plugin_routes::upsert(&mut next, plugin_id, *spec, create_if_missing)?,
+            rebind_transport: rebind,
+        } => {
+            rebind_transport = rebind;
+            crate::plugin_routes::upsert(&mut next, plugin_id, *spec, create_if_missing)?
+        }
         crate::codey_plugins::RouteChange::Release => {
             crate::plugin_routes::release(&mut next, plugin_id);
             None
         }
     };
     if next == current {
+        if rebind_transport {
+            if let Ok(guard) = state.runtime.try_lock()
+                && let Some(runtime) = guard.as_ref()
+            {
+                let _ = runtime.sync_local_router_routes(&current);
+            }
+            if state.runtime_handle.is_some() {
+                config_apply::enqueue(state, false);
+            }
+        }
         return Ok((route_id, false));
     }
     // 与手动启停线路一致：子代理不能继续引用已消失的插件模型。
@@ -2238,11 +2260,24 @@ fn apply_plugin_route_change(
         next = next.normalize();
     }
     next.settings_revision = current.settings_revision.saturating_add(1);
-    let stored = state
-        .store
-        .persist(next)
-        .map_err(|error| format!("{error:#}"))?;
-    *state.config.blocking_write() = stored;
+    let catalog_refresh =
+        models::refresh_existing_catalog_for_config_change(&current, &next, codex_home())?;
+    let stored = match state.store.persist(next) {
+        Ok(stored) => stored,
+        Err(error) => {
+            return Err(models::rollback_model_catalog_after_config_save(
+                catalog_refresh,
+                format!("{error:#}"),
+            ));
+        }
+    };
+    *state.config.blocking_write() = stored.clone();
+    if rebind_transport
+        && let Ok(guard) = state.runtime.try_lock()
+        && let Some(runtime) = guard.as_ref()
+    {
+        let _ = runtime.sync_local_router_routes(&stored);
+    }
     config_apply::enqueue(state, true);
     Ok((route_id, true))
 }
