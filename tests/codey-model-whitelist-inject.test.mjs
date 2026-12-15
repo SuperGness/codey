@@ -5981,3 +5981,322 @@ test("Escape or drag-off pointerup cancels pending menu route intent so next tur
   assert.equal(runtime.patch.isThirdPartyModel({ hostId: "local", model: "model-a" }), true);
   runtime.patch.dispose();
 });
+
+test("hot-reloading catalog clears prewarmed threads and transparently reloads idle persisted threads on newly synced models", async () => {
+  const initialCatalog = {
+    status: "ok",
+    models: ["local/model-a"],
+    default_model: "local/model-a",
+    model_metadata: [
+      {
+        model: "local/model-a",
+        source_model: "model-a",
+        route_provider_id: "local",
+        provider_id: "codey_router",
+        supported_reasoning_efforts: ["low", "medium", "high"],
+        default_reasoning_effort: "medium",
+      },
+    ],
+  };
+  const updatedCatalog = {
+    status: "ok",
+    models: ["local/model-a", "local/gpt-6.3-astra"],
+    default_model: "local/model-a",
+    model_metadata: [
+      ...initialCatalog.model_metadata,
+      {
+        model: "local/gpt-6.3-astra",
+        source_model: "gpt-6.3-astra",
+        route_provider_id: "local",
+        provider_id: "codey_router",
+        supported_reasoning_efforts: ["low", "medium", "high", "persistent"],
+        default_reasoning_effort: "medium",
+        additional_speed_tiers: ["ultrafast"],
+      },
+    ],
+  };
+  const bridgeCalls = [];
+  const runtime = await loadPatch(initialCatalog, [statsigClient()], {
+    portableBridge: hostedPortableBridge(bridgeCalls, { status: "ok", required: false }),
+  });
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  let prewarmCleared = 0;
+  const hostClient = {
+    clearPrewarmedThreads() {
+      prewarmCleared += 1;
+      return Promise.resolve();
+    },
+  };
+  runtime.setWindowValue("__codeyAppServerRequestClients", new Map([["local", hostClient]]));
+
+  assert.equal(await runtime.patch.setCatalog(updatedCatalog), true);
+  assert.equal(prewarmCleared, 1, "hot-reloading a newly synced model must discard prewarmed threads");
+
+  // 已有已落盘空闲会话切到新同步模型时，先 unsubscribe 再带 codeyRefreshModelCatalog resume。
+  const rpcCalls = [];
+  const makePersistedRpc = (preview = "first turn") => ({
+    getThreadExecutionState(threadId) {
+      rpcCalls.push(["state", threadId]);
+      return Promise.resolve({ inProgress: false });
+    },
+    sendRequest(method, params) {
+      rpcCalls.push([method, params]);
+      if (method === "thread/read") {
+        return Promise.resolve({
+          thread: {
+            id: params.threadId,
+            status: { type: "idle" },
+            modelProvider: "codey_router",
+            preview,
+            path: `/tmp/${params.threadId}.jsonl`,
+            ephemeral: false,
+            parentThreadId: null,
+            attachedToThreadId: null,
+          },
+        });
+      }
+      return Promise.resolve({ status: "ok" });
+    },
+    sendFollowUpMessage(threadId, options) {
+      rpcCalls.push(["sendFollowUpMessage", threadId, options.model]);
+      return Promise.resolve("turn-ok");
+    },
+  });
+
+  const rpc = makePersistedRpc("existing history");
+  // 未变更的既有模型不触发额外 unsubscribe/resume。
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "stay",
+      model: "local/model-a",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["thread/read", "state", "sendFollowUpMessage"],
+  );
+
+  // 切到新同步的 local/gpt-6.3-astra 时，执行一次 unsubscribe + resume，后续轮次不再重复。
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "use new model",
+      model: "local/gpt-6.3-astra",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "thread/read", "thread/unsubscribe", "thread/resume", "sendFollowUpMessage"],
+  );
+  assert.deepEqual(rpcCalls[3][1], {
+    threadId: "t-existing",
+    model: "local/gpt-6.3-astra",
+    codeyRefreshModelCatalog: true,
+  });
+
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "second turn",
+      model: "local/gpt-6.3-astra",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "sendFollowUpMessage"],
+  );
+
+  // 尚未落盘的 0 轮次新线程（preview 为空）不能执行 unsubscribe/resume。
+  rpcCalls.length = 0;
+  const zeroTurnRpc = makePersistedRpc("");
+  assert.equal(
+    await runtime.patch.hostedTurnCall(zeroTurnRpc, "sendFollowUpMessage", "t-zero", {
+      prompt: "first",
+      model: "local/gpt-6.3-astra",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["thread/read", "state", "thread/read", "sendFollowUpMessage"],
+  );
+
+  // 既有模型的 prefer_websockets / supports_native_web_search 或顶层 stream_max_retries 变更同样触发预热清理与空闲会话重挂。
+  const wsUpdatedCatalog = {
+    ...updatedCatalog,
+    stream_max_retries: 5,
+    runtime_supports_websockets: true,
+    model_metadata: updatedCatalog.model_metadata.map((item) => (
+      item.model === "local/model-a"
+        ? { ...item, prefer_websockets: true, supports_native_web_search: true }
+        : item
+    )),
+  };
+  assert.equal(await runtime.patch.setCatalog(wsUpdatedCatalog), true);
+  assert.equal(prewarmCleared, 2);
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "rebind after ws toggle",
+      model: "local/model-a",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "thread/read", "thread/unsubscribe", "thread/resume", "sendFollowUpMessage"],
+  );
+  assert.deepEqual(rpcCalls[3][1], {
+    threadId: "t-existing",
+    model: "local/model-a",
+    codeyRefreshModelCatalog: true,
+  });
+
+  // 仅变更顶层 stream_max_retries 也必须清理预热并重挂未改动元数据的既有模型会话。
+  const retriesUpdatedCatalog = {
+    ...wsUpdatedCatalog,
+    stream_max_retries: 9,
+  };
+  assert.equal(await runtime.patch.setCatalog(retriesUpdatedCatalog), true);
+  assert.equal(prewarmCleared, 3);
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "rebind after retries change",
+      model: "local/gpt-6.3-astra",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "thread/read", "thread/unsubscribe", "thread/resume", "sendFollowUpMessage"],
+  );
+  assert.deepEqual(rpcCalls[3][1], {
+    threadId: "t-existing",
+    model: "local/gpt-6.3-astra",
+    codeyRefreshModelCatalog: true,
+  });
+
+  // 仅切换线路协议导致 supports_image_detail_original 变更时，也必须清理预热并重挂受影响的模型会话。
+  const imageDetailUpdatedCatalog = {
+    ...retriesUpdatedCatalog,
+    model_metadata: retriesUpdatedCatalog.model_metadata.map((item) => (
+      item.model === "local/model-a"
+        ? { ...item, supports_image_detail_original: false }
+        : item
+    )),
+  };
+  assert.equal(await runtime.patch.setCatalog(imageDetailUpdatedCatalog), true);
+  assert.equal(prewarmCleared, 4);
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "rebind after protocol change",
+      model: "local/model-a",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "thread/read", "thread/unsubscribe", "thread/resume", "sendFollowUpMessage"],
+  );
+  assert.deepEqual(rpcCalls[3][1], {
+    threadId: "t-existing",
+    model: "local/model-a",
+    codeyRefreshModelCatalog: true,
+  });
+
+  runtime.patch.dispose();
+});
+
+test("cancelling a turn while hot-reload unsubscribes still recovers the thread with thread/resume", async () => {
+  const initialCatalog = {
+    status: "ok",
+    models: ["local/model-a"],
+    default_model: "local/model-a",
+    model_metadata: [
+      {
+        model: "local/model-a",
+        source_model: "model-a",
+        route_provider_id: "local",
+        provider_id: "codey_router",
+        prefer_websockets: false,
+      },
+    ],
+  };
+  const updatedCatalog = {
+    ...initialCatalog,
+    model_metadata: [
+      { ...initialCatalog.model_metadata[0], prefer_websockets: true },
+    ],
+  };
+  const bridgeCalls = [];
+  const runtime = await loadPatch(initialCatalog, [statsigClient()], {
+    portableBridge: hostedPortableBridge(bridgeCalls, { status: "ok", required: false }),
+  });
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  assert.equal(await runtime.patch.setCatalog(updatedCatalog), true);
+
+  let resolveUnsubscribe;
+  const rpcCalls = [];
+  const rpc = {
+    getThreadExecutionState() {
+      return Promise.resolve({ inProgress: false });
+    },
+    sendRequest(method, params) {
+      rpcCalls.push([method, params]);
+      if (method === "thread/read") {
+        return Promise.resolve({
+          thread: {
+            id: params.threadId,
+            status: { type: "idle" },
+            modelProvider: "codey_router",
+            preview: "existing turn",
+            path: `/tmp/${params.threadId}.jsonl`,
+          },
+        });
+      }
+      if (method === "thread/unsubscribe") {
+        return new Promise((resolve) => {
+          resolveUnsubscribe = () => resolve({ status: "ok" });
+        });
+      }
+      return Promise.resolve({ status: "ok" });
+    },
+    sendFollowUpMessage() {
+      rpcCalls.push(["sendFollowUpMessage"]);
+      return Promise.resolve("turn-ok");
+    },
+    interruptConversation() {
+      return Promise.resolve();
+    },
+  };
+
+  const pendingTurn = runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-cancel", {
+    prompt: "cancel during unsubscribe",
+    model: "local/model-a",
+  });
+  for (let i = 0; i < 10 && !resolveUnsubscribe; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.ok(resolveUnsubscribe, "expected thread/unsubscribe to be in flight");
+
+  await runtime.patch.hostedTurnCall(rpc, "interruptConversation", "t-cancel");
+  await assert.rejects(pendingTurn, /发送已取消/);
+
+  resolveUnsubscribe();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(
+    rpcCalls.some(([method, params]) => (
+      method === "thread/resume"
+      && params?.threadId === "t-cancel"
+      && params?.codeyRefreshModelCatalog === true
+    )),
+    `expected fallback thread/resume after cancelled unsubscribe, got: ${JSON.stringify(rpcCalls)}`,
+  );
+  assert.equal(rpcCalls.some(([method]) => method === "sendFollowUpMessage"), false);
+  runtime.patch.dispose();
+});

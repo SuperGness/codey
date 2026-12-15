@@ -49,6 +49,10 @@ pub(crate) struct GlobalContextBudget {
 }
 
 impl GlobalContextBudget {
+    pub(crate) fn is_configured(self) -> bool {
+        self.window.is_some() || self.threshold.is_some()
+    }
+
     pub(crate) fn from_document(document: &DocumentMut) -> Self {
         Self {
             window: effective_budget(document, KEYS[0]),

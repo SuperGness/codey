@@ -62,7 +62,7 @@ pub(crate) async fn runtime_renderer_model_catalog(state: &Arc<AppState>) -> Res
     );
     let mut catalog = renderer_catalog_with_official_send_bypass(state, config).await?;
     if let Some(runtime) = runtime.as_ref() {
-        runtime.pin_renderer_context_budgets(&mut catalog);
+        runtime.pin_renderer_context_budgets(&mut catalog, config);
     }
     Ok(catalog)
 }
@@ -183,18 +183,22 @@ async fn hot_reload_runtime_models_inner(
     if runtime.applied_config.local_router_enabled != config.local_router_enabled {
         return ModelHotReloadOutcome::default();
     }
-    let delivered =
+    let mut delivered =
         if runtime_supports_current_routes_for_hot_reload(&runtime.applied_config, config) {
             config.clone()
         } else {
             config_with_launch_pinned_transport(&runtime.applied_config, config)
         };
+    if runtime.unleased_global_context_blocks_custom_budgets(&delivered) {
+        delivered.model_context_by_provider =
+            runtime.applied_config.model_context_by_provider.clone();
+    }
     let mut expected_catalog =
         match renderer_catalog_with_official_send_bypass(state, &delivered).await {
             Ok(catalog) => catalog,
             Err(error) => return ModelHotReloadOutcome::failed(error),
         };
-    runtime.apply_renderer_context_budgets(&mut expected_catalog);
+    runtime.apply_renderer_context_budgets(&mut expected_catalog, &delivered);
     let previous = runtime.applied_model_catalog_config().await;
     let router_swap = if delivered.local_router_enabled {
         match runtime.sync_local_router_routes(&delivered) {
@@ -204,11 +208,27 @@ async fn hot_reload_runtime_models_inner(
     } else {
         None
     };
+    let catalog_pointer_swap = if delivered.local_router_enabled {
+        match runtime
+            .sync_active_runtime_model_catalog(codex_home(), &delivered)
+            .await
+        {
+            Ok(previous_pointer) => previous_pointer,
+            Err(error) => {
+                if let Some(swap) = router_swap {
+                    runtime.revert_local_router_routes(swap);
+                }
+                return ModelHotReloadOutcome::failed(format!("{error:#}"));
+            }
+        }
+    } else {
+        None
+    };
     if skip_unchanged
         && let Ok(mut previous_catalog) =
             renderer_catalog_with_official_send_bypass(state, &previous).await
         && {
-            runtime.pin_renderer_context_budgets(&mut previous_catalog);
+            runtime.pin_renderer_context_budgets(&mut previous_catalog, &previous);
             previous_catalog == expected_catalog
         }
     {
@@ -226,13 +246,18 @@ async fn hot_reload_runtime_models_inner(
             }
         }
         Err(error) => {
+            if let Some(previous_pointer) = catalog_pointer_swap {
+                runtime
+                    .restore_active_runtime_model_catalog(previous_pointer)
+                    .await;
+            }
             if let Some(swap) = router_swap {
                 runtime.revert_local_router_routes(swap);
             }
             let rollback = match renderer_catalog_with_official_send_bypass(state, &previous).await
             {
                 Ok(mut catalog) => {
-                    runtime.pin_renderer_context_budgets(&mut catalog);
+                    runtime.pin_renderer_context_budgets(&mut catalog, &previous);
                     refresh_current_renderer(&runtime, &catalog)
                         .await
                         .map(|_| ())

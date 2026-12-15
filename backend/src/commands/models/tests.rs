@@ -178,8 +178,16 @@ fn model_context_policy_validates_budgets_membership_and_restart() {
     assert_eq!(config, before);
     set_model_contexts(&mut config, "route", Some(&requested), &["Model".into()]).unwrap();
     assert_eq!(config.model_context("route", "MODEL"), Some(&policy));
-    assert!(!runtime_supports_current_routes_for_hot_reload(
+    assert!(runtime_supports_current_routes_for_hot_reload(
         &before, &config
+    ));
+    let mut native_before = before.clone();
+    native_before.local_router_enabled = false;
+    let mut native_after = config.clone();
+    native_after.local_router_enabled = false;
+    assert!(!runtime_supports_current_routes_for_hot_reload(
+        &native_before,
+        &native_after
     ));
     let encoded = serde_json::to_value(&config).unwrap();
     assert_eq!(
@@ -1900,8 +1908,8 @@ fn websocket_model_changes_hot_reload_with_capabilities_pending_restart() {
         .get_mut("route-ws")
         .unwrap()
         .push("model-b".into());
-    assert!(websocket_transport_requires_restart(&applied, &after_add));
-    assert!(provider_route_requires_restart(&applied, &after_add));
+    assert!(!websocket_transport_requires_restart(&applied, &after_add));
+    assert!(!provider_route_requires_restart(&applied, &after_add));
     assert!(runtime_supports_current_routes_for_hot_reload(
         &applied, &after_add
     ));
@@ -1910,7 +1918,7 @@ fn websocket_model_changes_hot_reload_with_capabilities_pending_restart() {
     after_delete
         .selected_models_by_provider
         .insert("route-ws".into(), vec!["model-b".into()]);
-    assert!(websocket_transport_requires_restart(
+    assert!(!websocket_transport_requires_restart(
         &applied,
         &after_delete
     ));
@@ -1966,7 +1974,7 @@ fn reordering_models_on_websocket_and_web_search_routes_needs_no_restart() {
 }
 
 #[test]
-fn websocket_switch_changes_require_restart_and_stop_hot_reload() {
+fn websocket_switch_changes_hot_reload_in_router_mode_and_require_restart_in_native_mode() {
     let mut route = crate::config::ProviderProfile::new("Responses Route");
     route.id = "route-a".into();
     route.base_url = "https://route-a.example/v1".into();
@@ -1983,14 +1991,15 @@ fn websocket_switch_changes_require_restart_and_stop_hot_reload() {
 
     let mut enabled = applied.clone();
     enabled.profiles[0].supports_websockets = true;
-    assert!(websocket_transport_requires_restart(&applied, &enabled));
+    assert!(!websocket_transport_requires_restart(&applied, &enabled));
     assert!(provider_route_requires_restart(&applied, &enabled));
-    assert!(!runtime_supports_current_routes_for_hot_reload(
+    assert!(runtime_supports_current_routes_for_hot_reload(
         &applied, &enabled
     ));
+    assert!(!crate::commands::provider_route_restart_required_for_runtime(&applied, &enabled));
 
-    assert!(websocket_transport_requires_restart(&enabled, &applied));
-    assert!(!runtime_supports_current_routes_for_hot_reload(
+    assert!(!websocket_transport_requires_restart(&enabled, &applied));
+    assert!(runtime_supports_current_routes_for_hot_reload(
         &enabled, &applied
     ));
 
@@ -2009,7 +2018,7 @@ fn websocket_switch_changes_require_restart_and_stop_hot_reload() {
 }
 
 #[test]
-fn pending_websocket_switch_still_delivers_added_model_membership() {
+fn websocket_switch_and_protocol_switch_hot_reload_and_pin_helper_still_isolates_transport() {
     let mut route = crate::config::ProviderProfile::new("自建");
     route.id = "route-self".into();
     route.base_url = "https://route-self.example/v1".into();
@@ -2029,14 +2038,14 @@ fn pending_websocket_switch_still_delivers_added_model_membership() {
         "route-self".into(),
         vec!["gpt-5.6-luna".into(), "gpt-6-astra".into()],
     );
-    assert!(!runtime_supports_current_routes_for_hot_reload(
+    assert!(runtime_supports_current_routes_for_hot_reload(
         &applied, &current
     ));
 
     let delivered = config_with_launch_pinned_transport(&applied, &current);
     assert!(!delivered.profiles[0].supports_websockets);
 
-    // 协议切换改变启动期能力时，必须连同 base_url / api_key / 请求头一起固定，避免旧协议请求新端点。
+    // 协议切换在本地路由下直接热更新；若走启动回退固定函数，仍连同 base_url / api_key / 请求头一起固定。
     let mut websocket_applied = applied.clone();
     websocket_applied.profiles[0].supports_websockets = true;
     websocket_applied.profiles[0]
@@ -2048,7 +2057,7 @@ fn pending_websocket_switch_still_delivers_added_model_membership() {
     switched_protocol.profiles[0].base_url = "https://chat-new.example/v1".into();
     switched_protocol.profiles[0].api_key = "chat-new-key".into();
     switched_protocol.profiles[0].model_request_headers.clear();
-    assert!(!runtime_supports_current_routes_for_hot_reload(
+    assert!(runtime_supports_current_routes_for_hot_reload(
         &websocket_applied,
         &switched_protocol
     ));
@@ -2111,7 +2120,7 @@ fn pending_websocket_switch_still_delivers_added_model_membership() {
 }
 
 #[test]
-fn native_web_search_models_hot_reload_but_capability_switch_requires_restart() {
+fn native_web_search_models_and_capability_switch_hot_reload_in_router_mode() {
     let mut route = crate::config::ProviderProfile::new("Search Route");
     route.id = "route-search".into();
     route.base_url = "https://route-search.example/v1".into();
@@ -2128,13 +2137,14 @@ fn native_web_search_models_hot_reload_but_capability_switch_requires_restart() 
 
     let mut enabled = applied.clone();
     enabled.profiles[0].supports_native_web_search = true;
-    assert!(native_web_search_capability_requires_restart(
+    assert!(!native_web_search_capability_requires_restart(
         &applied, &enabled
     ));
     assert!(provider_route_requires_restart(&applied, &enabled));
-    assert!(!runtime_supports_current_routes_for_hot_reload(
+    assert!(runtime_supports_current_routes_for_hot_reload(
         &applied, &enabled
     ));
+    assert!(!crate::commands::provider_route_restart_required_for_runtime(&applied, &enabled));
 
     let mut after_add = enabled.clone();
     after_add
@@ -2142,7 +2152,7 @@ fn native_web_search_models_hot_reload_but_capability_switch_requires_restart() 
         .get_mut("route-search")
         .unwrap()
         .push("model-b".into());
-    assert!(native_web_search_capability_requires_restart(
+    assert!(!native_web_search_capability_requires_restart(
         &enabled, &after_add
     ));
     assert!(runtime_supports_current_routes_for_hot_reload(
@@ -2265,12 +2275,16 @@ fn official_websocket_transport_is_automatic_and_login_scoped() {
     unavailable.official_account_available_this_launch = false;
     assert!(!unavailable.runtime_supports_websockets());
     assert!(unavailable.runtime_websocket_model_aliases().is_empty());
-    assert!(websocket_transport_requires_restart(
+    // 本地路由下官方账号登录态与 WS 能力随热更新直接切换，不再强制重启。
+    assert!(!websocket_transport_requires_restart(
         &available,
         &unavailable
     ));
-    assert!(!runtime_supports_current_routes_for_hot_reload(
+    assert!(runtime_supports_current_routes_for_hot_reload(
         &available,
         &unavailable
     ));
+    assert!(
+        !crate::commands::provider_route_restart_required_for_runtime(&available, &unavailable)
+    );
 }

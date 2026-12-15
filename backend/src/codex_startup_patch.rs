@@ -34,6 +34,25 @@ pub(crate) const CLI_WRAPPER_OVERRIDES_ENV: &str = "CODEY_CODEX_CLI_WRAPPER_OVER
 pub(crate) const CLI_WRAPPER_MISC_MODEL_ENV: &str = "CODEY_CODEX_CLI_WRAPPER_MISC_MODEL";
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) const CLI_WRAPPER_MISC_MODEL_FILE_ENV: &str = "CODEY_CODEX_CLI_MISC_MODEL_FILE";
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) const CLI_WRAPPER_MODEL_CATALOG_FILE_ENV: &str = "CODEY_CODEX_CLI_MODEL_CATALOG_FILE";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RuntimeModelCatalogPointer {
+    pub(crate) path: Option<String>,
+    pub(crate) hot_reloaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_websockets: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stream_max_retries: Option<u32>,
+}
+
+impl RuntimeModelCatalogPointer {
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn has_runtime_overrides(&self) -> bool {
+        self.hot_reloaded || self.supports_websockets.is_some() || self.stream_max_retries.is_some()
+    }
+}
 
 pub(crate) fn runtime_misc_model_file_path() -> std::path::PathBuf {
     codey_runtime_core::paths::default_app_state_dir().join("runtime-misc-model")
@@ -44,6 +63,48 @@ pub(crate) fn write_runtime_misc_model(misc_model: Option<&str>) -> Result<std::
     let content = misc_model.unwrap_or_default().trim();
     crate::fs_util::atomic_write_private_with_parent(&path, content.as_bytes())?;
     Ok(path)
+}
+
+pub(crate) fn runtime_model_catalog_file_path() -> std::path::PathBuf {
+    codey_runtime_core::paths::default_app_state_dir().join("runtime-model-catalog")
+}
+
+pub(crate) fn runtime_active_model_catalog_json_path() -> std::path::PathBuf {
+    codey_runtime_core::paths::default_app_state_dir().join("runtime-active-model-catalog.json")
+}
+
+pub(crate) fn write_runtime_model_catalog_pointer(
+    catalog_path: Option<&std::path::Path>,
+    hot_reloaded: bool,
+) -> Result<std::path::PathBuf> {
+    let path = runtime_model_catalog_file_path();
+    write_runtime_model_catalog_pointer_to(&path, catalog_path, hot_reloaded)?;
+    Ok(path)
+}
+
+pub(crate) fn write_runtime_model_catalog_pointer_to(
+    pointer_file: &std::path::Path,
+    catalog_path: Option<&std::path::Path>,
+    hot_reloaded: bool,
+) -> Result<()> {
+    let pointer = RuntimeModelCatalogPointer {
+        path: catalog_path
+            .map(|value| value.to_string_lossy().trim().to_string())
+            .filter(|value| !value.is_empty()),
+        hot_reloaded,
+        supports_websockets: None,
+        stream_max_retries: None,
+    };
+    write_runtime_model_catalog_pointer_value_to(pointer_file, &pointer)
+}
+
+pub(crate) fn write_runtime_model_catalog_pointer_value_to(
+    pointer_file: &std::path::Path,
+    pointer: &RuntimeModelCatalogPointer,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(pointer).context("序列化运行时模型目录指针失败")?;
+    crate::fs_util::atomic_write_private_with_parent(pointer_file, &bytes)?;
+    Ok(())
 }
 /// 本次启动具备 stdin relay 的包装器路径，供主进程核对实际启动入口。
 #[cfg(any(windows, target_os = "macos"))]
@@ -420,6 +481,7 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             CLI_WRAPPER_OVERRIDES_ENV,
             CLI_WRAPPER_MISC_MODEL_ENV,
             CLI_WRAPPER_MISC_MODEL_FILE_ENV,
+            CLI_WRAPPER_MODEL_CATALOG_FILE_ENV,
             CLI_WRAPPER_STDIN_RELAY_ENV,
             CLI_WRAPPER_SUBAGENT_ENV,
             CLI_WRAPPER_PORT_ENV,
@@ -960,7 +1022,7 @@ pub(crate) fn local_router_runtime_enabled(overrides: &[String]) -> bool {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-fn runtime_override_string(overrides: &[String], name: &str) -> Option<String> {
+pub(crate) fn runtime_override_string(overrides: &[String], name: &str) -> Option<String> {
     let (_, value) = overrides
         .iter()
         .rev()

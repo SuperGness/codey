@@ -32,6 +32,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, RwLock, oneshot, watch};
 
+pub(crate) use models::{
+    config_requires_codey_catalog_on_disk, native_subagent_model_state, native_upstream_model,
+};
 #[cfg(test)]
 use models::{
     config_with_current_provider_models, config_with_launch_pinned_transport,
@@ -43,12 +46,11 @@ use models::{
 };
 use models::{
     current_model_state_async, current_provider_status_async,
-    native_web_search_capability_requires_restart, official_route_snapshots_for_runtime,
-    reconcile_subagent_models_for_mode, runtime_renderer_model_catalog,
-    runtime_supports_current_routes_for_hot_reload, sync_current_third_party_provider_state,
-    sync_provider_models_for_launch, websocket_transport_requires_restart,
+    native_web_search_capability_requires_restart, reconcile_subagent_models_for_mode,
+    runtime_renderer_model_catalog, runtime_supports_current_routes_for_hot_reload,
+    sync_current_third_party_provider_state, sync_provider_models_for_launch,
+    websocket_transport_requires_restart,
 };
-pub(crate) use models::{native_subagent_model_state, native_upstream_model};
 use plugins::{plugin_marketplace_status, repair_plugin_marketplace};
 use prompt_optimization::{
     fetch_prompt_optimization_models_command, optimize_prompt_command,
@@ -3158,25 +3160,9 @@ fn misc_model_change_requires_restart(applied: &CodeyConfig, current: &CodeyConf
             .is_some_and(|model| model.contains('/'))
 }
 
-fn route_speed_change_requires_restart(applied: &CodeyConfig, current: &CodeyConfig) -> bool {
-    if !applied.local_router_enabled || !current.local_router_enabled {
-        return false;
-    }
-    if applied.uses_builtin_official_model_catalog()
-        && current.needs_route_speed_catalog()
-        && !applied.needs_route_speed_catalog()
-        && applied.runtime_model_contexts().is_empty()
-    {
-        return true;
-    }
-    let previous = applied.runtime_model_speed_tiers();
-    let baseline = model_catalog::ModelSpeedPolicy::default();
-    current
-        .runtime_model_speed_tiers()
-        .iter()
-        .any(|(key, policy)| {
-            previous.get(key).unwrap_or(&baseline).request_tiers() != policy.request_tiers()
-        })
+fn route_speed_change_requires_restart(_applied: &CodeyConfig, _current: &CodeyConfig) -> bool {
+    // 速度档位（含既有模型与新同步模型）随运行时模型目录指针热更新生效。
+    false
 }
 
 /// 仅比较当前进程无法热更新的配置；尚未送达的目录和角色配置由应用结果处理。
@@ -3188,7 +3174,8 @@ pub(super) fn config_requires_restart_with_route_status(
     provider_route_restart_required
         || applied.codex_app_path != current.codex_app_path
         || applied.user_scripts != current.user_scripts
-        || applied.stream_max_retries != current.stream_max_retries
+        || (applied.stream_max_retries != current.stream_max_retries
+            && (!applied.local_router_enabled || !current.local_router_enabled))
         || applied.slim_codex_pet != current.slim_codex_pet
         || applied.gpu_launch_mode != current.gpu_launch_mode
         || applied.codex_launch_proxy != current.codex_launch_proxy
@@ -3204,8 +3191,6 @@ pub(super) fn provider_route_restart_required_for_runtime(
     current: &CodeyConfig,
 ) -> bool {
     !runtime_supports_current_routes_for_hot_reload(applied, current)
-        || official_route_snapshots_for_runtime(applied)
-            != official_route_snapshots_for_runtime(current)
         || websocket_transport_requires_restart(applied, current)
         || native_web_search_capability_requires_restart(applied, current)
 }
@@ -3215,12 +3200,9 @@ fn runtime_requires_restart(
     pending_subagent: Option<&RuntimeSubagentConfig>,
     current: &CodeyConfig,
 ) -> bool {
-    let proxy_websocket_drift = current.local_router_enabled
-        && runtime.router_endpoint().is_some_and(|endpoint| {
-            endpoint.supports_websockets != current.runtime_supports_websockets()
-        });
-    proxy_websocket_drift
-        || runtime.context_budget_requires_restart()
+    runtime.context_budget_requires_restart()
+        || runtime.unleased_global_context_blocks_custom_budgets(current)
+        || runtime.missing_runtime_model_catalog_requires_restart(current)
         || config_requires_restart_with_route_status(
             provider_route_restart_required_for_runtime(&runtime.applied_config, current)
                 || runtime.subagent_routes_require_restart(current),

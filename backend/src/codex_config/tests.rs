@@ -1887,7 +1887,18 @@ enabled-reasoning-efforts = ["low", "medium", "high", "xhigh"]
         .map(|effort| effort.as_str().unwrap())
         .collect::<Vec<_>>();
 
-    assert_eq!(efforts, ["low", "medium", "high", "xhigh", "max", "ultra"]);
+    assert_eq!(
+        efforts,
+        [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+        ]
+    );
 }
 
 #[test]

@@ -70,6 +70,8 @@
     routeByAnyProviderSource: new Map(),
     legacyAliases: new Map(),
     nativeProviderId: "",
+    streamMaxRetries: null,
+    runtimeSupportsWebsockets: null,
   };
   let refreshTimer = 0;
   let refreshUntil = 0;
@@ -78,6 +80,9 @@
   let catalogRequestGeneration = 0;
   let catalogLoadRequest = null;
   let catalogRevision = 0;
+  let hotReloadGeneration = 0;
+  const hotReloadedModelGenerations = new Map();
+  const threadCatalogGenerations = new Map();
   let disposed = false;
   const fullReactDiscoveryIntervalMs = 10_000;
   const maxTrackedModelListRequests = 256;
@@ -675,6 +680,10 @@
       historicalRouteProviderKeys,
       officialSendBypassProviderIds,
       nativeProviderId: nativeSelectionOnly ? requestProviderId(value.native_model_provider) : "",
+      streamMaxRetries: Number.isInteger(value.stream_max_retries) ? value.stream_max_retries : null,
+      runtimeSupportsWebsockets: typeof value.runtime_supports_websockets === "boolean"
+        ? value.runtime_supports_websockets
+        : null,
     };
   };
 
@@ -950,6 +959,10 @@
       && leftMetadata.effective_context_window_percent === rightMetadata.effective_context_window_percent
       && leftMetadata.auto_compact_token_limit === rightMetadata.auto_compact_token_limit
       && leftMetadata.codey_context_source === rightMetadata.codey_context_source
+      && leftMetadata.prefer_websockets === rightMetadata.prefer_websockets
+      && leftMetadata.supports_native_web_search === rightMetadata.supports_native_web_search
+      && leftMetadata.supports_image_detail_original === rightMetadata.supports_image_detail_original
+      && leftMetadata.supports_remote_compaction === rightMetadata.supports_remote_compaction
       && leftMetadata.display_name === rightMetadata.display_name
       && leftMetadata.route_name === rightMetadata.route_name
       && leftMetadata.route_prefix === rightMetadata.route_prefix
@@ -971,6 +984,8 @@
     && sameModelNames(left.models, right.models)
     && left.defaultModel === right.defaultModel
     && left.nativeProviderId === right.nativeProviderId
+    && left.streamMaxRetries === right.streamMaxRetries
+    && left.runtimeSupportsWebsockets === right.runtimeSupportsWebsockets
     && left.legacyAliases.size === right.legacyAliases.size
     && Array.from(left.legacyAliases).every(([alias, source]) => right.legacyAliases.get(alias) === source)
     && sameModelMetadata(left.modelMetadata, right.modelMetadata, right.models)
@@ -2183,14 +2198,73 @@
     refreshTimer = window.setTimeout(tick, 0);
   };
 
+  const modelCatalogReloadSignature = (targetCatalog, modelName) => {
+    const metadata = modelName && targetCatalog?.modelMetadata?.[modelName];
+    if (!metadata || typeof metadata !== "object") return "";
+    return JSON.stringify({
+      supported_reasoning_efforts: metadata.supported_reasoning_efforts ?? null,
+      default_reasoning_effort: metadata.default_reasoning_effort ?? null,
+      service_tiers: metadata.service_tiers ?? null,
+      additional_speed_tiers: metadata.additional_speed_tiers ?? null,
+      default_service_tier: metadata.default_service_tier ?? null,
+      context_window: metadata.context_window ?? null,
+      auto_compact_token_limit: metadata.auto_compact_token_limit ?? null,
+      prefer_websockets: metadata.prefer_websockets ?? null,
+      supports_native_web_search: metadata.supports_native_web_search ?? null,
+      supports_image_detail_original: metadata.supports_image_detail_original ?? null,
+      supports_remote_compaction: metadata.supports_remote_compaction ?? null,
+      route_provider_id: metadata.route_provider_id ?? null,
+      upstream_model: metadata.upstream_model ?? null,
+    });
+  };
+  const clearHostPrewarmedThreads = () => {
+    const clients = globalThis.__codeyAppServerRequestClients;
+    if (!clients || typeof clients.values !== "function") return;
+    for (const client of clients.values()) {
+      if (typeof client?.clearPrewarmedThreads === "function") {
+        Promise.resolve()
+          .then(() => client.clearPrewarmedThreads())
+          .catch(() => {});
+      }
+    }
+  };
+  const rememberHotReloadedModels = (previousCatalog, nextCatalog) => {
+    hotReloadGeneration += 1;
+    const providerConfigChanged = (
+      previousCatalog.streamMaxRetries !== nextCatalog.streamMaxRetries
+      || previousCatalog.runtimeSupportsWebsockets !== nextCatalog.runtimeSupportsWebsockets
+    );
+    for (const modelName of nextCatalog.models) {
+      const key = modelKey(modelName);
+      if (!key) continue;
+      const previousName = previousCatalog.modelNamesByKey.get(key);
+      if (
+        providerConfigChanged
+        || !previousName
+        || modelCatalogReloadSignature(previousCatalog, previousName)
+          !== modelCatalogReloadSignature(nextCatalog, modelName)
+      ) {
+        hotReloadedModelGenerations.set(key, hotReloadGeneration);
+      }
+    }
+  };
+
   const applyModelCatalog = async (nextCatalog) => {
     if (disposed) return false;
+    const wasLoaded = catalog.loaded === true;
+    const previousCatalog = catalog;
     const changed = !sameCatalog(catalog, nextCatalog);
     if (changed) {
       rememberSupersededModelMenuItems(catalog, nextCatalog);
       rememberSupersededDefaultRoute(catalog, nextCatalog);
+      if (wasLoaded) {
+        rememberHotReloadedModels(previousCatalog, nextCatalog);
+      }
       catalogRevision += 1;
       catalog = nextCatalog;
+      if (wasLoaded) {
+        clearHostPrewarmedThreads();
+      }
     }
     syncOfficialSendBypass(nextCatalog);
     const revision = catalogRevision;
@@ -2922,6 +2996,12 @@
     const requestId = requestIdKey(request);
     if (!requestId) return;
     const { method, params } = outgoingRequestParts(request);
+    if (method === "thread/start" || method === "thread/resume" || method === "thread/fork") {
+      const threadId = threadIdFromParams(params);
+      if (threadId) {
+        rememberBoundedMap(threadCatalogGenerations, threadId, hotReloadGeneration, maxTrackedThreadProviders);
+      }
+    }
     if (method === "thread/settings/update" && typeof params?.effort === "string" && params.effort.trim()) {
       const threadId = threadIdFromParams(params);
       if (threadId) rememberBoundedMap(threadEffortRevisions, threadId,
@@ -2991,6 +3071,15 @@
     if (hostId != null && hostId !== "local") return value;
     if (method === "model/list") return patchedModelPayload(value).value;
     const restored = restoredThreadRuntimePayload(method, value);
+    if ((method === "thread/start" || method === "thread/resume" || method === "thread/fork")
+      && typeof restored?.thread?.id === "string" && restored.thread.id.trim()) {
+      rememberBoundedMap(
+        threadCatalogGenerations,
+        restored.thread.id.trim(),
+        hotReloadGeneration,
+        maxTrackedThreadProviders,
+      );
+    }
     if (restored !== value) {
       // Source-patched resolvers run before the observational response event.
       rememberThreadRuntimeProvider(restored.thread, restored.modelProvider);
@@ -3573,6 +3662,104 @@
       window.clearTimeout(pollTimer);
     }
   };
+  const resolveCatalogReloadTarget = (method, params, hosted) => {
+    if (
+      nativeSelectionOnly
+      || !catalog.loaded
+      || method !== "turn/start"
+      || hotReloadGeneration <= 0
+      || (hosted && hosted.idle !== true)
+    ) {
+      return null;
+    }
+    const threadId = threadIdFromParams(params);
+    if (!threadId) return null;
+    const candidateModel = [
+      hosted?.requestedModel,
+      params?.collaborationMode?.settings?.model,
+      params?.model,
+      threadModelSelections.get(threadId),
+      routeForThread(threadId)?.selectorModel,
+      hosted?.target?.targetProviderId && hosted?.target?.targetModel
+        ? `${hosted.target.targetProviderId}/${hosted.target.targetModel}`
+        : "",
+    ].find((value) => typeof value === "string" && value.trim())?.trim() || "";
+    if (!candidateModel) return null;
+    const canonicalModel = catalog.modelNamesByKey.get(modelKey(candidateModel))
+      || routeForThreadModel(threadId, candidateModel)?.selectorModel
+      || routeForModel(candidateModel)?.selectorModel
+      || candidateModel;
+    const requiredGen = hotReloadedModelGenerations.get(modelKey(canonicalModel)) || 0;
+    const threadGen = threadCatalogGenerations.get(threadId) || 0;
+    if (requiredGen <= threadGen) return null;
+    return { threadId, effectiveModel: canonicalModel };
+  };
+  const reloadThreadCatalogBeforeTurn = async (reloadTarget, send, rawSend, request) => {
+    const { threadId, effectiveModel } = reloadTarget;
+    if ((threadCatalogGenerations.get(threadId) || 0) >= hotReloadGeneration) return;
+    let readResult;
+    try {
+      readResult = await request.checked(send("thread/read", { threadId, includeTurns: false }));
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      return;
+    }
+    const thread = readResult?.thread;
+    const status = thread?.status;
+    if (status !== "idle" && status?.type !== "idle") return;
+    const threadProvider = providerFromThread(thread);
+    if (threadProvider && !usesCodeyRouter(threadProvider)) return;
+    if (
+      thread?.ephemeral
+      || thread?.parentThreadId
+      || thread?.attachedToThreadId
+      || typeof thread?.path !== "string"
+      || !thread.path.trim()
+    ) {
+      return;
+    }
+    if (typeof thread?.preview !== "string" || !thread.preview.length) {
+      // 尚未落盘 rollout 的 0 轮次新会话无法通过 resume 重载，记入当前代避免后续重复探测。
+      rememberBoundedMap(threadCatalogGenerations, threadId, hotReloadGeneration, maxTrackedThreadProviders);
+      return;
+    }
+    request.check();
+    const recoverResume = () => Promise.resolve()
+      .then(() => rawSend("thread/resume", { threadId, codeyRefreshModelCatalog: true }, request))
+      .catch(() => {});
+    const unsubscribing = Promise.resolve().then(() => (
+      rawSend("thread/unsubscribe", { threadId }, request)
+    ));
+    try {
+      await request.checked(unsubscribing);
+    } catch (error) {
+      if (error?.name === "AbortError" || request.cancelError || disposed) {
+        void unsubscribing.then(() => recoverResume(), () => {});
+        throw error;
+      }
+      return;
+    }
+    let resuming = null;
+    try {
+      request.check();
+      resuming = Promise.resolve().then(() => rawSend("thread/resume", {
+        threadId,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        codeyRefreshModelCatalog: true,
+      }, request));
+      await request.checked(resuming);
+    } catch (resumeError) {
+      if (!resuming) {
+        await recoverResume();
+      } else if (resumeError?.name === "AbortError" || request.cancelError || disposed) {
+        void resuming.catch(() => recoverResume());
+      } else {
+        await recoverResume();
+      }
+      throw resumeError;
+    }
+    rememberBoundedMap(threadCatalogGenerations, threadId, hotReloadGeneration, maxTrackedThreadProviders);
+  };
   // Return null for an unguarded request so existing synchronous dispatch remains intact.
   const guardOutgoingRequest = (client, method, params, proceed, send = (name, value) => client.enqueueRequest(name, value), hosted = null) => {
     if (client?.hostId !== "local" || disposed) return null;
@@ -3587,7 +3774,8 @@
     if (portableReentryFor(client, method, params)) return null;
     const restoreHistory = needsHistoricalModel(method, params);
     const target = hosted ? hosted.target : portableTarget(method, params);
-    if (!target && !restoreHistory && !needsPortableInterruptWait(method, params)) return null;
+    const catalogReload = resolveCatalogReloadTarget(method, params, hosted);
+    if (!target && !restoreHistory && !needsPortableInterruptWait(method, params) && !catalogReload) return null;
     const state = portableThreadState(threadId);
     // A new explicit send retries a failed cleanup once; no background retries.
     if (state.needsInterrupt && !state.cleanup) void cleanupPortableInterrupt(threadId, state);
@@ -3627,10 +3815,12 @@
       if (state.needsInterrupt) throw portableFailure(`上次停止后的摘要清理未完成：${state.cleanupError?.message || "服务未确认完成"}。请再次发送重试。`);
       request.status = "preparing";
       if (restoreHistory) await restoreHistoricalModel(params, request);
-      if (target) await preparePortableCompaction(target, (name, value) => {
+      const checkedSend = (name, value) => {
         request.check();
         return send(name, value, request);
-      }, request, hosted?.compactionSettled);
+      };
+      if (target) await preparePortableCompaction(target, checkedSend, request, hosted?.compactionSettled);
+      if (catalogReload) await reloadThreadCatalogBeforeTurn(catalogReload, checkedSend, send, request);
       request.check();
       request.status = "sent";
       portableReentry.set(client, { method, params, state, generation, approved: new WeakSet() });
@@ -3725,14 +3915,16 @@
       }
     }
     let target = null;
+    let idle = false;
     try {
-      if (await hostedThreadIdle(rpc, threadId)) target = await hostedPortableTarget(threadId, requestedModel);
+      idle = Boolean(await hostedThreadIdle(rpc, threadId));
+      if (idle) target = await hostedPortableTarget(threadId, requestedModel);
     } catch {
       target = null;
     }
     const guarded = guardOutgoingRequest({ hostId: "local" }, "turn/start", { threadId }, proceed,
       (name, value) => hostedRpcResult(() => rpc.sendRequest(name, value)),
-      { target, compactionSettled: () => hostedThreadIdle(rpc, threadId) });
+      { target, idle, requestedModel, compactionSettled: () => hostedThreadIdle(rpc, threadId) });
     return guarded ?? proceed();
   };
   const ensureRequestGate = () => {
@@ -3813,6 +4005,8 @@
       unconfirmedThreadProviders.clear();
       threadRoutes.clear();
       threadRequestedRoutes.clear();
+      hotReloadedModelGenerations.clear();
+      threadCatalogGenerations.clear();
       pendingRouteIntent = null;
     },
   };

@@ -1,4 +1,3 @@
-#[cfg(all(test, unix))]
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{
@@ -174,6 +173,10 @@ struct RuntimeModelRoute {
     name: String,
     enabled: bool,
     official_account: bool,
+    upstream_protocol: String,
+    supports_remote_compaction: bool,
+    supports_websockets: bool,
+    supports_native_web_search: bool,
     supports_auto_review: bool,
     official_siwc: bool,
 }
@@ -190,6 +193,7 @@ pub struct RuntimeModelConfig {
         String,
         std::collections::BTreeMap<String, crate::config::ModelContextConfig>,
     >,
+    plugin_model_contexts: std::collections::BTreeMap<String, crate::config::ModelContextConfig>,
     manual_third_party_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
     declared_official_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
     upstream_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
@@ -200,6 +204,7 @@ pub struct RuntimeModelConfig {
     model_ultrafast_by_provider:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, bool>>,
     default_model: String,
+    stream_max_retries: u32,
 }
 
 impl RuntimeModelConfig {
@@ -215,11 +220,16 @@ impl RuntimeModelConfig {
                         && route.name == profile.name
                         && route.enabled == profile.enabled
                         && route.official_account == profile.official_account
+                        && route.upstream_protocol == profile.upstream_protocol
+                        && route.supports_remote_compaction == profile.supports_remote_compaction
+                        && route.supports_websockets == profile.supports_websockets
+                        && route.supports_native_web_search == profile.supports_native_web_search
                         && route.supports_auto_review == profile.supports_auto_review
                         && route.official_siwc == profile.official_siwc
                 })
             && self.selected_models_by_provider == config.selected_models_by_provider
             && self.model_context_by_provider == config.model_context_by_provider
+            && self.plugin_model_contexts == config.runtime_plugin_model_contexts()
             && self.model_reasoning_efforts_by_provider
                 == config.model_reasoning_efforts_by_provider
             && self.manual_third_party_models_by_provider
@@ -230,6 +240,7 @@ impl RuntimeModelConfig {
             && self.upstream_speed_tiers_by_provider == config.upstream_speed_tiers_by_provider
             && self.model_ultrafast_by_provider == config.model_ultrafast_by_provider
             && self.default_model == config.default_model
+            && self.stream_max_retries == config.stream_max_retries
     }
 
     pub fn from_config(config: &CodeyConfig) -> Self {
@@ -242,12 +253,17 @@ impl RuntimeModelConfig {
                     name: profile.name.clone(),
                     enabled: profile.enabled,
                     official_account: profile.official_account,
+                    upstream_protocol: profile.upstream_protocol.clone(),
+                    supports_remote_compaction: profile.supports_remote_compaction,
+                    supports_websockets: profile.supports_websockets,
+                    supports_native_web_search: profile.supports_native_web_search,
                     supports_auto_review: profile.supports_auto_review,
                     official_siwc: profile.official_siwc,
                 })
                 .collect(),
             selected_models_by_provider: config.selected_models_by_provider.clone(),
             model_context_by_provider: config.model_context_by_provider.clone(),
+            plugin_model_contexts: config.runtime_plugin_model_contexts(),
             model_reasoning_efforts_by_provider: config.model_reasoning_efforts_by_provider.clone(),
             manual_third_party_models_by_provider: config
                 .manual_third_party_models_by_provider
@@ -259,6 +275,7 @@ impl RuntimeModelConfig {
             upstream_speed_tiers_by_provider: config.upstream_speed_tiers_by_provider.clone(),
             model_ultrafast_by_provider: config.model_ultrafast_by_provider.clone(),
             default_model: config.default_model.clone(),
+            stream_max_retries: config.stream_max_retries,
         }
     }
 }
@@ -301,11 +318,24 @@ impl RuntimeSubagentConfig {
     }
 }
 
+pub(crate) struct ActiveRuntimeModelCatalogSwap {
+    previous_pointer: crate::codex_startup_patch::RuntimeModelCatalogPointer,
+    previous_active_json: Option<Option<Vec<u8>>>,
+}
+
 pub struct CodeyRuntime {
     pub codex_app_path: PathBuf,
     pub maintenance: MaintenanceStatus,
     pub applied_config: CodeyConfig,
     context_budgets: model_catalog::RuntimeContextBudgets,
+    global_context_budget: crate::codex_config::GlobalContextBudget,
+    context_budget_lease_active: bool,
+    startup_used_codey_catalog: bool,
+    has_active_model_catalog: AtomicBool,
+    active_model_catalog_pointer: Mutex<crate::codex_startup_patch::RuntimeModelCatalogPointer>,
+    runtime_catalog_sync_enabled: bool,
+    #[cfg(test)]
+    runtime_catalog_test_paths: Option<(PathBuf, PathBuf, PathBuf)>,
     context_budget_restart_required: AtomicBool,
     applied_model_config: RwLock<AppliedModelConfig>,
     applied_subagent_config: RwLock<Arc<RuntimeSubagentConfig>>,
@@ -592,6 +622,10 @@ struct PreparedProviderState {
     runtime_config: CodeyConfig,
     runtime_config_overrides: Vec<String>,
     context_budgets: model_catalog::RuntimeContextBudgets,
+    startup_model_catalog_path: Option<PathBuf>,
+    startup_used_codey_catalog: bool,
+    global_context_budget: crate::codex_config::GlobalContextBudget,
+    context_budget_lease_active: bool,
 }
 
 fn route_subagent_model(
@@ -1069,6 +1103,10 @@ async fn prepare_codex_startup_state(
             runtime_config: runtime_subagent_config,
             runtime_config_overrides: applied.runtime_config_overrides,
             context_budgets,
+            startup_model_catalog_path: applied.model_catalog_path,
+            startup_used_codey_catalog: use_official_catalog,
+            global_context_budget: applied.global_context_budget,
+            context_budget_lease_active: applied.context_budget_lease_active,
         })
     })
     .await
@@ -1890,6 +1928,10 @@ async fn prepare_native_runtime_state(
         runtime_config,
         runtime_config_overrides: applied.runtime_config_overrides,
         context_budgets: Default::default(),
+        startup_model_catalog_path: applied.model_catalog_path,
+        startup_used_codey_catalog: false,
+        global_context_budget: applied.global_context_budget,
+        context_budget_lease_active: applied.context_budget_lease_active,
     })
 }
 
@@ -2088,10 +2130,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
 }
 
 impl CodeyRuntime {
-    pub(crate) fn router_endpoint(&self) -> Option<crate::local_router::RuntimeRouterEndpoint> {
-        self.local_router.as_ref().map(LocalRouter::endpoint)
-    }
-
     pub async fn renderer_websocket_url(&self) -> Arc<str> {
         self.injection_websocket_url.read().await.clone()
     }
@@ -2104,15 +2142,297 @@ impl CodeyRuntime {
         self.context_budget_restart_required.load(Ordering::Acquire)
     }
 
+    /// `config.toml` 中存在未通过启动租约暂时移除的全局上下文预算时，新增单模型自定义预算需重启建立租约。
+    pub(crate) fn unleased_global_context_blocks_custom_budgets(
+        &self,
+        config: &CodeyConfig,
+    ) -> bool {
+        config.local_router_enabled
+            && self.global_context_budget.is_configured()
+            && !self.context_budget_lease_active
+            && !config.runtime_enabled_model_contexts().is_empty()
+    }
+
+    /// 配置要求运行期模型目录但当前未生成或未挂载任何生效目录时，提示重启以重新构建目录。
+    pub(crate) fn missing_runtime_model_catalog_requires_restart(
+        &self,
+        config: &CodeyConfig,
+    ) -> bool {
+        self.runtime_catalog_sync_enabled
+            && !self.has_active_model_catalog.load(Ordering::Acquire)
+            && crate::commands::config_requires_codey_catalog_on_disk(config)
+    }
+
+    fn apply_global_context_budget_to_renderer_catalog(
+        &self,
+        catalog: &mut serde_json::Value,
+        config: &CodeyConfig,
+    ) {
+        if !self.global_context_budget.is_configured() {
+            return;
+        }
+        let Some(entries) = catalog["model_metadata"].as_array_mut() else {
+            return;
+        };
+        let explicit_contexts: HashSet<String> = if self.context_budget_lease_active {
+            config
+                .runtime_enabled_model_contexts()
+                .into_keys()
+                .map(|model| model_id::key(&model))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        for entry in entries {
+            let Some(metadata) = entry.as_object_mut() else {
+                continue;
+            };
+            let model_key = metadata
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(model_id::key);
+            if model_key
+                .as_deref()
+                .is_some_and(|key| explicit_contexts.contains(key))
+            {
+                continue;
+            }
+            self.global_context_budget.apply(metadata);
+        }
+    }
+
     /// 仅正向目录应用更新待重启状态；回滚和页面重连不改变预算基线。
-    pub(crate) fn apply_renderer_context_budgets(&self, catalog: &mut serde_json::Value) {
+    pub(crate) fn apply_renderer_context_budgets(
+        &self,
+        catalog: &mut serde_json::Value,
+        config: &CodeyConfig,
+    ) {
+        if self.applied_config.local_router_enabled {
+            self.apply_global_context_budget_to_renderer_catalog(catalog, config);
+            self.context_budget_restart_required
+                .store(false, Ordering::Release);
+            return;
+        }
         let changed = self.context_budgets.pin_renderer_catalog(catalog);
         self.context_budget_restart_required
             .store(changed, Ordering::Release);
     }
 
-    pub(crate) fn pin_renderer_context_budgets(&self, catalog: &mut serde_json::Value) {
+    pub(crate) fn pin_renderer_context_budgets(
+        &self,
+        catalog: &mut serde_json::Value,
+        config: &CodeyConfig,
+    ) {
+        if self.applied_config.local_router_enabled {
+            self.apply_global_context_budget_to_renderer_catalog(catalog, config);
+            return;
+        }
         self.context_budgets.pin_renderer_catalog(catalog);
+    }
+
+    pub(crate) async fn sync_active_runtime_model_catalog(
+        &self,
+        default_home: &std::path::Path,
+        delivered: &CodeyConfig,
+    ) -> Result<Option<ActiveRuntimeModelCatalogSwap>> {
+        if !delivered.local_router_enabled || !self.runtime_catalog_sync_enabled {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        let (home, pointer_file, active_json_path) = match self.runtime_catalog_test_paths.as_ref()
+        {
+            Some((home, pointer, active)) => (home.as_path(), pointer.clone(), active.clone()),
+            None => (
+                default_home,
+                crate::codex_startup_patch::runtime_model_catalog_file_path(),
+                crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
+            ),
+        };
+        #[cfg(not(test))]
+        let (home, pointer_file, active_json_path) = (
+            default_home,
+            crate::codex_startup_patch::runtime_model_catalog_file_path(),
+            crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
+        );
+        let supports_websockets = (delivered.runtime_supports_websockets()
+            != self.applied_config.runtime_supports_websockets())
+        .then_some(delivered.runtime_supports_websockets());
+        let stream_max_retries = (delivered.stream_max_retries
+            != self.applied_config.stream_max_retries)
+            .then_some(delivered.stream_max_retries);
+
+        let official_only = delivered.uses_builtin_official_model_catalog();
+        let needs_route_metadata = !delivered.runtime_model_contexts().is_empty()
+            || !delivered.runtime_plugin_model_contexts().is_empty()
+            || delivered.needs_route_speed_catalog()
+            || (official_only && model_catalog::catalog_has_official_context_default(home));
+        let use_shared = (self.startup_used_codey_catalog
+            || should_install_codey_model_catalog(official_only, true, needs_route_metadata))
+            && model_catalog::is_available(home);
+        let has_user_catalog = crate::codex_config::runtime_model_catalog_path(
+            home,
+            false,
+            None,
+            &Default::default(),
+        )?
+        .is_some();
+        let mut previous_active_json: Option<Option<Vec<u8>>> = None;
+        let resolved_path = if use_shared || has_user_catalog {
+            let required =
+                crate::codex_config::runtime_required_catalog_models(delivered, home, use_shared);
+            let contexts = delivered.runtime_enabled_model_contexts();
+            if let Some(base_path) = crate::codex_config::runtime_model_catalog_path(
+                home,
+                use_shared,
+                Some(&contexts),
+                &required,
+            )? {
+                let raw_bytes = std::fs::read(&base_path)
+                    .with_context(|| format!("读取运行时模型目录失败：{}", base_path.display()))?;
+                let original_catalog: serde_json::Value = serde_json::from_slice(&raw_bytes)
+                    .with_context(|| format!("解析运行时模型目录失败：{}", base_path.display()))?;
+                let mut projected_catalog = original_catalog.clone();
+                if let Some(models) = projected_catalog
+                    .get_mut("models")
+                    .and_then(serde_json::Value::as_array_mut)
+                    && !models.is_empty()
+                {
+                    if use_shared {
+                        let websocket_keys = delivered
+                            .runtime_websocket_model_aliases()
+                            .into_iter()
+                            .map(|alias| model_id::key(&alias))
+                            .collect::<HashSet<_>>();
+                        for model in models.iter_mut() {
+                            if let Some(slug) =
+                                model.get("slug").and_then(serde_json::Value::as_str)
+                            {
+                                model["prefer_websockets"] = serde_json::json!(
+                                    websocket_keys.contains(&model_id::key(slug))
+                                );
+                            }
+                        }
+                    }
+                    if self.global_context_budget.is_configured() {
+                        let explicit_contexts: HashSet<String> = if self.context_budget_lease_active
+                        {
+                            contexts.keys().map(|model| model_id::key(model)).collect()
+                        } else {
+                            HashSet::new()
+                        };
+                        for model in models.iter_mut() {
+                            let Some(slug) = model
+                                .get("slug")
+                                .and_then(serde_json::Value::as_str)
+                                .map(model_id::key)
+                            else {
+                                continue;
+                            };
+                            if explicit_contexts.contains(&slug) {
+                                continue;
+                            }
+                            if let Some(fields) = model.as_object_mut() {
+                                self.global_context_budget.apply(fields);
+                            }
+                        }
+                    }
+                    if projected_catalog != original_catalog {
+                        let old_active = if active_json_path.is_file() {
+                            Some(std::fs::read(&active_json_path).with_context(|| {
+                                format!(
+                                    "备份旧的生效运行时模型目录失败：{}",
+                                    active_json_path.display()
+                                )
+                            })?)
+                        } else {
+                            None
+                        };
+                        let mut bytes = serde_json::to_vec_pretty(&projected_catalog)
+                            .context("序列化当前生效的运行时模型目录失败")?;
+                        bytes.push(b'\n');
+                        crate::fs_util::atomic_write_private_with_parent(
+                            &active_json_path,
+                            &bytes,
+                        )?;
+                        previous_active_json = Some(old_active);
+                        Some(active_json_path)
+                    } else {
+                        Some(base_path)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let next_pointer = crate::codex_startup_patch::RuntimeModelCatalogPointer {
+            path: resolved_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            hot_reloaded: resolved_path.is_some(),
+            supports_websockets,
+            stream_max_retries,
+        };
+        crate::codex_startup_patch::write_runtime_model_catalog_pointer_value_to(
+            &pointer_file,
+            &next_pointer,
+        )?;
+        self.has_active_model_catalog
+            .store(next_pointer.path.is_some(), Ordering::Release);
+        let mut current = self.active_model_catalog_pointer.lock().await;
+        let previous_pointer = current.clone();
+        *current = next_pointer;
+        Ok(Some(ActiveRuntimeModelCatalogSwap {
+            previous_pointer,
+            previous_active_json,
+        }))
+    }
+
+    pub(crate) async fn restore_active_runtime_model_catalog(
+        &self,
+        swap: ActiveRuntimeModelCatalogSwap,
+    ) {
+        if !self.runtime_catalog_sync_enabled {
+            return;
+        }
+        #[cfg(test)]
+        let (pointer_file, active_json_path) = match self.runtime_catalog_test_paths.as_ref() {
+            Some((_, pointer, active)) => (pointer.clone(), active.clone()),
+            None => (
+                crate::codex_startup_patch::runtime_model_catalog_file_path(),
+                crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
+            ),
+        };
+        #[cfg(not(test))]
+        let (pointer_file, active_json_path) = (
+            crate::codex_startup_patch::runtime_model_catalog_file_path(),
+            crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
+        );
+        if let Some(previous_bytes) = swap.previous_active_json {
+            let restore_result = match previous_bytes {
+                Some(bytes) => {
+                    crate::fs_util::atomic_write_private_with_parent(&active_json_path, &bytes)
+                        .map(|_| ())
+                }
+                None => crate::fs_util::remove_file_if_exists(&active_json_path)
+                    .map_err(anyhow::Error::from),
+            };
+            if let Err(error) = restore_result {
+                eprintln!("Codey 回滚生效运行时模型目录内容失败：{error:#}");
+            }
+        }
+        if let Err(error) = crate::codex_startup_patch::write_runtime_model_catalog_pointer_value_to(
+            &pointer_file,
+            &swap.previous_pointer,
+        ) {
+            eprintln!("Codey 回滚运行时模型目录指针失败：{error:#}");
+        }
+        self.has_active_model_catalog
+            .store(swap.previous_pointer.path.is_some(), Ordering::Release);
+        *self.active_model_catalog_pointer.lock().await = swap.previous_pointer;
     }
 
     pub async fn applied_model_catalog_config(&self) -> CodeyConfig {
@@ -2371,6 +2691,10 @@ impl CodeyRuntime {
             runtime_config,
             runtime_config_overrides,
             context_budgets,
+            startup_model_catalog_path,
+            startup_used_codey_catalog,
+            global_context_budget,
+            context_budget_lease_active,
         } = match prepared_provider_state {
             Ok(state) => state,
             Err(error) => {
@@ -2471,6 +2795,22 @@ impl CodeyRuntime {
                 codex_app_path: app_dir,
                 maintenance,
                 context_budgets,
+                global_context_budget,
+                context_budget_lease_active,
+                startup_used_codey_catalog,
+                has_active_model_catalog: AtomicBool::new(startup_model_catalog_path.is_some()),
+                active_model_catalog_pointer: Mutex::new(
+                    crate::codex_startup_patch::RuntimeModelCatalogPointer {
+                        path: startup_model_catalog_path
+                            .map(|path| path.to_string_lossy().into_owned()),
+                        hot_reloaded: false,
+                        supports_websockets: None,
+                        stream_max_retries: None,
+                    },
+                ),
+                runtime_catalog_sync_enabled: true,
+                #[cfg(test)]
+                runtime_catalog_test_paths: None,
                 context_budget_restart_required: AtomicBool::new(false),
                 applied_model_config: RwLock::new(AppliedModelConfig::new(runtime_config.clone())),
                 applied_subagent_config: RwLock::new(Arc::new(RuntimeSubagentConfig::from_config(

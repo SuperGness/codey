@@ -643,6 +643,13 @@ async fn subagent_catalog_fallback_keeps_live_routes_and_roles_until_restart() {
             startup_injection_mode: String::new(),
         },
         context_budgets: Default::default(),
+        global_context_budget: Default::default(),
+        context_budget_lease_active: false,
+        startup_used_codey_catalog: false,
+        has_active_model_catalog: AtomicBool::new(false),
+        active_model_catalog_pointer: Mutex::new(Default::default()),
+        runtime_catalog_sync_enabled: false,
+        runtime_catalog_test_paths: None,
         context_budget_restart_required: AtomicBool::new(false),
         applied_model_config: RwLock::new(AppliedModelConfig::new(config.clone())),
         applied_subagent_config: RwLock::new(std::sync::Arc::new(

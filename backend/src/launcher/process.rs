@@ -1274,6 +1274,21 @@ async fn prepare_cli_wrapper(
             misc_model_path.to_string_lossy().to_string(),
         ));
     }
+    let startup_catalog = crate::codex_startup_patch::runtime_override_string(
+        runtime_config_overrides,
+        "model_catalog_json",
+    );
+    if let Ok(catalog_pointer_path) =
+        crate::codex_startup_patch::write_runtime_model_catalog_pointer(
+            startup_catalog.as_deref().map(std::path::Path::new),
+            false,
+        )
+    {
+        environment.push((
+            crate::codex_startup_patch::CLI_WRAPPER_MODEL_CATALOG_FILE_ENV.to_string(),
+            catalog_pointer_path.to_string_lossy().to_string(),
+        ));
+    }
     let input_relay_required = crate::codex_startup_patch::app_server_input_relay_required(
         runtime_config_overrides,
         misc_model,

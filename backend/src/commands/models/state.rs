@@ -21,6 +21,9 @@ pub(crate) fn websocket_transport_requires_restart(
     applied: &CodeyConfig,
     current: &CodeyConfig,
 ) -> bool {
+    if applied.local_router_enabled && current.local_router_enabled {
+        return false;
+    }
     applied.runtime_supports_websockets() != current.runtime_supports_websockets()
         || alias_set(applied.runtime_websocket_model_aliases())
             != alias_set(current.runtime_websocket_model_aliases())
@@ -31,6 +34,7 @@ fn alias_set(aliases: Vec<String>) -> std::collections::BTreeSet<String> {
     aliases.into_iter().collect()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn remote_compaction_transport_requires_restart(
     _applied: &CodeyConfig,
     _current: &CodeyConfig,
@@ -43,6 +47,9 @@ pub(crate) fn native_web_search_capability_requires_restart(
     applied: &CodeyConfig,
     current: &CodeyConfig,
 ) -> bool {
+    if applied.local_router_enabled && current.local_router_enabled {
+        return false;
+    }
     alias_set(applied.runtime_native_web_search_model_aliases())
         != alias_set(current.runtime_native_web_search_model_aliases())
 }
@@ -54,59 +61,21 @@ pub(crate) fn runtime_supports_current_routes_for_hot_reload(
     if applied.local_router_enabled != current.local_router_enabled {
         return false;
     }
-    // 空的供应商配置不改变上下文预算；实际预算变化仍需重启 app-server。
-    // 思考强度只影响模型元数据，会随模型目录一起热更新，不作为重启条件。
-    if applied
+    if current.local_router_enabled {
+        return true;
+    }
+    // 原生模式没有本地路由目录指针，自定义上下文预算变化仍需重启 app-server。
+    applied
         .model_context_by_provider
         .iter()
         .filter(|(_, models)| !models.is_empty())
-        .ne(current
+        .eq(current
             .model_context_by_provider
             .iter()
             .filter(|(_, models)| !models.is_empty()))
-    {
-        return false;
-    }
-    if !current.local_router_enabled {
-        return true;
-    }
-    let mut capability_config = current.clone();
-    for profile in &mut capability_config.profiles {
-        if !profile.enabled
-            && applied
-                .profiles
-                .iter()
-                .any(|previous| previous.id == profile.id && previous.enabled)
-        {
-            profile.enabled = true;
-        }
-    }
-    // Model membership can be delivered to the picker and router immediately.
-    // Keep startup capability differences separate from that delivery status.
-    let route_capabilities = |config: &CodeyConfig| {
-        config
-            .profiles
-            .iter()
-            .filter_map(|profile| {
-                let websockets = config.route_supports_websockets_this_launch(profile);
-                let web_search = config.route_supports_native_web_search_this_launch(profile);
-                (websockets || web_search)
-                    .then(|| (profile.provider_id().to_string(), websockets, web_search))
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    if route_capabilities(applied) != route_capabilities(&capability_config)
-        || applied.runtime_supports_websockets() != capability_config.runtime_supports_websockets()
-        || remote_compaction_transport_requires_restart(applied, &capability_config)
-    {
-        return false;
-    }
-    let applied = official_route_snapshots_for_runtime(applied);
-    official_route_snapshots_for_runtime(current)
-        .into_iter()
-        .all(|(provider_id, route)| applied.get(&provider_id) == Some(&route))
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProviderRouteSnapshot {
     pub(crate) base_url: String,
@@ -120,6 +89,7 @@ pub(crate) struct ProviderRouteSnapshot {
     pub(crate) model_request_headers: BTreeMap<String, String>,
 }
 
+#[cfg(test)]
 pub(crate) fn provider_route_snapshots(
     config: &CodeyConfig,
 ) -> BTreeMap<String, ProviderRouteSnapshot> {
@@ -149,6 +119,7 @@ pub(crate) fn provider_route_snapshots(
 /// the saved configuration. Official gateway addresses are consumed directly
 /// by the local router and can change without restarting app-server, while the
 /// remaining route fields still describe launch-scoped transport state.
+#[cfg(test)]
 pub(crate) fn provider_route_snapshots_for_runtime(
     config: &CodeyConfig,
 ) -> BTreeMap<String, ProviderRouteSnapshot> {
@@ -165,18 +136,8 @@ pub(crate) fn provider_route_snapshots_for_runtime(
         .collect()
 }
 
-pub(crate) fn official_route_snapshots_for_runtime(
-    config: &CodeyConfig,
-) -> BTreeMap<String, ProviderRouteSnapshot> {
-    provider_route_snapshots_for_runtime(config)
-        .into_iter()
-        .filter(|(_, route)| route.official_account)
-        .collect()
-}
-
-/// 模型成员可以立即送达选择器和本地路由；线路运输能力仍保持启动时的取值，
-/// 直到重启 app-server 才切换。这样启用模型不必等待重启。
-/// 思考强度属于模型元数据，同样随目录热更新，只有上下文预算需要重启。
+/// 原生模式没有本地路由目录指针，自定义上下文预算与启动期能力仍保持启动时的取值，
+/// 直到重启 app-server 才切换；模型成员与思考强度可立即送达选择器。
 pub(crate) fn config_with_launch_pinned_transport(
     applied: &CodeyConfig,
     current: &CodeyConfig,
@@ -273,6 +234,9 @@ pub(crate) fn renderer_model_catalog_value_at(
                 "route_prefix": entry.route_prefix,
                 "provider_id": entry.request_provider_id,
                 "supports_remote_compaction": entry.native_remote_compaction,
+                "prefer_websockets": entry.prefer_websockets,
+                "supports_native_web_search": entry.native_web_search,
+                "supports_image_detail_original": entry.image_detail_original,
                 "source_model": entry.request_model,
                 "official_account": entry.official_account,
                 "supported_reasoning_efforts": entry.supported_reasoning_efforts,
@@ -320,6 +284,8 @@ pub(crate) fn renderer_model_catalog_value_at(
         "provider_name": provider_name,
         "models": models,
         "model_metadata": model_metadata,
+        "stream_max_retries": config.stream_max_retries,
+        "runtime_supports_websockets": config.runtime_supports_websockets(),
         "legacy_model_aliases": config.model_alias_history,
         "sources": [],
         "responses_api": {
@@ -387,6 +353,9 @@ pub(crate) struct RendererRouteModelEntry {
     pub(crate) request_provider_id: String,
     pub(crate) request_model: String,
     pub(crate) native_remote_compaction: bool,
+    pub(crate) prefer_websockets: bool,
+    pub(crate) native_web_search: bool,
+    pub(crate) image_detail_original: bool,
     pub(crate) official_account: bool,
     pub(crate) route_name: String,
     pub(crate) route_prefix: String,
@@ -519,6 +488,10 @@ pub(crate) fn renderer_route_model_catalog(
                 request_model,
                 native_remote_compaction: config
                     .route_supports_remote_compaction_this_launch(profile),
+                prefer_websockets: config.route_supports_websockets_this_launch(profile),
+                native_web_search: config.route_supports_native_web_search_this_launch(profile),
+                image_detail_original: config
+                    .route_supports_image_detail_original_this_launch(profile),
                 official_account: profile.official_account,
                 route_name: route_name.to_string(),
                 route_prefix: route_prefix.clone(),

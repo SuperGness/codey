@@ -89,6 +89,7 @@ pub(crate) struct ModelSpeedPolicy {
 
 impl ModelSpeedPolicy {
     /// 已有会话缓存可发送的档位；名称、说明和显示顺序可以直接更新。
+    #[cfg(test)]
     pub(crate) fn request_tiers(&self) -> (std::collections::BTreeSet<&str>, Option<&str>) {
         let mut ids = std::collections::BTreeSet::from([FAST_SERVICE_TIER_ID]);
         if self.ultrafast == Some(true) {

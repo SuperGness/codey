@@ -237,6 +237,7 @@ pub(crate) struct AppliedRuntimeRouterConfig {
     pub fast_context_tools_active: bool,
     pub model_catalog_path: Option<PathBuf>,
     pub global_context_budget: GlobalContextBudget,
+    pub context_budget_lease_active: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -705,6 +706,7 @@ fn apply_isolated_runtime_router_config(
         fast_context_tools_active: fastctx_command.is_some(),
         model_catalog_path: resolved_model_catalog_path(&effective_document, home),
         global_context_budget: GlobalContextBudget::from_document(&persistent),
+        context_budget_lease_active: state.context_budget.is_some(),
     })
 }
 
@@ -3090,7 +3092,15 @@ fn enable_desktop_reasoning_efforts(doc: &mut DocumentMut) -> Result<()> {
         .as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("desktop 必须是 TOML table"))?;
     let mut efforts = Array::new();
-    for effort in ["low", "medium", "high", "xhigh", "max", "ultra"] {
+    for effort in [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+    ] {
         efforts.push(effort);
     }
     desktop["enabled-reasoning-efforts"] = value(efforts);
