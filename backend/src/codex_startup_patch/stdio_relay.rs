@@ -912,15 +912,14 @@ fn rewrite_resume_params(
     };
     if params.get("model").is_some_and(|model| {
         !model.is_null()
-            && ((!force_catalog_refresh && provider.is_none())
-                || (!force_catalog_refresh && is_launcher_model(model))
+            && ((!force_catalog_refresh && (provider.is_none() || is_launcher_model(model)))
                 || model.as_str().is_some_and(|model| model.trim().is_empty()))
     }) {
         params.remove("model");
     }
     if let Some(config) = params.get_mut("config").and_then(Value::as_object_mut)
-        && ((!force_catalog_refresh && provider.is_none())
-            || (!force_catalog_refresh && config.get("model").is_some_and(is_launcher_model)))
+        && !force_catalog_refresh
+        && (provider.is_none() || config.get("model").is_some_and(is_launcher_model))
     {
         config.remove("model");
     }
