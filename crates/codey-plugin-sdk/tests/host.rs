@@ -88,6 +88,8 @@ codey-plugin-sdk = {{ path = {sdk_path} }}
         ),
     )
     .unwrap();
+    let workspace_lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    fs::copy(&workspace_lock, project.join("Cargo.lock")).unwrap();
     let target = root.join("target");
     let build = Command::new("cargo")
         .args(["build", "--offline", "--target-dir"])
@@ -358,14 +360,24 @@ async fn complete_native_plugin_lifecycle() {
         edited_config
     );
     assert!(host::save_config_file(PLUGIN_ID, "{}", &initial_config.sha256).is_err());
-    assert_eq!(
-        host::get_config_file(PLUGIN_ID).unwrap().content,
-        edited_config
-    );
-    assert!(configured.plugins[0].restart_required);
+    let after_edit = host::get_config_file(PLUGIN_ID).unwrap();
+    assert_eq!(after_edit.content, edited_config);
+    // 已启用且版本未变的原生插件保存配置后应立即热重载，无需重新启用。
+    assert!(!configured.plugins[0].restart_required);
     assert_eq!(
         host::invoke(PLUGIN_ID, "ping", json!(null)).unwrap()["value"],
-        "hello-codey"
+        "new-value"
+    );
+    // 热重载校验失败时必须保留原配置文件与运行中实例。
+    assert!(host::save_config_file(PLUGIN_ID, "{}", &after_edit.sha256).is_err());
+    assert_eq!(
+        fs::read_to_string(&initial_config.path).unwrap(),
+        edited_config
+    );
+    assert!(!host::list().unwrap().plugins[0].restart_required);
+    assert_eq!(
+        host::invoke(PLUGIN_ID, "ping", json!(null)).unwrap()["value"],
+        "new-value"
     );
     host::set_enabled(PLUGIN_ID, false).unwrap();
     host::set_enabled(PLUGIN_ID, true).unwrap();
