@@ -53,6 +53,7 @@
     "serviceTierAccess:",
     "supportsIndependentSpeedModes",
     "includeUltraReasoningEffort",
+    "onContinueWithFullAccess:",
     "chatGptConversationQueryById$",
     "renderer_workload_snapshot",
     "submitDisabledReasons:",
@@ -217,6 +218,7 @@
     { "allOf": ["useUserMessageAdmission:", ".sendFollowUpMessage("] },
     { "allOf": ["onRequestDispatched:", ".startTurn("] },
     { "allOf": ["includeUltraReasoningEffort:", "teamCatalog:", "1186680773"] },
+    { "allOf": ["onContinueWithFullAccess:", "onContinueWithFallback:", "selectComposerModelAndReasoningEffort:"] },
     { "allOf": ["supportsIndependentSpeedModes", "ultrafast_mode", "\"default-service-tier\""] },
     { "allOf": ["={serviceTierAccess:", "isLoading:"] },
     { "allOf": ["\"renderer_workload_snapshot\"", ".collectAppStateSnapshot("] },
@@ -978,6 +980,22 @@
           return `${prefix}/*codey-hosted-model-list*/(...__codeyArgs)=>(${queryFn})(...__codeyArgs).then(__codeyRes=>null==${team}?globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult?.("model/list",__codeyRes,${host})??__codeyRes:__codeyRes)`;
         },
         "hosted model list query rewrite",
+      );
+    }
+    if (
+      !source.includes("/*codey-ultra-full-access-confirm-skip*/") &&
+      source.includes("onContinueWithFullAccess:") &&
+      source.includes("onContinueWithFallback:") &&
+      source.includes("selectComposerModelAndReasoningEffort:")
+    ) {
+      // 屏蔽完全访问安全提示开启时，切到 Ultra 推理强度直接保持完整访问权限应用设置，
+      // 不挂载 Use Ultra/Pro with Full access? 确认弹窗。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /if\((?<cond>![$A-Z_a-z][$\w]*\|\|(?:(?<q1>["'`])ultra\k<q1>!==[$A-Z_a-z][$\w]*|[$A-Z_a-z][$\w]*!==(?<q2>["'`])ultra\k<q2>)\|\|(?:(?<q3>["'`])ultra\k<q3>===[$A-Z_a-z][$\w]*|[$A-Z_a-z][$\w]*===(?<q4>["'`])ultra\k<q4>))\)(?=return [^;]{1,80};[\s\S]{0,360}?\bonContinueWithFullAccess:)/g,
+        (...args) =>
+          `if(/*codey-ultra-full-access-confirm-skip*/globalThis.__codeySecurityWarningShield?.enabled===!0||${args.at(-1).cond})`,
+        "ultra full-access confirmation skip",
       );
     }
     if (

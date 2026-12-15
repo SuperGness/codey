@@ -25,6 +25,7 @@ async function installPatch({ disablePet = false } = {}) {
 test.afterEach(() => {
   delete globalThis.__codeyPatchLog;
   delete globalThis.__codeyModelWhitelistPatch;
+  delete globalThis.__codeySecurityWarningShield;
 });
 
 test("rspack hosted manager marker registers/cleans up RPC clients and follows reversed null checks", async () => {
@@ -1666,5 +1667,91 @@ test("startup_player mounts custom video on restoreLastRoute primary URLs and sk
   ]) {
     const res = runFor(href, opts);
     assert.equal(res.mounted, false, `expected startup video skip for ${href}`);
+  }
+});
+
+test("rspack ultra full-access confirmation gate short-circuits only when security shield is enabled", async () => {
+  const { logs, patch } = await installPatch();
+  const url = "app://-/assets/async/440541.547c4916e6.js";
+  const source = [
+    'function sU9s({agentMode:F,currentEffort:V,permissionProfileId:U,getNonFullAccessFallbackMode:W,setAgentMode:$,setModelAndReasoningEffort:_,openModal:qf,scope:R,Modal:x}){',
+    'let G="full-access"===F&&(null==U||U.startsWith(":")),z=()=>!0;',
+    'let Z=function(e,l,n,t){',
+    'let o={...t},i=async function(t){n();return _(e,l,t)};',
+    'if(!G||"ultra"!==l||"ultra"===V)return i(o);',
+    'let a=W();',
+    'return new Promise((e,l)=>{let n=!1,t=()=>{n=!0,i(o).then(e,l)};qf(R,x,{canContinue:null!=a&&z(),onClose:()=>{n||e(!1)},onContinueWithFullAccess:t,onContinueWithFallback:()=>{null!=a&&z()&&($(a),t())}})})',
+    '};',
+    'return{selectComposerModelAndReasoningEffort:Z}}',
+  ].join("");
+
+  const patched = patch(source, url);
+  assert.ok(patched?.includes("/*codey-ultra-full-access-confirm-skip*/"));
+  assert.equal(patch(patched, url), null, "ultra full-access confirm patch is idempotent");
+  assert.deepEqual(logs, []);
+
+  const factory = Function(`${patched};return sU9s`)();
+  const runCase = async ({ agentMode = "full-access", currentEffort = "high", targetEffort = "ultra", shield }) => {
+    if (shield === undefined) delete globalThis.__codeySecurityWarningShield;
+    else globalThis.__codeySecurityWarningShield = shield;
+    const applied = [];
+    const agentModeChanges = [];
+    const modalCalls = [];
+    let pickerClosed = 0;
+    const hook = factory({
+      agentMode,
+      currentEffort,
+      permissionProfileId: null,
+      getNonFullAccessFallbackMode: () => "auto",
+      setAgentMode: (mode) => agentModeChanges.push(mode),
+      setModelAndReasoningEffort: async (model, effort) => {
+        applied.push([model, effort]);
+        return true;
+      },
+      openModal: (_scope, _Modal, props) => {
+        modalCalls.push(props);
+      },
+      scope: {},
+      Modal: {},
+    });
+    const promise = hook.selectComposerModelAndReasoningEffort(
+      "gpt-6-astra",
+      targetEffort,
+      () => {
+        pickerClosed += 1;
+      },
+      {},
+    );
+    return { applied, agentModeChanges, modalCalls, get pickerClosed() { return pickerClosed; }, promise };
+  };
+
+  // 开启「屏蔽完全访问安全提示」时直接保持完整访问权限切到 ultra，不打开弹窗。
+  const skipped = await runCase({ shield: { enabled: true } });
+  assert.equal(await skipped.promise, true);
+  assert.deepEqual(skipped.applied, [["gpt-6-astra", "ultra"]]);
+  assert.deepEqual(skipped.agentModeChanges, []);
+  assert.equal(skipped.modalCalls.length, 0);
+  assert.equal(skipped.pickerClosed, 1);
+
+  // 开关关闭或控制器未就绪时保留原生确认弹窗。
+  for (const shield of [{ enabled: false }, undefined]) {
+    const prompted = await runCase({ shield });
+    assert.equal(prompted.modalCalls.length, 1);
+    assert.deepEqual(prompted.applied, []);
+    prompted.modalCalls[0].onContinueWithFullAccess();
+    assert.equal(await prompted.promise, true);
+    assert.deepEqual(prompted.applied, [["gpt-6-astra", "ultra"]]);
+    assert.deepEqual(prompted.agentModeChanges, []);
+  }
+
+  // 非 ultra 目标或已在 ultra 档位或非 full-access 模式保持直接应用。
+  for (const params of [
+    { targetEffort: "high", shield: { enabled: false } },
+    { currentEffort: "ultra", targetEffort: "ultra", shield: { enabled: false } },
+    { agentMode: "auto", targetEffort: "ultra", shield: { enabled: false } },
+  ]) {
+    const direct = await runCase(params);
+    assert.equal(await direct.promise, true);
+    assert.equal(direct.modalCalls.length, 0);
   }
 });
