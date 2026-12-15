@@ -112,7 +112,12 @@ pub(crate) fn responses_to_anthropic_messages_request(
     if let Some(thinking) = explicit_thinking {
         anthropic.insert("thinking".to_string(), thinking.clone());
     }
-    if let Some(raw_effort) = chat.get("reasoning_effort").and_then(Value::as_str) {
+    let raw_effort = chat
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("reasoning_effort").and_then(Value::as_str))
+        .or_else(|| body.pointer("/reasoning/effort").and_then(Value::as_str));
+    if let Some(raw_effort) = raw_effort {
         let trimmed = raw_effort.trim();
         if trimmed.eq_ignore_ascii_case("none") {
             if requires_adaptive_thinking {
@@ -120,6 +125,10 @@ pub(crate) fn responses_to_anthropic_messages_request(
                     anthropic.insert("thinking".to_string(), json!({"type":"adaptive"}));
                 }
                 anthropic.insert("output_config".to_string(), json!({"effort":"low"}));
+            }
+        } else if trimmed.eq_ignore_ascii_case("disabled") {
+            if requires_adaptive_thinking && explicit_thinking.is_none() {
+                anthropic.insert("thinking".to_string(), json!({"type":"adaptive"}));
             }
         } else if let Some(effort) = normalize_anthropic_effort(trimmed) {
             if explicit_thinking.is_none() {
@@ -521,6 +530,7 @@ pub(crate) fn normalize_anthropic_effort(effort: &str) -> Option<&'static str> {
     } else if effort.eq_ignore_ascii_case("max")
         || effort.eq_ignore_ascii_case("xhigh")
         || effort.eq_ignore_ascii_case("ultra")
+        || effort.eq_ignore_ascii_case("persistent")
     {
         Some("max")
     } else {
@@ -669,6 +679,7 @@ mod tests {
             ("xhigh", "max"),
             ("ultra", "max"),
             ("max", "max"),
+            ("persistent", "max"),
         ] {
             let anthropic = responses_to_anthropic_messages_body(&json!({
                 "model": "claude-sonnet-4-5",
@@ -768,5 +779,24 @@ mod tests {
                 "{optional_model}: {anthropic}"
             );
         }
+
+        // persistent 模式在 Responses 线上传 effort="disabled"；强制自适应思考模型只开 adaptive，不写非法 effort。
+        let adaptive_disabled = responses_to_anthropic_messages_body(&json!({
+            "model": "claude-opus-4-6",
+            "input": "hello",
+            "reasoning": {"effort": "disabled"},
+        }))
+        .unwrap();
+        assert_eq!(adaptive_disabled["thinking"], json!({"type": "adaptive"}));
+        assert!(adaptive_disabled.get("output_config").is_none());
+
+        let optional_disabled = responses_to_anthropic_messages_body(&json!({
+            "model": "claude-sonnet-4-5",
+            "input": "hello",
+            "reasoning": {"effort": "disabled"},
+        }))
+        .unwrap();
+        assert!(optional_disabled.get("thinking").is_none());
+        assert!(optional_disabled.get("output_config").is_none());
     }
 }

@@ -5,6 +5,7 @@ import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
 
 const capability = ["low", "medium", "high", "xhigh"];
 const template = [...capability, "max", "ultra"];
+const allLevels = [...template, "persistent"];
 const efforts = (levels) => levels.map((level) => ({ level, value: level }));
 const model = "gpt-6-astra";
 
@@ -15,13 +16,13 @@ test("插件能力独立于上游模板与用户勾选，旧高档位收敛且�
   const narrowed = resolveModelReasoningEfforts(template, efforts(["high"]), capability);
   assert.deepEqual(narrowed.autoEfforts, efforts(capability));
   assert.deepEqual(narrowed.efforts, efforts(["high"]));
-  const migrated = resolveModelReasoningEfforts(template, [
+  const migrated = resolveModelReasoningEfforts(allLevels, [
     { level: "xhigh", value: "ultra" },
-    ...efforts(["max", "ultra"]),
+    ...efforts(["max", "ultra", "persistent"]),
   ], capability);
   assert.deepEqual(migrated.efforts, efforts(["xhigh"]));
-  assert.deepEqual(resolveModelReasoningEfforts(template, efforts(template), undefined).efforts, efforts(template));
-  assert.deepEqual(resolveModelReasoningEfforts(template, efforts(template), template).efforts, efforts(template));
+  assert.deepEqual(resolveModelReasoningEfforts(allLevels, efforts(allLevels), undefined).efforts, efforts(allLevels));
+  assert.deepEqual(resolveModelReasoningEfforts(allLevels, efforts(allLevels), allLevels).efforts, efforts(allLevels));
 });
 
 function picker({ plugin = true, declared = true, stored = efforts(["high"]) } = {}) {
@@ -91,7 +92,7 @@ test("思考强度菜单仅展示明确允许的档位", () => {
     const levels = collectElements(tree, (node) =>
       elementProps(node)?.["aria-label"]?.startsWith(`${model} 支持思考强度 `),
     ).map((node) => elementProps(node)["aria-label"].split(" ").at(-1));
-    assert.deepEqual(levels, supportedLevels ?? template);
+    assert.deepEqual(levels, supportedLevels ?? allLevels);
   }
 });
 

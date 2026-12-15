@@ -539,7 +539,7 @@ pub(crate) fn set_model_reasoning_efforts(
                     return Err(format!("模型 {model} 的思考强度 {level} 缺少线上取值"));
                 }
                 if plugin_levels.is_some_and(|levels| {
-                    matches!(value.as_str(), "max" | "ultra")
+                    matches!(value.as_str(), "max" | "ultra" | "persistent")
                         && !levels.iter().any(|allowed| allowed == &value)
                 }) {
                     return Err(format!(

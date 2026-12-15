@@ -500,13 +500,17 @@ if (import.meta.env.DEV) {
       previewConfig.profiles.find(
         (profile) => profile.id === previewConfig.activeProfileId,
       ) || previewConfig.profiles[0];
-    /// 与后端模板一致：GPT 系列模板额外开放 max/ultra，其余模型使用基础档位。
+    /// 与后端模板一致：GPT 系列模板额外开放 max/ultra，6.3 Astra 额外开放 persistent，其余模型使用基础档位。
     const previewReasoningEffortTemplate = (profile: Profile, model: string) => {
-      const upstream = routeModelAlias(profile, model);
+      const alias = routeModelAlias(profile, model);
+      const upstream = alias.slice(alias.lastIndexOf("/") + 1);
       const base = ["low", "medium", "high", "xhigh"];
-      return ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"].some(
-        (slug) => modelIdsEqual(slug, upstream),
-      )
+      if (modelIdsEqual("gpt-6.3-astra", upstream)) {
+        return [...base, "max", "ultra", "persistent"];
+      }
+      const key = upstream.trim().toLowerCase();
+      const family = key.slice(key.lastIndexOf("-") + 1);
+      return key.startsWith("gpt-") && ["astra", "sol", "terra", "luna"].includes(family)
         ? [...base, "max", "ultra"]
         : base;
     };

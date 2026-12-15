@@ -8,6 +8,7 @@ export const MODEL_REASONING_EFFORT_LEVELS: readonly string[] = [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ];
 
 const MAX_MODEL_REASONING_EFFORT_VALUE_BYTES = 32;
@@ -79,11 +80,11 @@ export function resolveModelReasoningEfforts(
   const bounded: ModelReasoningEffort[] = [];
   for (const effort of normalized) {
     if (allowed.has(effort.level)) {
-      const value = ["max", "ultra"].includes(effort.value) && !allowed.has(effort.value)
+      const value = ["max", "ultra", "persistent"].includes(effort.value) && !allowed.has(effort.value)
         ? effort.level
         : effort.value;
       bounded.push({ level: effort.level, value });
-    } else if (["max", "ultra"].includes(effort.level) && allowed.has("xhigh")) {
+    } else if (["max", "ultra", "persistent"].includes(effort.level) && allowed.has("xhigh")) {
       bounded.push({ level: "xhigh", value: "xhigh" });
     }
   }

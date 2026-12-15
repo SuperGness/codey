@@ -813,10 +813,17 @@ impl ModelContextConfig {
 
 /// Selectable thinking levels for third-party models. The level identifies the
 /// user's intent; `value` is what Codex declares and sends upstream.
-pub(crate) const MODEL_REASONING_EFFORT_LEVELS: [&str; 6] =
-    ["low", "medium", "high", "xhigh", "max", "ultra"];
+pub(crate) const MODEL_REASONING_EFFORT_LEVELS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 pub(crate) const MAX_MODEL_REASONING_EFFORT_VALUE_BYTES: usize = 32;
-pub(crate) const MAX_MODEL_REASONING_EFFORTS: usize = 6;
+pub(crate) const MAX_MODEL_REASONING_EFFORTS: usize = 7;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -887,8 +894,15 @@ pub const UPSTREAM_PROTOCOL_OPENAI_CHAT_COMPLETIONS: &str = "openaiChatCompletio
 pub const UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES: &str = "anthropicMessages";
 pub const AUTH_MODE_OFFICIAL_ACCOUNT: &str = "officialAccount";
 pub const AUTH_MODE_API_KEY: &str = "apiKey";
-pub const SUBAGENT_REASONING_EFFORTS: [&str; 6] =
-    ["low", "medium", "high", "xhigh", "max", "ultra"];
+pub const SUBAGENT_REASONING_EFFORTS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 pub const SUBAGENT_ROLE_EXPLORER: &str = "codey_explorer";
 pub const SUBAGENT_ROLE_WORKER: &str = "codey_worker";
 pub const SUBAGENT_ROLE_REVIEWER: &str = "codey_reviewer";

@@ -2586,6 +2586,148 @@ fn luna_forwards_ultra_even_when_the_template_stops_at_max() {
 }
 
 #[test]
+fn third_party_gpt63_astra_preserves_persistent_ultra_and_coordination_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    let astra_63 = json!({
+        "slug": "gpt-6.3-astra",
+        "display_name": "GPT-6.3-Astra",
+        "description": "Our most capable and intuitive model.",
+        "default_reasoning_level": "low",
+        "base_instructions": "gpt-6.3-astra instructions",
+        "model_messages": {
+            "instructions_template": "gpt-6.3-astra template",
+            "persistent_instructions": "You are now in persistent mode.",
+            "persistent_turn_budget": { "instructions": "Use your 24-hour time budget." }
+        },
+        "supported_reasoning_levels": [
+            {"effort": "low"},
+            {"effort": "medium"},
+            {"effort": "high"},
+            {"effort": "xhigh"},
+            {"effort": "max"},
+            {"effort": "ultra"},
+            {"effort": "persistent", "description": "Keep working on long-running tasks"}
+        ],
+        "use_responses_lite": true,
+        "tool_mode": "code_mode_only",
+        "multi_agent_version": "v2",
+        "multi_agent_reasoning_effort": "xhigh",
+        "experimental_supported_tools": ["clock", "multi_agent_v2_in_code_mode"],
+        "visibility": "list",
+        "supported_in_api": true,
+        "context_window": 272_000,
+        "max_context_window": 872_000
+    });
+    let sol_62 = json!({
+        "slug": "gpt-6.2-sol",
+        "display_name": "GPT-6.2-Sol",
+        "description": "Fast, go-to model for coding and everyday work.",
+        "default_reasoning_level": "low",
+        "base_instructions": "gpt-6.2-sol instructions",
+        "supported_reasoning_levels": [
+            {"effort": "low"},
+            {"effort": "medium"},
+            {"effort": "high"},
+            {"effort": "xhigh"},
+            {"effort": "max"},
+            {"effort": "ultra"}
+        ],
+        "multi_agent_version": "v2",
+        "multi_agent_reasoning_effort": "xhigh",
+        "visibility": "list",
+        "supported_in_api": true,
+        "context_window": 500_000,
+        "max_context_window": 872_000
+    });
+    write_test_runtime_catalog(home.path(), json!({ "models": [astra_63, sol_62] }), true);
+
+    let selected = vec![
+        "relay/gpt-6.3-astra".to_string(),
+        "relay/gpt-6.2-sol".to_string(),
+        "relay/custom-model".to_string(),
+    ];
+    assert_eq!(
+        refresh_for_provider(home.path(), false, Some(&selected), &selected).unwrap(),
+        3
+    );
+
+    let catalog = read_catalog_value(&home.path().join(relative_path())).unwrap();
+    let models = catalog["models"].as_array().unwrap();
+
+    let astra = models
+        .iter()
+        .find(|model| model["slug"] == "relay/gpt-6.3-astra")
+        .unwrap();
+    assert_eq!(
+        reasoning_efforts_from_value(astra),
+        [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+        ]
+    );
+    let persistent_level = astra["supported_reasoning_levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|level| level["effort"] == "persistent")
+        .unwrap();
+    assert_eq!(
+        persistent_level["description"],
+        "Keep working on long-running tasks"
+    );
+    assert_eq!(astra["multi_agent_version"], "v2");
+    assert_eq!(astra["multi_agent_reasoning_effort"], "xhigh");
+    assert_eq!(
+        astra["model_messages"]["persistent_instructions"],
+        "You are now in persistent mode."
+    );
+
+    let sol = models
+        .iter()
+        .find(|model| model["slug"] == "relay/gpt-6.2-sol")
+        .unwrap();
+    assert_eq!(
+        reasoning_efforts_from_value(sol),
+        ["low", "medium", "high", "xhigh", "max", "ultra"]
+    );
+    assert_eq!(sol["multi_agent_version"], "v2");
+
+    let custom = models
+        .iter()
+        .find(|model| model["slug"] == "relay/custom-model")
+        .unwrap();
+    assert_eq!(
+        reasoning_efforts_from_value(custom),
+        ["low", "medium", "high", "xhigh"]
+    );
+    assert!(custom.get("multi_agent_version").is_none());
+
+    let state = selection_state(home.path(), false, Some(&selected), &selected, None).unwrap();
+    let astra_meta = state
+        .third_party_model_metadata
+        .iter()
+        .find(|model| model.slug == "relay/gpt-6.3-astra")
+        .unwrap();
+    assert_eq!(
+        astra_meta.supported_reasoning_efforts,
+        [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent"
+        ]
+    );
+}
+
+#[test]
 fn cache_without_astra_keeps_existing_routes_and_requires_its_own_runtime_template() {
     let home = tempfile::tempdir().unwrap();
     let mut cache = official_cache();

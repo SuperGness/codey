@@ -22,7 +22,9 @@ fn plugin_reasoning_limits_preserve_capabilities_and_reject_unsupported_settings
     for (level, value) in [
         ("max", "max"),
         ("ultra", "ultra"),
+        ("persistent", "persistent"),
         ("xhigh", "ultra"),
+        ("xhigh", "persistent"),
         ("high", "max"),
     ] {
         let requested = BTreeMap::from([(
@@ -122,6 +124,14 @@ fn plugin_reasoning_limits_preserve_capabilities_and_reject_unsupported_settings
     config.profiles[0].plugin_route_spec = None;
     config.profiles[0].plugin_owner_id = None;
     set_model_reasoning_efforts(&mut config, &provider_id, Some(&ultra), &available).unwrap();
+    let persistent = BTreeMap::from([(
+        "demo".into(),
+        vec![ModelReasoningEffort {
+            level: "persistent".into(),
+            value: "persistent".into(),
+        }],
+    )]);
+    set_model_reasoning_efforts(&mut config, &provider_id, Some(&persistent), &available).unwrap();
 }
 
 #[test]

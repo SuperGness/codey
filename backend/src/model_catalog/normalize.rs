@@ -11,10 +11,17 @@ pub(super) const CONTEXT_FIELDS: [&str; 5] = [
     "codey_context_source",
 ];
 pub(crate) const THIRD_PARTY_REASONING_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
-const THIRD_PARTY_REASONING_EFFORT_ALLOWLIST: [&str; 6] =
-    ["low", "medium", "high", "xhigh", "max", "ultra"];
+const THIRD_PARTY_REASONING_EFFORT_ALLOWLIST: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 pub(crate) const THIRD_PARTY_DEFAULT_REASONING_EFFORT: &str = "low";
-const REASONING_LEVEL_DESCRIPTIONS: [(&str, &str); 6] = [
+const REASONING_LEVEL_DESCRIPTIONS: [(&str, &str); 7] = [
     ("low", "Fast responses with lighter reasoning"),
     (
         "medium",
@@ -24,6 +31,7 @@ const REASONING_LEVEL_DESCRIPTIONS: [(&str, &str); 6] = [
     ("xhigh", "Extra high reasoning depth for complex problems"),
     ("max", "Maximum reasoning depth for the toughest tasks"),
     ("ultra", "Maximum reasoning with automatic task delegation"),
+    ("persistent", "Keep working on long-running tasks"),
 ];
 
 pub(super) const PERSONALITY_PLACEHOLDER: &str = "{{ personality }}";
@@ -1475,8 +1483,11 @@ pub(super) fn reasoning_efforts_from_value(model: &Value) -> Vec<String> {
 pub(super) fn third_party_reasoning_efforts_from_value(model: &Value) -> Vec<String> {
     let mut efforts = fallback_third_party_reasoning_efforts();
     let allow_ultra = third_party_template_supports_ultra(model);
+    let allow_persistent = third_party_template_supports_persistent(model);
     for effort in reasoning_efforts_from_value(model) {
-        let allowed = effort == "max" || (effort == "ultra" && allow_ultra);
+        let allowed = effort == "max"
+            || (effort == "ultra" && allow_ultra)
+            || (effort == "persistent" && allow_persistent);
         if allowed && !efforts.iter().any(|existing| existing == &effort) {
             efforts.push(effort);
         }
@@ -1488,8 +1499,8 @@ pub(super) fn third_party_reasoning_efforts_from_value(model: &Value) -> Vec<Str
 /// Luna 的上游目录停在 max，但桌面档位选择器仍提供 ultra。不补上这一档时，
 /// 客户端会把选中的 ultra 退回默认强度。
 fn forwards_ultra_despite_template(slug: &str) -> bool {
-    let slug = route_scoped_upstream_model_id(slug);
-    model_id::equal(slug, "gpt-6-luna") || model_id::equal(slug, "gpt-5.6-luna")
+    let key = model_id::key(route_scoped_upstream_model_id(slug));
+    key.starts_with("gpt-") && model_family_key(&key) == "luna"
 }
 
 fn with_forwarded_ultra(slug: &str, mut efforts: Vec<String>) -> Vec<String> {
@@ -1497,7 +1508,11 @@ fn with_forwarded_ultra(slug: &str, mut efforts: Vec<String>) -> Vec<String> {
         && efforts.iter().any(|effort| effort == "max")
         && !efforts.iter().any(|effort| effort == "ultra")
     {
-        efforts.push("ultra".to_string());
+        if let Some(index) = efforts.iter().position(|effort| effort == "persistent") {
+            efforts.insert(index, "ultra".to_string());
+        } else {
+            efforts.push("ultra".to_string());
+        }
     }
     efforts
 }
@@ -1513,33 +1528,44 @@ fn ensure_forwarded_ultra_level(model: &mut Value) {
             .get_mut("supported_reasoning_levels")
             .and_then(Value::as_array_mut)
     {
-        levels.push(json!({
+        let ultra = json!({
             "effort": "ultra",
             "description": reasoning_level_description("ultra"),
-        }));
+        });
+        if let Some(index) = levels
+            .iter()
+            .position(|level| level.get("effort").and_then(Value::as_str) == Some("persistent"))
+        {
+            levels.insert(index, ultra);
+        } else {
+            levels.push(ultra);
+        }
     }
 }
 
+fn is_supported_gpt_coordination_family(slug: &str) -> bool {
+    let key = model_id::key(route_scoped_upstream_model_id(slug));
+    key.starts_with("gpt-") && matches!(model_family_key(&key), "astra" | "sol" | "terra" | "luna")
+}
+
 fn third_party_template_supports_ultra(model: &Value) -> bool {
-    let is_supported_gpt = model
+    model
         .get("slug")
         .and_then(Value::as_str)
-        .is_some_and(|slug| {
-            [
-                "gpt-6-astra",
-                "gpt-6-sol",
-                "gpt-6-luna",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-                "gpt-5.6-luna",
-            ]
-            .iter()
-            .any(|candidate| model_id::equal(slug, candidate))
-        });
-    is_supported_gpt
+        .is_some_and(is_supported_gpt_coordination_family)
         && reasoning_efforts_from_value(model)
             .iter()
             .any(|effort| effort == "ultra")
+}
+
+fn third_party_template_supports_persistent(model: &Value) -> bool {
+    model
+        .get("slug")
+        .and_then(Value::as_str)
+        .is_some_and(is_supported_gpt_coordination_family)
+        && reasoning_efforts_from_value(model)
+            .iter()
+            .any(|effort| effort == "persistent")
 }
 
 pub(super) fn third_party_template_supports_coordination(model: &Value) -> bool {

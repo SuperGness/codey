@@ -57,7 +57,15 @@ pub(crate) fn valid_reasoning_effort(value: &Value) -> bool {
         || value.as_str().is_some_and(|v| {
             matches!(
                 v,
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "ultra"
+                    | "persistent"
             )
         })
 }
@@ -1749,6 +1757,32 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("不匹配")
+        );
+    }
+
+    #[test]
+    fn remembers_and_reads_persistent_reasoning_effort() {
+        let home = tempfile::tempdir().unwrap();
+        let persistent = json!("persistent");
+        assert!(valid_reasoning_effort(&persistent));
+        super::remember_settings(
+            home.path(),
+            "saved",
+            "route/gpt-6.3-astra",
+            Some("codey_router"),
+            Some(1_700_000_000_000),
+            Some(&persistent),
+        )
+        .unwrap();
+        assert_eq!(
+            read(home.path(), "saved").unwrap(),
+            json!({
+                "status": "ok",
+                "threadId": "saved",
+                "model": "route/gpt-6.3-astra",
+                "modelProvider": "codey_router",
+                "reasoningEffort": "persistent"
+            })
         );
     }
 }

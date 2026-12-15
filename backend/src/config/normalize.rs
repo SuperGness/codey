@@ -553,7 +553,7 @@ impl CodeyConfig {
                     .iter()
                     .any(|allowed| allowed == &effort.level)
                 {
-                    let value = if matches!(effort.value.as_str(), "max" | "ultra")
+                    let value = if matches!(effort.value.as_str(), "max" | "ultra" | "persistent")
                         && !allowed_levels
                             .iter()
                             .any(|allowed| allowed == &effort.value)
@@ -563,7 +563,7 @@ impl CodeyConfig {
                         effort.value.clone()
                     };
                     (effort.level.clone(), value)
-                } else if matches!(effort.level.as_str(), "max" | "ultra")
+                } else if matches!(effort.level.as_str(), "max" | "ultra" | "persistent")
                     && allowed_levels.iter().any(|allowed| allowed == "xhigh")
                 {
                     ("xhigh".to_string(), "xhigh".to_string())

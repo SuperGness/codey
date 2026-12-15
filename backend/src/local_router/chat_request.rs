@@ -91,6 +91,13 @@ pub(crate) fn responses_to_chat_completions_request_with_tool_image_mode(
     {
         copy_number_or_string_field(reasoning, &mut chat, "effort", "reasoning_effort");
     }
+    if chat
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("disabled"))
+    {
+        chat.remove("reasoning_effort");
+    }
     copy_number_or_string_field(object, &mut chat, "user", "user");
     copy_json_field(object, &mut chat, "stop", "stop");
     copy_json_field(object, &mut chat, "seed", "seed");
@@ -885,5 +892,16 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(claude["max_tokens"], 8_192);
+    }
+
+    #[test]
+    fn chat_completions_omits_disabled_reasoning_effort_sentinel() {
+        let chat = responses_to_chat_completions_body(&json!({
+            "model": "gpt-6.3-astra",
+            "input": [{"type": "message", "role": "user", "content": "hi"}],
+            "reasoning": {"effort": "disabled", "context": "all_turns"}
+        }))
+        .unwrap();
+        assert!(chat.get("reasoning_effort").is_none());
     }
 }
