@@ -55,7 +55,8 @@ pub(crate) struct UpstreamStreamFailure(pub(crate) Value);
 
 impl std::fmt::Display for UpstreamStreamFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "上游流返回错误：{}", self.0)
+        // 通用错误日志没有线路凭据，不能在这里格式化整条上游事件。
+        formatter.write_str("上游流返回错误")
     }
 }
 
@@ -180,11 +181,24 @@ pub(crate) fn observe_upstream_stream_error(
     route: &RouteTarget,
 ) {
     // 在发送失败终态前记录，避免请求日志先完成后遗漏底层原因。
-    if let Some(probe) = probe
-        && let Some(summary) = sanitize_upstream_error_text(&format!("{error:#}"), route, 4096)
-    {
+    if let Some(probe) = probe {
+        let summary = stream_error_detail(error, route);
         probe.mark_upstream_error_summary(&summary);
     }
+}
+
+pub(crate) fn stream_error_detail(error: &anyhow::Error, route: &RouteTarget) -> String {
+    if let Some(upstream) = error.downcast_ref::<UpstreamStreamFailure>() {
+        let summary = upstream_error_summary(&upstream.0, route);
+        let mut detail = format!("上游流返回错误（{}）", upstream_error_log_detail(&summary));
+        if let Some(message) = summary.message {
+            detail.push(' ');
+            detail.push_str(&message);
+        }
+        return detail;
+    }
+    sanitize_upstream_error_text(&format!("{error:#}"), route, 4096)
+        .unwrap_or_else(|| "上游流处理失败".into())
 }
 
 fn upstream_error_message_text(value: &Value, route: &RouteTarget) -> Option<String> {

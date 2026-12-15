@@ -23,13 +23,17 @@ where
     } else {
         ("Chat Completions", "读取 Chat Completions 上游响应失败")
     };
+    let probe = downstream.request_log_probe().cloned();
     let conversion_error = |error: anyhow::Error| {
+        let detail = stream_error_detail(&error, route);
+        if let Some(probe) = &probe {
+            probe.mark_upstream_error_summary(&detail);
+        }
         format!(
-            "线路「{}」的 {protocol_label} 响应无法转换为 Responses：{error:#}",
-            route_display_name(route)
+            "线路「{}」的 {protocol_label} 响应无法转换为 Responses，{detail}",
+            route_display_name(route),
         )
     };
-    let probe = downstream.request_log_probe().cloned();
     let mut prepared = match await_upstream(
         downstream,
         prepare_upstream_response(response, read_operation, probe.as_ref()),
@@ -80,7 +84,7 @@ where
         )
         .await?
     };
-    let responses = match collected {
+    let mut responses = match collected {
         Ok(responses) => responses,
         Err(error) => {
             return downstream
@@ -97,11 +101,38 @@ where
                 .await;
         }
     };
-    if stream_requested {
-        write_responses_response_as_events(downstream, &responses).await
-    } else {
-        downstream.write_json(200, &responses).await
+    if let Some(history) = downstream.adapted_history() {
+        // Chat 的上游 ID 无法用于本地续接。WebSocket 回放与实时转换使用同一类本地 ID。
+        if !anthropic {
+            responses["id"] = Value::String(format!("resp_codey_{}", Uuid::new_v4()));
+        }
+        let output = responses["output"]
+            .as_array()
+            .expect("adapted response has output");
+        if let Err(error) = history.stage_output(output) {
+            return downstream
+                .write_error(
+                    413,
+                    "context_budget_exceeded",
+                    error.to_string(),
+                    Some(route),
+                )
+                .await;
+        }
     }
+    if stream_requested {
+        write_responses_response_as_events(downstream, &responses).await?;
+    } else {
+        downstream.write_json(200, &responses).await?;
+    }
+    if let Some(history) = downstream.adapted_history() {
+        history.commit_response(
+            responses["id"]
+                .as_str()
+                .expect("adapted response has an id"),
+        );
+    }
+    Ok(())
 }
 
 pub(crate) async fn read_chat_completions_as_responses(

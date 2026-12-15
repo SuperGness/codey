@@ -726,15 +726,24 @@ async fn idle_reclamation_preserves_stateful_continuations() {
         .adapted_history
         .remember("resp_codey_saved", &[])
         .unwrap();
-    let waiting = tokio::spawn(async move { downstream.next_message().await });
-    tokio::task::yield_now().await;
+    // 先让读操作注册空闲期限，再推进虚拟时钟。真实 TCP 读写时恢复计时，
+    // 避免运行时在等待系统交付数据时自动跳到有状态连接的超时点。
+    let waiting = downstream.next_message();
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
     tokio::time::advance(DOWNSTREAM_WEBSOCKET_IDLE_TIMEOUT + Duration::from_secs(1)).await;
-    assert!(!waiting.is_finished());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    tokio::time::resume();
     client
         .send(WebSocketMessage::Text("continue".into()))
         .await
         .unwrap();
-    assert!(waiting.await.unwrap().unwrap().is_some());
+    let received = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("有历史的连接应收到续接消息");
+    assert_eq!(received.message, WebSocketMessage::Text("continue".into()));
 }
 
 #[test]

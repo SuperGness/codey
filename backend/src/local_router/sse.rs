@@ -60,34 +60,21 @@ pub(crate) async fn collect_sse_frames<A: SseFrameAccumulator>(
     probe: Option<&RouteRequestLogProbe>,
 ) -> Result<()> {
     prepared.retained.get_or_insert_with(Default::default);
-    let mut buffer = Vec::new();
-    let mut cursor = SseCursor::default();
+    let mut frames = SseFrameBuffer::new(A::PROTOCOL_LABEL, A::MAX_BUFFER_BYTES);
     while let Some(chunk) = read_prepared_upstream_chunk(prepared, A::READ_OPERATION, probe).await?
     {
-        compact_sse_buffer(&mut buffer, &mut cursor);
-        buffer.extend_from_slice(&chunk);
-        if buffer.len().saturating_sub(cursor.consumed) > A::MAX_BUFFER_BYTES {
-            anyhow::bail!("上游 SSE 单帧超过 Codey 安全上限");
-        }
-        while let Some(frame) = take_next_sse_frame(&buffer, &mut cursor) {
+        let mut input = chunk.as_ref();
+        while let Some(frame) = frames.next_frame(&mut input)? {
             let Some(data) = sse_frame_data(frame)? else {
                 continue;
             };
             accumulator.ingest_frame(&data, false)?;
             if accumulator.finished() {
-                break;
+                return Ok(());
             }
         }
-        if accumulator.finished() {
-            break;
-        }
     }
-    if !accumulator.finished()
-        && !buffer[cursor.consumed..]
-            .iter()
-            .all(u8::is_ascii_whitespace)
-        && let Some(data) = sse_frame_data(&buffer[cursor.consumed..])?
-    {
+    if let Some(data) = frames.tail_data()? {
         accumulator.ingest_frame(&data, true)?;
     }
     Ok(())
@@ -102,8 +89,13 @@ pub(crate) fn parse_sse_frames<A: SseFrameAccumulator>(
         anyhow::bail!("上游响应累计大小超过 Codey 安全上限");
     }
     let mut cursor = SseCursor::default();
-    while let Some(frame) = take_next_sse_frame(bytes, &mut cursor) {
-        let Some(data) = sse_frame_data(frame)? else {
+    while let Some(range) = next_sse_frame_range(bytes, &mut cursor) {
+        check_sse_frame_size(
+            cursor.consumed - range.start,
+            A::MAX_BUFFER_BYTES,
+            A::PROTOCOL_LABEL,
+        )?;
+        let Some(data) = sse_frame_data(&bytes[range])? else {
             continue;
         };
         accumulator.ingest_frame(&data, false)?;
@@ -111,9 +103,9 @@ pub(crate) fn parse_sse_frames<A: SseFrameAccumulator>(
             return Ok(());
         }
     }
-    if !bytes[cursor.consumed..].iter().all(u8::is_ascii_whitespace)
-        && let Some(data) = sse_frame_data(&bytes[cursor.consumed..])?
-    {
+    let tail = &bytes[cursor.consumed..];
+    check_sse_frame_size(tail.len(), A::MAX_BUFFER_BYTES, A::PROTOCOL_LABEL)?;
+    if let Some(data) = sse_frame_data(tail)? {
         accumulator.ingest_frame(&data, true)?;
     }
     Ok(())
@@ -158,70 +150,6 @@ fn is_passthrough_responses_sse_event(kind: &str) -> bool {
             | "response.rate_limits.updated"
             | "keepalive"
     )
-}
-
-/// 零分配快速嗅探标准 Responses SSE JSON 帧的首字段 `"type"`。
-/// 仅对首字段为无转义 ASCII `"type"`、外层以 `{...}` 闭合且属于无状态透传增量事件的帧走快路径，
-/// 避免在 64 KiB~4 MiB 增量帧上通过 `serde_json::IgnoredAny` 逐字节重复扫描整段正文；
-/// 任何终态/错误/转义/畸形帧一律回落完整 `serde_json` 反序列化校验。
-fn fast_passthrough_sse_event_kind(data: &str) -> Option<&str> {
-    let bytes = data.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'{') {
-        return None;
-    }
-    let mut end = bytes.len();
-    while end > i && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    if bytes.get(end.checked_sub(1)?) != Some(&b'}') {
-        return None;
-    }
-    i += 1;
-    while i < end && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if !bytes.get(i..end)?.starts_with(b"\"type\"") {
-        return None;
-    }
-    i += 6;
-    while i < end && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b':') {
-        return None;
-    }
-    i += 1;
-    while i < end && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'"') {
-        return None;
-    }
-    i += 1;
-    let start = i;
-    while i < end {
-        match bytes[i] {
-            b'"' => break,
-            b'\\' | 0x00..=0x1f => return None,
-            _ => i += 1,
-        }
-    }
-    if bytes.get(i) != Some(&b'"') {
-        return None;
-    }
-    let kind = &data[start..i];
-    i += 1;
-    while i < end && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if !matches!(bytes.get(i), Some(b',' | b'}')) {
-        return None;
-    }
-    is_passthrough_responses_sse_event(kind).then_some(kind)
 }
 
 fn is_terminal_responses_sse_event(kind: &str) -> bool {
@@ -320,7 +248,7 @@ impl<'a> ResponsesSseRewriter<'a> {
                 self.budget.resize(tail.len().max(self.buffer.capacity()))?;
                 self.buffer.extend_from_slice(tail);
                 self.cursor.consumed = 0;
-                self.cursor.scanned = tail.len().saturating_sub(3);
+                self.cursor.scanned = cursor.scanned - forwarded;
                 self.forwarded = 0;
             } else {
                 self.cursor.consumed = 0;
@@ -409,9 +337,20 @@ impl<'a> ResponsesSseRewriter<'a> {
         if !check_terminal && !observe_failures && self.response_fix.is_none() {
             return passthrough();
         }
-        // 高频文本/推理/参数增量帧占流量的 99% 以上：首字段快速命中无状态透传事件时
-        // 直接放行，省掉对 64 KiB+ delta 正文的整帧 JSON 反序列化扫描。
-        if fast_passthrough_sse_event_kind(&data).is_some() {
+        // 仅重写时，已知无需改写的增量可以原样转发。校验终态时仍须解析整个对象，
+        // 不能让合法的首字段掩盖后面的损坏数据或重复 type。
+        if !check_terminal
+            && let Some(rest) = data.strip_prefix(r#"{"type":""#)
+            && let Some((kind, _)) = rest.split_once('"')
+            && is_passthrough_responses_sse_event(kind)
+        {
+            return passthrough();
+        }
+        // Serde 也能从数组反序列化结构体。协议只接受对象，并且要检查 type 后的 JSON。
+        if !data.trim_start().starts_with('{') {
+            if check_terminal {
+                anyhow::bail!("Responses SSE data 无效，请发送包含 type 的 JSON 对象");
+            }
             return passthrough();
         }
         let event_kind = match serde_json::from_str::<ResponsesEventKind<'_>>(&data) {
@@ -506,10 +445,16 @@ pub(crate) struct SseCursor {
     started: bool,
 }
 
+#[inline]
 pub(crate) fn take_next_sse_frame<'a>(
     buffer: &'a [u8],
     cursor: &mut SseCursor,
 ) -> Option<&'a [u8]> {
+    next_sse_frame_range(buffer, cursor).map(|range| &buffer[range])
+}
+
+#[inline(always)]
+fn next_sse_frame_range(buffer: &[u8], cursor: &mut SseCursor) -> Option<std::ops::Range<usize>> {
     if !cursor.started {
         const BOM: &[u8] = b"\xef\xbb\xbf";
         if buffer.len() < BOM.len() && BOM.starts_with(buffer) {
@@ -521,37 +466,81 @@ pub(crate) fn take_next_sse_frame<'a>(
             cursor.scanned = BOM.len();
         }
     }
-    // One SIMD scan for the next newline. `\n\n` and `\r\n\r\n` are the only
-    // frame delimiters, and the latter does not contain the former.
+    // 字段行和空行可以分别使用 LF 或 CRLF。
     let mut index = cursor.scanned;
     while index < buffer.len() {
         let Some(relative) = memchr::memchr(b'\n', &buffer[index..]) else {
             break;
         };
         let newline = index + relative;
-        if buffer.get(newline + 1) == Some(&b'\n') {
-            let frame = &buffer[cursor.consumed..newline];
-            cursor.consumed = newline + 2;
-            cursor.scanned = cursor.consumed;
-            return Some(frame);
-        }
-        if newline > 0
-            && buffer[newline - 1] == b'\r'
-            && buffer.get(newline + 1..newline + 3) == Some(b"\r\n")
-        {
-            let start = newline - 1;
-            if start >= cursor.consumed {
-                let frame = &buffer[cursor.consumed..start];
-                cursor.consumed = start + 4;
-                cursor.scanned = cursor.consumed;
-                return Some(frame);
+        let next = match &buffer[newline + 1..] {
+            [b'\n', ..] => newline + 2,
+            [b'\r', b'\n', ..] => newline + 3,
+            // 只有末尾的 LF 或 LF CR 可能和下一块组成分隔符。
+            [] | [b'\r'] => {
+                cursor.scanned = newline;
+                return None;
             }
-        }
-        index = newline + 1;
+            _ => {
+                index = newline + 1;
+                continue;
+            }
+        };
+        let end = newline - usize::from(newline > cursor.consumed && buffer[newline - 1] == b'\r');
+        let frame = cursor.consumed..end;
+        cursor.consumed = next;
+        cursor.scanned = next;
+        return Some(frame);
     }
-    // Revisit only the suffix that can begin a delimiter split across chunks.
-    cursor.scanned = buffer.len().saturating_sub(3).max(cursor.consumed);
+    cursor.scanned = buffer.len();
     None
+}
+
+fn check_sse_frame_size(size: usize, limit: usize, protocol: &str) -> Result<()> {
+    if size > limit {
+        anyhow::bail!("{protocol} SSE 单帧超过 Codey 安全上限（{limit} 字节），请拆分上游事件");
+    }
+    Ok(())
+}
+
+/// 按单帧剩余空间分批读取，计入结束空行，流开头的 BOM 不计入首帧。
+pub(crate) struct SseFrameBuffer {
+    bytes: Vec<u8>,
+    cursor: SseCursor,
+    protocol: &'static str,
+    limit: usize,
+}
+
+impl SseFrameBuffer {
+    pub(crate) fn new(protocol: &'static str, limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            cursor: SseCursor::default(),
+            protocol,
+            limit,
+        }
+    }
+
+    pub(crate) fn next_frame(&mut self, input: &mut &[u8]) -> Result<Option<&[u8]>> {
+        loop {
+            if let Some(range) = next_sse_frame_range(&self.bytes, &mut self.cursor) {
+                return Ok(Some(&self.bytes[range]));
+            }
+            if input.is_empty() {
+                return Ok(None);
+            }
+            compact_sse_buffer(&mut self.bytes, &mut self.cursor);
+            let pending = self.bytes.len() - self.cursor.consumed;
+            check_sse_frame_size(pending + 1, self.limit, self.protocol)?;
+            let (part, rest) = input.split_at(input.len().min(self.limit - pending));
+            self.bytes.extend_from_slice(part);
+            *input = rest;
+        }
+    }
+
+    pub(crate) fn tail_data(&self) -> Result<Option<Cow<'_, str>>> {
+        sse_frame_data(&self.bytes[self.cursor.consumed..])
+    }
 }
 
 pub(crate) fn compact_sse_buffer(buffer: &mut Vec<u8>, cursor: &mut SseCursor) {
@@ -576,6 +565,13 @@ pub(crate) fn compact_sse_buffer(buffer: &mut Vec<u8>, cursor: &mut SseCursor) {
 
 pub(crate) fn sse_frame_data(frame: &[u8]) -> Result<Option<Cow<'_, str>>> {
     let frame = std::str::from_utf8(frame).context("上游 SSE 不是 UTF-8")?;
+    if let Some(data) = frame.strip_prefix("data:")
+        && memchr::memchr(b'\n', data.as_bytes()).is_none()
+    {
+        return Ok(Some(Cow::Borrowed(
+            data.trim_end_matches('\r').trim_start(),
+        )));
+    }
     let mut data = frame
         .lines()
         .filter_map(|line| line.trim_end_matches('\r').strip_prefix("data:"))
@@ -843,6 +839,90 @@ mod tests {
             sse_frame_data(&tail[cursor.consumed..]).unwrap().as_deref(),
             Some("tail")
         );
+    }
+
+    #[test]
+    fn sse_mixed_line_endings_preserve_tool_arguments_and_terminal_across_splits() {
+        for sep in ["\n\r\n", "\r\n\n", "\n\n", "\r\n\r\n"] {
+            let input = format!(
+                "data: {{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"中文\"}}{sep}data: {{\"type\":\"response.completed\"}}{sep}"
+            );
+            for size in 1..=input.len() {
+                assert_eq!(
+                    rewrite_validated_chunks(input.as_bytes(), size, true).unwrap(),
+                    input.as_bytes(),
+                    "delimiter={sep:?} chunk={size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sse_invalid_deltas_cannot_be_hidden_by_a_valid_terminal() {
+        for invalid in [
+            r#"{"type":"response.output_text.delta","delta":}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":"\q"}"#,
+            r#"{"type":"response.output_text.delta","type":"response.failed"}"#,
+            r#"["response.completed"]"#,
+        ] {
+            let input = format!("data: {invalid}\n\ndata: {{\"type\":\"response.completed\"}}\n\n");
+            for size in [1, 7, input.len()] {
+                let error = rewrite_validated_chunks(input.as_bytes(), size, true).unwrap_err();
+                assert!(
+                    error.to_string().contains("Responses SSE data 无效"),
+                    "{error:#}"
+                );
+                for normalize in [false, true] {
+                    assert_eq!(
+                        rewrite_chunks(input.as_bytes(), size, normalize),
+                        input.as_bytes()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_frame_limit_is_independent_of_network_chunk_boundaries() {
+        async fn collect(body: &str, size: usize) -> Result<Value> {
+            let response = tokio_tungstenite::tungstenite::http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(reqwest::Body::from(""))
+                .unwrap()
+                .into();
+            let mut prepared = prepare_upstream_response(response, "test", None).await?;
+            prepared.prefix = body
+                .as_bytes()
+                .chunks(size)
+                .map(Bytes::copy_from_slice)
+                .collect();
+            collect_chat_completion_sse(&mut prepared, "model", None).await
+        }
+        let limit = MAX_UPSTREAM_SSE_BUFFER_BYTES;
+        let end = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+        for (prefix, terminator) in [("", "\n\n"), ("\u{feff}", "\r\n\r\n")] {
+            let exact = format!(
+                "{prefix}:{}{terminator}{end}",
+                "x".repeat(limit - 1 - terminator.len())
+            );
+            let parsed = parse_chat_completion_sse_bytes(exact.as_bytes(), "model").unwrap();
+            assert_eq!(parsed["choices"][0]["message"]["content"], "ok");
+            for size in [8191, prefix.len() + limit - 1, exact.len()] {
+                assert_eq!(
+                    collect(&exact, size).await.unwrap()["choices"][0]["message"]["content"],
+                    "ok"
+                );
+            }
+        }
+        for terminator in ["\n\n", ""] {
+            let large = format!(":{}{terminator}", "x".repeat(limit - terminator.len()));
+            let error = parse_chat_completion_sse_bytes(large.as_bytes(), "model").unwrap_err();
+            assert!(error.to_string().contains("单帧超过"), "{error:#}");
+            for size in [8191, limit - 1, large.len()] {
+                let error = collect(&large, size).await.unwrap_err();
+                assert!(error.to_string().contains("单帧超过"), "{error:#}");
+            }
+        }
     }
 
     #[test]

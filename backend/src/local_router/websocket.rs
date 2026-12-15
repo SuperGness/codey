@@ -1918,8 +1918,8 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
         }
     }
 
-    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
-        self.adapted_history.prepare(body)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        Some(&mut self.adapted_history)
     }
 
     fn prepare_native_http_fallback(
@@ -1946,10 +1946,6 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
             self.upstream.take();
         }
         restored
-    }
-
-    fn remember_adapted_response(&mut self, response_id: &str, output: &[Value]) -> Result<()> {
-        self.adapted_history.remember(response_id, output)
     }
 
     async fn write_error(
@@ -2126,8 +2122,7 @@ pub(crate) async fn proxy_native_response_to_websocket(
     let retry_advice = prepared.retry_advice.take();
     if prepared.is_sse {
         downstream.start_event_stream().await?;
-        let mut buffer = Vec::new();
-        let mut cursor = SseCursor::default();
+        let mut frames = SseFrameBuffer::new("Responses HTTP 上游", MAX_UPSTREAM_SSE_BUFFER_BYTES);
         let mut done = false;
         let mut terminal = false;
         while let Some(chunk) = await_upstream(
@@ -2140,10 +2135,8 @@ pub(crate) async fn proxy_native_response_to_websocket(
         )
         .await??
         {
-            compact_sse_buffer(&mut buffer, &mut cursor);
-            buffer.extend_from_slice(&chunk);
-            ensure_sse_buffer_within_limit(&buffer, cursor.consumed)?;
-            while let Some(frame) = take_next_sse_frame(&buffer, &mut cursor) {
+            let mut input = chunk.as_ref();
+            while let Some(frame) = frames.next_frame(&mut input)? {
                 let Some(data) = sse_frame_data(frame)? else {
                     continue;
                 };
@@ -2171,10 +2164,7 @@ pub(crate) async fn proxy_native_response_to_websocket(
         }
         if !done
             && !terminal
-            && !buffer[cursor.consumed..]
-                .iter()
-                .all(u8::is_ascii_whitespace)
-            && let Some(data) = sse_frame_data(&buffer[cursor.consumed..])?
+            && let Some(data) = frames.tail_data()?
             && data.trim() != "[DONE]"
         {
             let event = serde_json::from_str::<Value>(&data)

@@ -905,6 +905,7 @@ async fn websocket_http_fallback_decodes_gzip_json_and_sse() {
     for (content_type, body) in [
         ("application/json", response),
         ("text/event-stream", sse.as_str()),
+        ("text/event-stream", sse.trim_end()),
         // 保留对响应类型标注错误但正文合法的上游的兼容。
         ("text/html", response),
         ("application/json", sse.as_str()),
@@ -9118,6 +9119,36 @@ fn namespace_dsml_streaming_handles_every_name_character_split() {
 }
 
 #[test]
+fn upstream_tool_name_errors_do_not_echo_names_or_dsml_payloads() {
+    let (mut bridge, namespace_name) = dsml_namespace_tool_bridge();
+    bridge
+        .upstream_name_for_call(&ResponsesToolName::custom_in_namespace(&[], "patch"))
+        .unwrap();
+    for (name, category) in [
+        (format!("{namespace_name}</private-input>"), "DSML"),
+        (
+            format!("{NAMESPACE_UPSTREAM_TOOL_PREFIX}private-input"),
+            "namespace",
+        ),
+        (
+            format!("{CUSTOM_UPSTREAM_TOOL_PREFIX}private-input"),
+            "custom",
+        ),
+    ] {
+        for error in [
+            bridge.restore_upstream_name(&name).unwrap_err(),
+            bridge
+                .restore_stream_upstream_name(&name, true)
+                .unwrap_err(),
+        ] {
+            let detail = format!("{error:#}");
+            assert!(detail.contains(category));
+            assert!(!detail.contains("private-input"));
+        }
+    }
+}
+
+#[test]
 fn namespace_dsml_rejects_unknown_names_and_incomplete_or_unknown_boundaries() {
     let (bridge, upstream_name) = dsml_namespace_tool_bridge();
     let unknown = namespaced_upstream_tool_name(&["other_agents".to_string()], "wait_agent");
@@ -9328,6 +9359,76 @@ fn streaming_waits_for_a_complete_declared_function_name() {
     assert_eq!(second[0]["type"], "response.output_item.added");
     assert_eq!(second[0]["item"]["name"], "lookup");
     assert_eq!(second[1]["delta"], "{}");
+}
+
+#[tokio::test]
+async fn adapted_websocket_json_replay_preserves_tool_call_for_the_next_turn() {
+    let (config, provider, _) = router_config("http://127.0.0.1:9/v1".into());
+    let snapshot = RouterSnapshot::from_config(&config);
+    let route = &snapshot.routes[&provider];
+    for (protocol, body) in [
+        (
+            ProtocolBridge::ResponsesToChatCompletions,
+            json!({
+                "id":"chatcmpl-provider","choices":[{"message":{"tool_calls":[{
+                    "id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}
+                }]}, "finish_reason":"tool_calls"}]
+            }),
+        ),
+        (
+            ProtocolBridge::ResponsesToAnthropicMessages,
+            json!({
+                "type":"message","content":[{"type":"tool_use","id":"call-1","name":"lookup","input":{}}]
+            }),
+        ),
+    ] {
+        let (socket, mut peer) = local_websocket_pair().await;
+        let mut downstream = WebSocketResponsesDownstream::new(socket);
+        downstream
+            .prepare_adapted_response_context(&mut json!({"input":"hello"}))
+            .unwrap();
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .header("content-type", "application/json")
+            .body(reqwest::Body::from(body.to_string()))
+            .unwrap()
+            .into();
+        write_adapted_upstream_as_responses(
+            &mut downstream,
+            response,
+            protocol,
+            "model",
+            true,
+            route,
+            &ResponsesToolBridge::default(),
+        )
+        .await
+        .unwrap();
+        let terminal = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(2), peer.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let event: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if responses_event_is_terminal(&event) {
+                break event;
+            }
+        };
+        assert_eq!(terminal["type"], "response.completed");
+        let mut retry = json!({
+            "previous_response_id":terminal["response"]["id"],
+            "input":[{"type":"function_call_output","call_id":"call-1","output":"ok"}],
+        });
+        assert!(
+            downstream
+                .prepare_adapted_response_context(&mut retry)
+                .unwrap()
+        );
+        assert_eq!(retry["input"][0], "hello");
+        assert_eq!(retry["input"][1], terminal["response"]["output"][0]);
+        assert_eq!(retry["input"][1]["call_id"], "call-1");
+        assert_eq!(retry["input"][2]["output"], "ok");
+    }
 }
 
 #[tokio::test]
@@ -9895,6 +9996,109 @@ fn anthropic_sse_accumulates_text_tool_arguments_and_usage() {
     assert_eq!(responses["output"][1]["arguments"], "{\"q\":1}");
     assert_eq!(responses["usage"]["input_tokens"], 4);
     assert_eq!(responses["usage"]["output_tokens"], 3);
+}
+
+#[tokio::test]
+async fn anthropic_refusal_text_matches_across_json_buffered_and_streamed_responses() {
+    for (block, expected) in [
+        (
+            json!({"type":"refusal","refusal":null,"text":"fallback"}),
+            "fallback",
+        ),
+        (
+            json!({"type":"refusal","refusal":"primary","text":"other"}),
+            "primary",
+        ),
+    ] {
+        let event = json!({"type":"content_block_start","index":0,"content_block":block});
+        let body = format!("data: {event}\n\ndata: {{\"type\":\"message_stop\"}}\n\n");
+        let buffered = parse_anthropic_message_sse_bytes(body.as_bytes(), "model").unwrap();
+        let direct = json!({"content":[block]});
+        for message in [buffered, direct] {
+            let response = anthropic_message_to_responses_body(&message, "model").unwrap();
+            assert_eq!(response["output"][0]["content"][0]["refusal"], expected);
+        }
+        let bridge = ResponsesToolBridge::default();
+        let mut state = ResponsesSseState::new("model", &bridge);
+        let mut sink = BufferedTestDownstream::default();
+        emit_anthropic_stream_event(&mut state, &mut sink, &event)
+            .await
+            .unwrap();
+        state.finish(&mut sink, None, None).await.unwrap();
+        assert_eq!(
+            response_output(&sink.events)[0]["content"][0]["refusal"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn anthropic_sse_rejects_malformed_and_misdirected_tool_deltas() {
+    let (config, provider, _) = router_config("http://127.0.0.1:9/v1".into());
+    let snapshot = RouterSnapshot::from_config(&config);
+    let route = &snapshot.routes[&provider];
+    let bridge = ResponsesToolBridge::default();
+    let start = json!({"type":"content_block_start","index":3,"content_block":{
+        "type":"tool_use","id":"call-first","name":"lookup","input":{}
+    }});
+    for (bad, field) in [
+        (
+            json!({"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":{"query":"private-value"}}}),
+            "partial_json",
+        ),
+        (
+            json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"private-value"}}),
+            "text_delta",
+        ),
+        (
+            json!({"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"private-id","name":"other","input":{}}}),
+            "content_block_start",
+        ),
+        (
+            json!({"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":42}}),
+            "text_delta",
+        ),
+        (
+            json!({"type":"content_block_start","index":4,"content_block":{"type":"text","text":false}}),
+            "text",
+        ),
+        (
+            json!({"type":"content_block_start","index":4,"content_block":{"type":"refusal","refusal":false,"text":"private-value"}}),
+            "refusal",
+        ),
+    ] {
+        let body =
+            format!("data: {start}\n\ndata: {bad}\n\ndata: {{\"type\":\"message_stop\"}}\n\n");
+        let error = parse_anthropic_message_sse_bytes(body.as_bytes(), "model").unwrap_err();
+        assert!(error.to_string().contains(field), "{error:#}");
+        assert!(!error.to_string().contains("private-"));
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(reqwest::Body::from(body))
+            .unwrap()
+            .into();
+        let prepared = prepare_upstream_response(response, "test", None)
+            .await
+            .unwrap();
+        let mut sink = BufferedTestDownstream::default();
+        let error =
+            stream_anthropic_messages_as_responses(&mut sink, prepared, "model", route, &bridge)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains(field), "{error:#}");
+        assert_eq!(sink.events.last().unwrap()["type"], "response.failed");
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| e["type"] == "response.output_item.done")
+        );
+        assert!(
+            !serde_json::to_string(&sink.events)
+                .unwrap()
+                .contains("private-")
+        );
+    }
 }
 
 #[test]
@@ -11733,10 +11937,15 @@ async fn chat_stream_tool_type_tolerates_blank_deltas_and_rejects_unknown_types(
 async fn adapted_stream_failures_keep_redacted_diagnostics_in_request_logs() {
     for case in [
         "provider_error",
+        "buffered_chat_error",
+        "buffered_anthropic_error",
         "anthropic_json",
+        "invalid_tool_type",
+        "custom_unknown_reason",
         "custom_tool_calls",
         "custom_length",
     ] {
+        let streaming = !case.starts_with("buffered_");
         let logs = tempfile::tempdir().unwrap();
         let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let upstream_address = upstream.local_addr().unwrap();
@@ -11745,17 +11954,25 @@ async fn adapted_stream_failures_keep_redacted_diagnostics_in_request_logs() {
             let request = read_http_request(&mut stream).await.unwrap();
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             let sse = match case {
-                "provider_error" => format!(
+                "provider_error" | "buffered_chat_error" | "buffered_anthropic_error" => format!(
                     "data: {}\n\n",
-                    json!({"error":{"message":format!("Bearer sk-upstream {}", "错误".repeat(3000))}})
+                    json!({"error":{"message":format!("Bearer sk-upstream {}", "错误".repeat(3000)), "code":"bad_request"}, "choices":[{"delta":{"content":"private-content"}}], "input":"private-body"})
                 ),
                 "anthropic_json" => "data: {invalid JSON}\n\n".to_string(),
+                "invalid_tool_type" => format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"delta":{"content":"partial"}}]}),
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":4,"id":"private-first","function":{"name":"lookup","arguments":"{}"}},
+                        {"index":5,"type":"private-value","id":"private-id","function":{"arguments":"private-input"}}
+                    ]}}]})
+                ),
                 _ => {
                     let name = body["tools"][0]["function"]["name"].as_str().unwrap();
-                    let finish_reason = if case == "custom_length" {
-                        "length"
-                    } else {
-                        "tool_calls"
+                    let finish_reason = match case {
+                        "custom_length" => "length",
+                        "custom_unknown_reason" => "private-finish-reason",
+                        _ => "tool_calls",
                     };
                     format!(
                         "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
@@ -11776,12 +11993,13 @@ async fn adapted_stream_failures_keep_redacted_diagnostics_in_request_logs() {
         });
         let (mut config, provider_id, model) =
             router_config(format!("http://{upstream_address}/v1"));
-        config.profiles[0].upstream_protocol = if case == "anthropic_json" {
-            crate::config::UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES
-        } else {
-            crate::config::UPSTREAM_PROTOCOL_OPENAI_CHAT_COMPLETIONS
-        }
-        .into();
+        config.profiles[0].upstream_protocol =
+            if matches!(case, "anthropic_json" | "buffered_anthropic_error") {
+                crate::config::UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES
+            } else {
+                crate::config::UPSTREAM_PROTOCOL_OPENAI_CHAT_COMPLETIONS
+            }
+            .into();
         config.profiles[0].normalize();
         config.route_request_log.enabled = true;
         config.route_request_log.backend = RouteRequestLogBackend::Sqlite;
@@ -11799,15 +12017,26 @@ async fn adapted_stream_failures_keep_redacted_diagnostics_in_request_logs() {
             .post(format!("{}/responses", endpoint.base_url))
             .bearer_auth(&endpoint.token)
             .json(&json!({
-                "model":model_alias(&provider_id, &model),"input":"hello","stream":true,
+                "model":model_alias(&provider_id, &model),"input":"hello","stream":streaming,
                 "tools":[{"type":"custom","name":"apply_patch"}]
             }))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let status = response.status();
         let body = response.text().await.unwrap();
-        assert!(body.contains("response.failed"), "{case}: {body}");
+        let expected_code = if streaming {
+            assert_eq!(status, reqwest::StatusCode::OK, "{case}");
+            assert!(body.contains("response.failed"), "{case}: {body}");
+            "upstream_stream_error"
+        } else {
+            assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{case}");
+            assert!(
+                body.contains("bad_request") && body.contains("***"),
+                "{case}"
+            );
+            "upstream_protocol_error"
+        };
         assert!(!body.contains("response.completed"), "{case}: {body}");
         assert!(
             !body.contains("response.output_item.done"),
@@ -11825,28 +12054,41 @@ async fn adapted_stream_failures_keep_redacted_diagnostics_in_request_logs() {
         .unwrap();
         assert_eq!(page.total, 1, "{case}");
         let item = &page.items[0];
-        assert_eq!(item.error_code.as_deref(), Some("upstream_stream_error"));
+        assert_eq!(item.error_code.as_deref(), Some(expected_code), "{case}");
         assert_eq!(
             item.upstream_request_id.as_deref(),
             Some("relay-stream-123")
         );
         let summary = item.upstream_error_summary.as_deref().expect(case);
         assert!(!summary.contains("sk-upstream"));
+        assert!(
+            !summary.contains("private-") && !body.contains("private-"),
+            "{case}"
+        );
         assert!(summary.chars().count() <= 4097);
         match case {
-            "provider_error" => {
+            "provider_error" | "buffered_chat_error" | "buffered_anthropic_error" => {
                 assert!(summary.contains("上游流返回错误"));
+                assert!(summary.contains("bad_request"));
                 assert!(summary.contains("***"));
                 assert!(summary.ends_with('…'));
             }
             "anthropic_json" => {
                 assert!(summary.contains("Anthropic Messages SSE data 不是有效 JSON"))
             }
+            "invalid_tool_type" => {
+                assert!(body.contains("partial"));
+                assert!(
+                    summary.contains("tool_calls[].type") && summary.contains("index=5"),
+                    "{summary}"
+                );
+                assert!(!body.contains("function_call_arguments.delta"));
+            }
             _ => {
-                let reason = if case == "custom_length" {
-                    "length"
-                } else {
-                    "tool_calls"
+                let reason = match case {
+                    "custom_length" => "length",
+                    "custom_unknown_reason" => "unknown",
+                    _ => "tool_calls",
                 };
                 assert!(
                     summary.contains(&format!("finish_reason={reason}")),
@@ -16235,6 +16477,7 @@ async fn chat_explicit_null_tool_fields_match_omission_while_wrong_types_error_a
         let mut sink = BufferedTestDownstream::default();
         assert!(
             emit_chat_stream_event(
+                &mut ChatSseAccumulator::for_streaming("provider-model"),
                 &mut state,
                 &mut sink,
                 &json!({"choices":[{"index":0,"delta":{"tool_calls":bad_tool_calls}}]}),
@@ -16264,6 +16507,7 @@ async fn chat_explicit_null_tool_fields_match_omission_while_wrong_types_error_a
         let mut sink = BufferedTestDownstream::default();
         assert!(
             emit_chat_stream_event(
+                &mut ChatSseAccumulator::for_streaming("provider-model"),
                 &mut state,
                 &mut sink,
                 &json!({"choices":[{"index":0,"delta":{"function_call":bad_function_call}}]}),
@@ -16958,4 +17202,367 @@ async fn adapted_unknown_usage_is_omitted_while_zero_usage_is_preserved_in_reque
     assert_eq!(stats.summary.total, 16);
     assert_eq!(stats.summary.usage_reported_count, 4);
     assert_eq!(stats.summary.total_tokens_known_count, 4);
+}
+
+#[tokio::test]
+#[ignore = "opt-in Chat SSE conversion benchmark"]
+async fn sse_tool_conversion_benchmark() {
+    let bridge = ResponsesToolBridge::default();
+    let text = json!({"choices":[{"index":0,"delta":{"content":"hello"}}]});
+    for count in [0, 8, 128, 1024] {
+        let calls: Vec<_> = (0..count)
+            .map(|index| {
+                json!({
+                    "index":index, "id":format!("call-{index}"), "type":"function",
+                    "function":{"name":"lookup","arguments":"{}"}
+                })
+            })
+            .collect();
+        let first = json!({"choices":[{"index":0,"delta":{"tool_calls":calls}}]});
+        let mut samples = Vec::new();
+        for _ in 0..7 {
+            let start = Instant::now();
+            let mut state = ResponsesSseState::new("model", &bridge);
+            let mut sink = BufferedTestDownstream::default();
+            let mut accumulator = ChatSseAccumulator::for_streaming("model");
+            state.start(&mut sink).await.unwrap();
+            for event in std::iter::once(&first).chain(std::iter::repeat_n(&text, 2000)) {
+                emit_chat_stream_event(&mut accumulator, &mut state, &mut sink, event)
+                    .await
+                    .unwrap();
+            }
+            let (_, usage, reason) = accumulator.finish_streaming(true, &bridge).unwrap();
+            state.finish(&mut sink, usage, reason).await.unwrap();
+            samples.push(start.elapsed().as_nanos());
+            let terminal = sink.events.last().unwrap();
+            assert_eq!(terminal["type"], "response.completed");
+            assert_eq!(terminal["response"]["output_text"], "hello".repeat(2000));
+            assert_eq!(
+                terminal["response"]["output"].as_array().unwrap().len(),
+                count + 1
+            );
+        }
+        samples.sort_unstable();
+        println!(
+            "conversion tools={count} deltas=2000 median_ns={} samples={samples:?}",
+            samples[3]
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_message_parts_keep_first_seen_indices_across_interleaved_deltas() {
+    for refusal_first in [false, true] {
+        let mut deltas = [
+            json!({"content":"A"}),
+            json!({"refusal":"B"}),
+            json!({"content":"C"}),
+            json!({"refusal":"D"}),
+        ];
+        if refusal_first {
+            deltas.swap(0, 1);
+        }
+        let chunks = deltas.map(|delta| json!({"choices":[{"delta":delta}]}));
+        let events = collect_responses_events_from_chat_stream(&chunks).await;
+        let output = response_output(&events);
+        assert_eq!(output.len(), 1);
+        let parts = output[0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        let text_index = usize::from(refusal_first);
+        assert_eq!(parts[text_index]["text"], "AC");
+        assert_eq!(parts[1 - text_index]["refusal"], "BD");
+        for kind in ["response.content_part.added", "response.content_part.done"] {
+            let matching: Vec<_> = events.iter().filter(|e| e["type"] == kind).collect();
+            assert_eq!(matching.len(), 2);
+            for (index, part) in parts.iter().enumerate() {
+                let event = matching
+                    .iter()
+                    .find(|e| e["content_index"] == index)
+                    .unwrap();
+                assert_eq!(event["part"]["type"], part["type"]);
+                if kind == "response.content_part.done" {
+                    assert_eq!(event["part"], *part);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sse_interleaved_reasoning_text_and_tools_finish_each_item_once() {
+    let deltas = [
+        json!({"content":"A"}),
+        json!({"content":"B"}),
+        json!({"tool_calls":[{"id":"one","index":1,"function":{"name":"first","arguments":"{}"}}]}),
+        json!({"reasoning_content":"C"}),
+        json!({"reasoning_content":"D"}),
+        json!({"tool_calls":[{"id":"two","index":2,"function":{"name":"second","arguments":"{}"}}]}),
+        json!({"content":"E"}),
+        json!({"reasoning_content":"F"}),
+        json!({"content":"G"}),
+    ];
+    let chunks = deltas.map(|delta| json!({"choices":[{"delta":delta}]}));
+    let events = collect_responses_events_from_chat_stream(&chunks).await;
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(terminal["response"]["output_text"], "ABEG");
+    let output = terminal["response"]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 7);
+    assert_eq!(output[0]["content"][0]["text"], "AB");
+    assert_eq!(output[1]["name"], "first");
+    assert_eq!(output[2]["content"][0]["text"], "CD");
+    assert_eq!(output[3]["name"], "second");
+    assert_eq!(output[4]["content"][0]["text"], "E");
+    assert_eq!(output[5]["content"][0]["text"], "F");
+    assert_eq!(output[6]["content"][0]["text"], "G");
+    let mut added = Vec::new();
+    let mut done = Vec::new();
+    for event in &events {
+        match event["type"].as_str() {
+            Some("response.output_item.added") => {
+                let index = added.len();
+                assert_eq!(event["output_index"], index);
+                assert_eq!(event["item"]["id"], output[index]["id"]);
+                added.push(index);
+            }
+            Some("response.output_item.done") => {
+                let index = event["output_index"].as_u64().unwrap() as usize;
+                assert!(index < added.len());
+                assert_eq!(event["item"], output[index]);
+                done.push(index);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(added.len(), output.len());
+    assert_eq!(done, [0, 2, 4, 5, 1, 3, 6]);
+}
+
+#[tokio::test]
+async fn sse_tool_invalid_fields_cannot_overwrite_or_append_to_slot_zero() {
+    let bridge = ResponsesToolBridge::default();
+    for (field, value) in [
+        ("index", json!(-1)),
+        ("index", json!(1.5)),
+        ("index", json!("private-value")),
+        ("index", json!(usize::MAX)),
+        ("type", json!(false)),
+        ("type", json!("private-value")),
+        ("function", json!("private-value")),
+        ("id", json!(42)),
+    ] {
+        let mut state = ResponsesSseState::new("model", &bridge);
+        let mut sink = BufferedTestDownstream::default();
+        let mut accumulator = ChatSseAccumulator::new("model");
+        let mut streaming = ChatSseAccumulator::for_streaming("model");
+        let wrap = |call: Value| json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+        let first = wrap(json!({"id":"original","function":{"name":"lookup","arguments":"{}"}}));
+        accumulator.ingest(&first).unwrap();
+        emit_chat_stream_event(&mut streaming, &mut state, &mut sink, &first)
+            .await
+            .unwrap();
+        let emitted = sink.events.len();
+        let mut call = json!({"id":"other","function":{"arguments":"private-value"}});
+        call[field] = value;
+        let bad = wrap(call);
+        let error = accumulator.ingest(&bad).unwrap_err().to_string();
+        assert!(
+            error.contains(field) && !error.contains("private-value"),
+            "{error}"
+        );
+        assert_eq!(accumulator.tool_calls[&0].id, "original");
+        assert_eq!(accumulator.tool_calls[&0].arguments, "{}");
+        assert_eq!(
+            emit_chat_stream_event(&mut streaming, &mut state, &mut sink, &bad)
+                .await
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+        assert_eq!(sink.events.len(), emitted);
+        assert_eq!(state.tools[&0].arguments, "{}");
+    }
+}
+
+#[tokio::test]
+async fn sse_tool_reused_index_rejects_conflicting_call_ids() {
+    let bridge = ResponsesToolBridge::default();
+    let mut state = ResponsesSseState::new("model", &bridge);
+    let mut sink = BufferedTestDownstream::default();
+    let mut accumulator = ChatSseAccumulator::new("model");
+    let mut streaming = ChatSseAccumulator::for_streaming("model");
+    for id in ["first", "first", "second"] {
+        let event = json!({"choices":[{"delta":{"tool_calls":[{"index":3,"id":id,"function":{"arguments":"x"}}]}}]});
+        let buffered = accumulator.ingest(&event);
+        let streamed = emit_chat_stream_event(&mut streaming, &mut state, &mut sink, &event).await;
+        if id == "second" {
+            for error in [buffered.unwrap_err(), streamed.unwrap_err()] {
+                assert!(error.to_string().contains("index=3"));
+                assert!(!error.to_string().contains("second"));
+            }
+        } else {
+            buffered.unwrap();
+            streamed.unwrap();
+        }
+    }
+    assert_eq!(accumulator.tool_calls[&3].arguments, "xx");
+    assert_eq!(state.tools[&3].arguments, "xx");
+}
+
+#[tokio::test]
+async fn sse_tool_late_arguments_survive_text_and_repeated_flushes() {
+    let bridge = ResponsesToolBridge::default();
+    let mut state = ResponsesSseState::new("model", &bridge);
+    let mut sink = BufferedTestDownstream::default();
+    let mut streaming = ChatSseAccumulator::for_streaming("model");
+    for delta in [
+        json!({"tool_calls":[{"index":null,"type":null,"id":"call","function":{"name":"lookup","arguments":"{"}}]}),
+        json!({"content":"A"}),
+        json!({"function_call":{"arguments":"}"}}),
+        json!({"content":"B"}),
+        json!({"content":"C"}),
+    ] {
+        emit_chat_stream_event(
+            &mut streaming,
+            &mut state,
+            &mut sink,
+            &json!({"choices":[{"delta":delta}]}),
+        )
+        .await
+        .unwrap();
+    }
+    state.finish(&mut sink, None, None).await.unwrap();
+    let response = &sink.events.last().unwrap()["response"];
+    assert_eq!(response["output"][0]["arguments"], "{}");
+    assert_eq!(response["output_text"], "ABC");
+    assert_eq!(response["output"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        sink.events
+            .iter()
+            .filter(|event| event["type"] == "response.function_call_arguments.delta")
+            .map(|event| event["delta"].as_str().unwrap())
+            .collect::<String>(),
+        "{}"
+    );
+}
+
+#[tokio::test]
+async fn sse_tool_undeclared_name_fragments_have_one_consistent_name() {
+    for legacy in [false, true] {
+        let chunks = [("lo", ""), ("ok", ""), ("up", "{}")].map(|(name, arguments)| {
+            let function = json!({"name":name, "arguments":arguments});
+            let delta = if legacy {
+                json!({"function_call":function})
+            } else {
+                json!({"tool_calls":[{"index":2,"id":"call","function":function}]})
+            };
+            json!({"choices":[{"delta":delta}]})
+        });
+        let events = collect_responses_events_from_chat_stream(&chunks).await;
+        assert_eq!(events.last().unwrap()["type"], "response.completed");
+        let output = response_output(&events);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["name"], "lookup");
+        assert_eq!(output[0]["arguments"], "{}");
+        for kind in ["response.output_item.added", "response.output_item.done"] {
+            let mut matching = events.iter().filter(|e| e["type"] == kind);
+            let item = &matching.next().unwrap()["item"];
+            assert_eq!(item["name"], "lookup");
+            assert_eq!(item["call_id"], output[0]["call_id"]);
+            assert!(matching.next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn sse_tool_cannot_change_a_published_name_after_arguments() {
+    let chunks = [("lookup", "{}"), ("private-suffix", "")].map(|(name, arguments)| {
+        json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"function":{"name":name,"arguments":arguments}}
+        ]}}]})
+    });
+    let events = collect_responses_events_from_chat_stream(&chunks).await;
+    assert_eq!(events.last().unwrap()["type"], "response.failed");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "response.function_call_arguments.delta")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "response.output_item.done")
+    );
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains("private-suffix")
+    );
+}
+
+#[tokio::test]
+async fn sse_tool_late_id_keeps_the_published_id_and_rejects_subsequent_conflicts() {
+    let first = json!({"choices":[{"delta":{"tool_calls":[
+        {"index":2,"function":{"name":"lookup","arguments":"{"}}
+    ]}}]});
+    let late = json!({"choices":[{"delta":{"tool_calls":[
+        {"index":2,"id":"late","function":{"arguments":"}"}}
+    ]}}]});
+    let events = collect_responses_events_from_chat_stream(&[first.clone(), late.clone()]).await;
+    let output = response_output(&events);
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["arguments"], "{}");
+    let id = output[0]["call_id"].as_str().unwrap();
+    assert!(id.starts_with("call_codey_"));
+    for kind in ["response.output_item.added", "response.output_item.done"] {
+        let event = events.iter().find(|event| event["type"] == kind).unwrap();
+        assert_eq!(event["item"]["call_id"], id);
+    }
+    let conflict = json!({"choices":[{"delta":{"tool_calls":[
+        {"index":2,"id":"private-conflict","function":{"arguments":"private-args"}}
+    ]}}]});
+    let events = collect_responses_events_from_chat_stream(&[first, late, conflict]).await;
+    assert_eq!(events.last().unwrap()["type"], "response.failed");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| responses_event_is_terminal(e))
+            .count(),
+        1
+    );
+    assert!(!serde_json::to_string(&events).unwrap().contains("private-"));
+}
+
+#[tokio::test]
+async fn sse_tool_invalid_choice_or_name_never_enters_the_main_output() {
+    for (choice, field) in [
+        (
+            json!({"index":"0","delta":{"content":"private-text"}}),
+            "choices[].index",
+        ),
+        (
+            json!({"index":-1,"delta":{"content":"private-text"}}),
+            "choices[].index",
+        ),
+        (
+            json!({"delta":{"tool_calls":[{"index":3,"function":{"name":42}}]}}),
+            "function.name",
+        ),
+        (
+            json!({"delta":{"function_call":{"name":false}}}),
+            "function_call.name",
+        ),
+    ] {
+        let event = json!({"choices":[choice]});
+        let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+        let error = parse_chat_completion_sse_bytes(body.as_bytes(), "model").unwrap_err();
+        assert!(error.to_string().contains(field), "{error:#}");
+        let events = collect_responses_events_from_chat_stream(&[event]).await;
+        assert_eq!(events.last().unwrap()["type"], "response.failed");
+        assert!(
+            events
+                .iter()
+                .all(|e| e["type"] != "response.output_item.added")
+        );
+    }
 }

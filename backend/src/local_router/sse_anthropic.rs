@@ -101,11 +101,7 @@ fn convert_anthropic_message(
                 }));
             }
             "refusal" => {
-                let refusal = block
-                    .get("refusal")
-                    .or_else(|| block.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let refusal = anthropic_refusal_text(block)?;
                 message_content.push(json!({"type":"refusal","refusal":refusal}));
             }
             "tool_use" => {
@@ -139,9 +135,7 @@ fn convert_anthropic_message(
             // Signature/redacted blocks are provider state and have no safe
             // stateless Responses representation.
             "thinking" | "redacted_thinking" => {}
-            other => {
-                anyhow::bail!("Anthropic content block 类型 {other} 不能转换为 Responses output")
-            }
+            _ => anyhow::bail!("Anthropic content block 类型不支持转换为 Responses output"),
         }
     }
     flush_anthropic_message_content(&mut message_content, &mut output);
@@ -381,6 +375,16 @@ impl AnthropicSseAccumulator {
         }
     }
 
+    fn start_block(&mut self, index: usize, block: &Value) -> Result<()> {
+        let std::collections::btree_map::Entry::Vacant(slot) = self.blocks.entry(index) else {
+            anyhow::bail!(
+                "Anthropic SSE content_block_start 重复使用 index={index}，请为新内容块分配独立索引"
+            );
+        };
+        slot.insert(anthropic_sse_block_from_value(block, self.retain_text)?);
+        Ok(())
+    }
+
     pub(crate) fn ingest(&mut self, event: &Value) -> Result<()> {
         check_upstream_stream_failure(event)?;
         let event_type = event
@@ -417,10 +421,7 @@ impl AnthropicSseAccumulator {
                 }
                 if let Some(content) = message.get("content").and_then(Value::as_array) {
                     for (index, block) in content.iter().enumerate() {
-                        self.blocks.insert(
-                            index,
-                            anthropic_sse_block_from_value(block, self.retain_text)?,
-                        );
+                        self.start_block(index, block)?;
                     }
                 }
             }
@@ -429,10 +430,7 @@ impl AnthropicSseAccumulator {
                 let block = event
                     .get("content_block")
                     .ok_or_else(|| anyhow::anyhow!("content_block_start 缺少 content_block"))?;
-                self.blocks.insert(
-                    index,
-                    anthropic_sse_block_from_value(block, self.retain_text)?,
-                );
+                self.start_block(index, block)?;
             }
             "content_block_delta" => {
                 let index = anthropic_sse_index(event)?;
@@ -444,47 +442,35 @@ impl AnthropicSseAccumulator {
                     .get("type")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("Anthropic content delta 缺少 type"))?;
-                let block = self.blocks.entry(index).or_default();
-                match delta_type {
-                    "text_delta" => {
-                        if block.block_type.is_empty() {
-                            block.block_type = "text".to_string();
-                        }
-                        if self.retain_text {
-                            block.text.push_str(
-                                delta
-                                    .get("text")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default(),
-                            );
-                        }
-                    }
-                    "input_json_delta" => {
-                        if block.block_type.is_empty() {
-                            block.block_type = "tool_use".to_string();
-                        }
-                        block.partial_json.push_str(
-                            delta
-                                .get("partial_json")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default(),
-                        );
-                    }
-                    "thinking_delta" => {
-                        if block.block_type.is_empty() {
-                            block.block_type = "thinking".to_string();
-                        }
-                        if self.retain_text {
-                            block.text.push_str(
-                                delta
-                                    .get("thinking")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default(),
-                            );
-                        }
-                    }
-                    "signature_delta" | "citations_delta" => {}
-                    other => anyhow::bail!("不支持的 Anthropic content delta 类型 {other}"),
+                let (kind, field) = match delta_type {
+                    "text_delta" => ("text", "text"),
+                    "input_json_delta" => ("tool_use", "partial_json"),
+                    "thinking_delta" => ("thinking", "thinking"),
+                    "signature_delta" | "citations_delta" => return Ok(()),
+                    _ => anyhow::bail!(
+                        "Anthropic SSE content_block_delta 的类型不受支持（index={index}）"
+                    ),
+                };
+                let fragment = delta.get(field).and_then(Value::as_str).with_context(|| {
+                    format!("Anthropic SSE {delta_type}.{field} 必须是字符串（index={index}）")
+                })?;
+                // 兼容省略 start 的文本增量，但同一索引不能混入另一种内容。
+                let block = self
+                    .blocks
+                    .entry(index)
+                    .or_insert_with(|| AnthropicSseBlock {
+                        block_type: kind.to_owned(),
+                        ..Default::default()
+                    });
+                if block.block_type != kind {
+                    anyhow::bail!(
+                        "Anthropic SSE {delta_type} 与内容块类型不符（index={index}），请检查索引"
+                    );
+                }
+                if kind == "tool_use" {
+                    block.partial_json.push_str(fragment);
+                } else if self.retain_text {
+                    block.text.push_str(fragment);
                 }
             }
             "content_block_stop" => {}
@@ -505,7 +491,7 @@ impl AnthropicSseAccumulator {
                 }
             }
             "message_stop" => self.stopped = true,
-            other => anyhow::bail!("不支持的 Anthropic SSE 事件类型 {other}"),
+            _ => anyhow::bail!("Anthropic SSE 事件 type 不受支持"),
         }
         Ok(())
     }
@@ -545,7 +531,7 @@ impl AnthropicSseAccumulator {
                     }
                     let _ = tool_bridge.restore_upstream_name(&block.name)?;
                 }
-                other => anyhow::bail!("不支持的 Anthropic content block 类型 {other}"),
+                _ => anyhow::bail!("Anthropic content block 类型不受支持"),
             }
         }
         let incomplete_reason = anthropic_incomplete_reason(self.stop_reason.as_deref());
@@ -589,7 +575,25 @@ pub(crate) fn anthropic_sse_index(event: &Value) -> Result<usize> {
         .get("index")
         .and_then(Value::as_u64)
         .and_then(|index| usize::try_from(index).ok())
-        .ok_or_else(|| anyhow::anyhow!("Anthropic SSE 事件缺少有效 index"))
+        .filter(|&index| index != usize::MAX)
+        .context("Anthropic SSE 事件缺少有效 index，请从 0 开始编号")
+}
+
+fn anthropic_block_string<'a>(block: &'a Value, field: &str) -> Result<&'a str> {
+    match block.get(field) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => anyhow::bail!("Anthropic content block {field} 必须是字符串"),
+    }
+}
+
+fn anthropic_refusal_text(block: &Value) -> Result<&str> {
+    let field = if block["refusal"].is_null() {
+        "text"
+    } else {
+        "refusal"
+    };
+    anthropic_block_string(block, field)
 }
 
 fn anthropic_sse_block_from_value(block: &Value, retain_text: bool) -> Result<AnthropicSseBlock> {
@@ -597,29 +601,21 @@ fn anthropic_sse_block_from_value(block: &Value, retain_text: bool) -> Result<An
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("Anthropic content block 缺少 type"))?;
+    let text = match block_type {
+        "text" => anthropic_block_string(block, "text")?,
+        "refusal" => anthropic_refusal_text(block)?,
+        "thinking" | "redacted_thinking" => anthropic_block_string(block, "thinking")?,
+        _ => "",
+    };
     Ok(AnthropicSseBlock {
         block_type: block_type.to_string(),
         text: if retain_text {
-            block
-                .get("text")
-                .or_else(|| block.get("thinking"))
-                .or_else(|| block.get("refusal"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
+            text.to_owned()
         } else {
             String::new()
         },
-        id: block
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        name: block
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+        id: anthropic_block_string(block, "id")?.to_owned(),
+        name: anthropic_block_string(block, "name")?.to_owned(),
         input: block.get("input").cloned(),
         partial_json: String::new(),
     })
@@ -652,7 +648,7 @@ pub(crate) fn anthropic_sse_block_into_value(block: AnthropicSseBlock) -> Result
                 "input":input,
             }))
         }
-        other => anyhow::bail!("不支持的 Anthropic content block 类型 {other}"),
+        _ => anyhow::bail!("Anthropic content block 类型不受支持"),
     }
 }
 
@@ -689,42 +685,40 @@ where
     let mut accumulator = AnthropicSseAccumulator::for_streaming(model);
     let request_log_probe = downstream.request_log_probe().cloned();
     let result: Result<()> = async {
-        let mut buffer = Vec::new();
-        let mut cursor = SseCursor::default();
+        let mut frames = SseFrameBuffer::new(
+            AnthropicSseAccumulator::PROTOCOL_LABEL,
+            AnthropicSseAccumulator::MAX_BUFFER_BYTES,
+        );
         while let Some(chunk) = await_upstream(
             downstream,
             read_prepared_upstream_chunk(
                 &mut prepared,
-                "读取 Anthropic Messages SSE 流失败",
+                AnthropicSseAccumulator::READ_OPERATION,
                 request_log_probe.as_ref(),
             ),
         )
         .await??
         {
-            compact_sse_buffer(&mut buffer, &mut cursor);
-            buffer.extend_from_slice(&chunk);
-            ensure_sse_buffer_within_limit(&buffer, cursor.consumed)?;
-            while let Some(frame) = take_next_sse_frame(&buffer, &mut cursor) {
+            let mut input = chunk.as_ref();
+            while let Some(frame) = frames.next_frame(&mut input)? {
                 let Some(data) = sse_frame_data(frame)? else {
                     continue;
                 };
-                let event = serde_json::from_str::<Value>(&data)
-                    .context("Anthropic Messages SSE data 不是有效 JSON")?;
+                let event = sse_json_frame(&data, AnthropicSseAccumulator::PROTOCOL_LABEL, false)?;
                 accumulator.ingest(&event)?;
                 emit_anthropic_stream_event(&mut output, downstream, &event).await?;
+                if accumulator.stopped {
+                    break;
+                }
             }
             if accumulator.stopped {
                 break;
             }
         }
         if !accumulator.stopped
-            && !buffer[cursor.consumed..]
-                .iter()
-                .all(u8::is_ascii_whitespace)
-            && let Some(data) = sse_frame_data(&buffer[cursor.consumed..])?
+            && let Some(data) = frames.tail_data()?
         {
-            let event = serde_json::from_str::<Value>(&data)
-                .context("Anthropic Messages SSE 末尾 data 不是有效 JSON")?;
+            let event = sse_json_frame(&data, AnthropicSseAccumulator::PROTOCOL_LABEL, true)?;
             accumulator.ingest(&event)?;
             emit_anthropic_stream_event(&mut output, downstream, &event).await?;
         }
@@ -800,8 +794,9 @@ where
             match delta.get("type").and_then(Value::as_str) {
                 Some("text_delta") => {
                     output
-                        .emit_text_delta(
+                        .emit_message_delta(
                             downstream,
+                            StreamMessagePart::Text,
                             delta
                                 .get("text")
                                 .and_then(Value::as_str)
@@ -823,7 +818,9 @@ where
                         .await?
                 }
                 Some("thinking_delta" | "signature_delta" | "citations_delta") => {}
-                Some(other) => anyhow::bail!("不支持的 Anthropic content delta 类型 {other}"),
+                Some(_) => anyhow::bail!(
+                    "Anthropic SSE content_block_delta 的类型不受支持（index={index}）"
+                ),
                 None => anyhow::bail!("Anthropic content delta 缺少 type"),
             }
         }
@@ -833,7 +830,7 @@ where
             }
         }
         "ping" | "message_delta" | "message_stop" => {}
-        other => anyhow::bail!("不支持的 Anthropic SSE 事件类型 {other}"),
+        _ => anyhow::bail!("Anthropic SSE 事件 type 不受支持"),
     }
     Ok(())
 }
@@ -854,24 +851,19 @@ where
     match block_type {
         "text" => {
             output
-                .emit_text_delta(
+                .emit_message_delta(
                     downstream,
-                    block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
+                    StreamMessagePart::Text,
+                    anthropic_block_string(block, "text")?,
                 )
                 .await
         }
         "refusal" => {
             output
-                .emit_refusal_delta(
+                .emit_message_delta(
                     downstream,
-                    block
-                        .get("refusal")
-                        .or_else(|| block.get("text"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
+                    StreamMessagePart::Refusal,
+                    anthropic_refusal_text(block)?,
                 )
                 .await
         }
@@ -895,15 +887,8 @@ where
                 .await
         }
         "thinking" | "redacted_thinking" => Ok(()),
-        other => anyhow::bail!("不支持的 Anthropic content block 类型 {other}"),
+        _ => anyhow::bail!("Anthropic content block 类型不受支持（index={index}）"),
     }
-}
-
-pub(crate) fn ensure_sse_buffer_within_limit(buffer: &[u8], cursor: usize) -> Result<()> {
-    if buffer.len().saturating_sub(cursor) > MAX_UPSTREAM_SSE_BUFFER_BYTES {
-        anyhow::bail!("上游 SSE 单帧超过 Codey 安全上限");
-    }
-    Ok(())
 }
 
 pub(crate) fn streaming_failure_message(

@@ -64,12 +64,13 @@ pub(crate) trait ResponsesDownstream: Send {
         Ok(false)
     }
 
-    fn prepare_adapted_response_context(&mut self, _body: &mut Value) -> Result<bool> {
-        Ok(false)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        None
     }
 
-    fn remember_adapted_response(&mut self, _response_id: &str, _output: &[Value]) -> Result<()> {
-        Ok(())
+    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
+        self.adapted_history()
+            .map_or(Ok(false), |history| history.prepare(body))
     }
 
     async fn write_error(
@@ -334,12 +335,8 @@ where
             .prepare_native_http_fallback(route, headers, body)
     }
 
-    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
-        self.inner.prepare_adapted_response_context(body)
-    }
-
-    fn remember_adapted_response(&mut self, response_id: &str, output: &[Value]) -> Result<()> {
-        self.inner.remember_adapted_response(response_id, output)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        self.inner.adapted_history()
     }
 
     async fn write_error(
@@ -1185,6 +1182,14 @@ impl AdaptedResponsesHistory {
     }
 
     pub(crate) fn remember(&mut self, response_id: &str, output: &[Value]) -> Result<()> {
+        self.stage_output(output)?;
+        self.commit_response(response_id);
+        Ok(())
+    }
+
+    // 先校验并预留本轮所需的空间。发送失败或取消时，clear_pending 会丢弃
+    // 本轮输入和输出，上一轮已交付的历史仍可用于续接。
+    pub(crate) fn stage_output(&mut self, output: &[Value]) -> Result<()> {
         if self.pending_input.is_none() {
             self.clear_pending();
             return Ok(());
@@ -1211,19 +1216,26 @@ impl AdaptedResponsesHistory {
         }
         self.budget
             .resize(self.last_bytes.saturating_add(bytes.saturating_mul(2)))?;
-        let mut context = self
-            .pending_input
-            .take()
-            .expect("pending input was checked");
-        self.pending_input_bytes = 0;
-        context.extend(output.into_iter().map(Arc::new));
+        self.pending_input
+            .as_mut()
+            .expect("pending input was checked")
+            .extend(output.into_iter().map(Arc::new));
+        self.pending_input_bytes = bytes;
+        Ok(())
+    }
+
+    pub(crate) fn commit_response(&mut self, response_id: &str) {
+        let Some(context) = self.pending_input.take() else {
+            return;
+        };
         // ponytail: Codex continuations are linear; retain branches only if a client needs them.
         self.last_id_hash = Some(Sha256::digest(response_id.as_bytes()).into());
         self.last = Some((response_id.to_string(), context));
         self.last_requires_native_http = self.requires_native_http;
-        self.last_bytes = bytes;
-        self.budget.resize(bytes)?;
-        Ok(())
+        self.last_bytes = std::mem::take(&mut self.pending_input_bytes);
+        self.budget
+            .resize(self.last_bytes)
+            .expect("releasing retained history budget cannot fail");
     }
 }
 

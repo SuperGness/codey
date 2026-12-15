@@ -976,6 +976,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_adapted_output_keeps_the_last_delivered_history() {
+        let budget = Arc::new(Semaphore::new(REQUEST_BODY_BUDGET_PERMITS));
+        let (socket, _peer) = raw_pair(budget).await;
+        let mut downstream = WebSocketResponsesDownstream::new(socket);
+        let history = &mut downstream.adapted_history;
+        history.prepare(&mut json!({"input":"delivered"})).unwrap();
+        history.remember("resp_codey_previous", &[]).unwrap();
+        let previous_bytes = history.retained_bytes();
+        history.prepare(&mut json!({"input":"cancelled"})).unwrap();
+
+        let bridge = ResponsesToolBridge::default();
+        let mut state = ResponsesSseState::new("model", &bridge);
+        state.start(&mut downstream).await.unwrap();
+        state
+            .emit_message_delta(&mut downstream, StreamMessagePart::Text, &"x".repeat(8192))
+            .await
+            .unwrap();
+        // 正文已送达，写出部分完成事件后取消。
+        downstream
+            .socket
+            .socket
+            .as_mut()
+            .unwrap()
+            .get_mut()
+            .write_remaining = Some(128);
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            state.finish(&mut downstream, None, None),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(downstream.socket.flush().await.is_err());
+        downstream.adapted_history.clear_pending();
+        assert_eq!(downstream.adapted_history.retained_bytes(), previous_bytes);
+        let mut retry = json!({"previous_response_id":"resp_codey_previous","input":"retry"});
+        assert!(
+            downstream
+                .prepare_adapted_response_context(&mut retry)
+                .unwrap()
+        );
+        assert_eq!(retry["input"], json!(["delivered", "retry"]));
+    }
+
+    #[tokio::test]
     async fn cancelled_terminal_write_discards_buffer_and_does_not_remember_native_history() {
         let budget = Arc::new(Semaphore::new(REQUEST_BODY_BUDGET_PERMITS));
         let (mut socket, mut peer) = raw_pair(budget).await;

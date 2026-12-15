@@ -628,7 +628,9 @@ impl ResponsesToolBridge {
         if !final_name && DSML_PARAMETER_END.starts_with(suffix) {
             return Ok(None);
         }
-        anyhow::bail!("上游工具名称后包含未知或不完整的 DSML 标记 {upstream_name}");
+        anyhow::bail!(
+            "上游工具名称后包含未知或不完整的 DSML 标记，请检查 function.name 与参数的分隔"
+        );
     }
 
     pub(crate) fn restore_upstream_name(&self, upstream_name: &str) -> Result<ResponsesToolName> {
@@ -639,10 +641,14 @@ impl ResponsesToolBridge {
             return Ok(tool_name.clone());
         }
         if self.has_namespace_tools && looks_like_namespace_upstream_name(upstream_name) {
-            anyhow::bail!("上游返回了未知的 namespace function 名称 {upstream_name}");
+            anyhow::bail!(
+                "上游返回了未知的 namespace function 名称，请检查是否与请求中的工具声明一致"
+            );
         }
         if self.has_custom_tools && looks_like_custom_upstream_name(upstream_name) {
-            anyhow::bail!("上游返回了未知的 custom function 名称 {upstream_name}");
+            anyhow::bail!(
+                "上游返回了未知的 custom function 名称，请检查是否与请求中的工具声明一致"
+            );
         }
         Ok(ResponsesToolName::plain(upstream_name))
     }
@@ -680,13 +686,17 @@ impl ResponsesToolBridge {
         }
         if self.has_namespace_tools && could_be_namespace_upstream_name(upstream_name) {
             if final_name {
-                anyhow::bail!("上游返回了未知的 namespace function 名称 {upstream_name}");
+                anyhow::bail!(
+                    "上游返回了未知的 namespace function 名称，请检查是否与请求中的工具声明一致"
+                );
             }
             return Ok(None);
         }
         if self.has_custom_tools && could_be_custom_upstream_name(upstream_name) {
             if final_name {
-                anyhow::bail!("上游返回了未知的 custom function 名称 {upstream_name}");
+                anyhow::bail!(
+                    "上游返回了未知的 custom function 名称，请检查是否与请求中的工具声明一致"
+                );
             }
             return Ok(None);
         }

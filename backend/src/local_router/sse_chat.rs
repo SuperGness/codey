@@ -379,7 +379,7 @@ impl ChatSseAccumulator {
             return Ok(());
         };
         for choice in choices {
-            if choice.get("index").and_then(Value::as_u64).unwrap_or(0) != 0 {
+            if chat_stream_index(choice.get("index"), "choices[].index")? != 0 {
                 continue;
             }
             if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
@@ -447,66 +447,34 @@ impl ChatSseAccumulator {
         Ok(())
     }
 
-    pub(crate) fn ingest_tool_calls(&mut self, tool_calls: &Value) -> Result<()> {
-        if tool_calls.is_null() {
-            return Ok(());
-        }
-        let tool_calls = tool_calls
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("Chat stream delta.tool_calls 必须是数组"))?;
-        for tool_call in tool_calls {
-            let object = tool_call
-                .as_object()
-                .ok_or_else(|| anyhow::anyhow!("Chat stream tool_call delta 必须是对象"))?;
-            let index = chat_stream_tool_slot(object);
-            let state = self.tool_calls.entry(index).or_default();
-            if let Some(id) = object
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            {
-                state.id = id.to_string();
-            }
-            validate_chat_stream_tool_type(object.get("type"))?;
-            if let Some(function) = object.get("function").and_then(Value::as_object) {
-                if let Some(name_delta) = function.get("name").and_then(Value::as_str) {
-                    state.name.push_str(name_delta);
-                }
-                if let Some(arguments_delta) = function.get("arguments") {
-                    state.arguments.push_str(
-                        &json_value_as_chat_string(Some(arguments_delta)).unwrap_or_default(),
-                    );
+    fn ingest_tool_calls(&mut self, tool_calls: &Value) -> Result<()> {
+        for call in chat_stream_tool_calls(tool_calls)? {
+            let delta = ChatToolDelta::indexed(call)?;
+            let tool = self.tool_calls.entry(delta.index).or_default();
+            if let Some(id) = delta.id {
+                delta.check_id(&tool.id)?;
+                if tool.id.is_empty() {
+                    tool.id = id.to_owned();
                 }
             }
+            tool.name.push_str(delta.name.unwrap_or_default());
+            tool.arguments
+                .push_str(delta.arguments.as_deref().unwrap_or_default());
         }
         Ok(())
     }
 
-    pub(crate) fn ingest_legacy_function_call(&mut self, function_call: &Value) -> Result<()> {
-        if function_call.is_null() {
-            return Ok(());
-        }
-        let function = function_call
-            .as_object()
-            .ok_or_else(|| anyhow::anyhow!("Chat stream function_call delta 必须是对象"))?;
+    fn ingest_legacy_function_call(&mut self, call: &Value) -> Result<()> {
         let index = chat_legacy_tool_slot(self.tool_calls.get(&0).map(|tool| tool.name.as_str()));
-        let state = self.tool_calls.entry(index).or_default();
-        if let Some(name_delta) = function.get("name").and_then(Value::as_str) {
-            state.name.push_str(name_delta);
-        }
-        if let Some(arguments_delta) = function.get("arguments") {
-            state
-                .arguments
-                .push_str(&json_value_as_chat_string(Some(arguments_delta)).unwrap_or_default());
-        }
+        let delta = ChatToolDelta::function(index, None, call, "function_call")?;
+        let tool = self.tool_calls.entry(index).or_default();
+        tool.name.push_str(delta.name.unwrap_or_default());
+        tool.arguments
+            .push_str(delta.arguments.as_deref().unwrap_or_default());
         Ok(())
     }
 
-    pub(crate) fn finish_streaming(
-        mut self,
-        done: bool,
-        tool_bridge: &ResponsesToolBridge,
-    ) -> Result<(String, Option<Value>, Option<&'static str>)> {
+    fn prepare_finish(&mut self, done: bool) -> Result<bool> {
         let has_finish_reason = self
             .finish_reason
             .as_deref()
@@ -537,11 +505,30 @@ impl ChatSseAccumulator {
                 tool.arguments.push_str(&merged.arguments);
             }
         }
-        let finish_reason = self.finish_reason.as_deref().unwrap_or("unknown");
+        if self.tool_calls.values().any(|tool| tool.name.is_empty()) {
+            anyhow::bail!("Chat stream tool_call 缺少 function.name");
+        }
+        Ok(has_finish_reason)
+    }
+
+    pub(crate) fn finish_streaming(
+        mut self,
+        done: bool,
+        tool_bridge: &ResponsesToolBridge,
+    ) -> Result<(String, Option<Value>, Option<&'static str>)> {
+        let has_finish_reason = self.prepare_finish(done)?;
+        // 仅在诊断中显示已知原因，供应商自定义值仍按原协议处理。
+        let finish_reason = self
+            .finish_reason
+            .as_deref()
+            .filter(|reason| {
+                matches!(
+                    *reason,
+                    "stop" | "length" | "content_filter" | "tool_calls" | "function_call"
+                )
+            })
+            .unwrap_or("unknown");
         for tool_call in self.tool_calls.values() {
-            if tool_call.name.is_empty() {
-                anyhow::bail!("Chat stream tool_call 缺少 function.name");
-            }
             let tool_name = tool_bridge
                 .restore_upstream_name(&tool_call.name)
                 .with_context(|| {
@@ -574,38 +561,7 @@ impl ChatSseAccumulator {
     }
 
     pub(crate) fn into_chat_completion(mut self, done: bool) -> Result<Value> {
-        let has_finish_reason = self
-            .finish_reason
-            .as_deref()
-            .is_some_and(|reason| !reason.trim().is_empty());
-        if !done && !has_finish_reason {
-            anyhow::bail!("Chat Completions SSE 在 [DONE] 或 finish_reason 前断开");
-        }
-        // 与 Responses 桥保持一致：先丢弃没有任何内容的空槽位，再把被拆成两种形状的同一次
-        // 调用合回一个槽位，最后才校验名字是否完整。
-        self.tool_calls.retain(|_, tool| {
-            !(tool.name.is_empty() && tool.arguments.is_empty() && tool.id.is_empty())
-        });
-        if !has_finish_reason && !self.saw_output && self.tool_calls.is_empty() {
-            anyhow::bail!("Chat Completions SSE 未返回 finish_reason 或任何有效输出即结束");
-        }
-        if let Some((target, source)) =
-            chat_tool_merge_pair(&self.tool_calls, |tool| tool.name.is_empty())
-            && let Some(merged) = self.tool_calls.remove(&source)
-        {
-            let tool = self
-                .tool_calls
-                .get_mut(&target)
-                .expect("named tool call exists");
-            if tool.id.is_empty() {
-                tool.id = merged.id;
-            }
-            if tool.arguments.is_empty() {
-                tool.arguments = merged.arguments;
-            } else {
-                tool.arguments.push_str(&merged.arguments);
-            }
-        }
+        self.prepare_finish(done)?;
         let mut message = serde_json::Map::from_iter([(
             "role".to_string(),
             Value::String("assistant".to_string()),
@@ -625,11 +581,8 @@ impl ChatSseAccumulator {
             message.insert("annotations".to_string(), Value::Array(self.annotations));
         }
         if !self.tool_calls.is_empty() {
-            let mut calls = Vec::new();
+            let mut calls = Vec::with_capacity(self.tool_calls.len());
             for tool_call in self.tool_calls.into_values() {
-                if tool_call.name.is_empty() {
-                    anyhow::bail!("Chat stream tool_call 缺少 function.name");
-                }
                 calls.push(json!({
                     "id": if tool_call.id.is_empty() {
                         format!("call_codey_{}", Uuid::new_v4())
@@ -643,9 +596,7 @@ impl ChatSseAccumulator {
                     }
                 }));
             }
-            if !calls.is_empty() {
-                message.insert("tool_calls".to_string(), Value::Array(calls));
-            }
+            message.insert("tool_calls".to_string(), Value::Array(calls));
         }
         let mut chat = json!({
             "id": self.id,
@@ -695,23 +646,23 @@ where
     let mut accumulator = ChatSseAccumulator::for_streaming(model);
     let request_log_probe = downstream.request_log_probe().cloned();
     let result: Result<()> = async {
-        let mut buffer = Vec::new();
-        let mut cursor = SseCursor::default();
+        let mut frames = SseFrameBuffer::new(
+            ChatSseAccumulator::PROTOCOL_LABEL,
+            ChatSseAccumulator::MAX_BUFFER_BYTES,
+        );
         let mut done = false;
         while let Some(chunk) = await_upstream(
             downstream,
             read_prepared_upstream_chunk(
                 &mut prepared,
-                "读取 Chat Completions SSE 流失败",
+                ChatSseAccumulator::READ_OPERATION,
                 request_log_probe.as_ref(),
             ),
         )
         .await??
         {
-            compact_sse_buffer(&mut buffer, &mut cursor);
-            buffer.extend_from_slice(&chunk);
-            ensure_sse_buffer_within_limit(&buffer, cursor.consumed)?;
-            while let Some(frame) = take_next_sse_frame(&buffer, &mut cursor) {
+            let mut input = chunk.as_ref();
+            while let Some(frame) = frames.next_frame(&mut input)? {
                 let Some(data) = sse_frame_data(frame)? else {
                     continue;
                 };
@@ -719,27 +670,18 @@ where
                     done = true;
                     break;
                 }
-                let event = serde_json::from_str::<Value>(&data)
-                    .context("Chat Completions SSE data 不是有效 JSON")?;
-                accumulator.ingest(&event)?;
-                emit_chat_stream_event(&mut output, downstream, &event).await?;
+                let event = sse_json_frame(&data, ChatSseAccumulator::PROTOCOL_LABEL, false)?;
+                emit_chat_stream_event(&mut accumulator, &mut output, downstream, &event).await?;
             }
             if done {
                 break;
             }
         }
-        if !done
-            && !buffer[cursor.consumed..]
-                .iter()
-                .all(u8::is_ascii_whitespace)
-            && let Some(data) = sse_frame_data(&buffer[cursor.consumed..])?
-        {
+        if !done && let Some(data) = frames.tail_data()? {
             done = data.trim() == "[DONE]";
             if !done {
-                let event = serde_json::from_str::<Value>(&data)
-                    .context("Chat Completions SSE 末尾 data 不是有效 JSON")?;
-                accumulator.ingest(&event)?;
-                emit_chat_stream_event(&mut output, downstream, &event).await?;
+                let event = sse_json_frame(&data, ChatSseAccumulator::PROTOCOL_LABEL, true)?;
+                emit_chat_stream_event(&mut accumulator, &mut output, downstream, &event).await?;
             }
         }
         let (upstream_model, usage, incomplete_reason) =
@@ -773,13 +715,90 @@ where
     Ok(())
 }
 
-/// `tool_calls` 增量用 `index` 定位槽位。
-fn chat_stream_tool_slot(object: &serde_json::Map<String, Value>) -> usize {
-    object
-        .get("index")
-        .and_then(Value::as_u64)
-        .and_then(|index| usize::try_from(index).ok())
-        .unwrap_or(0)
+fn chat_stream_index(value: Option<&Value>, field: &str) -> Result<u64> {
+    match value {
+        None | Some(Value::Null) => Ok(0),
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("Chat SSE {field} 必须是非负整数，单项可省略")),
+    }
+}
+
+fn chat_stream_tool_calls(value: &Value) -> Result<&[Value]> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .context("Chat stream delta.tool_calls 必须是数组")
+}
+
+struct ChatToolDelta<'a> {
+    index: usize,
+    id: Option<&'a str>,
+    name: Option<&'a str>,
+    arguments: Option<Cow<'a, str>>,
+}
+
+impl<'a> ChatToolDelta<'a> {
+    fn indexed(call: &'a Value) -> Result<Self> {
+        let object = call
+            .as_object()
+            .context("Chat stream tool_call delta 必须是对象")?;
+        let index = chat_stream_index(object.get("index"), "tool_calls[].index")?;
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|&i| i != CHAT_STREAM_LEGACY_TOOL_SLOT)
+            .context("Chat SSE tool_calls[].index 超出范围，请从 0 开始编号")?;
+        let id = match object.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => (!id.is_empty()).then_some(id.as_str()),
+            _ => anyhow::bail!("Chat SSE tool_calls[].id 必须是字符串（index={index}）"),
+        };
+        match object.get("type") {
+            None | Some(Value::Null) => (),
+            Some(Value::String(kind)) if kind.trim().is_empty() || kind == "function" => (),
+            _ => anyhow::bail!(
+                "Chat SSE tool_calls[].type 不受支持，请使用 function（index={index}）"
+            ),
+        }
+        Self::function(index, id, &call["function"], "tool_calls[].function")
+    }
+
+    fn function(
+        index: usize,
+        id: Option<&'a str>,
+        function: &'a Value,
+        field: &str,
+    ) -> Result<Self> {
+        if !function.is_null() && !function.is_object() {
+            anyhow::bail!("Chat SSE {field} 必须是对象");
+        }
+        let name = match function.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => Some(name.as_str()),
+            _ => anyhow::bail!("Chat SSE {field}.name 必须是字符串"),
+        };
+        let arguments = match function.get("arguments") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(Cow::Borrowed(text.as_str())),
+            Some(other) => Some(Cow::Owned(serde_json::to_string(other)?)),
+        };
+        Ok(Self {
+            index,
+            id,
+            name,
+            arguments,
+        })
+    }
+
+    fn check_id(&self, previous: &str) -> Result<()> {
+        if !previous.is_empty() && self.id.is_some_and(|id| id != previous) {
+            anyhow::bail!(
+                "Chat SSE tool_calls[].id 冲突（index={}），请为不同调用分配独立索引",
+                self.index
+            );
+        }
+        Ok(())
+    }
 }
 
 /// legacy `function_call` 增量没有索引语义，一次响应里最多只有一个函数调用，默认使用
@@ -804,42 +823,20 @@ pub(crate) fn chat_tool_merge_pair<T>(
     tools: &BTreeMap<usize, T>,
     name_is_empty: impl Fn(&T) -> bool,
 ) -> Option<(usize, usize)> {
-    let mut legacy_named = Vec::new();
-    let mut legacy_nameless = Vec::new();
-    let mut indexed_named = Vec::new();
-    let mut indexed_nameless = Vec::new();
-    for (index, tool) in tools {
-        match (*index == CHAT_STREAM_LEGACY_TOOL_SLOT, name_is_empty(tool)) {
-            (true, false) => legacy_named.push(*index),
-            (true, true) => legacy_nameless.push(*index),
-            (false, false) => indexed_named.push(*index),
-            (false, true) => indexed_nameless.push(*index),
-        }
+    if tools.len() != 2 {
+        return None;
     }
-    match (
-        legacy_named.as_slice(),
-        legacy_nameless.as_slice(),
-        indexed_named.as_slice(),
-        indexed_nameless.as_slice(),
-    ) {
-        ([legacy], [], [], [indexed]) => Some((*legacy, *indexed)),
-        ([], [legacy], [indexed], []) => Some((*indexed, *legacy)),
+    let legacy = tools.get(&CHAT_STREAM_LEGACY_TOOL_SLOT)?;
+    let (&index, indexed) = tools.first_key_value()?;
+    match (name_is_empty(legacy), name_is_empty(indexed)) {
+        (false, true) => Some((CHAT_STREAM_LEGACY_TOOL_SLOT, index)),
+        (true, false) => Some((index, CHAT_STREAM_LEGACY_TOOL_SLOT)),
         _ => None,
     }
 }
 
-fn validate_chat_stream_tool_type(call_type: Option<&Value>) -> Result<()> {
-    // 部分上游会在工具参数增量中重复发送空类型，按字段省略处理。
-    if let Some(call_type) = call_type.and_then(Value::as_str)
-        && !call_type.trim().is_empty()
-        && call_type != "function"
-    {
-        anyhow::bail!("Chat stream tool_call 类型 {call_type} 不受支持");
-    }
-    Ok(())
-}
-
 pub(crate) async fn emit_chat_stream_event<D>(
+    accumulator: &mut ChatSseAccumulator,
     output: &mut ResponsesSseState<'_>,
     downstream: &mut D,
     event: &Value,
@@ -847,12 +844,13 @@ pub(crate) async fn emit_chat_stream_event<D>(
 where
     D: ResponsesDownstream + ?Sized,
 {
-    check_upstream_stream_failure(event)?;
+    // 先验证整条事件。上游调用 ID 只在累积器中核对，下游已发出的 ID 可以是临时值。
+    accumulator.ingest(event)?;
     let Some(choices) = event.get("choices").and_then(Value::as_array) else {
         return Ok(());
     };
     for choice in choices {
-        if choice.get("index").and_then(Value::as_u64).unwrap_or(0) != 0 {
+        if chat_stream_index(choice.get("index"), "choices[].index")? != 0 {
             continue;
         }
         let Some(delta) = choice
@@ -868,15 +866,23 @@ where
         }
         if let Some(content) = delta.get("content") {
             match content {
-                Value::String(text) => output.emit_text_delta(downstream, text).await?,
+                Value::String(text) => {
+                    output
+                        .emit_message_delta(downstream, StreamMessagePart::Text, text)
+                        .await?
+                }
                 other => {
                     let text = chat_message_content_text(other);
-                    output.emit_text_delta(downstream, &text).await?;
+                    output
+                        .emit_message_delta(downstream, StreamMessagePart::Text, &text)
+                        .await?;
                 }
             }
         }
         if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
-            output.emit_refusal_delta(downstream, refusal).await?;
+            output
+                .emit_message_delta(downstream, StreamMessagePart::Refusal, refusal)
+                .await?;
         }
         if let Some(annotations) = delta.get("annotations").and_then(Value::as_array) {
             let normalized = annotations
@@ -895,51 +901,31 @@ where
             .get("tool_calls")
             .filter(|tool_calls| !tool_calls.is_null())
         {
-            let tool_calls = tool_calls
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("Chat stream delta.tool_calls 必须是数组"))?;
-            for tool_call in tool_calls {
-                let tool_call = tool_call
-                    .as_object()
-                    .ok_or_else(|| anyhow::anyhow!("Chat stream tool_call delta 必须是对象"))?;
-                validate_chat_stream_tool_type(tool_call.get("type"))?;
-                let index = chat_stream_tool_slot(tool_call);
-                let function = tool_call.get("function").and_then(Value::as_object);
-                let arguments_delta = function
-                    .and_then(|function| function.get("arguments"))
-                    .and_then(|arguments| json_value_as_chat_string(Some(arguments)));
+            for call in chat_stream_tool_calls(tool_calls)? {
+                let tool = ChatToolDelta::indexed(call)?;
                 output
                     .emit_tool_delta(
                         downstream,
-                        index,
-                        tool_call.get("id").and_then(Value::as_str),
-                        function
-                            .and_then(|function| function.get("name"))
-                            .and_then(Value::as_str),
-                        arguments_delta.as_deref(),
+                        tool.index,
+                        tool.id,
+                        tool.name,
+                        tool.arguments.as_deref(),
                         None,
                         false,
                     )
                     .await?;
             }
         }
-        if let Some(function_call) = delta
-            .get("function_call")
-            .filter(|function_call| !function_call.is_null())
-        {
-            let function_call = function_call
-                .as_object()
-                .ok_or_else(|| anyhow::anyhow!("Chat stream function_call delta 必须是对象"))?;
-            let arguments_delta = function_call
-                .get("arguments")
-                .and_then(|arguments| json_value_as_chat_string(Some(arguments)));
+        if let Some(call) = delta.get("function_call").filter(|call| !call.is_null()) {
+            let index = chat_legacy_tool_slot(output.tools.get(&0).map(|tool| tool.name.as_str()));
+            let tool = ChatToolDelta::function(index, None, call, "function_call")?;
             output
                 .emit_tool_delta(
                     downstream,
-                    chat_legacy_tool_slot(output.tools.get(&0).map(|tool| tool.name.as_str())),
+                    index,
                     None,
-                    function_call.get("name").and_then(Value::as_str),
-                    arguments_delta.as_deref(),
+                    tool.name,
+                    tool.arguments.as_deref(),
                     None,
                     false,
                 )
