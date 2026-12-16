@@ -539,16 +539,22 @@ pub(crate) fn set_model_reasoning_efforts(
                     return Err(format!("模型 {model} 的思考强度 {level} 缺少线上取值"));
                 }
                 if plugin_levels.is_some_and(|levels| {
-                    matches!(value.as_str(), "max" | "ultra" | "persistent")
-                        && !levels.iter().any(|allowed| allowed == &value)
+                    ["max", "ultra", "persistent"]
+                        .iter()
+                        .any(|special| value.eq_ignore_ascii_case(special))
+                        && !levels
+                            .iter()
+                            .any(|allowed| allowed.eq_ignore_ascii_case(&value))
                 }) {
                     return Err(format!(
                         "插件线路模型 {canonical_model} 的思考强度取值超出线路能力"
                     ));
                 }
-                if plugin_levels
-                    .is_some_and(|levels| !levels.iter().any(|allowed| allowed == &level))
-                {
+                if plugin_levels.is_some_and(|levels| {
+                    !levels
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(&level))
+                }) {
                     return Err(format!(
                         "插件线路模型 {canonical_model} 不支持思考强度 {level}"
                     ));

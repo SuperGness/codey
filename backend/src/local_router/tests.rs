@@ -17603,3 +17603,50 @@ fn non_streaming_error_envelope_with_delta_fails_cleanly() {
         "upstream overloaded"
     );
 }
+
+#[test]
+fn persistent_disabled_sentinel_skips_headroom_and_strips_on_siwc_and_xai() {
+    let mut disabled_claude = json!({
+        "model": "claude-sonnet-4-5",
+        "reasoning": {"effort": "disabled"}
+    });
+    assert!(!ensure_omitted_reasoning_output_limit(
+        &mut disabled_claude,
+        ProtocolBridge::ResponsesToChatCompletions,
+    ));
+    assert!(disabled_claude.get("max_output_tokens").is_none());
+
+    let mut persistent_claude = json!({
+        "model": "claude-sonnet-4-5",
+        "reasoning": {"effort": "persistent"}
+    });
+    assert!(ensure_omitted_reasoning_output_limit(
+        &mut persistent_claude,
+        ProtocolBridge::ResponsesToChatCompletions,
+    ));
+    assert!(persistent_claude.get("max_output_tokens").is_some());
+
+    // 仅含 reasoning.effort="disabled" 时清理整个 reasoning 对象。
+    let mut only_disabled = json!({
+        "model": "gpt-5.4",
+        "reasoning": {"effort": "disabled"}
+    });
+    assert!(strip_disabled_reasoning_sentinel(&mut only_disabled));
+    assert!(only_disabled.get("reasoning").is_none());
+
+    // 同时包含 summary 时仅移除 effort，保留 summary。
+    let mut with_summary = json!({
+        "model": "gpt-5.4",
+        "reasoning": {"effort": "DISABLED", "summary": "auto"}
+    });
+    assert!(strip_disabled_reasoning_sentinel(&mut with_summary));
+    assert_eq!(with_summary["reasoning"], json!({"summary": "auto"}));
+
+    // xAI Responses 清理路径同样移除 disabled 哨兵。
+    let mut xai_body = json!({
+        "model": "grok-4",
+        "reasoning": {"effort": "disabled"}
+    });
+    xai::prepare_xai_native_request(&mut xai_body).unwrap();
+    assert!(xai_body.get("reasoning").is_none());
+}

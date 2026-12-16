@@ -523,6 +523,44 @@ fn sanitize_siwc_history_item(item: &mut Value) -> bool {
     false
 }
 
+/// persistent 模式在 Responses 线上传 `reasoning: { effort: "disabled", context: "all_turns" }`，
+/// 仅适用于支持该协议的后端；向 SIWC / xAI 等原生 Responses 转发前剥离这些专有哨兵字段。
+pub(crate) fn strip_disabled_reasoning_sentinel(body: &mut Value) -> bool {
+    let Some(object) = body.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if object
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("disabled"))
+    {
+        object.remove("reasoning_effort");
+        changed = true;
+    }
+    let remove_reasoning = if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
+        if reasoning.remove("context").is_some() {
+            changed = true;
+        }
+        if reasoning
+            .get("effort")
+            .and_then(Value::as_str)
+            .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("disabled"))
+        {
+            reasoning.remove("effort");
+            changed = true;
+        }
+        reasoning.is_empty()
+    } else {
+        false
+    };
+    if remove_reasoning {
+        object.remove("reasoning");
+        changed = true;
+    }
+    changed
+}
+
 /// SIWC 直连线路的请求体净化。必须在最终发往上游的 JSON 树上调用；只要
 /// 返回 true，调用方就必须放弃原始编码体（encoded_body = None），否则
 /// 删除的字段会随透传字节原样外发。
@@ -578,6 +616,7 @@ pub(crate) fn sanitize_siwc_responses_request(body: &mut Value) -> bool {
             changed |= sanitize_siwc_history_item(item);
         }
     }
+    changed |= strip_disabled_reasoning_sentinel(body);
     changed
 }
 

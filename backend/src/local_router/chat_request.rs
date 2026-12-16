@@ -522,6 +522,7 @@ fn reasoning_effort_needs_output_headroom(effort: &str) -> bool {
     let effort = effort.trim();
     !(effort.is_empty()
         || effort.eq_ignore_ascii_case("none")
+        || effort.eq_ignore_ascii_case("disabled")
         || effort.eq_ignore_ascii_case("minimal")
         || effort.eq_ignore_ascii_case("low")
         || effort.eq_ignore_ascii_case("medium"))

@@ -551,20 +551,26 @@ impl CodeyConfig {
             for effort in configured {
                 let (level, value) = if allowed_levels
                     .iter()
-                    .any(|allowed| allowed == &effort.level)
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&effort.level))
                 {
-                    let value = if matches!(effort.value.as_str(), "max" | "ultra" | "persistent")
+                    let value = if ["max", "ultra", "persistent"]
+                        .iter()
+                        .any(|special| effort.value.eq_ignore_ascii_case(special))
                         && !allowed_levels
                             .iter()
-                            .any(|allowed| allowed == &effort.value)
+                            .any(|allowed| allowed.eq_ignore_ascii_case(&effort.value))
                     {
                         effort.level.clone()
                     } else {
                         effort.value.clone()
                     };
                     (effort.level.clone(), value)
-                } else if matches!(effort.level.as_str(), "max" | "ultra" | "persistent")
-                    && allowed_levels.iter().any(|allowed| allowed == "xhigh")
+                } else if ["max", "ultra", "persistent"]
+                    .iter()
+                    .any(|special| effort.level.eq_ignore_ascii_case(special))
+                    && allowed_levels
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case("xhigh"))
                 {
                     ("xhigh".to_string(), "xhigh".to_string())
                 } else {

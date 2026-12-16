@@ -469,6 +469,7 @@ fn remove_unsupported_fields(body: &mut Value) -> bool {
             }
         }
     }
+    changed |= strip_disabled_reasoning_sentinel(body);
     changed | remove_field_recursive(body, "external_web_access")
 }
 
