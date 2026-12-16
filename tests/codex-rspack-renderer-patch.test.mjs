@@ -76,7 +76,7 @@ test("rspack service tier gates grant tiers declared by the model catalog", asyn
   assert.equal(accessCheck("fast", { fast: false }), true);
   assert.equal(accessCheck("ultrafast", null), true);
 
-  const state = 'function U(c,_,p,g,h,s,r,n){let t,a,u;let{data:m,isPending:x}=n(s.b9,t),b=!!_?.isLoading||g&&x;c[3]!==m||c[4]!==b||c[5]!==g?(a=g&&!b&&null!=m?(0,r.W6)(m):null,c[3]=m,c[4]=b,c[5]=g,c[6]=a):a=c[6];let y=a;return c[7]!==b||c[8]!==y?(u={serviceTierAccess:y,isLoading:b},c[7]=b,c[8]=y,c[9]=u):u=c[9],u}';
+  const state = 'function U(c,_,p,g,h,s,r,n){let t,a,u,k=()=>null;let{data:m,isPending:x}=n(s.b9,t),b=!!_?.isLoading||g&&x;c[3]!==m||c[4]!==b||c[5]!==g?(a=g&&!b&&null!=m?r.W6(m):null,c[3]=m,c[4]=b,c[5]=g,c[6]=a):a=c[6];let y=a;return c[7]!==b||c[8]!==y?(u={serviceTierAccess:y,isLoading:b,retry:k},c[7]=b,c[8]=y,c[9]=u):u=c[9],u}';
   const patchedState = patch(state);
   assert.equal(patch(patchedState), null, "the service tier state patch is idempotent");
   const hook = Function(`${patchedState};return U`)();
@@ -139,22 +139,22 @@ test("rspack hosted model/list query rewrites local catalog replies before cachi
   assert.deepEqual(logs, []);
 });
 
-test("rspack 26.1204 Ultra reasoning and hosted model/list gates work without isCustomModelProvider", async () => {
+test("rspack 26.1212 Ultra reasoning and hosted model/list gates work without isCustomModelProvider", async () => {
   const { logs, patch } = await installPatch();
   const url = "app://-/assets/async/130707.947216d3b0.js";
   const source = [
     'const q=({additionalAvailableModels:e,authMethod:t,enabledReasoningEfforts:n,hostId:r,includeUltraReasoningEffort:o=!0,limit:l,teamCatalog:a,conversationId:d},{get:m,queryClient:p,scope:h})=>{',
-    'let{data:g}=m(S.I2,r,{enabled:!1}),w=null==g?null:(0,f.Y$)(g.config),M=null==d||null!=a?void 0:d.provider,T=null==M&&(0,f.cc)(w),L="string"==typeof w?.model_catalog_json?w.model_catalog_json:null,z=o&&m(j.JW,"1186680773");',
+    'let{data:g}=m(S.I2,r,{enabled:!1}),w=null==g?null:f.Y$(g.config),M=null==d||null!=a?void 0:d.provider,T=null==M&&f.cc(w),L="string"==typeof w?.model_catalog_json?w.model_catalog_json:null;',
     'return{queryKey:["models","list",r],queryFn:async({queryKey:e,signal:t})=>{',
-    'let o=(0,s.V)(h,r),i=[],a=null;',
+    'let o=s.V(h,r),i=[],a=null;',
     'do{t.throwIfAborted();let e=await o.sendRequest("model/list",{modelProvider:M,includeHidden:!0,cursor:a,limit:l??100},{priority:"interactive"});',
     'if(null!=l)return e;i.push(...e.data),a=e.nextCursor}while(null!=a)return{data:i,nextCursor:null}},',
-    'select:({data:n,isTeamCatalog:r=!1})=>({includeUltraReasoningEffort:z,models:n,isTeamCatalog:r})}};',
+    'select:({data:n,isTeamCatalog:r=!1})=>({autoModesEnabled:!f.isAuto(t)&&!T,includeUltraReasoningEffort:o&&m(j.JW,"1186680773"),models:n,isTeamCatalog:r})}};',
   ].join("");
   const patched = patch(source, url);
   assert.ok(patched?.includes("/*codey-third-party-ultra*/"));
   assert.ok(patched?.includes("/*codey-hosted-model-list*/"));
-  assert.equal(patch(patched, url), null, "26.1204 model/list + ultra patch is idempotent");
+  assert.equal(patch(patched, url), null, "26.1212 model/list + ultra patch is idempotent");
   assert.deepEqual(logs, []);
 
   const rewrites = [];
@@ -167,7 +167,7 @@ test("rspack 26.1204 Ultra reasoning and hosted model/list gates work without is
   let pages = [{ data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: null }];
   const makeQuery = Function("S", "f", "j", "s", `${patched};return q`)(
     { I2: "cfgAtom" },
-    { Y$: (cfg) => cfg, cc: (cfg) => Boolean(cfg?.custom) },
+    { Y$: (cfg) => cfg, cc: (cfg) => Boolean(cfg?.custom), isAuto: () => false },
     { JW: "gate" },
     { V: () => ({ sendRequest: async () => pages.shift() }) },
   );
@@ -221,11 +221,11 @@ test("rspack telemetry patches skip heartbeat snapshots and interaction sampling
   assert.equal(calls.length, 1, "other diagnostic reasons still collect snapshots");
   assert.equal(manual.workRoute, "/home");
 
-  const interactions = 'class R{constructor(){this.activeInteractions=new Map}begin(E,n){return{cpuSampling:"dropped"===E||!0===n.backfilled?null:this.beginCpuSampling()}}beginCpuSampling(){return"sampling"}ensureHeartbeat(){null==this.heartbeatTimer&&(this.heartbeatTimer=setInterval(()=>{let e=this.now(),t=this.wallNow();for(let n of this.activeInteractions.values())this.recordHeartbeat(n,e,t)},1e3))}}';
+  const interactions = 'class R{constructor(){this.activeInteractions=new Map}begin(E,n){return{cpuSampling:"dropped"===E||!0===n.backfilled?null:this.beginCpuSampling()}}beginCpuSampling(){return"sampling"}updateHeartbeat(e){if(e)null==this.heartbeatTimer&&(this.heartbeatTimer=setInterval(()=>{let e=this.now(),t=this.wallNow();for(let n of this.activeInteractions.values())this.recordHeartbeat(n,e,t)},1e3))}}';
   const Recorder = Function(`${patch(interactions)};return R`)();
   const recorder = new Recorder();
   assert.equal(recorder.begin("sampled", {}).cpuSampling, null);
-  recorder.ensureHeartbeat();
+  recorder.updateHeartbeat(true);
   assert.equal(recorder.heartbeatTimer, undefined, "no 1 Hz heartbeat timer is started");
   assert.deepEqual(logs, []);
 });
@@ -757,6 +757,23 @@ test("incompatible optional renderer patches log anchor excerpts once without bl
   }
 });
 
+test("renderer patch failure cache does not reuse a same-sized newer asset", async () => {
+  const { logs, patch } = await installPatch();
+  const incompatibleSource = [
+    "prefix",
+    "supportsIndependentSpeedModes",
+    "ultrafast_mode",
+    '"default-service-tier"',
+    "suffix",
+  ].join(" ");
+  const url = "app://-/assets/async/49792.d8d33ace73.js";
+  assert.equal(patch(incompatibleSource, url), null);
+  const changedSource = `prefiy${incompatibleSource.slice("prefix".length)}`;
+  assert.equal(changedSource.length, incompatibleSource.length);
+  assert.equal(patch(changedSource, url), null);
+  assert.equal(logs.length, 2, "the same-sized asset must get a fresh incompatibility result");
+});
+
 test("hosted composer sends pass through the portable handoff gate", async () => {
   const { logs, patch } = await installPatch();
   const followUp = "async function f(e,n,i,o){let l=d(e,n),m=null;return f=await l.sendFollowUpMessage(i,{...o,useUserMessageAdmission:c(e,n),writingBlockContextPrepared:m!=null}),f}";
@@ -894,12 +911,12 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   }
 
   // (e) Paste attachment threshold 5,000 -> 500,000 chars (#25144)
-  const pasteUrl = "app://-/assets/async/976185.d6427dfaa7.js";
-  const pasteSource = "const exports={hqW:()=>1,huD:()=>5e3,i0d:()=>2};";
+  const pasteUrl = "app://-/assets/async/317556.a14ce6ed3d.js";
+  const pasteSource = 'const exports={KO:()=>5e3,tR:()=>25e3,I2:()=>"wsl"};';
   const patchedPaste = patch(pasteSource, pasteUrl);
   assert.ok(patchedPaste?.includes("/*codey-paste-attachment-threshold*/5e5"));
   assert.equal(patch(patchedPaste, pasteUrl), null);
-  assert.equal(Function(`${patchedPaste};return exports.huD()`)(), 500_000);
+  assert.equal(Function(`${patchedPaste};return exports.KO()`)(), 500_000);
 
   // (f) Sidebar projectGroups updated_at recency sort (#31836)
   const sampleGroups = [
@@ -1253,12 +1270,14 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   // (g.4) Active ChatGPT conversation reactive mark-read guard (#66663)
   const activeMarkReadUrl = "app://-/assets/async/282069.dc269f3623.js";
   const activeMarkReadSource = [
-    "function createMarkReadEffect(o,a,c,u,d,h){",
+    "function createMarkReadEffect(o,a,c,u,d,h,X){",
+    'const PIN_ERR=Symbol("pin and history disagree");',
+    "function check(t,e,q,z,w){let p=z.current_node??t(d.Od,e);if(z.async_status!==X.Y.UNREAD||z.history_revision!==w)return q;let k=t(d.r4,e);return[PIN_ERR,p,k]}",
     "return function mount(y,f,v){",
     "let marker={isTranscriptVisible:v,dismiss:()=>y.get(h.m)?.dismissCurrent()};",
     "if(!v)return()=>{};",
-    'let e=y.watch(e=>{let{get:t}=e,n=!0===t(o.$O);if((0,d.q)(y,f,n),!n)return;let r=!1;return y.watch(e=>{let{get:t}=e;if(r)return;let n=t(d.jS,f);null!=n&&"tpp"!==t(d.uh,f)&&null!=t(c.chatGptConversationQueryById$,n).data&&(r=!0,null==y.get(a.sx,f)&&(0,u.L4)(y,n).catch(()=>{r=!1}))})});',
-    "return()=>{e(),(0,d.q)(y,f,!1)}}}",
+    'let e=y.watch(e=>{let{get:t}=e,n=!0===t(o.$O);if(d.q(y,f,n),!n)return;let r=!1;return y.watch(e=>{let{get:t}=e;if(r)return;let n=t(d.jS,f);null!=n&&"tpp"!==t(d.uh,f)&&null!=t(c.chatGptConversationQueryById$,n).data&&(r=!0,null==y.get(a.sx,f)&&u.L4(y,n).catch(()=>{r=!1}))})});',
+    "return()=>{e(),d.q(y,f,!1)}}}",
   ].join("");
   const patchedMarkRead = patch(activeMarkReadSource, activeMarkReadUrl);
   assert.ok(patchedMarkRead?.includes("/*codey-active-chat-mark-read*/"));
@@ -1323,43 +1342,32 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   const dMod = {
     jS: "serverId",
     uh: "origin",
-    oZ: "localUnread",
     r4: "asyncStatus",
-    F1: "turnState",
     Od: "currentNode",
-    QN: (s) => s === "streaming" || s === "active-async-turn" || s === "active-tpp-turn",
     q: (_scope, id, active) => { focusCalls.push([id, active]); },
   };
   const hMod = { m: "toast" };
-  const mountMarkRead = createMarkReadEffect(oMod, aMod, cMod, uMod, dMod, hMod);
+  const XMod = { Y: { UNREAD: "unread" } };
+  const mountMarkRead = createMarkReadEffect(oMod, aMod, cMod, uMod, dMod, hMod, XMod);
 
-  // 1) Active chat: open once, ignore streaming, clear on reply completion and delayed unread flip without duplicate calls.
+  // 1) Active chat: open once, clear on reply completion and delayed unread flip without duplicate calls.
   const chatScope = createReactiveScope({
     focused: true,
     "serverId:conv-1": "srv-1",
     "origin:conv-1": null,
-    "localUnread:conv-1": false,
     "asyncStatus:conv-1": null,
-    "turnState:conv-1": "idle",
     "currentNode:conv-1": "m1",
     "manualUnread:conv-1": null,
     "convQuery:srv-1": { data: { id: "srv-1" } },
   });
   markReadImpl = async (scope) => {
-    scope.set("localUnread", "conv-1", false);
     scope.set("asyncStatus", "conv-1", null);
   };
   const unmountChat = mountMarkRead(chatScope, "conv-1", true);
   await flushMicrotasks();
   assert.deepEqual(markReadCalls, ["srv-1"], "initial open marks read once");
 
-  chatScope.set("turnState", "conv-1", "streaming");
-  chatScope.set("currentNode", "conv-1", "m2-delta");
-  await flushMicrotasks();
-  assert.equal(markReadCalls.length, 1, "streaming tokens do not spam markRead");
-
   chatScope.set("currentNode", "conv-1", "m2");
-  chatScope.set("turnState", "conv-1", "idle");
   await flushMicrotasks();
   assert.deepEqual(markReadCalls, ["srv-1", "srv-1"], "reply completion marks active focused chat read");
 
@@ -1390,18 +1398,16 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   assert.deepEqual(focusCalls.at(-1), ["conv-1", false]);
   unmountChat();
 
-  // 2) Work tpp conversation clears local unread (oZ) via L4(scope, convId) and skips when read.
+  // 2) Work tpp conversation clears unread async status via L4(scope, convId) and skips when read.
   markReadCalls.length = 0;
   markReadImpl = async (scope, id) => {
-    scope.set("localUnread", id, false);
+    scope.set("asyncStatus", id, null);
   };
   const tppScope = createReactiveScope({
     focused: true,
     "serverId:tpp-1": "srv-tpp-1",
     "origin:tpp-1": "tpp",
-    "localUnread:tpp-1": false,
     "asyncStatus:tpp-1": null,
-    "turnState:tpp-1": "idle",
     "currentNode:tpp-1": "t1",
     "manualUnread:tpp-1": null,
     "convQuery:srv-tpp-1": { data: { id: "srv-tpp-1" } },
@@ -1409,9 +1415,9 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   const unmountTpp = mountMarkRead(tppScope, "tpp-1", true);
   await flushMicrotasks();
   assert.deepEqual(markReadCalls, [], "already-read tpp conversation does not call markRead");
-  tppScope.set("localUnread", "tpp-1", true);
+  tppScope.set("asyncStatus", "tpp-1", "unread");
   await flushMicrotasks();
-  assert.deepEqual(markReadCalls, ["tpp-1"], "unread tpp conversation clears local unread via convId");
+  assert.deepEqual(markReadCalls, ["tpp-1"], "unread tpp conversation clears unread status via convId");
   unmountTpp();
 
   assert.deepEqual(logs, []);
@@ -1754,4 +1760,161 @@ test("rspack ultra full-access confirmation gate short-circuits only when securi
     assert.equal(await direct.promise, true);
     assert.equal(direct.modalCalls.length, 0);
   }
+});
+
+test("rspack 26.1212 bootstrap setAppServices export exposes desktop appServices early", async () => {
+  const { logs, patch } = await installPatch();
+  const entryUrl = "app://-/assets/348410.bfe3bfaedb.js";
+  const source = "const host={h:null,s:null,setAppHost:function(e){this.h=e},setAppServices:function(e){this.s=e}};";
+  const patched = patch(source, entryUrl);
+  assert.ok(patched?.includes("/*codey-app-services-bootstrap*/globalThis.__codeyAppServices=e;"));
+  assert.equal(patch(patched, entryUrl), null, "setAppServices bootstrap patch is idempotent");
+  delete globalThis.__codeyAppServices;
+  try {
+    const host = Function(`${patched};return host`)();
+    const services = { desktopApplication: { quit() {} } };
+    host.setAppServices(services);
+    assert.equal(globalThis.__codeyAppServices, services);
+    assert.equal(host.s, services);
+  } finally {
+    delete globalThis.__codeyAppServices;
+  }
+  assert.deepEqual(logs, []);
+});
+
+test("rspack 26.1212 CSS patches restore Electron :hover rules (#68133) and scope unscoped menu :has() (#68113)", async () => {
+  const { logs, patch } = await installPatch();
+  const hoverCss = [
+    "[data-codex-window-type=browser] .browser-only-layout{padding:8px}",
+    "[data-codex-window-type=browser] .btn:hover{background:#eee}",
+    "@media (hover:hover){[data-codex-window-type=browser] .card:hover .icon{opacity:1}}",
+  ].join("");
+  const patchedHover = patch(hoverCss, "app://-/assets/async/a1b2c3d4e5f6.css");
+  assert.ok(patchedHover, "Electron hover stylesheet should be patched");
+  assert.ok(
+    patchedHover.includes("[data-codex-window-type=browser] .browser-only-layout{padding:8px}"),
+    "non-hover browser-only layout rule must stay untouched",
+  );
+  assert.ok(
+    patchedHover.includes(":is([data-codex-window-type=browser],[data-codex-window-type=electron]) .btn:hover{background:#eee}"),
+    "hover rule must apply to both browser and electron window types",
+  );
+  assert.ok(
+    patchedHover.includes("@media (hover:hover){:is([data-codex-window-type=browser],[data-codex-window-type=electron]) .card:hover .icon{opacity:1}}"),
+    "nested @media hover rule must also be restored on electron",
+  );
+  assert.equal(patch(patchedHover, "app://-/assets/async/a1b2c3d4e5f6.css"), null, "#68133 hover CSS patch is idempotent");
+
+  const menuCss = ":has(div:not([role=group]))~.sep-a,.foo,:has(div:not([role=group]))~.sep-b{display:block}.other{color:red}:has(div:not([role=group]))~.sep-c{margin:4px}";
+  const patchedMenu = patch(menuCss, "app://-/assets/async/8d63f1a3628f.css");
+  assert.ok(patchedMenu, "unscoped menu :has() stylesheet should be patched");
+  assert.ok(patchedMenu.includes(":where([role=menu],[role=listbox]) :has(div:not([role=group]))~.sep-a"));
+  assert.ok(patchedMenu.includes(",:where([role=menu],[role=listbox]) :has(div:not([role=group]))~.sep-b"));
+  assert.ok(patchedMenu.includes("}:where([role=menu],[role=listbox]) :has(div:not([role=group]))~.sep-c"));
+  assert.equal(patch(patchedMenu, "app://-/assets/async/8d63f1a3628f.css"), null, "#68113 menu :has() CSS patch is idempotent");
+  assert.deepEqual(logs, []);
+});
+
+test("rspack 26.1212 reasoning effort clamp guards unsupported model values (#68120)", async () => {
+  const { logs, patch } = await installPatch();
+  const hookUrl = "app://-/assets/async/248810.60471c7895.js";
+  const hookSource = [
+    "function resolveHook({el,eb,eG,R}){",
+    "let eK=el?.options,e$=R.r(eK,eb,eG)??eG,eB=eb?.models,eH=!1,eQ=!1,eY=!1;",
+    "return{catalogDefaultModel:eb?.defaultModel??null,catalogModels:eB,isLoadingQueries:eH,isWaitingForFallback:eQ,modelSettings:e$}",
+    "}",
+  ].join("");
+  const patchedHook = patch(hookSource, hookUrl);
+  assert.ok(patchedHook?.includes("/*codey-supported-reasoning-clamp*/"));
+  assert.equal(patch(patchedHook, hookUrl), null, "supported reasoning hook clamp is idempotent");
+  new vm.Script(patchedHook);
+  const resolveHook = Function(`${patchedHook};return resolveHook`)();
+  const R = { r: () => null };
+  const catalog = {
+    defaultModel: {
+      model: "gpt-6.1-sol",
+      defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }],
+    },
+    models: [
+      {
+        model: "gpt-6.1-sol",
+        defaultReasoningEffort: "high",
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }],
+      },
+      {
+        model: "gpt-5.6-luna",
+        defaultReasoningEffort: null,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }],
+      },
+      {
+        model: "custom-ultra",
+        defaultReasoningEffort: "ultra",
+        supportedReasoningEfforts: [{ reasoningEffort: "none" }, { reasoningEffort: "high" }, { reasoningEffort: "ultra" }],
+      },
+    ],
+  };
+
+  assert.equal(
+    resolveHook({ el: null, eb: catalog, eG: { model: "gpt-6.1-sol", reasoningEffort: "none", profile: null }, R }).modelSettings.reasoningEffort,
+    "high",
+    "unsupported none on GPT-6.1 Sol falls back to model defaultReasoningEffort",
+  );
+  assert.equal(
+    resolveHook({ el: null, eb: catalog, eG: { model: "gpt-5.6-luna", reasoningEffort: "minimal", profile: null }, R }).modelSettings.reasoningEffort,
+    "medium",
+    "unsupported minimal with null defaultReasoningEffort falls back to medium",
+  );
+  const validInput = { model: "custom-ultra", reasoningEffort: "ultra", profile: null };
+  assert.equal(
+    resolveHook({ el: null, eb: catalog, eG: validInput, R }).modelSettings,
+    validInput,
+    "supported ultra keeps original object identity",
+  );
+  const validNone = { model: "custom-ultra", reasoningEffort: "none", profile: null };
+  assert.equal(
+    resolveHook({ el: null, eb: catalog, eG: validNone, R }).modelSettings,
+    validNone,
+    "supported none stays untouched",
+  );
+  const unloaded = { model: "gpt-6.1-sol", reasoningEffort: "none", profile: null };
+  assert.equal(
+    resolveHook({ el: null, eb: null, eG: unloaded, R }).modelSettings,
+    unloaded,
+    "unloaded catalog preserves selection until models arrive",
+  );
+
+  const zUrl = "app://-/assets/async/785732.4ce485c45f.js";
+  const zSource = [
+    'const r={U:"gpt-6.1-sol"};',
+    "function i(e,t){return e?.find(e=>e.model===t)}",
+    'const ER5p={Z:function({userSavedModelString:e,userSavedReasoningEffort:t,listModelsData:n}){let a=e?i(n?.models,e):n?.defaultModel??i(n?.models,r.U),s=a?.supportedReasoningEfforts?.map(e=>e.reasoningEffort),o=null!=t&&null!=s&&s.includes(t)?t:a?.defaultReasoningEffort;return{model:a?a.model:e??r.U,reasoningEffort:o??t??n?.defaultModel?.defaultReasoningEffort??"medium",profile:null,isLoading:!1}}};',
+  ].join("");
+  const patchedZ = patch(zSource, zUrl);
+  assert.ok(patchedZ?.includes("/*codey-saved-reasoning-fallback-clamp*/"));
+  assert.equal(patch(patchedZ, zUrl), null, "saved reasoning fallback clamp is idempotent");
+  new vm.Script(patchedZ);
+  const ER5p = Function(`${patchedZ};return ER5p`)();
+
+  assert.equal(
+    ER5p.Z({ userSavedModelString: "gpt-5.6-luna", userSavedReasoningEffort: "minimal", listModelsData: catalog }).reasoningEffort,
+    "medium",
+    "ER5p.Z must not fall back to unsupported minimal when defaultReasoningEffort is null",
+  );
+  assert.equal(
+    ER5p.Z({ userSavedModelString: "gpt-6.1-sol", userSavedReasoningEffort: "none", listModelsData: catalog }).reasoningEffort,
+    "high",
+    "ER5p.Z uses supported defaultReasoningEffort when saved value is unsupported",
+  );
+  assert.equal(
+    ER5p.Z({ userSavedModelString: "custom-ultra", userSavedReasoningEffort: "ultra", listModelsData: catalog }).reasoningEffort,
+    "ultra",
+    "ER5p.Z preserves supported saved reasoningEffort",
+  );
+  assert.equal(
+    ER5p.Z({ userSavedModelString: "gpt-6.1-sol", userSavedReasoningEffort: "high", listModelsData: null }).reasoningEffort,
+    "high",
+    "ER5p.Z preserves saved effort when listModelsData has not loaded yet",
+  );
+  assert.deepEqual(logs, []);
 });

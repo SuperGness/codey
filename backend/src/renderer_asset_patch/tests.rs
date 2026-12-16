@@ -741,9 +741,20 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
         "Reached the post-login Statsig bootstrap deadline Timed out while fetching post-login Statsig bootstrap"
     ));
 
-    // 26.1120.50957 新增性能/体验规则前置字面量校验。
+    // 26.1212 性能/体验规则前置字面量校验。
     assert!(matcher.matches("tokenizeTimeLimit:0 tokenizeMaxLineLength: cssVariablePrefix:"));
-    assert!(matcher.matches("huD:()=>5e3"));
+    assert!(!matcher.matches("KO:()=>5e3 tR:()=>25e3"));
+    assert!(matcher.matches("KO:()=>5e3 tR:()=>25e3 I2:()=>\"wsl\""));
+    assert!(!matcher.matches("setAppServices:function(e){}"));
+    assert!(matcher.matches("setAppHost:function(e){} setAppServices:function(e){}"));
+    assert!(!matcher.matches("isWaitingForFallback: catalogDefaultModel:"));
+    assert!(matcher.matches("isWaitingForFallback: catalogDefaultModel: catalogModels:"));
+    assert!(!matcher.matches(
+        "defaultModel?.defaultReasoningEffort??\"medium\" supportedReasoningEfforts?.map("
+    ));
+    assert!(matcher.matches(
+        "defaultModel?.defaultReasoningEffort??\"medium\" supportedReasoningEfforts?.map( userSavedReasoningEffort:"
+    ));
     assert!(matcher.matches(
         "operationSource:\"turn_diff_analytics\" turn-diff-capture-start turn-diff-capture-complete visualizationSnapshot:"
     ));
@@ -795,6 +806,18 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(matcher.matches_asset(
         "app://-/assets/edfeaecba0db.css",
         "body:has(dialog:modal,[aria-modal=true]:not([data-state=closed])){}"
+    ));
+    assert!(!matcher.matches_asset(
+        "app://-/assets/a1b2c3d4e5f6.css",
+        "[data-codex-window-type=browser] .btn{opacity:1}"
+    ));
+    assert!(matcher.matches_asset(
+        "app://-/assets/a1b2c3d4e5f6.css",
+        "[data-codex-window-type=browser] .btn:hover{opacity:1}"
+    ));
+    assert!(matcher.matches_asset(
+        "app://-/assets/8d63f1a3628f.css",
+        ":has(div:not([role=group]))~.sep{display:block}"
     ));
     assert!(!matcher.matches_asset(
         "app://-/assets/e77f816560c6.css",

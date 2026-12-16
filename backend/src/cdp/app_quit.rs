@@ -8,9 +8,16 @@ use tokio_tungstenite::tungstenite::Message;
 
 const APP_QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 const APP_QUIT_SCRIPT: &str = r#"(async () => {
-  const bridge = window.electronBridge;
-  if (typeof bridge?.sendMessageFromView !== "function") return false;
-  await bridge.sendMessageFromView({ type: "quit-app" });
+  const app = globalThis.__codeyAppServices?.desktopApplication;
+  if (typeof app?.quit !== "function") return false;
+  const pending = app.quit({ relaunch: false });
+  try {
+    await pending;
+  } finally {
+    try {
+      pending?.[Symbol.dispose]?.();
+    } catch {}
+  }
   return true;
 })()"#;
 
@@ -29,8 +36,9 @@ async fn request_app_quit_with_timeout(
             .await
             .context("连接 Codex 页面调试端口失败")?;
         // Browser.close only closes windows: Codex stays resident on Windows.
-        // Its native quit message calls app.quit(), including tray disposal and
-        // the application's normal shutdown hooks. Codey owns the next launch.
+        // Its native desktopApplication.quit({ relaunch: false }) calls app.quit(),
+        // including tray disposal and the application's normal shutdown hooks.
+        // Codey owns the next launch.
         socket
             .send(Message::Text(
                 serde_json::json!({

@@ -163,7 +163,7 @@ function B(e){
   return l[9]!==s||l[10]!==n||l[11]!==m?(o={canShowUsageBanners:n,imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:s,sendBlocked:m},l[9]=s,l[10]=n,l[11]=m,l[12]=o):o=l[12],o;
 }
 function L(e,t){
-  let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,rateLimit:g,selectedModel:y,sendBlocked:v}=e,_=e.hostId??"local",{accountId:S,userId:w}=useAuth(),A=useAtom("imgFailure"),E=useRef(null);
+  let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,providerUsageNotice:q,rateLimit:g,selectedModel:y,sendBlocked:v}=e,_=e.hostId??"local",{accountId:S,userId:w}=useAuth(),A=useAtom("imgFailure"),E=useRef(null);
   n=null!=h&&null!=A?"img-key":void 0;
   let I=n;
   s={accountId:S,userId:w,selectedModel:y};
@@ -230,8 +230,8 @@ test("suppresses composer usage and upsell banners at the hCPT controller while 
 
   // Reordered destructuring keys and optional rspack temp var declarations still match.
   const reordered = usageBannerFixture.replace(
-    "let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,rateLimit:g,selectedModel:y,sendBlocked:v}=e,",
-    "var tmp;let n,s,c,d,u,m,p=memo(),{selectedModel:y,rateLimit:g,sendBlocked:v,imageGenerationLimit:h,canShowUsageBanners:f}=e,",
+    "let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,providerUsageNotice:q,rateLimit:g,selectedModel:y,sendBlocked:v}=e,",
+    "var tmp;let n,s,c,d,u,m,p=memo(),{selectedModel:y,providerUsageNotice:q,rateLimit:g,sendBlocked:v,imageGenerationLimit:h,canShowUsageBanners:f}=e,",
   );
   const reorderedPatched = h.patch(reordered, "app://-/assets/async/220330.ab050e1e0c.js");
   assert.ok(reorderedPatched.includes("/*codey-composer-usage-banner-skip*/f=!1,h=null,g=null;"));
