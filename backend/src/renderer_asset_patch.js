@@ -1077,8 +1077,8 @@
       // catalog. Only the thread tools need the original host-policy predicate.
       patched = replaceUniqueRendererGate(
         patched,
-        /(function [$\w]+\(([$\w]+),([$\w]+))\)\{(?=if\(null==\2\|\|\2===[$\w]+\)return!0;if\(null==\3\)return!1;let ([$\w]+)=[$\w]+\(\2\);return"flex"===\2\|\|\3\[\4\?\?"fast"\])/g,
-        (_, head) => `${head},__codeyCheckPolicy=!1){/*codey-service-tier-access*/if(!__codeyCheckPolicy)return!0;`,
+        /(function(?:\s+[$A-Z_a-z][$\w]*)?\(([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*))\)\{(?=if\(null==\2\|\|(?:\2===[$A-Z_a-z][$\w]*|[$A-Z_a-z][$\w]*===\2|"default"===\2|\2==="default")\)return!0;if\(null==\3\)return!1;let ([$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\(\2\);return"flex"===\2\|\|\3\[\4\?\?"fast"\])/g,
+        (_, head) => `${head},__codeyCheckPolicy=!1){/*codey-service-tier-access*/if(!0!==__codeyCheckPolicy)return!0;`,
         "service tier access",
       );
     }
@@ -1087,23 +1087,34 @@
       && !source.includes("/*codey-thread-speed*/")) {
       // create_thread and set_thread_speed compare the actual policy with
       // a copy with one flag disabled. Opt both calls into the native check.
+      const rewriteThreadSpeedComparison = (_, prefix, _item, _module, call, actual, disabled) =>
+        `${prefix}/*codey-thread-speed*/${call}${actual},!0)&&!${call}${disabled},!0)`;
       patched = replaceUniqueRendererGate(
         patched,
-        /(\.serviceTiers\?\.find\(([$\w]+)=>([$\w]+)\.[$\w]+\(\2\.id,\2\.name\)===[$\w]+&&)(\3\.[$\w]+\(\2\.id,)([$\w]+)\)&&!\4([$\w]+)\)(?=\))/g,
-        (_, prefix, _item, _module, call, actual, disabled) =>
-          `${prefix}/*codey-thread-speed*/${call}${actual},!0)&&!${call}${disabled},!0)`,
+        [
+          {
+            pattern: /(\.serviceTiers\?\.find\(([$A-Z_a-z][$\w]*)=>([$A-Z_a-z][$\w]*)\.[$A-Z_a-z][$\w]*\(\2\.id,\2\.name\)===[$A-Z_a-z][$\w]*&&)(\3\.[$A-Z_a-z][$\w]*\(\2\.id,)([$A-Z_a-z][$\w]*)\)&&!\4([$A-Z_a-z][$\w]*)\)(?=\))/g,
+            replacement: rewriteThreadSpeedComparison,
+          },
+          {
+            pattern: /(\.serviceTiers\?\.find\(([$A-Z_a-z][$\w]*)=>\(0,([$A-Z_a-z][$\w]*)\.[$A-Z_a-z][$\w]*\)\(\2\.id,\2\.name\)===[$A-Z_a-z][$\w]*&&)(\(0,\3\.[$A-Z_a-z][$\w]*\)\(\2\.id,)([$A-Z_a-z][$\w]*)\)&&!\4([$A-Z_a-z][$\w]*)\)(?=\))/g,
+            replacement: rewriteThreadSpeedComparison,
+          },
+        ],
+        null,
         "thread speed comparison",
       );
     }
     if (source.includes("={serviceTierAccess:")
       && source.includes(",isLoading:")
       && source.includes("isPending:")
-      && !source.includes("/*codey-service-tier-state*/")) {
+      && !source.includes("/*codey-service-tier-state*/")
+      && /=\{serviceTierAccess:[$A-Z_a-z][$\w]*,isLoading:[$A-Z_a-z][$\w]*[,}]/.test(source)) {
       // Keep catalog controls for API keys and pending requirements. Match
       // the policy calculation, not other objects carrying the same fields.
       patched = replaceUniqueRendererGate(
         patched,
-        /([$\w]+=)[$\w]+&&!([$\w]+)&&null!=([$\w]+)\?(?:\(0,[$\w]+\.[$\w]+\)|[$\w]+\.[$\w]+)\(\3\):null(?=[^{}]{0,600}=\{serviceTierAccess:[$\w]+,isLoading:\2[,}])/g,
+        /(\b[$A-Z_a-z][$\w]*=)[$A-Z_a-z][$\w]*&&!([$A-Z_a-z][$\w]*)&&null!=([$A-Z_a-z][$\w]*)\?(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\(\3\):null(?=(?:(?!\}function\b)[\s\S]){0,600}?=\{serviceTierAccess:[$A-Z_a-z][$\w]*,isLoading:\2[,}])/g,
         (_, assignment) => `${assignment}/*codey-service-tier-state*/{fast:!0,ultrafast:!0}`,
         "service tier access state",
       );

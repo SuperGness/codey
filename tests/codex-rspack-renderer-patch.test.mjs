@@ -99,11 +99,12 @@ test("rspack service tier tools compare native policies without filtering catalo
   const linked = api.W(disabled);
   const independent = api.W({ ...disabled, supportsIndependentSpeedModes: true });
 
-  // Existing two-argument calls (including saved defaults) follow the route catalog.
+  // Existing two-argument calls (including saved defaults and array callbacks) follow the route catalog.
   assert.equal(api.u.length, 2);
   assert.equal(api.u("fast", { fast: false }), true);
   assert.equal(api.u("ultrafast", null), true);
   for (const id of ["priority", "ultrafast", "external"]) assert.equal(api.u(id, linked), true);
+  assert.deepEqual(["priority", "ultrafast", "external"].filter(api.u), ["priority", "ultrafast", "external"]);
   assert.equal(resolve(route, "fast", enabled, api), "priority");
   assert.equal(resolve({ serviceTiers: [{ id: "fast" }] }, "fast", enabled, api), "fast");
   assert.equal(resolve(route, "ultrafast", independent, api), "ultrafast");
@@ -116,6 +117,31 @@ test("rspack service tier tools compare native policies without filtering catalo
   }
   assert.equal(patch(access), null);
   assert.equal(patch(resolver), null);
+
+  // Anonymous inline predicate with constant-folded "default" and older indirect (0,mod.fn) calls also patch cleanly.
+  const anonymousAccess = [
+    'const k="default-service-tier";',
+    'function i(e){let t=e.requirements?.featureRequirements,r=t?.fast_mode!==!1;',
+    'return{fast:r,ultrafast:e.supportsIndependentSpeedModes?t?.ultrafast_mode!==!1:r&&t?.ultrafast_mode!==!1}}',
+    'function l(e,t){return e==="priority"||e==="fast"||t==="Fast"?"fast":e==="ultrafast"||t==="Ultrafast"?"ultrafast":null}',
+    'const exp={u:function(e,t){if(null==e||"default"===e)return!0;if(null==t)return!1;let n=l(e);return"flex"===e||t[n??"fast"]},P:l,W:i};',
+  ].join("");
+  const indirectResolver = [
+    'function resolve(p,c,d,l){if("standard"===c)return null;if(d?.[c]!==!0)throw Error("host denied");',
+    'let h={...d,[c]:!1},g=p?.serviceTiers?.find(e=>(0,l.P)(e.id,e.name)===c&&(0,l.u)(e.id,d)&&!(0,l.u)(e.id,h));',
+    'if(null==g)throw Error("model does not advertise the requested speed");return g.id}',
+  ].join("");
+  const patchedAnonymous = patch(anonymousAccess);
+  const patchedIndirect = patch(indirectResolver);
+  assert.ok(patchedAnonymous, "anonymous inline access predicate should be patched");
+  assert.ok(patchedIndirect, "indirect (0,mod.fn) thread resolver should be patched");
+  assert.equal(patch(patchedAnonymous), null);
+  assert.equal(patch(patchedIndirect), null);
+  const anonApi = Function(`${patchedAnonymous};return exp`)();
+  const resolveIndirect = Function(`${patchedIndirect};return resolve`)();
+  assert.deepEqual(["priority", "ultrafast"].filter(anonApi.u), ["priority", "ultrafast"]);
+  assert.equal(resolveIndirect(route, "fast", enabled, anonApi), "priority");
+  assert.equal(resolveIndirect(route, "ultrafast", independent, anonApi), "ultrafast");
   assert.deepEqual(logs, []);
 });
 
@@ -163,6 +189,16 @@ test("rspack service tier menu keeps catalog controls and cached loading/retry s
       assert.equal(render(false, { isPending, data: null }).isLoading, false);
     }
   }
+  const blockHook = [
+    'function U(c,g,r,n,_){let a,u,k,{data:m,isPending:p,isLoadingError:x,refetch:f}=n(),b=!!_?.isLoading||g&&p;',
+    'if(c[0]!==m||c[1]!==b||c[2]!==g){a=g&&!b&&null!=m?r.W6(m):null;c[0]=m;c[1]=b;c[2]=g;c[3]=a}else a=c[3];',
+    'if(c[4]!==x||c[5]!==b||c[6]!==g){let ok=g&&!b&&x;k=ok?f:void 0;c[4]=x;c[5]=b;c[6]=g;c[7]=k}else k=c[7];',
+    'return u={serviceTierAccess:a,isLoading:b,retry:k},u}',
+  ].join("");
+  const patchedBlock = patch(blockHook + wrapper);
+  assert.ok(patchedBlock?.includes("/*codey-service-tier-state*/"), "React Compiler block-if hooks should patch cleanly");
+  assert.ok(patchedBlock?.endsWith(wrapper));
+  assert.equal(patch(patchedBlock), null);
   assert.deepEqual(logs, []);
 });
 
@@ -172,12 +208,16 @@ test("rspack service tier gates skip ambiguous or drifted chunks and log once", 
   // A sibling gate can admit a chunk even if it lacks the menu query anchor.
   const unrelated = hook.replace("isPending:p", "isFetching:p");
   assert.equal(patch(tierAccess + unrelated), patch(tierAccess) + unrelated);
+  const separateObjects = 'function A(a,b,q){let{isPending:p}=q(),y={foo:1,isLoading:p},x={serviceTierAccess:a,serviceTierSettings:b};return[x,y]}';
+  assert.equal(patch(tierAccess + separateObjects), patch(tierAccess) + separateObjects);
   assert.deepEqual(logs, []);
+  const crossFunction = 'function Bad(g,b,m,r){let a=g&&!b&&null!=m?r.W6(m):null;return a}function Wrap(y,b,q){let{isPending:p}=q();let u={serviceTierAccess:y,isLoading:b};return u}';
   for (const source of [
     tierAccess + tierAccess, tierAccess.replace("l(e);", "l(t);"),
     tierResolver + tierResolver, tierResolver.replace("!l.u", "!l.other"),
     hook + hook, hook.replace("r.W6(m)", "r.W6(other)"),
     hook.replace("isLoading:b", "isLoading:x"),
+    crossFunction,
   ]) {
     const before = logs.length;
     assert.equal(patch(source), null);
