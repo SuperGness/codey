@@ -1087,7 +1087,7 @@ fn judge_readiness(probe: ReadinessProbe) -> std::result::Result<ReadinessProbe,
 }
 
 /// 校验脚本返回 JSON 而不是抛异常：页面侧能分清「还没就绪」与「补丁根本没
-/// 装上」，宿主据此决定轮询还是重装。waitedMs/polls/sourceGate 是页内等待的
+/// 装上」，宿主据此决定轮询还是重装。waitedMs/polls/hostManaged 是页内等待的
 /// 运行画像：门禁通常要等 Codex 自己把 request client 建好，逐次 evaluate +
 /// 指数退避只会放大检出延迟，所以等待被放进单次 evaluate 里完成。
 #[derive(Debug, Deserialize)]
@@ -1101,8 +1101,6 @@ struct RequestGateVerdict {
     waited_ms: u64,
     #[serde(default)]
     polls: u32,
-    #[serde(default)]
-    source_gate: bool,
     #[serde(default)]
     host_managed: bool,
     #[serde(default)]
@@ -1136,7 +1134,6 @@ const REQUEST_GATE_VERIFY_SCRIPT_TEMPLATE: &str = r#"(async () => {
     patchPresent: patchPresent(), budgetExhausted,
     waitedMs: Date.now() - started,
     polls,
-    sourceGate: window.__codeyModelRequestSourceGateInstalled === true,
     hostManaged: window.__codeyAppServerManagerHosted === true,
   });
   for (;;) {
@@ -1287,7 +1284,7 @@ fn record_request_gate_verdict(
     verdict: &RequestGateVerdict,
     settle_ms: Option<u64>,
 ) {
-    // sourceGate/hostManaged 区分源码补丁与桌面宿主托管两条就绪路径；
+    // hostManaged 记录桌面宿主托管的 AppServerManager 就绪状态；
     // patchSession 记录补丁服务是否赶在首个文档前挂上该页面。
     let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
         event,
@@ -1297,7 +1294,6 @@ fn record_request_gate_verdict(
             "waitedMs": verdict.waited_ms,
             "polls": verdict.polls,
             "settleMs": settle_ms,
-            "sourceGate": verdict.source_gate,
             "hostManaged": verdict.host_managed,
             "patchSession": crate::renderer_asset_patch::page_stats(target_id),
         }),

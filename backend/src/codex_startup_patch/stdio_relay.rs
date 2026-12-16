@@ -302,8 +302,8 @@ pub(super) fn observe_local_app_server_output(
 
 /// Codex 主进程只为 openai provider 的会话生成输入框预测，预测前会读取会话设置。
 /// 主进程与页面的请求均使用 `thread/resume:<uuid>`，不能据此区分来源。
-/// 官方账号线路兼容预测时改报 openai，同时用 codeyRuntimeModelProvider 保留真实
-/// provider，供页面恢复运行时状态；预测的 thread/fork 仍走本地路由。
+/// 官方账号线路兼容预测时改报 openai；预测与常规对话的 thread/fork、turn/start 仍由
+/// stdio 转发层按模型别名路由到本地路由。
 #[cfg(any(windows, target_os = "macos", test))]
 pub(super) fn rewrite_prediction_resume_response(line: &[u8]) -> Option<Vec<u8>> {
     const RESUME_ID_PREFIX: &str = "thread/resume:";
@@ -319,8 +319,6 @@ pub(super) fn rewrite_prediction_resume_response(line: &[u8]) -> Option<Vec<u8>>
     if !official {
         return None;
     }
-    let runtime_provider = result.get("modelProvider")?.clone();
-    result.insert("codeyRuntimeModelProvider".into(), runtime_provider);
     result.insert("modelProvider".into(), "openai".into());
     serde_json::to_vec(&message).ok()
 }

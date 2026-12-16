@@ -374,42 +374,6 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
         }
         return Ok(true);
     }
-    if std::env::args_os().nth(1).as_deref()
-        == Some(OsStr::new("--codey-observe-app-server-output"))
-    {
-        let result = observe_local_app_server_output(
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-            crate::codex_config::codex_home(),
-        );
-        if let Err(error) = result
-            && error.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(error).context("转发 Codex 会话响应失败");
-        }
-        return Ok(true);
-    }
-    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new("--codey-route-app-server-input")) {
-        let overrides =
-            std::env::var(CLI_WRAPPER_OVERRIDES_ENV).context("Codex 请求转发缺少运行时配置")?;
-        let overrides: Vec<String> =
-            serde_json::from_str(&overrides).context("解析 Codex 请求转发配置失败")?;
-        let misc_model = std::env::var(CLI_WRAPPER_MISC_MODEL_ENV).ok();
-        let result = forward_app_server_input(
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-            &overrides,
-            Some(crate::codex_config::codex_home()),
-            local_router_runtime_enabled(&overrides),
-            misc_model.as_deref(),
-        );
-        if let Err(error) = result
-            && error.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(error).context("转发 Codex 请求失败");
-        }
-        return Ok(true);
-    }
     #[cfg(windows)]
     if run_windows_package_resume_helper_if_requested()? {
         return Ok(true);
@@ -1332,8 +1296,6 @@ mod tests {
         let (second, rest) = rest.split_once('\n').unwrap();
         for (line, mut expected) in [(first, internal), (second, page)] {
             let actual: serde_json::Value = serde_json::from_str(line).unwrap();
-            let runtime_provider = expected["result"]["modelProvider"].clone();
-            expected["result"]["codeyRuntimeModelProvider"] = runtime_provider;
             expected["result"]["modelProvider"] = "openai".into();
             assert_eq!(
                 actual, expected,
