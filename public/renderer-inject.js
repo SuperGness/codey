@@ -43,11 +43,8 @@
     "[data-app-action-sidebar-project-row]",
     "[data-app-action-sidebar-thread-id][data-app-action-sidebar-thread-title]",
   ].join(", ");
-  // Codex 把左侧图标栏收进 nav[data-app-navigation-rail]，新版单侧边栏则把
-  // 账号与右侧额度按钮放进 [data-sidebar-navigation-root] 底部尾槽。
-  const navigationRailSelector = "[data-app-navigation-rail]";
+  // Codex 单侧边栏把账号与右侧额度按钮放进 [data-sidebar-navigation-root] 底部尾槽。
   const sidebarNavigationRootSelector = "[data-sidebar-navigation-root]";
-  const railHelpLabelPattern = /帮助|說明|help/i;
   const railProfileLabelPattern = /个人资料|個人檔案|账户|帳戶|账号|帳號|profile|account/i;
   const railProfileReactIds = new Set([
     "codex.profileFooter.openProfileMenu",
@@ -59,7 +56,7 @@
   const sidebarUsageLabelPattern = /^(?:用量|使用量|额度|額度|usage|using credits|out of usage)$/i;
   const sidebarUsageDescriptionPattern = /(?:5\s*[- ]?\s*hour|weekly|luna reserve|credit(?:s)?\s+left|5\s*小时|每周|周额度|剩余)/i;
   const ambientUsageReactIdPattern = /^(?:codex\.)?ambientUsage\./;
-  const bootstrapProbeSelector = `${navigationRailSelector}, ${sidebarNavigationRootSelector}, ${sidebarSelector}`;
+  const bootstrapProbeSelector = `${sidebarNavigationRootSelector}, ${sidebarSelector}`;
   const settingsIcon = `
     <img class="codey-settings-icon" src="__CODEY_APP_ICON_DATA_URL__" alt="" aria-hidden="true" draggable="false">
   `;
@@ -148,10 +145,6 @@
       /* Codex 原生小按钮：28×28、圆角 12.5px、图标继承按钮前景色，
          Codey 入口按同一套数值对齐，保证与相邻原生按钮同色同尺寸。 */
       #${buttonId} { --codey-icon-size: 16px; --codey-icon-color: currentColor; -webkit-app-region: no-drag !important; pointer-events: auto !important; position: relative; z-index: 2147483641; display: inline-grid; place-items: center; flex: 0 0 auto; width: 32px; height: 32px; border: 0; border-radius: 12.5px; padding: 0; margin-inline-start: 8px; margin-inline-end: 18px; background: transparent; color: inherit; cursor: pointer; opacity: .86; user-select: none; transition: background .15s ease, opacity .15s ease, transform .15s ease; }
-      #${buttonId}[data-codey-rail-slot="true"] { --codey-icon-size: 20px; box-sizing: border-box; flex: 0 0 auto; width: 36px; height: 36px; margin: 0; border-radius: 12.5px; color: color-mix(in srgb, CanvasText 52%, transparent); }
-      #${buttonId}[data-codey-rail-slot="true"] .codey-settings-icon { width: 20px; height: 20px; }
-      #${buttonId}[data-codey-rail-slot="true"]:hover { color: CanvasText; }
-      #${buttonId}[data-codey-rail-slot="true"]::after { top: 4px; right: 4px; }
       #${buttonId}[data-codey-sidebar-slot="true"] { --codey-icon-size: var(--control-icon-size-lg, 20px); box-sizing: border-box; flex: 0 0 auto; width: var(--control-size-lg, 36px); height: var(--control-size-lg, 36px); margin: 0; border-radius: var(--control-radius-md, 8px); color: var(--color-text-tertiary, color-mix(in srgb, CanvasText 52%, transparent)); }
       #${buttonId}[data-codey-sidebar-slot="true"] .codey-settings-icon { width: var(--codey-icon-size); height: var(--codey-icon-size); }
       #${buttonId}[data-codey-sidebar-slot="true"]:hover { background: var(--color-background-secondary-ghost-hover, rgba(127, 127, 127, .14)); color: var(--color-text-emphasis, CanvasText); opacity: 1; }
@@ -1222,22 +1215,6 @@
     && (element.children?.length ?? 0) === 0
     && element.tagName !== "BUTTON";
 
-  const isScrollableNavigationContainer = (element) => {
-    if (!(element instanceof HTMLElement)) return false;
-    if (
-      element.classList?.contains?.("overflow-y-auto")
-      || element.classList?.contains?.("overflow-y-scroll")
-      || element.classList?.contains?.("vertical-scroll-fade-mask")
-    ) {
-      return true;
-    }
-    const style = window.getComputedStyle?.(element);
-    if (style?.overflowY === "auto" || style?.overflowY === "scroll") {
-      return true;
-    }
-    return Boolean(element.querySelector?.("[data-sidebar-destination]"));
-  };
-
   const elementClassText = (element) => {
     if (!element) return "";
     if (typeof element.className === "string" && element.className) {
@@ -1397,7 +1374,6 @@
       if (
         !(navigation instanceof HTMLElement)
         || seenNavigations.has(navigation)
-        || navigation.hasAttribute?.("data-app-navigation-rail")
       ) {
         return;
       }
@@ -1544,48 +1520,6 @@
     return null;
   };
 
-  // 图标栏底部的贴底入口：可能是 nav 末尾的 footer 容器（cluster -> stack ->
-  // 帮助/个人资料按钮），或在未登录/不支持的认证回退态下直接作为 nav 最后一个
-  // 可见子元素的独立设置按钮。滚动导航目的地列表绝不作为底部挂载点。
-  const findRailFooterMount = () => {
-    const rail = document.querySelector(navigationRailSelector);
-    if (!(rail instanceof HTMLElement)) return null;
-    if (!railMountRect(rail)) return null;
-    const railChildren = [...rail.children].filter(
-      (child) =>
-        child instanceof HTMLElement
-        && child.id !== buttonId
-        && !isDecorativeRailDivider(child)
-        && railMountRect(child),
-    );
-    const cluster = railChildren.at(-1);
-    if (!(cluster instanceof HTMLElement) || isScrollableNavigationContainer(cluster)) {
-      return null;
-    }
-    if (cluster.tagName === "BUTTON") {
-      if (cluster.hasAttribute?.("data-sidebar-destination")) return null;
-      return { target: rail, before: cluster, slot: "rail" };
-    }
-    const stack = cluster.firstElementChild;
-    if (!(stack instanceof HTMLElement) || isScrollableNavigationContainer(stack)) {
-      return null;
-    }
-    const controls = [...stack.querySelectorAll("button")]
-      .filter((candidate) => candidate.id !== buttonId && railMountRect(candidate));
-    if (controls.length === 0) return null;
-    const anchor = controls.find((candidate) => railHelpLabelPattern.test(candidate.getAttribute("aria-label") || ""))
-      || controls.find((candidate) => isRailProfileReactControl(candidate))
-      || [...controls].reverse().find((candidate) => candidate.getAttribute("aria-haspopup") === "menu")
-      || controls.find((candidate) => railProfileLabelPattern.test(candidate.getAttribute("aria-label") || ""))
-      || (railChildren.length >= 2 && controls.length <= 4 ? controls.at(-1) : null);
-    if (!(anchor instanceof HTMLElement)) return null;
-    // 菜单按钮外面可能还包着 radix 的触发层，只取 stack 的直接子容器作锚点。
-    const before = [...stack.children]
-      .find((child) => child instanceof HTMLElement && child.contains(anchor));
-    if (!(before instanceof HTMLElement)) return null;
-    return { target: stack, before, slot: "rail" };
-  };
-
   const mountedButtonIsUsable = (button) => {
     if (headerMountDirty || !(button instanceof HTMLElement) || !isConnectedToDocument(button)) {
       return false;
@@ -1604,21 +1538,14 @@
     if (!anchorMatches) {
       return false;
     }
-    if (button.dataset.codeyRailSlot === "true") {
-      const rail = button.closest?.(navigationRailSelector);
-      return !!rail && isConnectedToDocument(rail);
-    }
-    if (button.dataset.codeySidebarSlot === "true") {
-      return isConnectedToDocument(parent);
-    }
-    return false;
+    return button.dataset.codeySidebarSlot === "true" && isConnectedToDocument(parent);
   };
 
   const mountButton = () => {
     addStyle();
     const existingButton = document.getElementById(buttonId);
     if (mountedButtonIsUsable(existingButton)) return;
-    const mount = findRailFooterMount() || findSidebarFooterButtonMount();
+    const mount = findSidebarFooterButtonMount();
     if (!mount) {
       mountedButtonHost = null;
       existingButton?.remove?.();
@@ -1642,15 +1569,7 @@
       button.addEventListener("pointerdown", preloadSettingsOverlay, { passive: true });
       button.addEventListener("focus", preloadSettingsOverlay);
     }
-    if (mount.slot === "sidebar-footer") {
-      button.dataset.codeySidebarSlot = "true";
-      delete button.dataset.codeyRailSlot;
-      button.removeAttribute?.("data-codey-rail-slot");
-    } else {
-      button.dataset.codeyRailSlot = "true";
-      delete button.dataset.codeySidebarSlot;
-      button.removeAttribute?.("data-codey-sidebar-slot");
-    }
+    button.dataset.codeySidebarSlot = "true";
     mountedButtonHost = mount.target;
     button.__codeyRailStack = mount.target;
     button.__codeyRailAnchor = mount.before;
@@ -2352,7 +2271,6 @@
             && target
             && (openStateElements.has(target) || target.hasAttribute?.("data-state"))
           )
-          && !target?.matches?.(navigationRailSelector)
           && !target?.matches?.(sidebarSelector)
         ) {
           continue;
@@ -2403,14 +2321,12 @@
       }
       if (mutation.type === "attributes") {
         if (
-          target?.matches?.(navigationRailSelector)
-          || target?.matches?.(sidebarNavigationRootSelector)
+          target?.matches?.(sidebarNavigationRootSelector)
           || target?.matches?.(sidebarSelector)
           || (mutation.attributeName === "hidden" && isSidebarFooterMutationTarget(target))
         ) {
           if (
-            target.matches?.(navigationRailSelector)
-            || target.matches?.(sidebarNavigationRootSelector)
+            target.matches?.(sidebarNavigationRootSelector)
             || mutation.attributeName === "hidden"
           ) {
             headerMountDirty = true;
@@ -2419,15 +2335,6 @@
           return;
         }
         continue;
-      }
-      const targetRail = target?.matches?.(navigationRailSelector)
-        ? target
-        : target?.closest?.(navigationRailSelector);
-      const railChildrenChanged = targetRail && nativeChildrenChanged;
-      if (railChildrenChanged) {
-        headerMountDirty = true;
-        scheduleScan(targetRail);
-        return;
       }
       if (
         ((mutation.removedNodes?.length ?? 0) > 0
@@ -2449,9 +2356,7 @@
           : element.querySelector?.(bootstrapProbeSelector);
         if (!matched) continue;
         if (
-          element.matches?.(navigationRailSelector)
-          || element.querySelector?.(navigationRailSelector)
-          || element.matches?.(sidebarNavigationRootSelector)
+          element.matches?.(sidebarNavigationRootSelector)
           || element.querySelector?.(sidebarNavigationRootSelector)
           || !mountedButtonHost
           || !isConnectedToDocument(mountedButtonHost)
@@ -2466,7 +2371,6 @@
   const bootstrapMutationOptions = {
     attributes: true,
     attributeFilter: [
-      "data-app-navigation-rail",
       "data-sidebar-navigation-root",
       "data-app-action-sidebar-scroll",
       "data-app-action-sidebar-section",

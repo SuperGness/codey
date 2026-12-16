@@ -145,7 +145,7 @@ test("streaming childList changes inside a mounted turn skip selector scans", ()
   assert.equal(runtime.timers.size, 0);
 });
 
-test("turn-external sidebar and navigation rail changes still schedule probes", () => {
+test("turn-external sidebar and navigation root changes still schedule probes", () => {
   const runtime = createRuntime();
   const sidebarRoot = runtime.body.appendChild(new FakeElement("div"));
   const sidebarMarker = new FakeElement("div", {
@@ -159,20 +159,21 @@ test("turn-external sidebar and navigation rail changes still schedule probes", 
   assert.ok([...runtime.timers.values()].some(({ delay }) => delay === 60));
 
   runtime.timers.clear();
-  const rail = runtime.body.appendChild(new FakeElement("nav", {
-    attributes: { "data-app-navigation-rail": "true" },
+  const navRoot = runtime.body.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
   }));
-  const railChild = rail.appendChild(new FakeElement("button"));
-  runtime.bootstrap.handler([childListMutation(rail, [railChild])]);
+  const navChild = navRoot.appendChild(new FakeElement("div"));
+  runtime.bootstrap.handler([childListMutation(runtime.body, [navRoot])]);
   assert.equal(runtime.timers.size, 1);
+  assert.ok(navChild);
 });
 
-test("turn-external attribute changes still process navigation rail and sidebar updates", () => {
+test("turn-external attribute changes still process sidebar navigation root and sidebar updates", () => {
   const runtime = createRuntime();
-  const rail = runtime.body.appendChild(new FakeElement("nav", {
-    attributes: { "data-app-navigation-rail": "true" },
+  const navRoot = runtime.body.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
   }));
-  runtime.bootstrap.handler([attributeMutation(rail)]);
+  runtime.bootstrap.handler([attributeMutation(navRoot)]);
   assert.equal(runtime.timers.size, 1);
 
   runtime.timers.clear();
@@ -760,21 +761,24 @@ test("error after fresh ok keeps stale state across sidebar DOM removal and sync
   assert.equal(fourthUsage.hasAttribute("title"), false);
 });
 
-test("self-inserted direct rail button mutations stay no-ops while native rail button changes schedule a scan", () => {
+test("self-inserted sidebar footer button mutations stay no-ops while native footer button changes schedule a scan", () => {
   const runtime = createRuntime();
-  const rail = runtime.body.appendChild(new FakeElement("nav", {
-    attributes: { "data-app-navigation-rail": "true" },
+  const navRoot = runtime.body.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
+  }));
+  const footer = navRoot.appendChild(new FakeElement("div", {
+    attributes: { class: "relative z-20 shrink-0" },
   }));
   const selfButton = new FakeElement("button");
   selfButton.id = "codey-settings-button";
-  rail.appendChild(selfButton);
+  footer.appendChild(selfButton);
 
-  runtime.bootstrap.handler([childListMutation(rail, [selfButton])]);
-  assert.equal(runtime.timers.size, 0, "inserting #codey-settings-button directly into rail must not trigger a remount scan");
+  runtime.bootstrap.handler([childListMutation(footer, [selfButton])]);
+  assert.equal(runtime.timers.size, 0, "inserting #codey-settings-button must not trigger a remount scan");
 
-  const nativeSettingsButton = rail.appendChild(new FakeElement("button"));
-  runtime.bootstrap.handler([childListMutation(rail, [nativeSettingsButton])]);
-  assert.equal(runtime.timers.size, 1, "adding a native direct rail footer button must schedule a scan");
+  const nativeFooterButton = footer.appendChild(new FakeElement("button"));
+  runtime.bootstrap.handler([childListMutation(footer, [nativeFooterButton])]);
+  assert.equal(runtime.timers.size, 1, "adding a native sidebar footer button must schedule a scan");
 });
 
 test("mounts account usage into empty 26.1201 shrink-0 sidebar footer slot and keeps it before native banners", async () => {

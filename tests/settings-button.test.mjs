@@ -17,38 +17,6 @@ const runRenderer = (sandbox) => {
 // Boots the renderer with a controllable scan timer. When subscribers are
 // requested, the bridge's dispatcher is replaced so a test can drive the
 // bootstrap handler directly, the way a real MutationObserver would.
-const createRendererSandbox = ({ documentElement, header, rail = null }) => {
-  const timers = new Map();
-  let timerSequence = 0;
-  const document = {
-    body: new FakeElement("body"),
-    documentElement,
-    createElement: (tag) => new FakeElement(tag),
-    getElementById: (id) => documentElement.querySelector(`#${id}`),
-    // document.querySelector only ever returns elements that are still in the
-    // document tree, so a detached rail must not satisfy the lookup.
-    querySelector: (selector) =>
-      rail && rail.isConnected === true && String(selector).includes("data-app-navigation-rail")
-        ? rail
-        : null,
-    querySelectorAll: (selector) => selector === "header" ? [header] : [],
-  };
-  const window = {
-    addEventListener() {},
-    clearTimeout: (id) => timers.delete(id),
-    dispatchEvent() {},
-    getComputedStyle: () => ({ display: "flex", visibility: "visible" }),
-    localStorage: { getItem: () => null, key: () => null, length: 0, setItem() {} },
-    setTimeout: (handler) => {
-      timerSequence += 1;
-      timers.set(timerSequence, handler);
-      return timerSequence;
-    },
-  };
-  window.window = window;
-  return { document, timers, window };
-};
-
 const runRendererInShell = ({ document, subscribers = null, timers, window }) => {
   const context = vm.createContext({
     console, document, HTMLElement: FakeElement, location: { pathname: "/", search: "" },
@@ -110,167 +78,29 @@ class FakeElement extends FakeElementCore {
 
 }
 
-test("mounts above the native help entry in the navigation rail footer", () => {
+test("waits for a visible sidebar footer entry instead of falling back to the header", () => {
+  const fixture = createSidebarFooterFixture({ withQuota: false });
   const header = new FakeElement("header", { right: 1200 });
   header.appendChild(new FakeElement("button", { right: 1192, width: 28 }));
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const scroller = new FakeElement("div", { right: 46, width: 40, height: 750, top: 50 });
-  const cluster = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const stack = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const helpSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 806 });
-  const help = new FakeElement("button", { right: 44, width: 36, height: 36, top: 806 });
-  help.setAttribute("aria-label", "帮助菜单");
-  const profileSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 850 });
-  const profile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-  profile.setAttribute("aria-label", "打开个人资料菜单");
-  helpSlot.appendChild(help);
-  profileSlot.appendChild(profile);
-  stack.append(helpSlot, profileSlot);
-  cluster.appendChild(stack);
-  rail.append(scroller, cluster);
-  const documentElement = new FakeElement("html");
-  documentElement.append(header, rail);
-  const { document, timers, window } = createRendererSandbox({ documentElement, header, rail });
-  runRendererInShell({ document, timers, window });
+  fixture.documentElement.appendChild(header);
+  fixture.profileButton.visible = false;
+  runRendererInShell(fixture);
 
-  const button = document.getElementById("codey-settings-button");
-  assert.equal(button.parentElement, stack);
-  assert.equal(button.dataset.codeyRailSlot, "true");
-  assert.equal(button.hasAttribute("data-codey-native-slot"), false);
-  assert.equal(stack.children[0], button, "the Codey entry sits above the help entry");
-  assert.equal(button.nextElementSibling, helpSlot);
-  assert.equal(document.getElementById("codey-settings-button-measure"), null);
-  assert.equal(header.querySelector("#codey-settings-button"), null, "the header keeps only native actions");
-
-  const reads = rail.rectReads;
-  window.__codeyRendererScan();
-  assert.equal(rail.rectReads, reads, "stable rail mounts skip geometry reads");
-
-  // React can rebuild the footer stack while keeping the rail element alive.
-  const replacement = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const replacementHelp = new FakeElement("button", { right: 44, width: 36, height: 36, top: 806 });
-  replacementHelp.setAttribute("aria-label", "帮助菜单");
-  replacement.appendChild(replacementHelp);
-  stack.remove();
-  cluster.appendChild(replacement);
-  window.__codeyRendererInvalidateHeaderMount();
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button").parentElement, replacement);
-  assert.equal(replacement.children[0], document.getElementById("codey-settings-button"));
-
-  // A rebuilding rail must not move the entry back into the header.
-  rail.remove();
-  window.__codeyRendererInvalidateHeaderMount();
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button"), null);
+  assert.equal(fixture.document.getElementById("codey-settings-button"), null);
   assert.equal(header.querySelector("#codey-settings-button"), null);
-  documentElement.appendChild(rail);
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button").parentElement, replacement);
-});
-
-const createProfileRailFixture = ({ label = "打开个人资料菜单", attach = true, profileVisible = true } = {}) => {
-  const header = new FakeElement("header", { right: 1200 });
-  header.appendChild(new FakeElement("button", { right: 1192, width: 28 }));
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const cluster = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const stack = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const profileSlot = new FakeElement("span");
-  const profile = new FakeElement("button", { visible: profileVisible });
-  profile.setAttribute("aria-label", label);
-  profileSlot.appendChild(profile);
-  stack.appendChild(profileSlot);
-  cluster.appendChild(stack);
-  rail.appendChild(cluster);
-  const documentElement = new FakeElement("html");
-  documentElement.appendChild(header);
-  if (attach) documentElement.appendChild(rail);
-  const sandbox = createRendererSandbox({ documentElement, header, rail });
-  runRendererInShell(sandbox);
-  return { ...sandbox, documentElement, header, rail, stack, profile, profileSlot };
-};
-
-test("mounts above the profile menu when the navigation rail has no help entry", () => {
-  for (const label of ["打开个人资料菜单", "Open profile menu"]) {
-    const { document, header, stack, profileSlot, window } = createProfileRailFixture({ label });
-    const button = document.getElementById("codey-settings-button");
-    assert.ok(button);
-    assert.equal(button.parentElement, stack);
-    assert.equal(button.nextElementSibling, profileSlot);
-    assert.equal(button.dataset.codeyRailSlot, "true");
-    assert.equal(header.querySelector("#codey-settings-button"), null);
-    window.__codeyRendererScan();
-    assert.equal(document.getElementById("codey-settings-button"), button);
-  }
-});
-
-test("waits for a visible footer entry instead of falling back to the header", () => {
-  const { document, header, profile, stack, window } = createProfileRailFixture({ profileVisible: false });
-  assert.equal(document.getElementById("codey-settings-button"), null);
+  fixture.profileButton.visible = true;
+  fixture.window.__codeyRendererScan();
+  assert.equal(fixture.document.getElementById("codey-settings-button")?.parentElement, fixture.trailing);
   assert.equal(header.querySelector("#codey-settings-button"), null);
-  profile.visible = true;
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button").parentElement, stack);
-});
-
-test("keeps the rail entry while Codex marks the rail aria-hidden for a modal", () => {
-  const { document, header, rail, stack, window } = createProfileRailFixture();
-  const button = document.getElementById("codey-settings-button");
-  assert.equal(button.parentElement, stack);
-  // Codex 的模态对话框只给背景内容补 aria-hidden，图标栏布局不变，入口应保持挂载。
-  rail.setAttribute("aria-hidden", "true");
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button"), button);
-  assert.equal(button.parentElement, stack);
-  assert.equal(header.querySelector("#codey-settings-button"), null);
-  // 模态期间 React 重建底部堆栈时，入口也能直接挂回新容器。
-  const replacement = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const replacementSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 850 });
-  const replacementProfile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-  replacementProfile.setAttribute("aria-label", "打开个人资料菜单");
-  replacementSlot.appendChild(replacementProfile);
-  replacement.appendChild(replacementSlot);
-  stack.remove();
-  rail.children.at(-1).appendChild(replacement);
-  window.__codeyRendererScan();
-  const remounted = document.getElementById("codey-settings-button");
-  assert.ok(remounted);
-  assert.equal(remounted.parentElement, replacement);
-  assert.equal(remounted.nextElementSibling, replacementSlot);
-  rail.removeAttribute("aria-hidden");
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button"), remounted);
-  // 真实隐藏（hidden）的图标栏仍然不算可用挂载。
-  rail.setAttribute("hidden", "");
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button"), null);
-  rail.removeAttribute("hidden");
-  window.__codeyRendererScan();
-  const restored = document.getElementById("codey-settings-button");
-  assert.ok(restored);
-  assert.equal(restored.parentElement, replacement);
 });
 
 test("renders weekly and optional five-hour usage above the sidebar account", async () => {
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 800, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const railCluster = new FakeElement("div", { right: 44, width: 36, height: 36, top: 750 });
-  const railStack = new FakeElement("div", { right: 44, width: 36, height: 36, top: 750 });
-  const railProfileSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 750 });
-  const railProfile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 750 });
-  railProfile.setAttribute("aria-label", "打开个人资料菜单");
-  railProfileSlot.appendChild(railProfile);
-  railStack.appendChild(railProfileSlot);
-  railCluster.appendChild(railStack);
-  rail.appendChild(railCluster);
-
   const sidebarRoot = new FakeElement("div", {
     right: 320,
     width: 320,
     height: 800,
   });
+  sidebarRoot.setAttribute("data-sidebar-navigation-root", "");
   const sidebarNavigation = new FakeElement("nav", {
     right: 320,
     width: 320,
@@ -295,12 +125,29 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
     height: 64,
     top: 736,
   });
-  nativeProfileFooter.appendChild(new FakeElement("button", {
+  const footerRow = new FakeElement("div", {
+    right: 320,
+    width: 320,
+    height: 46,
+    top: 748,
+  });
+  footerRow.classList.add("flex", "items-center");
+  const profileBtn = new FakeElement("button", {
     right: 220,
     width: 200,
     height: 40,
     top: 748,
-  }));
+  });
+  profileBtn.setAttribute("aria-label", "打开个人资料菜单");
+  const trailingSlot = new FakeElement("div", {
+    right: 312,
+    width: 36,
+    height: 36,
+    top: 748,
+  });
+  trailingSlot.classList.add("flex", "items-center");
+  footerRow.append(profileBtn, trailingSlot);
+  nativeProfileFooter.appendChild(footerRow);
   sidebarFooterHost.appendChild(nativeProfileFooter);
   sidebarRoot.appendChild(sidebarNavigation);
   sidebarRoot.appendChild(sidebarFooterHost);
@@ -310,7 +157,7 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
     width: 1200,
     height: 800,
   });
-  documentElement.append(rail, sidebarRoot);
+  documentElement.append(sidebarRoot);
   const findById = (id) => {
     let result = null;
     const visit = (element) => {
@@ -331,10 +178,7 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
     visibilityState: "visible",
     createElement: (tagName) => new FakeElement(tagName),
     getElementById: findById,
-    querySelector: (selector) => {
-      if (String(selector).includes("data-app-navigation-rail")) return rail;
-      return document.querySelectorAll(selector)[0] || null;
-    },
+    querySelector: (selector) => document.querySelectorAll(selector)[0] || null,
     querySelectorAll: (selector) => {
       if (selector === "nav") return [sidebarNavigation];
       return documentElement.querySelectorAll(selector);
@@ -501,7 +345,6 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   assert.equal(usage.nextElementSibling, nativeProfileFooter);
   assert.deepEqual(sidebarFooterHost.children, [usage, nativeProfileFooter]);
   assert.equal(sidebarFooterHost.getAttribute("data-codey-usage-host"), "true");
-  assert.equal(rail.getAttribute("data-codey-usage-host"), null);
   assert.match(usage.innerHTML, /class="codey-usage-list"/);
   assert.match(usage.innerHTML, /每周<\/span>\s*<\/span>\s*<span class="codey-usage-value">60<span class="codey-usage-unit">%[\s\S]*?5 小时<\/span>\s*<\/span>\s*<span class="codey-usage-value">85</);
   assert.match(usage.innerHTML, /data-window="weekly" data-tone="normal"/);
@@ -598,7 +441,6 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   await window.__codeyRefreshAccountUsage();
   assert.equal(findById("codey-account-usage"), null);
   assert.equal(sidebarFooterHost.getAttribute("data-codey-usage-host"), null);
-  assert.equal(rail.getAttribute("data-codey-usage-host"), null);
   assert.equal(
     scheduledDelays.filter((delay) => delay === 60_000).length,
     refreshSchedulesBeforeUnavailable,
@@ -706,19 +548,8 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
 });
 
 const createStartupUpdateFixture = (bridge) => {
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const cluster = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const stack = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const profileSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 850 });
-  const profile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-  profile.setAttribute("aria-label", "打开个人资料菜单");
-  profileSlot.appendChild(profile);
-  stack.appendChild(profileSlot);
-  cluster.appendChild(stack);
-  rail.appendChild(cluster);
-  const documentElement = new FakeElement("html");
-  documentElement.appendChild(rail);
+  const sidebar = createSidebarFooterFixture({ withQuota: true });
+  const { documentElement } = sidebar;
   const elementsById = new Map();
   let nextTimerId = 1;
   let clock = Date.now();
@@ -773,11 +604,8 @@ const createStartupUpdateFixture = (bridge) => {
         : elementsById.get(id);
       return element?.isConnected ? element : null;
     },
-    querySelector: (selector) =>
-      String(selector).includes("data-app-navigation-rail") && rail.isConnected
-        ? rail
-        : null,
-    querySelectorAll: () => [],
+    querySelector: (selector) => documentElement.querySelector(selector),
+    querySelectorAll: (selector) => documentElement.querySelectorAll(selector),
   };
   const window = {
     __codexSessionDeleteBridge: async (path, payload, options) => {
@@ -1252,89 +1080,6 @@ test("widens the health check budget right after the machine resumes from sleep"
   assert.equal(button.getAttribute("data-codey-runtime-state"), "checking");
 });
 
-test("repeated scans fast-path an already mounted rail button without layout reads", () => {
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const cluster = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const stack = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const profileSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 850 });
-  const profile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-  profile.setAttribute("aria-label", "打开个人资料菜单");
-  profileSlot.appendChild(profile);
-  stack.appendChild(profileSlot);
-  cluster.appendChild(stack);
-  rail.appendChild(cluster);
-  const documentElement = new FakeElement("html");
-  documentElement.appendChild(rail);
-
-  let railQueries = 0;
-  const document = {
-    body: new FakeElement("body"),
-    documentElement,
-    createElement: (tagName) => new FakeElement(tagName),
-    getElementById: (id) => documentElement.querySelector(`#${id}`),
-    querySelector: (selector) => {
-      if (String(selector).includes("data-app-navigation-rail")) {
-        railQueries += 1;
-        return rail.isConnected ? rail : null;
-      }
-      return null;
-    },
-    querySelectorAll: () => [],
-  };
-  const window = {
-    addEventListener() {},
-    alert() {},
-    clearTimeout() {},
-    getComputedStyle: () => ({ display: "flex", visibility: "visible" }),
-    setTimeout: () => 1,
-  };
-  window.window = window;
-
-  runRenderer({
-    console,
-    document,
-    HTMLElement: FakeElement,
-    location: { pathname: "/", search: "" },
-    MutationObserver: class {
-      observe() {}
-      disconnect() {}
-    },
-    URLSearchParams,
-    window,
-  });
-
-  const codeyButton = document.getElementById("codey-settings-button");
-  assert.ok(codeyButton);
-  assert.equal(codeyButton.parentElement, stack);
-  railQueries = 0;
-  for (const element of [rail, cluster, stack, profileSlot, profile, codeyButton]) {
-    element.rectReads = 0;
-  }
-  for (let scan = 0; scan < 10; scan += 1) {
-    window.__codeyRendererScan();
-  }
-  assert.equal(railQueries, 0);
-  assert.equal(rail.rectReads, 0);
-  assert.equal(stack.rectReads, 0);
-  assert.equal(profile.rectReads, 0);
-  assert.equal(codeyButton.rectReads, 0);
-  assert.deepEqual(stack.children, [codeyButton, profileSlot]);
-
-  const helpSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 806 });
-  const help = new FakeElement("button", { right: 44, width: 36, height: 36, top: 806 });
-  help.setAttribute("aria-label", "帮助菜单");
-  helpSlot.appendChild(help);
-  stack.insertBefore(helpSlot, profileSlot);
-  window.__codeyRendererInvalidateHeaderMount();
-  window.__codeyRendererScan();
-
-  assert.ok(railQueries > 0);
-  assert.equal(codeyButton.__codeyRailAnchor, helpSlot);
-  assert.equal(codeyButton.dataset.codeyRailSlot, "true");
-  assert.deepEqual(stack.children, [codeyButton, helpSlot, profileSlot]);
-});
-
 test("mounts usage into the sidebar footer container Codex renders itself", async () => {
   const visibleHeader = new FakeElement("header", { right: 1200 });
   const sidebarRoot = new FakeElement("div", { right: 320, width: 320, height: 800 });
@@ -1519,245 +1264,6 @@ test("settings overlay preloads on a hover dwell, press, or focus but not a driv
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(loads, 3);
   assert.deepEqual(fixture.alerts, []);
-});
-
-test("mounts above zh-TW and locale-independent profile footers via React ID, menu trigger, and topology", () => {
-  // 1. Traditional Chinese profile labels (zh-TW / zh-HK)
-  for (const label of ["開啟個人檔案選單", "帳戶設定", "帳號"]) {
-    const { document, stack, profileSlot } = createProfileRailFixture({ label });
-    const button = document.getElementById("codey-settings-button");
-    assert.ok(button, `button should mount for label "${label}"`);
-    assert.equal(button.parentElement, stack);
-    assert.equal(button.nextElementSibling, profileSlot);
-  }
-
-  // 2. React internal ID (codex.profileFooter.openProfileMenu / openSettings) with non-EN/zh label and no aria-haspopup
-  for (const reactId of ["codex.profileFooter.openProfileMenu", "codex.profileFooter.openSettings"]) {
-    const header = new FakeElement("header", { right: 1200 });
-    const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-    rail.setAttribute("data-app-navigation-rail", "true");
-    const cluster = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-    const stack = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-    const profileSlot = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-    const profile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-    profile.setAttribute("aria-label", "プロフィールメニューを開く");
-    profile.__reactFiber$test = {
-      memoizedProps: {},
-      return: {
-        memoizedProps: { messageId: reactId },
-      },
-    };
-    profileSlot.appendChild(profile);
-    stack.appendChild(profileSlot);
-    cluster.appendChild(stack);
-    rail.appendChild(cluster);
-    const documentElement = new FakeElement("html");
-    documentElement.append(header, rail);
-    const sandbox = createRendererSandbox({ documentElement, header, rail });
-    runRendererInShell(sandbox);
-
-    const button = sandbox.document.getElementById("codey-settings-button");
-    assert.ok(button, `button should mount via React ID ${reactId}`);
-    assert.equal(button.parentElement, stack);
-    assert.equal(button.nextElementSibling, profileSlot);
-  }
-
-  // 3. aria-haspopup="menu" on arbitrary locale footer button (no React ID, no matching label)
-  {
-    const header = new FakeElement("header", { right: 1200 });
-    const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-    rail.setAttribute("data-app-navigation-rail", "true");
-    const cluster = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-    const stack = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-    const updateSlot = new FakeElement("div", { right: 44, width: 36, height: 36, top: 806 });
-    const updateBtn = new FakeElement("button", { right: 44, width: 36, height: 36, top: 806 });
-    updateBtn.setAttribute("aria-label", "Aktualisieren");
-    updateSlot.appendChild(updateBtn);
-    const profileSlot = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-    const profile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-    profile.setAttribute("aria-label", "Profilmenü öffnen");
-    profile.setAttribute("aria-haspopup", "menu");
-    profileSlot.appendChild(profile);
-    stack.append(updateSlot, profileSlot);
-    cluster.appendChild(stack);
-    rail.appendChild(cluster);
-    const documentElement = new FakeElement("html");
-    documentElement.append(header, rail);
-    const sandbox = createRendererSandbox({ documentElement, header, rail });
-    runRendererInShell(sandbox);
-
-    const button = sandbox.document.getElementById("codey-settings-button");
-    assert.ok(button);
-    assert.equal(button.parentElement, stack);
-    assert.equal(button.nextElementSibling, profileSlot);
-  }
-
-  // 4. Topology fallback: bottom footer cluster after scrollable destination rail, with arbitrary locale label and no menu/React signal
-  {
-    const header = new FakeElement("header", { right: 1200 });
-    const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-    rail.setAttribute("data-app-navigation-rail", "true");
-    const divider = new FakeElement("div", { right: 52, width: 1, height: 846, top: 44 });
-    divider.setAttribute("aria-hidden", "true");
-    const scroller = new FakeElement("div", { right: 46, width: 40, height: 740, top: 50 });
-    scroller.classList.add("vertical-scroll-fade-mask", "overflow-y-auto");
-    const navHome = new FakeElement("button", { right: 44, width: 36, height: 36, top: 60 });
-    navHome.setAttribute("data-sidebar-destination", "builtin:home");
-    scroller.appendChild(navHome);
-    const cluster = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-    const stack = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-    const emptyTrailing = new FakeElement("div", { visible: false });
-    const leadingSlot = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-    const settingsOnlyBtn = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-    settingsOnlyBtn.setAttribute("aria-label", "Einstellungen öffnen");
-    leadingSlot.appendChild(settingsOnlyBtn);
-    stack.append(emptyTrailing, leadingSlot);
-    cluster.appendChild(stack);
-    rail.append(divider, scroller, cluster);
-    const documentElement = new FakeElement("html");
-    documentElement.append(header, rail);
-    const sandbox = createRendererSandbox({ documentElement, header, rail });
-    runRendererInShell(sandbox);
-
-    const button = sandbox.document.getElementById("codey-settings-button");
-    assert.ok(button, "topology fallback should mount in non-EN/zh footer cluster");
-    assert.equal(button.parentElement, stack);
-    assert.equal(button.nextElementSibling, leadingSlot);
-  }
-});
-
-test("mounts directly before the unsupported-auth rail settings button and handles transitions without remount loops", () => {
-  const header = new FakeElement("header", { right: 1200 });
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const divider = new FakeElement("div", { right: 52, width: 1, height: 846, top: 44 });
-  divider.setAttribute("aria-hidden", "true");
-  const scroller = new FakeElement("div", { right: 46, width: 40, height: 740, top: 50 });
-  scroller.classList.add("vertical-scroll-fade-mask", "overflow-y-auto");
-  const navHome = new FakeElement("button", { right: 44, width: 36, height: 36, top: 60 });
-  navHome.setAttribute("data-sidebar-destination", "builtin:home");
-  scroller.appendChild(navHome);
-  const directSettings = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-  const srOnly = new FakeElement("span", { visible: false });
-  srOnly.classList.add("sr-only");
-  srOnly.textContent = "設定";
-  directSettings.appendChild(srOnly);
-  rail.append(divider, scroller, directSettings);
-
-  const documentElement = new FakeElement("html");
-  documentElement.append(header, rail);
-  const sandbox = createRendererSandbox({ documentElement, header, rail });
-  runRendererInShell(sandbox);
-
-  const button = sandbox.document.getElementById("codey-settings-button");
-  assert.ok(button, "should mount directly inside rail before unsupported-auth settings button");
-  assert.equal(button.parentElement, rail);
-  assert.equal(button.nextElementSibling, directSettings);
-  assert.equal(button.dataset.codeyRailSlot, "true");
-  assert.deepEqual(rail.children, [divider, scroller, button, directSettings]);
-
-  // Repeated scans fast-path with zero geometry reads and no remount loop.
-  rail.rectReads = 0;
-  directSettings.rectReads = 0;
-  button.rectReads = 0;
-  for (let i = 0; i < 5; i += 1) {
-    sandbox.window.__codeyRendererScan();
-  }
-  assert.equal(rail.rectReads, 0);
-  assert.equal(directSettings.rectReads, 0);
-  assert.equal(button.rectReads, 0);
-  assert.equal(sandbox.document.getElementById("codey-settings-button"), button);
-
-  // Even after headerMountDirty invalidation, it stays cleanly anchored before directSettings.
-  sandbox.window.__codeyRendererInvalidateHeaderMount();
-  sandbox.window.__codeyRendererScan();
-  assert.equal(sandbox.document.getElementById("codey-settings-button"), button);
-  assert.equal(button.parentElement, rail);
-  assert.equal(button.nextElementSibling, directSettings);
-
-  // When the direct settings button is removed (footer becomes null), the Codey button must unmount rather than anchor on itself or scroller.
-  directSettings.remove();
-  sandbox.window.__codeyRendererInvalidateHeaderMount();
-  sandbox.window.__codeyRendererScan();
-  assert.equal(sandbox.document.getElementById("codey-settings-button"), null);
-});
-
-test("never misidentifies the scrollable primary destination rail as a footer", () => {
-  const buildRailCase = ({
-    addDivider = true,
-    scrollerClasses = [],
-    computedOverflowY = "visible",
-    withDestinationAttr = false,
-    withMenuButton = false,
-    directDestinationButton = false,
-  }) => {
-    const header = new FakeElement("header", { right: 1200 });
-    const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-    rail.setAttribute("data-app-navigation-rail", "true");
-    if (addDivider) {
-      const divider = new FakeElement("div", { right: 52, width: 1, height: 846, top: 44 });
-      divider.setAttribute("aria-hidden", "true");
-      rail.appendChild(divider);
-    }
-    if (directDestinationButton) {
-      const destBtn = new FakeElement("button", { right: 44, width: 36, height: 36, top: 60 });
-      destBtn.setAttribute("data-sidebar-destination", "builtin:home");
-      rail.appendChild(destBtn);
-    } else {
-      const scroller = new FakeElement("div", { right: 46, width: 40, height: 740, top: 50 });
-      if (scrollerClasses.length > 0) scroller.classList.add(...scrollerClasses);
-      const innerList = new FakeElement("div", { right: 44, width: 36, height: 200, top: 50 });
-      const home = new FakeElement("button", { right: 44, width: 36, height: 36, top: 60 });
-      home.setAttribute("aria-label", "Chats");
-      if (withDestinationAttr) home.setAttribute("data-sidebar-destination", "builtin:home");
-      const more = new FakeElement("button", { right: 44, width: 36, height: 36, top: 104 });
-      more.setAttribute("aria-label", "Explore");
-      if (withMenuButton) more.setAttribute("aria-haspopup", "menu");
-      innerList.append(home, more);
-      scroller.appendChild(innerList);
-      rail.appendChild(scroller);
-    }
-    const documentElement = new FakeElement("html");
-    documentElement.append(header, rail);
-    const sandbox = createRendererSandbox({ documentElement, header, rail });
-    if (computedOverflowY !== "visible") {
-      sandbox.window.getComputedStyle = (el) => ({
-        display: "flex",
-        visibility: "visible",
-        overflowY: el.parentElement === rail && el.tagName === "DIV" && el.getAttribute("aria-hidden") !== "true"
-          ? computedOverflowY
-          : "visible",
-      });
-    }
-    runRendererInShell(sandbox);
-    return sandbox.document.getElementById("codey-settings-button");
-  };
-
-  assert.equal(
-    buildRailCase({ scrollerClasses: ["vertical-scroll-fade-mask", "overflow-y-auto"], withDestinationAttr: true, withMenuButton: true }),
-    null,
-    "real Codex footerless rail (divider + overflow-y-auto scroller + explore menu) must not mount",
-  );
-  assert.equal(
-    buildRailCase({ scrollerClasses: ["overflow-y-auto"], withMenuButton: true }),
-    null,
-    "overflow-y-auto scroller without destination attributes must not mount",
-  );
-  assert.equal(
-    buildRailCase({ withDestinationAttr: true, withMenuButton: true }),
-    null,
-    "container holding [data-sidebar-destination] buttons must not mount",
-  );
-  assert.equal(
-    buildRailCase({ computedOverflowY: "auto", withMenuButton: true }),
-    null,
-    "container with computed overflowY:auto must not mount",
-  );
-  assert.equal(
-    buildRailCase({ directDestinationButton: true }),
-    null,
-    "direct [data-sidebar-destination] button under rail must not mount",
-  );
 });
 
 const createSidebarFooterFixture = ({
