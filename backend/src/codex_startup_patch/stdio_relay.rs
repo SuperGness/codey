@@ -1758,7 +1758,7 @@ mod tests {
 
     #[test]
     fn single_official_no_catalog_cold_resume_injects_overrides_and_null_config_model_preserves_effort()
-    {
+     {
         let home = tempfile::tempdir().unwrap();
         let db = rusqlite::Connection::open(home.path().join("state_5.sqlite")).unwrap();
         db.execute_batch(
@@ -1823,7 +1823,10 @@ mod tests {
             .collect();
         assert_eq!(lines[0]["params"]["model"], "gpt-5.4");
         assert_eq!(lines[0]["params"]["modelProvider"], "codey_router");
-        assert_eq!(lines[0]["params"]["config"]["model_reasoning_effort"], "high");
+        assert_eq!(
+            lines[0]["params"]["config"]["model_reasoning_effort"],
+            "high"
+        );
         assert_eq!(
             lines[0]["params"]["config"]["model_providers"]["codey_router"]["supports_websockets"],
             true
@@ -1834,7 +1837,10 @@ mod tests {
         );
 
         assert!(lines[2]["params"]["config"].get("model").is_none());
-        assert_eq!(lines[2]["params"]["config"]["model_reasoning_effort"], "high");
+        assert_eq!(
+            lines[2]["params"]["config"]["model_reasoning_effort"],
+            "high"
+        );
 
         // 4) 热更新后若请求携带旧的 config.model_catalog_json，必须覆盖为当前生效指针目录。
         let active_catalog = home.path().join("active-catalog.json");

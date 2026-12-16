@@ -538,22 +538,23 @@ pub(crate) fn strip_disabled_reasoning_sentinel(body: &mut Value) -> bool {
         object.remove("reasoning_effort");
         changed = true;
     }
-    let remove_reasoning = if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
-        if reasoning.remove("context").is_some() {
-            changed = true;
-        }
-        if reasoning
-            .get("effort")
-            .and_then(Value::as_str)
-            .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("disabled"))
-        {
-            reasoning.remove("effort");
-            changed = true;
-        }
-        reasoning.is_empty()
-    } else {
-        false
-    };
+    let remove_reasoning =
+        if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
+            if reasoning.remove("context").is_some() {
+                changed = true;
+            }
+            if reasoning
+                .get("effort")
+                .and_then(Value::as_str)
+                .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("disabled"))
+            {
+                reasoning.remove("effort");
+                changed = true;
+            }
+            reasoning.is_empty()
+        } else {
+            false
+        };
     if remove_reasoning {
         object.remove("reasoning");
         changed = true;

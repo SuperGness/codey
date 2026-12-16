@@ -1275,11 +1275,9 @@ async fn prepare_cli_wrapper(
     );
     let (misc_model_result, snapshot_error, catalog_pointer_result) =
         tokio::task::spawn_blocking(move || {
-            let misc = crate::codex_startup_patch::write_runtime_misc_model(
-                misc_model_owned.as_deref(),
-            );
-            let active_path =
-                crate::codex_startup_patch::runtime_active_model_catalog_json_path();
+            let misc =
+                crate::codex_startup_patch::write_runtime_misc_model(misc_model_owned.as_deref());
+            let active_path = crate::codex_startup_patch::runtime_active_model_catalog_json_path();
             let mut snapshot_error = None;
             let pointer_target = match startup_catalog.as_deref() {
                 Some(source_path) => match std::fs::read(source_path)

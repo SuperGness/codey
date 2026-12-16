@@ -3206,7 +3206,8 @@ fn route_speed_change_requires_restart(_applied: &CodeyConfig, _current: &CodeyC
 }
 
 /// 仅比较当前进程无法热更新的配置；尚未送达的目录和角色配置由应用结果处理。
-pub(super) fn config_requires_restart_with_route_status(
+#[cfg(test)]
+fn config_requires_restart_with_route_status(
     provider_route_restart_required: bool,
     applied: &CodeyConfig,
     current: &CodeyConfig,

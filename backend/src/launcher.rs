@@ -2446,11 +2446,10 @@ impl CodeyRuntime {
         if let Err(error) = tokio::task::spawn_blocking(move || {
             if let Some(previous_bytes) = previous_active_json {
                 let restore_result = match previous_bytes {
-                    Some(bytes) => crate::fs_util::atomic_write_private_with_parent(
-                        &active_json_path,
-                        &bytes,
-                    )
-                    .map(|_| ()),
+                    Some(bytes) => {
+                        crate::fs_util::atomic_write_private_with_parent(&active_json_path, &bytes)
+                            .map(|_| ())
+                    }
                     None => crate::fs_util::remove_file_if_exists(&active_json_path)
                         .map_err(anyhow::Error::from),
                 };
@@ -2820,7 +2819,8 @@ impl CodeyRuntime {
             .await
             .ok()
             .unwrap_or((None, None));
-        let initial_catalog_pointer_path = active_startup_catalog_path.or(startup_model_catalog_path);
+        let initial_catalog_pointer_path =
+            active_startup_catalog_path.or(startup_model_catalog_path);
         let RuntimeWatchers {
             injection_statuses,
             injection_websocket_url,

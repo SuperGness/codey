@@ -96,9 +96,8 @@ impl GlobalContextBudget {
                 && clamped > 0
                 && clamped < prev
             {
-                let scaled = ((i128::from(existing_limit) * i128::from(clamped))
-                    / i128::from(prev))
-                .clamp(1, i128::from(clamped.saturating_sub(1).max(1)))
+                let scaled = ((i128::from(existing_limit) * i128::from(clamped)) / i128::from(prev))
+                    .clamp(1, i128::from(clamped.saturating_sub(1).max(1)))
                     as i64;
                 model.insert("auto_compact_token_limit".into(), scaled.into());
             } else if clamped > 1 && existing_limit >= clamped {

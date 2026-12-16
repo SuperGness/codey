@@ -981,7 +981,8 @@ async fn hot_reload_if_changed_skips_unrelated_config_and_reprojects_unapplied_b
     attempt.reply.send(json!({"ok": true})).unwrap();
     assert!(reload.await.reloaded);
 
-    let active_after: Value = serde_json::from_slice(&std::fs::read(&active_json).unwrap()).unwrap();
+    let active_after: Value =
+        serde_json::from_slice(&std::fs::read(&active_json).unwrap()).unwrap();
     assert_eq!(
         active_after["models"][0]["context_window"], 128_000,
         "未建立全局租约时，共享目录中待重启的 500k 预算不得泄漏到运行期活动目录"

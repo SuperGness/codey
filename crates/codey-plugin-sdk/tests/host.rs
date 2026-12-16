@@ -492,9 +492,14 @@ async fn complete_native_plugin_lifecycle() {
     let fail_for_handler = std::sync::Arc::clone(&fail_first);
     host::set_route_handler(std::sync::Arc::new(move |_id, change| match change {
         host::RouteChange::ValidateUpsert { .. } => Ok(None),
-        host::RouteChange::Upsert { rebind_transport, .. } => {
+        host::RouteChange::Upsert {
+            rebind_transport, ..
+        } => {
             if fail_for_handler.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                events_for_handler.lock().unwrap().push("upsert_fail".into());
+                events_for_handler
+                    .lock()
+                    .unwrap()
+                    .push("upsert_fail".into());
                 Err("simulated route publish failure".into())
             } else {
                 events_for_handler
@@ -531,7 +536,10 @@ async fn complete_native_plugin_lifecycle() {
     assert!(list_after_rollback.plugins[0].last_error.is_none());
     assert_eq!(
         *rollback_events.lock().unwrap(),
-        vec!["upsert_fail".to_string(), "upsert_rollback:true".to_string()]
+        vec![
+            "upsert_fail".to_string(),
+            "upsert_rollback:true".to_string()
+        ]
     );
 
     // 2) 路由发布失败且旧实例回滚加载也失败：停用插件、记录错误并释放旧路由。

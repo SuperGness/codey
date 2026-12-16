@@ -1460,11 +1460,8 @@ pub(crate) async fn write_gateway_compaction<D: ResponsesDownstream + ?Sized>(
                 downstream.write_json(200, &value).await?;
             }
             if let Some(history) = downstream.adapted_history() {
-                history.commit_response(
-                    value["id"]
-                        .as_str()
-                        .expect("compaction response has an id"),
-                );
+                history
+                    .commit_response(value["id"].as_str().expect("compaction response has an id"));
             }
             if let Some(attempt) = portable_attempt {
                 attempt.complete();

@@ -1078,7 +1078,10 @@ mod tests {
             RetainedMemoryBudget::default(),
         );
         let mut slice = sse.as_bytes();
-        let frame = large.next_frame(&mut slice).unwrap().expect("decoded frame");
+        let frame = large
+            .next_frame(&mut slice)
+            .unwrap()
+            .expect("decoded frame");
         assert!(frame.len() > SMALL_FRAME_LIMIT);
         assert!(std::str::from_utf8(frame).unwrap().contains("\"resp_big\""));
     }

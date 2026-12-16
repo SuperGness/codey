@@ -1711,9 +1711,7 @@ async fn plugin_transport_spec_change_defers_router_sync_for_rollback_when_worke
         model_reasoning_efforts: BTreeMap::new(),
         headers: BTreeMap::new(),
         short_name: String::new(),
-        transport: Some(
-            serde_json::from_value(json!({"accountEmail": "v1@example.com"})).unwrap(),
-        ),
+        transport: Some(serde_json::from_value(json!({"accountEmail": "v1@example.com"})).unwrap()),
     };
     let mut spec_v2 = spec_v1.clone();
     spec_v2.base_url = "https://plugin-v2.example/v1".into();
