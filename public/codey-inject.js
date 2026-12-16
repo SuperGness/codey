@@ -219,7 +219,7 @@
     const activeThread = visibleSessionElement('[data-app-action-sidebar-thread-active="true"]')
       ?.getAttribute("data-app-action-sidebar-thread-id");
     if (activeThread) return activeThread.replace(/^local:/, "");
-    const match = location.pathname.match(/(?:\/local\/|\/c\/|\/conversation\/)([A-Za-z0-9_-]+)/);
+    const match = location.pathname.match(/\/local\/([A-Za-z0-9_-]+)/);
     if (match) return match[1];
     return new URLSearchParams(location.search).get("conversation_id") || new URLSearchParams(location.search).get("session_id") || "";
   };
@@ -827,22 +827,15 @@
     };
   };
 
-  const messageTurnMetadata = (row, messageId) => {
-    const metadata = messageTurnMetadataFromReactState(row, messageId);
-    if (metadata.hasUserMessage !== null) return metadata;
-    const hasUserMessage = row.matches?.('[data-message-author-role="user"]')
-      || Boolean(row.querySelector?.('[data-message-author-role="user"]'));
-    return hasUserMessage ? { ...metadata, hasUserMessage: true } : metadata;
-  };
+  const messageTurnMetadata = (row, messageId) => messageTurnMetadataFromReactState(row, messageId);
 
   const getMessageId = (row) => {
-    const direct = ["data-turn-key", "data-message-id", "data-id"]
+    const direct = ["data-turn-key", "data-id"]
       .map((key) => row.getAttribute(key)).find(Boolean);
     if (direct) return usableMessageId(direct);
-    const child = row.querySelector("[data-turn-key], [data-message-id], [data-id]");
+    const child = row.querySelector("[data-turn-key], [data-id]");
     const childMessageId = usableMessageId(
       child?.getAttribute("data-turn-key")
-      || child?.getAttribute("data-message-id")
       || child?.getAttribute("data-id")
       || "",
     );
@@ -1056,7 +1049,7 @@
   // 副本保留样式依赖的 id、类名和 data-thread-* 等属性，只去掉让扫描器把它当成
   // 真实轮次或输入框的标记；副本排在原节点之后，按 id 查找仍先命中原节点。
   const reloadMaskStrippedAttribute = (name, value) => (
-    name === "data-turn-key" || name === "data-message-author-role" || name === "data-message-id"
+    name === "data-turn-key"
     || name === "data-testid" || name === "contenteditable" || name.startsWith("data-app-action-")
     || (name === "role" && value === "textbox")
   );
@@ -3200,7 +3193,6 @@
 
   // #60607 / #61121: 单条/批量硬删除会话时，同步移除关联的内置浏览器侧栏容器与内嵌 <webview>，
   // 并调用渲染层浏览器侧栏会话清理钩子，释放后台进程内存、标签页状态与播放中的音频。
-  const browserSidebarWebviewContainerSelector = "[data-browser-sidebar-webview]";
   const browserSidebarConversationAttribute = "data-browser-sidebar-conversation-id";
   const normalizeConversationIdValue = (value) => (
     String(value || "").trim().replace(/^local:/, "").trim()
@@ -3231,33 +3223,27 @@
       const candidateId = normalizeConversationIdValue(element.getAttribute(browserSidebarConversationAttribute));
       return Boolean(candidateId && targetIds.has(candidateId));
     };
+    const isWebviewElement = (element) => String(element?.tagName || "").toUpperCase() === "WEBVIEW";
     const matchedContainers = new Set();
     const matchedWebviews = new Set();
-    for (const container of collectMatchingElements(browserSidebarWebviewContainerSelector)) {
-      const innerWebviews = queryWithin(container, "webview");
-      if (matchesTargetConversation(container)) {
-        matchedContainers.add(container);
-        innerWebviews.forEach((webview) => matchedWebviews.add(webview));
+    for (const element of collectMatchingElements(`[${browserSidebarConversationAttribute}]`)) {
+      if (!matchesTargetConversation(element)) continue;
+      if (isWebviewElement(element)) {
+        matchedWebviews.add(element);
         continue;
       }
-      const matchingInner = innerWebviews.filter(matchesTargetConversation);
-      if (matchingInner.length) {
-        matchingInner.forEach((webview) => matchedWebviews.add(webview));
-        if (matchingInner.length === innerWebviews.length) {
-          matchedContainers.add(container);
-        }
+      const innerWebviews = queryWithin(element, "webview");
+      const remaining = innerWebviews.filter((webview) => {
+        const id = normalizeConversationIdValue(webview.getAttribute?.(browserSidebarConversationAttribute));
+        return Boolean(id && !targetIds.has(id));
+      });
+      for (const webview of innerWebviews) {
+        if (!remaining.includes(webview)) matchedWebviews.add(webview);
       }
+      if (!remaining.length) matchedContainers.add(element);
     }
     for (const webview of collectMatchingElements("webview")) {
-      if (!matchesTargetConversation(webview)) continue;
-      matchedWebviews.add(webview);
-      const container = webview.closest?.(browserSidebarWebviewContainerSelector);
-      if (container) {
-        const remaining = queryWithin(container, "webview").filter(
-          (item) => !matchedWebviews.has(item) && !matchesTargetConversation(item),
-        );
-        if (!remaining.length) matchedContainers.add(container);
-      }
+      if (matchesTargetConversation(webview)) matchedWebviews.add(webview);
     }
     for (const webview of matchedWebviews) {
       destroyBrowserWebviewElement(webview);
@@ -3621,13 +3607,12 @@
     let slot = control.parentElement;
     for (let depth = 0; slot && slot !== thread && depth < 3; depth += 1, slot = slot.parentElement) {
       const className = String(slot.getAttribute?.("class") || slot.className || "");
-      const hasActionSlotMarker = /(?:^|[\s_-])actionSlot(?:$|[\s_-])/.test(className);
       const hasTrailingHoverClasses = (
         /\bend-0\b/.test(className)
         && /\bjustify-end\b/.test(className)
         && /group-hover:opacity-100/.test(className)
       );
-      if (!hasActionSlotMarker && !hasTrailingHoverClasses) continue;
+      if (!hasTrailingHoverClasses) continue;
       const slotButtons = [...slot.querySelectorAll("button, [role=button]")]
         .filter((candidate) => (
           candidate instanceof HTMLElement
@@ -5441,9 +5426,7 @@
       "aria-expanded",
       "class",
       "data-turn-key",
-      "data-message-id",
       "data-id",
-      "data-message-author-role",
       "data-testid",
       "data-above-composer-conversation-id",
       "data-app-action-sidebar-thread-active",

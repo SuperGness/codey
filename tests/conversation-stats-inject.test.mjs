@@ -683,7 +683,7 @@ test("discards a response after navigation without a mutation notification", asy
 });
 
 test("mounts cached stats when the composer appears after the initial response", async () => {
-  const env = createEnvironment({ anchor: false, pathname: "/c/conversation-1", statsBySession: { "conversation-1": STATS } });
+  const env = createEnvironment({ anchor: false, pathname: "/local/conversation-1", statsBySession: { "conversation-1": STATS } });
   try {
     await flushTimers(30);
     assert.equal(env.bar(), null);
@@ -882,7 +882,7 @@ test("does not double-install on repeated injection", async () => {
 
 test("keeps a waiting bar without a session and does not request stats", async () => {
   const env = createEnvironment({
-    conversationId: "", pathname: "/c/previous-conversation",
+    conversationId: "", pathname: "/local/previous-conversation",
     statsBySession: { "previous-conversation": STATS },
   });
   await flushTimers(30);
@@ -892,6 +892,19 @@ test("keeps a waiting bar without a session and does not request stats", async (
   assert.equal(env.calls.length, 0);
   click(summary(env));
   assertExpanded(env, true);
+});
+
+test("ignores legacy web conversation pathnames without a local anchor", async () => {
+  const env = createEnvironment({
+    anchor: false, pathname: "/c/legacy-web-conversation",
+    statsBySession: { "legacy-web-conversation": STATS },
+  });
+  try {
+    await flushTimers(30);
+    assert.equal(env.calls.length, 0);
+  } finally {
+    env.dispose();
+  }
 });
 
 test("preserves reported zero tokens and zero cache hit rate", async () => {

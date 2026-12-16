@@ -567,10 +567,10 @@ test("mounting multiple sidebar thread rows reuses wrapper placement without per
   }
 });
 
-function appendBrowserWebview(body, conversationId, tabId = "tab-1") {
-  const container = new FakeElement("div", {
-    "data-browser-sidebar-webview": `${conversationId}:${tabId}`,
-  });
+function appendBrowserWebview(body, conversationId, tabId = "tab-1", { tagContainer = false } = {}) {
+  const container = new FakeElement("div", tagContainer
+    ? { "data-browser-sidebar-conversation-id": conversationId }
+    : {});
   const webview = new FakeElement("webview", {
     "data-browser-sidebar-browser-tab-id": tabId,
     "data-browser-sidebar-conversation-id": conversationId,
@@ -591,7 +591,7 @@ function appendBrowserWebview(body, conversationId, tabId = "tab-1") {
   return { container, overlay, webview };
 }
 
-test("destroys and removes residual browser <webview> containers on single and batch session deletion", async () => {
+test("destroys and removes residual browser <webview> elements on single and batch session deletion", async () => {
   const runtime = loadInjection({
     menuItems: [
       deleteMenuItem(() => {
@@ -610,14 +610,13 @@ test("destroys and removes residual browser <webview> containers on single and b
   assert.equal(targetBrowser.webview.stopped, 1);
   assert.equal(targetBrowser.webview.src, "about:blank");
   assert.equal(targetBrowser.webview.parentElement, null);
-  assert.equal(targetBrowser.container.parentElement, null);
-  assert.equal(survivorBrowser.container.parentElement, runtime.document.body);
+  assert.equal(survivorBrowser.webview.parentElement, survivorBrowser.container);
   assert.equal(survivorBrowser.webview.stopped, 0);
   assert.deepEqual(runtime.disposedConversations, ["thread-1"]);
 
   // Batch DeleteThreadDialog confirmation cleans up all deleted threads while sparing cancelled ones.
   const batchA = appendBrowserWebview(runtime.document.body, "batch-1", "tab-1");
-  const batchB = appendBrowserWebview(runtime.document.body, "batch-2", "tab-2");
+  const batchB = appendBrowserWebview(runtime.document.body, "batch-2", "tab-2", { tagContainer: true });
   const dialog = new FakeElement("div", { role: "dialog" });
   dialog.__reactFiber$test = {
     memoizedProps: {},
@@ -642,7 +641,7 @@ test("destroys and removes residual browser <webview> containers on single and b
   runtime.dispatchDocumentEvent("click", { target: cancelBtn });
   dialog.remove();
   await Promise.resolve();
-  assert.equal(batchA.container.parentElement, runtime.document.body);
+  assert.equal(batchA.webview.parentElement, batchA.container);
   assert.equal(batchB.container.parentElement, runtime.document.body);
   assert.deepEqual(runtime.disposedConversations, ["thread-1"]);
 
@@ -652,11 +651,12 @@ test("destroys and removes residual browser <webview> containers on single and b
   dialog.remove();
   await Promise.resolve();
 
-  assert.equal(batchA.container.parentElement, null);
+  assert.equal(batchA.webview.parentElement, null);
+  assert.equal(batchB.webview.parentElement, null);
   assert.equal(batchB.container.parentElement, null);
   assert.equal(batchA.webview.stopped, 1);
   assert.equal(batchB.webview.stopped, 1);
-  assert.equal(survivorBrowser.container.parentElement, runtime.document.body);
+  assert.equal(survivorBrowser.webview.parentElement, survivorBrowser.container);
   assert.deepEqual(runtime.disposedConversations, ["thread-1", "batch-1", "batch-2"]);
 });
 
@@ -682,8 +682,7 @@ test("cleanupDeletedSessionWebviews purges internal browser sidebar state for no
   assert.equal(removedCount, 1);
   assert.equal(mountedBrowser.webview.stopped, 1);
   assert.equal(mountedBrowser.webview.parentElement, null);
-  assert.equal(mountedBrowser.container.parentElement, null);
-  assert.equal(survivorBrowser.container.parentElement, runtime.document.body);
+  assert.equal(survivorBrowser.webview.parentElement, survivorBrowser.container);
   assert.deepEqual(runtime.disposedConversations, [
     "conv-throw",
     "conv-mounted",

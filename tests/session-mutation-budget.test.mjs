@@ -708,8 +708,6 @@ test("the mutation observer watches identity attributes and excludes display-onl
   for (const attribute of [
     "class",
     "data-turn-key",
-    "data-message-id",
-    "data-message-author-role",
     "data-testid",
     "data-above-composer-conversation-id",
     "data-app-action-sidebar-thread-id",
@@ -722,6 +720,8 @@ test("the mutation observer watches identity attributes and excludes display-onl
     "aria-hidden",
     "disabled",
     "hidden",
+    "data-message-id",
+    "data-message-author-role",
     "data-session-id",
     "data-thread-id",
     "data-request-user-input-auto-resolution-conversation-id",

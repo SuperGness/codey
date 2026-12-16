@@ -2,7 +2,7 @@
 // /session/stats 返回统计范围；会话 id 取自可见 composer，隐藏会话不参与。
 (() => {
   const PROBE_KEY = "__codeyConversationStats";
-  const VERSION = 20;
+  const VERSION = 21;
   const previous = window[PROBE_KEY];
   if (previous?.installed && (previous.version === VERSION || !previous.dispose)) return;
   previous?.dispose?.();
@@ -160,7 +160,7 @@
     const activeThread = visibleSessionElement(activeThreadSelector)
       ?.getAttribute("data-app-action-sidebar-thread-id");
     if (activeThread) return normalizeSessionId(activeThread);
-    const match = location.pathname.match(/(?:\/local\/|\/c\/|\/conversation\/)([A-Za-z0-9_-]+)/);
+    const match = location.pathname.match(/\/local\/([A-Za-z0-9_-]+)/);
     if (match) return match[1];
     const params = new URLSearchParams(location.search);
     return normalizeSessionId(params.get("conversation_id") || params.get("session_id"));
