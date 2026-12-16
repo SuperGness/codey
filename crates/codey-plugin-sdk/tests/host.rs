@@ -483,6 +483,108 @@ async fn complete_native_plugin_lifecycle() {
     host::set_enabled(PLUGIN_ID, true).unwrap();
     host::set_enabled(PLUGIN_ID, false).unwrap();
     host::set_enabled(PLUGIN_ID, true).unwrap();
+
+    // 1) 路由发布失败但旧配置实例回滚成功：恢复原配置、重绑旧路由且状态保持 enabled（不误标为 error）。
+    let before_route_fail = host::get_config_file(PLUGIN_ID).unwrap();
+    let rollback_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let fail_first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let events_for_handler = std::sync::Arc::clone(&rollback_events);
+    let fail_for_handler = std::sync::Arc::clone(&fail_first);
+    host::set_route_handler(std::sync::Arc::new(move |_id, change| match change {
+        host::RouteChange::ValidateUpsert { .. } => Ok(None),
+        host::RouteChange::Upsert { rebind_transport, .. } => {
+            if fail_for_handler.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                events_for_handler.lock().unwrap().push("upsert_fail".into());
+                Err("simulated route publish failure".into())
+            } else {
+                events_for_handler
+                    .lock()
+                    .unwrap()
+                    .push(format!("upsert_rollback:{rebind_transport}"));
+                Ok(Some("fixture-route".into()))
+            }
+        }
+        host::RouteChange::Release => {
+            events_for_handler.lock().unwrap().push("release".into());
+            Ok(None)
+        }
+    }));
+    let save_err = host::save_config_file(
+        PLUGIN_ID,
+        "{\"value\":\"route-fail-edit\"}",
+        &before_route_fail.sha256,
+    )
+    .err()
+    .unwrap();
+    assert!(save_err.contains("simulated route publish failure"));
+    assert_eq!(
+        fs::read_to_string(&before_route_fail.path).unwrap(),
+        before_route_fail.content
+    );
+    assert_eq!(
+        host::invoke(PLUGIN_ID, "ping", json!(null)).unwrap()["value"],
+        "recovered"
+    );
+    let list_after_rollback = host::list().unwrap();
+    assert_eq!(list_after_rollback.plugins[0].status, "enabled");
+    assert!(list_after_rollback.plugins[0].enabled);
+    assert!(list_after_rollback.plugins[0].last_error.is_none());
+    assert_eq!(
+        *rollback_events.lock().unwrap(),
+        vec!["upsert_fail".to_string(), "upsert_rollback:true".to_string()]
+    );
+
+    // 2) 路由发布失败且旧实例回滚加载也失败：停用插件、记录错误并释放旧路由。
+    let plugin_log_path = plugin_dir.join("logs/plugin.log");
+    let parked_log_path = plugin_dir.join("logs/plugin.log.parked");
+    let before_double_fail = host::get_config_file(PLUGIN_ID).unwrap();
+    let double_fail_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let events_for_double = std::sync::Arc::clone(&double_fail_events);
+    let log_for_double = plugin_log_path.clone();
+    let parked_for_double = parked_log_path.clone();
+    host::set_route_handler(std::sync::Arc::new(move |_id, change| match change {
+        host::RouteChange::ValidateUpsert { .. } => Ok(None),
+        host::RouteChange::Upsert { .. } => {
+            events_for_double.lock().unwrap().push("upsert_fail".into());
+            // 将 plugin.log 临时替换为目录，使 HeaderPlugin::create 的 context.log 确定性失败。
+            if log_for_double.is_file() {
+                fs::rename(&log_for_double, &parked_for_double).unwrap();
+                fs::create_dir(&log_for_double).unwrap();
+            }
+            Err("route failed and rollback broken".into())
+        }
+        host::RouteChange::Release => {
+            events_for_double.lock().unwrap().push("release".into());
+            Ok(None)
+        }
+    }));
+    let double_err = host::save_config_file(
+        PLUGIN_ID,
+        "{\"value\":\"double-fail-edit\"}",
+        &before_double_fail.sha256,
+    )
+    .err()
+    .unwrap();
+    assert!(double_err.contains("route failed and rollback broken"));
+    let list_after_double_fail = host::list().unwrap();
+    assert!(!list_after_double_fail.plugins[0].enabled);
+    assert_eq!(list_after_double_fail.plugins[0].status, "error");
+    assert_eq!(
+        *double_fail_events.lock().unwrap(),
+        vec!["upsert_fail".to_string(), "release".to_string()]
+    );
+    // 恢复 plugin.log 并重新启用，保持后续重启断言的前置条件不变。
+    fs::remove_dir(&plugin_log_path).unwrap();
+    fs::rename(&parked_log_path, &plugin_log_path).unwrap();
+    host::set_route_handler(std::sync::Arc::new(|_id, change| {
+        if matches!(change, host::RouteChange::Upsert { .. }) {
+            Ok(Some("fixture-route".into()))
+        } else {
+            Ok(None)
+        }
+    }));
+    host::set_enabled(PLUGIN_ID, true).unwrap();
+
     host::shutdown();
     assert!(!LifecycleRequest::new(json!({}), None).is_active());
     assert!(host::invoke(PLUGIN_ID, "ping", json!(null)).is_err());

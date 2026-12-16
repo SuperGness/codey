@@ -2273,6 +2273,7 @@ fn apply_plugin_route_change(
     };
     *state.config.blocking_write() = stored.clone();
     if rebind_transport
+        && state.runtime_handle.is_none()
         && let Ok(guard) = state.runtime.try_lock()
         && let Some(runtime) = guard.as_ref()
     {

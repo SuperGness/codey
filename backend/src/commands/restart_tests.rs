@@ -1698,3 +1698,111 @@ async fn single_official_launch_allows_third_party_misc_model_after_catalog_hot_
         "单官方启动后热加载第三方目录时，设置第三方杂事模型不应误报需要重启"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_transport_spec_change_defers_router_sync_for_rollback_when_worker_active() {
+    let temp = tempfile::tempdir().unwrap();
+    let plugin_id = "test.transport.rollback";
+    let spec_v1 = crate::codey_plugins::PluginRouteSpec {
+        name: "插件传输".into(),
+        base_url: "https://plugin-v1.example/v1".into(),
+        upstream_protocol: crate::config::UPSTREAM_PROTOCOL_OPENAI_RESPONSES.into(),
+        models: vec!["m1".into()],
+        model_reasoning_efforts: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        short_name: String::new(),
+        transport: Some(
+            serde_json::from_value(json!({"accountEmail": "v1@example.com"})).unwrap(),
+        ),
+    };
+    let mut spec_v2 = spec_v1.clone();
+    spec_v2.base_url = "https://plugin-v2.example/v1".into();
+    spec_v2.models = vec!["m1".into(), "m2".into()];
+
+    let mut config = CodeyConfig {
+        local_router_enabled: true,
+        ..CodeyConfig::default()
+    };
+    let route_id = crate::plugin_routes::upsert(&mut config, plugin_id, spec_v1.clone(), true)
+        .unwrap()
+        .expect("route registered");
+    let provider_id = config
+        .profiles
+        .iter()
+        .find(|profile| profile.id == route_id)
+        .unwrap()
+        .provider_id()
+        .to_string();
+
+    let gen1 = crate::codey_plugins::lifecycle::TestPlugin::new(plugin_id, |_, _| Ok(json!({})));
+    let router = crate::codey_plugins::transport::with_test_transport(
+        plugin_id,
+        gen1,
+        crate::local_router::LocalRouter::start(&config),
+    )
+    .await
+    .unwrap();
+    let snapshot_handle = Arc::clone(&router.snapshot);
+    let runtime = Arc::new(CodeyRuntime::for_model_delivery_test(
+        config.clone(),
+        "",
+        Some(router),
+    ));
+    let store = crate::config::ConfigStore::new(temp.path().join("config.json"));
+    let state = Arc::new(AppState {
+        store,
+        config: tokio::sync::RwLock::new(config.clone()),
+        runtime: tokio::sync::Mutex::new(Some(Arc::clone(&runtime))),
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        ..Default::default()
+    });
+
+    // 占住生命周期锁暂停后台 config_apply worker，确认规格变更时 apply_plugin_route_change
+    // 不会提前覆写 LocalRouter（保留 v1 快照供 hot_reload_runtime_models 失败时回滚）。
+    let lifecycle_guard = state.runtime_operation.lock().await;
+    let gen2 = crate::codey_plugins::lifecycle::TestPlugin::new(plugin_id, |_, _| Ok(json!({})));
+    crate::codey_plugins::transport::with_test_transport(plugin_id, gen2, async {
+        let (_, changed) = tokio::task::block_in_place(|| {
+            apply_plugin_route_change(
+                &state,
+                plugin_id,
+                crate::codey_plugins::RouteChange::Upsert {
+                    spec: Box::new(spec_v2.clone()),
+                    create_if_missing: false,
+                    rebind_transport: true,
+                },
+            )
+        })
+        .unwrap();
+        assert!(changed);
+    })
+    .await;
+    assert_eq!(
+        snapshot_handle.read().unwrap().routes[&provider_id]
+            .upstream_url
+            .as_deref(),
+        Ok("https://plugin-v1.example/v1/responses"),
+        "存在后台 worker 时不得提前覆盖 LocalRouter，必须保留旧快照供失败回滚"
+    );
+
+    // 模拟渲染器不可达（空 websocket_url），释放锁后后台应用失败并应把 LocalRouter 回滚回 v1。
+    drop(lifecycle_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let status = crate::commands::config_apply::status(&state);
+            if status["status"] != "pending" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        snapshot_handle.read().unwrap().routes[&provider_id]
+            .upstream_url
+            .as_deref(),
+        Ok("https://plugin-v1.example/v1/responses"),
+        "渲染器刷新失败后必须回滚到变更前的 v1 路由快照"
+    );
+}

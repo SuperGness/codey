@@ -791,39 +791,62 @@ pub fn save_config_file(
         && let Err(error) = publish_enabled_route(id, spec, create_if_missing, has_transport)
     {
         // 线路发布失败时恢复原配置文件并尽可能重新拉起旧配置实例，避免半提交状态。
-        let mut rollback_native = Native::load(
-            &prepared.library_path,
-            previous_config.clone(),
-            prepared.context.clone(),
-        )
-        .ok();
+        let stopping = manager().is_ok_and(|guard| guard.stopping);
+        let mut rollback_native = if stopping {
+            None
+        } else {
+            Native::load(
+                &prepared.library_path,
+                previous_config.clone(),
+                prepared.context.clone(),
+            )
+            .ok()
+        };
         let rollback_route = rollback_native.as_mut().and_then(|native| {
             provider::describe_if_declared(&prepared.manifest, native)
                 .ok()
                 .flatten()
         });
-        let failed_active = if let Ok(mut guard) = manager() {
-            let _ = guard.restore_config_file_content(id, &previous_content);
-            let removed = guard.live.remove(id);
-            if let Some(restored_native) = rollback_native {
-                let mut rollback_prepared = prepared;
-                rollback_prepared.config = previous_config;
-                if let Err((restored_native, _)) =
-                    guard.publish_prepared(&rollback_prepared, restored_native)
-                {
-                    drop(restored_native);
+        let (failed_active, unpublished_native, restored_ok, was_stopping) =
+            if let Ok(mut guard) = manager() {
+                let _ = guard.restore_config_file_content(id, &previous_content);
+                let removed = guard.live.remove(id);
+                let mut unpublished = None;
+                let mut restored_ok = false;
+                let was_stopping = guard.stopping;
+                if was_stopping {
+                    unpublished = rollback_native;
+                } else if let Some(restored_native) = rollback_native {
+                    let mut rollback_prepared = prepared;
+                    rollback_prepared.config = previous_config;
+                    match guard.publish_prepared(&rollback_prepared, restored_native) {
+                        Ok(()) => restored_ok = true,
+                        Err((rejected, _)) => unpublished = Some(rejected),
+                    }
                 }
-            }
-            guard.update_fast_path();
-            guard.note_enable_failure(id, &error);
-            removed
-        } else {
-            drop(rollback_native);
-            None
-        };
+                if !restored_ok && !was_stopping {
+                    let mut state = guard.state.clone();
+                    if let Some(record) = state.plugins.get_mut(id) {
+                        record.enabled = false;
+                        record.route_profile_id = None;
+                        record.load_error = Some(error.clone());
+                    }
+                    let _ = guard.commit(state);
+                    guard.note_enable_failure(id, &error);
+                }
+                guard.update_fast_path();
+                (removed, unpublished, restored_ok, was_stopping)
+            } else {
+                (None, rollback_native, false, stopping)
+            };
         drop(failed_active);
-        if has_transport && let Some(prev_spec) = rollback_route {
-            let _ = provider::publish_route_with_rebind(id, prev_spec, false, true);
+        drop(unpublished_native);
+        if restored_ok {
+            if let Some(prev_spec) = rollback_route {
+                let _ = provider::publish_route_with_rebind(id, prev_spec, false, has_transport);
+            }
+        } else if !was_stopping {
+            let _ = provider::release_route(id);
         }
         if let Ok(mut guard) = manager() {
             reservation.release(&mut guard);
