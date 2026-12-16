@@ -84,7 +84,9 @@ const tierResolver = [
 test("rspack service tier tools compare native policies without filtering catalog callers", async () => {
   const { logs, patch } = await installPatch();
   const access = patch(tierAccess);
-  const resolver = patch(tierResolver) ?? tierResolver;
+  const resolver = patch(tierResolver);
+  assert.ok(access, "the shared access check should be patched independently");
+  assert.ok(resolver, "the thread resolver should be patched independently");
   const api = Function(`${access};return {u:s,P:l,W:i}`)();
   const resolve = Function(`${resolver};return resolve`)();
   // "vip" matches by name but its ID falls back to the Fast flag. With only
@@ -118,7 +120,8 @@ test("rspack service tier tools compare native policies without filtering catalo
 });
 
 const tierHook = (call, fields) => [
-  'function U(c,g,r,n){let a,u,{data:m,isPending:b,isLoadingError:x,refetch:f}=n(),k=g&&!b&&x?f:void 0;',
+  'function U(c,g,r,n,_){let a,u,{data:m,isPending:p,isLoadingError:x,refetch:f}=n(),',
+  'b=!!_?.isLoading||g&&p,k=g&&!b&&x?f:void 0;',
   `c[3]!==m||c[4]!==b||c[5]!==g?(a=g&&!b&&null!=m?${call}:null,c[3]=m,c[4]=b,c[5]=g,c[6]=a):a=c[6];`,
   'let y=a;return c[7]!==b||c[8]!==y||c[9]!==k?',
   `(u={serviceTierAccess:y,isLoading:b${fields}},c[7]=b,c[8]=y,c[9]=k,c[10]=u):u=c[10],u}`,
@@ -135,19 +138,30 @@ test("rspack service tier menu keeps catalog controls and cached loading/retry s
     assert.equal(patch(patched), null);
     const hook = Function(`${patched};return U`)();
     const cache = [], refetch = () => {};
-    function render(eligible, query) {
-      const run = () => hook(cache, eligible, { W6: value => value }, () => ({ refetch, ...query }));
+    function render(eligible, query, account) {
+      const run = () => hook(cache, eligible, { W6: value => value }, () => ({ refetch, ...query }), account);
       const result = run();
       assert.equal(run(), result, "unchanged renders reuse the compiler cache");
       assert.deepEqual(result.serviceTierAccess, { fast: true, ultrafast: true });
-      assert.equal(result.isLoading, query.isPending);
       return result;
     }
-    assert.equal(render(true, { isPending: true }).retry, undefined);
+    // An account can still be loading after its query settles. A disabled
+    // query on an API key can stay pending without blocking the menu.
+    const loading = render(true, { isPending: false, isLoadingError: true }, { isLoading: true });
+    assert.equal(loading.isLoading, true);
+    assert.equal(loading.retry, undefined);
+    const pending = render(true, { isPending: true });
+    assert.equal(pending.isLoading, true);
+    assert.equal(pending.retry, undefined);
     const failed = render(true, { isPending: false, isLoadingError: true });
+    assert.equal(failed.isLoading, false);
     assert.equal(failed.retry, fields ? refetch : undefined);
-    assert.equal(render(true, { isPending: false, data: { fast: false, ultrafast: false } }).retry, undefined);
-    render(false, { isPending: false, data: null }); // API key
+    const ready = render(true, { isPending: false, data: { fast: false, ultrafast: false } });
+    assert.equal(ready.isLoading, false);
+    assert.equal(ready.retry, undefined);
+    for (const isPending of [true, false]) {
+      assert.equal(render(false, { isPending, data: null }).isLoading, false);
+    }
   }
   assert.deepEqual(logs, []);
 });
@@ -156,10 +170,11 @@ test("rspack service tier gates skip ambiguous or drifted chunks and log once", 
   const { logs, patch } = await installPatch();
   const hook = tierHook("r.W6(m)", ",retry:k");
   // A sibling gate can admit a chunk even if it lacks the menu query anchor.
-  const unrelated = hook.replace("isPending:b", "isFetching:b");
+  const unrelated = hook.replace("isPending:p", "isFetching:p");
   assert.equal(patch(tierAccess + unrelated), patch(tierAccess) + unrelated);
   assert.deepEqual(logs, []);
   for (const source of [
+    tierAccess + tierAccess, tierAccess.replace("l(e);", "l(t);"),
     tierResolver + tierResolver, tierResolver.replace("!l.u", "!l.other"),
     hook + hook, hook.replace("r.W6(m)", "r.W6(other)"),
     hook.replace("isLoading:b", "isLoading:x"),
