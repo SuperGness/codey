@@ -102,6 +102,7 @@
     "git-live-query-failed",
     "isWaitingForFallback:",
     "defaultModel?.defaultReasoningEffort??\"medium\"",
+    "sidebarElectron.workspaceOptions",
   ];
   const rendererGateFailureExcerpts = (source) => {
     const excerpts = [];
@@ -274,7 +275,8 @@
     { "allOf": ["\"transcript.flushMeasuredHeights\"", "case\"latest-turn-follow-content\":", "new ResizeObserver("] },
     { "allOf": ["\"subscribe-live-query\"", "\"git-live-query-failed\"", "\"git-live-query-updated\""] },
     { "allOf": ["isWaitingForFallback:", "catalogDefaultModel:", "catalogModels:"] },
-    { "allOf": ["defaultModel?.defaultReasoningEffort??\"medium\"", "supportedReasoningEfforts?.map(", "userSavedReasoningEffort:"] }
+    { "allOf": ["defaultModel?.defaultReasoningEffort??\"medium\"", "supportedReasoningEfforts?.map(", "userSavedReasoningEffort:"] },
+    { "allOf": ["\"sidebarElectron.workspaceOptions\"", "\"sidebarElectron.remoteProjectOptions\"", "workspaceRootLabels:"] }
   ]/*end-codey-renderer-patch-rules*/;
   const jsRendererPatchRules = rendererPatchRules.filter((rule) => rule.kind !== "css");
   const hostedTurnCall = "(globalThis.__codeyModelWhitelistPatch?.hostedTurnCall??((t,m,...a)=>t[m](...a)))";
@@ -833,41 +835,64 @@
       );
     }
     if (
-      !source.includes("/*codey-git-live-query-storm-guard*/")
-      && source.includes("\"subscribe-live-query\"")
+      source.includes("\"subscribe-live-query\"")
       && source.includes("\"git-live-query-failed\"")
       && source.includes("\"git-live-query-updated\"")
     ) {
       // 外部删除已挂载 Git worktree/目录时，subscribe-live-query 与 git-live-query-failed 会以 1s 与高频 fetch
       // 死循环刷出上万条 spawn_failed 报错；引入连续失败指数退避并在连续失败时失效对应 root 的 git metadata（#67317）。
+      if (!patched.includes("/*codey-git-live-query-updated*/")) {
+        patched = replaceUniqueRendererGate(
+          patched,
+          /(subscribe\("git-live-query-updated",(?<ev>[$A-Z_a-z][$\w]*)=>\{let (?<subEntry>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\.get\(\k<ev>\.subscriptionId\);if\(null!=\k<subEntry>&&\k<subEntry>\.metadata\.query\.method===\k<ev>\.method&&!\(\k<ev>\.generation<\k<subEntry>\.generation\)\)\{)/g,
+          (...args) => {
+            const [, prefix] = args;
+            const { subEntry } = args.at(-1);
+            return `${prefix}/*codey-git-live-query-updated*/${subEntry}.__codeyGitFailures=0;`;
+          },
+          "git live query updated reset failures",
+        );
+      }
+      if (!patched.includes("/*codey-git-live-query-storm-guard*/")) {
+        patched = replaceUniqueRendererGate(
+          patched,
+          /(?<head>function [$A-Z_a-z][$\w]*\((?<err>[$A-Z_a-z][$\w]*)\)\{if\((?<abort>[$A-Z_a-z][$\w]*)\.signal\.aborted\|\|(?<entry>[$A-Z_a-z][$\w]*)\.abortController!==\k<abort>\|\|[$A-Z_a-z][$\w]*\.get\([$A-Z_a-z][$\w]*\)!==\k<entry>\|\|null!=\k<entry>\.retryTimer\)return;let (?<isDisc>[$A-Z_a-z][$\w]*)=(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\(\k<err>\);)(?<bodyHead>\k<entry>\.retryTimer=setTimeout\(\(\)=>\{[\s\S]{0,360}?\},)\k<isDisc>\?(?<discMs>[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*):1e3\),\k<isDisc>&&"review-summary"!==\k<entry>\.metadata\.query\.method\?(?<idleFn>[$A-Z_a-z][$\w]*)\(\k<entry>\):(?<inv>(?<qc>[$A-Z_a-z][$\w]*)\.invalidateQueries\(\{exact:!0,queryKey:\k<entry>\.query\.queryKey\}\))(?<tail>\}\k<entry>\.abortController=\k<abort>,)/g,
+          (...args) => {
+            const { head, entry, isDisc, bodyHead, discMs, idleFn, inv, qc, tail } = args.at(-1);
+            return `${head}/*codey-git-live-query-storm-guard*/let __cf=${isDisc}?0:(${entry}.__codeyGitFailures=(${entry}.__codeyGitFailures??0)+1);${bodyHead}${isDisc}?${discMs}:Math.min(6e4,1e3*2**Math.min(6,__cf-1))),${isDisc}?("review-summary"!==${entry}.metadata.query.method?${idleFn}(${entry}):${inv}):(__cf>=2?(2===__cf&&${qc}.invalidateQueries({queryKey:["git","metadata",${entry}.metadata.hostConfig.id],predicate:__q=>__q.state.data?.root===${entry}.metadata.root}),"review-summary"!==${entry}.metadata.query.method&&${idleFn}(${entry})):${inv})${tail}${entry}.__codeyQc=${qc},`;
+          },
+          "git live query retry backoff",
+        );
+      }
+      if (!patched.includes("/*codey-git-live-query-failed*/")) {
+        patched = replaceUniqueRendererGate(
+          patched,
+          /(subscribe\("git-live-query-failed",(?<fev>[$A-Z_a-z][$\w]*)=>\{let (?<fEntry>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\.get\(\k<fev>\.subscriptionId\);if\(null==\k<fEntry>\|\|\k<fev>\.generation<\k<fEntry>\.generation\)return;\k<fEntry>\.generation=\k<fev>\.generation,"complete"!==\k<fEntry>\.phase&&\(\k<fEntry>\.phase="failed"\);let\{query:(?<fQuery>[$A-Z_a-z][$\w]*)\}=\k<fEntry>;)(?=if\(\k<fQuery>\.invalidate\(\),!\k<fQuery>\.isActive\(\)\|\|\k<fQuery>\.isStatic\(\)\)return;let [$A-Z_a-z][$\w]*=\k<fQuery>\.fetch\()/g,
+          (...args) => {
+            const [, prefix] = args;
+            const { fEntry, fQuery } = args.at(-1);
+            return `${prefix}/*codey-git-live-query-failed*/let __cf=${fEntry}.__codeyGitFailures=(${fEntry}.__codeyGitFailures??0)+1;if(__cf>1){2===__cf&&${fEntry}.__codeyQc?.invalidateQueries({queryKey:["git","metadata",${fEntry}.metadata.hostConfig.id],predicate:__q=>__q.state.data?.root===${fEntry}.metadata.root});${fQuery}.invalidate();return}`;
+          },
+          "git live query failed storm guard",
+        );
+      }
+    }
+    if (
+      !patched.includes("/*codey-sidebar-project-label*/")
+      && source.includes("\"sidebarElectron.workspaceOptions\"")
+      && source.includes("\"sidebarElectron.remoteProjectOptions\"")
+      && source.includes("workspaceRootLabels:")
+    ) {
+      // 多个本地项目共用同一目录或重命名后，侧栏项目菜单与移除/归档确认弹窗若先读按路径索引的
+      // workspaceRootLabels 会误显示其他项目名称；改为优先取项目自身 label（#68415）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(subscribe\("git-live-query-updated",(?<ev>[$A-Z_a-z][$\w]*)=>\{let (?<subEntry>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\.get\(\k<ev>\.subscriptionId\);if\(null!=\k<subEntry>&&\k<subEntry>\.metadata\.query\.method===\k<ev>\.method&&!\(\k<ev>\.generation<\k<subEntry>\.generation\)\)\{)/g,
+        /(?<head>"remote"===(?<proj>[$A-Z_a-z][$\w]*)\.projectKind\?\k<proj>\.label\|\|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\(\k<proj>\.path\):)null!=\k<proj>\.path&&(?<labels>[$A-Z_a-z][$\w]*)\[\k<proj>\.path\]\?\.trim\(\)\|\|\k<proj>\.label\|\|\k<proj>\.projectId/g,
         (...args) => {
-          const [, prefix] = args;
-          const { subEntry } = args.at(-1);
-          return `${prefix}${subEntry}.__codeyGitFailures=0;`;
+          const { head, proj, labels } = args.at(-1);
+          return `${head}/*codey-sidebar-project-label*/(${proj}.label?.trim()||(null!=${proj}.path?${labels}[${proj}.path]?.trim():void 0)||${proj}.label||${proj}.projectId)`;
         },
-        "git live query updated reset failures",
-      );
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(?<head>function (?<failFn>[$A-Z_a-z][$\w]*)\((?<err>[$A-Z_a-z][$\w]*)\)\{if\((?<abort>[$A-Z_a-z][$\w]*)\.signal\.aborted\|\|(?<entry>[$A-Z_a-z][$\w]*)\.abortController!==\k<abort>\|\|(?<byHash>[$A-Z_a-z][$\w]*)\.get\((?<hash>[$A-Z_a-z][$\w]*)\)!==\k<entry>\|\|null!=\k<entry>\.retryTimer\)return;let (?<isDisc>[$A-Z_a-z][$\w]*)=(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\(\k<err>\);)(?<bodyHead>\k<entry>\.retryTimer=setTimeout\(\(\)=>\{[\s\S]{0,360}?\},)\k<isDisc>\?(?<discMs>[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*):1e3\),\k<isDisc>&&"review-summary"!==\k<entry>\.metadata\.query\.method\?(?<idleFn>[$A-Z_a-z][$\w]*)\(\k<entry>\):(?<inv>(?<qc>[$A-Z_a-z][$\w]*)\.invalidateQueries\(\{exact:!0,queryKey:\k<entry>\.query\.queryKey\}\))(?<tail>\}\k<entry>\.abortController=\k<abort>,)(?<reqCall>[$A-Z_a-z][$\w]*\.request\(\{method:"subscribe-live-query"[\s\S]{0,480}?\}\))\.catch\(\k<failFn>\)/g,
-        (...args) => {
-          const { head, failFn, entry, isDisc, bodyHead, discMs, idleFn, inv, qc, tail, reqCall } = args.at(-1);
-          return `${head}/*codey-git-live-query-storm-guard*/let __cf=${isDisc}?0:(${entry}.__codeyGitFailures=(${entry}.__codeyGitFailures??0)+1);${bodyHead}${isDisc}?${discMs}:Math.min(6e4,1e3*2**Math.min(6,__cf-1))),${isDisc}?("review-summary"!==${entry}.metadata.query.method?${idleFn}(${entry}):${inv}):(__cf>=2?(2===__cf&&${qc}.invalidateQueries({queryKey:["git","metadata",${entry}.metadata.hostConfig.id],predicate:__q=>__q.state.data?.root===${entry}.metadata.root}),"review-summary"!==${entry}.metadata.query.method&&${idleFn}(${entry})):${inv})${tail}${entry}.__codeyQc=${qc},${reqCall}.then(__v=>(${entry}.__codeyGitFailures=0,__v),${failFn})`;
-        },
-        "git live query retry backoff",
-      );
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(subscribe\("git-live-query-failed",(?<fev>[$A-Z_a-z][$\w]*)=>\{let (?<fEntry>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\.get\(\k<fev>\.subscriptionId\);if\(null==\k<fEntry>\|\|\k<fev>\.generation<\k<fEntry>\.generation\)return;\k<fEntry>\.generation=\k<fev>\.generation,"complete"!==\k<fEntry>\.phase&&\(\k<fEntry>\.phase="failed"\);let\{query:(?<fQuery>[$A-Z_a-z][$\w]*)\}=\k<fEntry>;)(?=if\(\k<fQuery>\.invalidate\(\),!\k<fQuery>\.isActive\(\)\|\|\k<fQuery>\.isStatic\(\)\)return;let [$A-Z_a-z][$\w]*=\k<fQuery>\.fetch\()/g,
-        (...args) => {
-          const [, prefix] = args;
-          const { fEntry, fQuery } = args.at(-1);
-          return `${prefix}let __cf=${fEntry}.__codeyGitFailures=(${fEntry}.__codeyGitFailures??0)+1;if(__cf>1){2===__cf&&${fEntry}.__codeyQc?.invalidateQueries({queryKey:["git","metadata",${fEntry}.metadata.hostConfig.id],predicate:__q=>__q.state.data?.root===${fEntry}.metadata.root});${fQuery}.invalidate();return}`;
-        },
-        "git live query failed storm guard",
+        "sidebar project actions label",
       );
     }
     return patched;

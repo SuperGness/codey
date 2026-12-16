@@ -1634,13 +1634,15 @@ test("rspack Git live-query storm guard applies exponential backoff and invalida
     "function S(t,r){",
     "let a=new AbortController;",
     'function s(s){if(a.signal.aborted||r.abortController!==a||n.get(t)!==r||null!=r.retryTimer)return;let o=(0,i.dx0)(s);r.retryTimer=setTimeout(()=>{r.retryTimer=null,n.get(t)===r&&(c.delete(r.subscriptionId),r.subscriptionId=`${t}:next`,r.generation=0,r.phase="idle",c.set(r.subscriptionId,r),S(t,r))},o?i.Nr6:1e3),o&&"review-summary"!==r.metadata.query.method?T(r):e.invalidateQueries({exact:!0,queryKey:r.query.queryKey})}',
-    'r.abortController=a,o.request({method:"subscribe-live-query"}).catch(s)}',
+    'r.abortController=a,"idle"===r.query.state.fetchStatus&&r.query.setState({fetchMeta:d,fetchStatus:"fetching"}),o.request({method:"subscribe-live-query"}).then(()=>s(),s)}',
     'o.subscribe("git-live-query-updated",t=>{let n=c.get(t.subscriptionId);if(null!=n&&n.metadata.query.method===t.method&&!(t.generation<n.generation)){n.phase=t.phase}});',
     'o.subscribe("git-live-query-failed",e=>{let t=c.get(e.subscriptionId);if(null==t||e.generation<t.generation)return;t.generation=e.generation,"complete"!==t.phase&&(t.phase="failed");let{query:n}=t;if(n.invalidate(),!n.isActive()||n.isStatic())return;let r=n.fetch(void 0,{cancelRefetch:!0});return r});',
     "return{n,c,S}}",
   ].join("");
   const patched = patch(source, url);
+  assert.ok(patched?.includes("/*codey-git-live-query-updated*/"));
   assert.ok(patched?.includes("/*codey-git-live-query-storm-guard*/"));
+  assert.ok(patched?.includes("/*codey-git-live-query-failed*/"));
   assert.equal(patch(patched, url), null, "#67317 Git live-query patch is idempotent");
   new vm.Script(patched);
 
@@ -1669,6 +1671,8 @@ test("rspack Git live-query storm guard applies exponential backoff and invalida
     metadata: { hostConfig: { id: "local" }, root: "/deleted/worktree", query: { method: "status-summary" } },
     query: {
       queryKey: ["git", "status-summary", "/deleted/worktree"],
+      state: { fetchStatus: "idle" },
+      setState: () => {},
       invalidate: () => { queryInvalidates += 1; },
       isActive: () => true,
       isStatic: () => false,
@@ -1710,6 +1714,71 @@ test("rspack Git live-query storm guard applies exponential backoff and invalida
   assert.equal(queryInvalidates, 2);
   assert.equal(invalidations.length, 3, "second consecutive git-live-query-failed invalidates git metadata root via stored QueryClient");
   assert.deepEqual(logs, []);
+
+  // Partial sub-gate drift stays idempotent across passes instead of duplicating sibling gates.
+  const drifted = source.replace("1e3),", "2e3),");
+  const partial = patch(drifted, "app://-/assets/async/448563.deadbeef1234.js");
+  assert.ok(partial?.includes("/*codey-git-live-query-updated*/"));
+  assert.ok(partial?.includes("/*codey-git-live-query-failed*/"));
+  assert.equal(
+    patch(partial, "app://-/assets/async/448563.deadbeef1234.js"),
+    null,
+    "partial #67317 drift must remain idempotent on subsequent passes",
+  );
+});
+
+test("rspack sidebar project actions label prioritizes project.label over shared workspaceRootLabels (#68415)", async () => {
+  const { logs, patch } = await installPatch();
+  const url = "app://-/assets/async/832345.d5b6982085.js";
+  const source = [
+    "function resolveProjectActionsLabel(e,pO){",
+    "let{project:g,workspaceRootLabels:v}=e;",
+    'let t="remote"===g.projectKind?g.label||pO.O(g.path):null!=g.path&&v[g.path]?.trim()||g.label||g.projectId;',
+    'let a="local"===g.projectKind?"sidebarElectron.workspaceOptions":"sidebarElectron.remoteProjectOptions";',
+    "return{label:t,ariaId:a,workspaceRootLabels:v}}",
+  ].join("");
+  const patched = patch(source, url);
+  assert.ok(patched?.includes("/*codey-sidebar-project-label*/"));
+  assert.equal(patch(patched, url), null, "#68415 sidebar project actions label patch is idempotent");
+  assert.deepEqual(logs, []);
+  new vm.Script(patched);
+
+  const resolveProjectActionsLabel = Function(`${patched};return resolveProjectActionsLabel`)();
+  const pO = { O: (p) => String(p).split("/").at(-1) };
+  const sharedLabels = { "/shared/repo": "Project A" };
+
+  assert.equal(
+    resolveProjectActionsLabel(
+      { project: { projectKind: "local", projectId: "p-b", path: "/shared/repo", label: "Project B" }, workspaceRootLabels: sharedLabels },
+      pO,
+    ).label,
+    "Project B",
+    "local project uses its own label instead of another project's workspaceRootLabels entry",
+  );
+  assert.equal(
+    resolveProjectActionsLabel(
+      { project: { projectKind: "local", projectId: "p-blank", path: "/shared/repo", label: "   " }, workspaceRootLabels: sharedLabels },
+      pO,
+    ).label,
+    "Project A",
+    "blank local label falls back to workspaceRootLabels[path]",
+  );
+  assert.equal(
+    resolveProjectActionsLabel(
+      { project: { projectKind: "local", projectId: "p-id", path: "/other/repo", label: "" }, workspaceRootLabels: sharedLabels },
+      pO,
+    ).label,
+    "p-id",
+    "missing label and workspaceRootLabels falls back to projectId",
+  );
+  assert.equal(
+    resolveProjectActionsLabel(
+      { project: { projectKind: "remote", projectId: "r-1", path: "/srv/app", label: "" }, workspaceRootLabels: sharedLabels },
+      pO,
+    ).label,
+    "app",
+    "remote project keeps basename fallback unchanged",
+  );
 });
 
 test("startup_player mounts custom video on restoreLastRoute primary URLs and skips auxiliary windows", async () => {
@@ -2115,7 +2184,7 @@ test("rspack 26.1212 review regressions: null modelSettings, non-Z clamp key, Gi
   );
 
   // 3) Git storm guard: isDisc===true on review-summary preserves native branch and never increments failures;
-  //    resolving subscribe-live-query resets __codeyGitFailures back to 0.
+  //    subsequent git-live-query-updated resets __codeyGitFailures back to 0.
   const gitUrl = "app://-/assets/async/448563.52dbe3f1e8.js";
   const gitSource = [
     "function createGitLive(e,o,i,T){",
@@ -2123,7 +2192,7 @@ test("rspack 26.1212 review regressions: null modelSettings, non-Z clamp key, Gi
     "function S(t,r){",
     "let a=new AbortController;",
     'function s(s){if(a.signal.aborted||r.abortController!==a||n.get(t)!==r||null!=r.retryTimer)return;let o=(0,i.dx0)(s);r.retryTimer=setTimeout(()=>{r.retryTimer=null,n.get(t)===r&&(c.delete(r.subscriptionId),r.subscriptionId=`${t}:next`,r.generation=0,r.phase="idle",c.set(r.subscriptionId,r),S(t,r))},o?i.Nr6:1e3),o&&"review-summary"!==r.metadata.query.method?T(r):e.invalidateQueries({exact:!0,queryKey:r.query.queryKey})}',
-    'r.abortController=a,o.request({method:"subscribe-live-query"}).catch(s)}',
+    'r.abortController=a,"idle"===r.query.state.fetchStatus&&r.query.setState({fetchMeta:d,fetchStatus:"fetching"}),o.request({method:"subscribe-live-query"}).then(()=>s(),s)}',
     'o.subscribe("git-live-query-updated",t=>{let n=c.get(t.subscriptionId);if(null!=n&&n.metadata.query.method===t.method&&!(t.generation<n.generation)){n.phase=t.phase}});',
     'o.subscribe("git-live-query-failed",e=>{let t=c.get(e.subscriptionId);if(null==t||e.generation<t.generation)return;t.generation=e.generation,"complete"!==t.phase&&(t.phase="failed");let{query:n}=t;if(n.invalidate(),!n.isActive()||n.isStatic())return;let r=n.fetch(void 0,{cancelRefetch:!0});return r});',
     "return{n,c,S}}",
@@ -2132,6 +2201,7 @@ test("rspack 26.1212 review regressions: null modelSettings, non-Z clamp key, Gi
   const timers = [];
   const invalidations = [];
   const idleMarked = [];
+  const gitSubs = new Map();
   let mode = "disconnect";
   const createGitLive = Function("setTimeout", `${patchedGit};return createGitLive`)((fn, ms) => {
     const id = timers.length + 1;
@@ -2143,10 +2213,10 @@ test("rspack 26.1212 review regressions: null modelSettings, non-Z clamp key, Gi
     {
       request: () => (
         mode === "ok"
-          ? Promise.resolve({ ok: true })
+          ? new Promise(() => {})
           : Promise.reject(new Error(mode === "disconnect" ? "worker_disconnected" : "spawn_failed"))
       ),
-      subscribe: () => {},
+      subscribe: (name, fn) => gitSubs.set(name, fn),
     },
     { dx0: (err) => err?.message === "worker_disconnected", Nr6: 500 },
     (entry) => idleMarked.push(entry),
@@ -2157,7 +2227,7 @@ test("rspack 26.1212 review regressions: null modelSettings, non-Z clamp key, Gi
     phase: "idle",
     retryTimer: null,
     metadata: { hostConfig: { id: "local" }, root: "/repo", query: { method: "review-summary" } },
-    query: { queryKey: ["git", "review-summary", "/repo"], invalidate() {}, isActive: () => true, isStatic: () => false, fetch: () => Promise.resolve() },
+    query: { queryKey: ["git", "review-summary", "/repo"], state: { fetchStatus: "idle" }, setState() {}, invalidate() {}, isActive: () => true, isStatic: () => false, fetch: () => Promise.resolve() },
   };
   live.n.set("r1", reviewEntry);
   live.c.set("sub-review", reviewEntry);
@@ -2172,15 +2242,15 @@ test("rspack 26.1212 review regressions: null modelSettings, non-Z clamp key, Gi
     assert.equal(idleMarked.length, 0);
     assert.deepEqual(invalidations.at(-1), { exact: true, queryKey: ["git", "review-summary", "/repo"] });
   }
-  // Real spawn error increments failures, then resolving subscribe-live-query resets __codeyGitFailures to 0.
+  // Real spawn error increments failures, then a healthy git-live-query-updated event resets __codeyGitFailures to 0.
   mode = "spawn";
   timers.at(-1).fn();
   await Promise.resolve();
   assert.equal(reviewEntry.__codeyGitFailures, 1);
   mode = "ok";
   timers.at(-1).fn();
-  await Promise.resolve();
-  assert.equal(reviewEntry.__codeyGitFailures, 0, "resolved subscribe-live-query must reset __codeyGitFailures");
+  gitSubs.get("git-live-query-updated")({ subscriptionId: reviewEntry.subscriptionId, method: "review-summary", generation: 1, phase: "complete" });
+  assert.equal(reviewEntry.__codeyGitFailures, 0, "git-live-query-updated must reset __codeyGitFailures");
 
   // 4) CSS patch: comma-merged browser layout + hover selector only rewrites hover branch; @layer block-start :has() is scoped.
   const mergedCss = "[data-codex-window-type=browser] .row,[data-codex-window-type=browser] .row:hover{color:red}";

@@ -792,6 +792,10 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
             "\"subscribe-live-query\" \"git-live-query-updated\" \"git-live-query-failed\""
         )
     );
+    assert!(!matcher.matches("\"sidebarElectron.workspaceOptions\" workspaceRootLabels:"));
+    assert!(matcher.matches(
+        "\"sidebarElectron.workspaceOptions\" \"sidebarElectron.remoteProjectOptions\" workspaceRootLabels:"
+    ));
 
     // 模型目录规则、#66663 前台会话已读规则及 CSS 模态规则校验。
     assert!(!matcher.matches("includeUltraReasoningEffort: teamCatalog:"));
