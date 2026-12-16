@@ -66,15 +66,7 @@ fn convert_anthropic_message(
     tool_bridge: &ResponsesToolBridge,
     input_tokens: AnthropicInputTokens,
 ) -> Result<Value> {
-    check_context_length_error(message)?;
-    if message.get("type").and_then(Value::as_str) == Some("error") {
-        let detail = message
-            .get("error")
-            .and_then(|error| error.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("未知错误");
-        anyhow::bail!("Anthropic Messages 返回错误：{detail}");
-    }
+    check_upstream_stream_failure(message)?;
     let content = message
         .get("content")
         .and_then(Value::as_array)

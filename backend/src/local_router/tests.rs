@@ -17566,3 +17566,40 @@ async fn sse_tool_invalid_choice_or_name_never_enters_the_main_output() {
         );
     }
 }
+
+#[test]
+fn non_streaming_error_envelope_with_delta_fails_cleanly() {
+    let bridge = ResponsesToolBridge::default();
+    let chat_err = chat_completion_to_responses_body_with_tool_bridge(
+        json!({
+            "error": {"message": "rate limit exceeded", "type": "rate_limit_error"},
+            "choices": [{"delta": {"content": "ignored"}}]
+        }),
+        "gpt-5.4",
+        &bridge,
+    )
+    .unwrap_err();
+    let chat_failure = chat_err
+        .downcast_ref::<UpstreamStreamFailure>()
+        .expect("expected structured UpstreamStreamFailure");
+    assert_eq!(chat_failure.0["error"]["type"], "rate_limit_error");
+    assert_eq!(chat_failure.0["error"]["message"], "rate limit exceeded");
+
+    let anthropic_err = anthropic_message_to_responses_body(
+        &json!({
+            "type": "error",
+            "error": {"type": "overloaded_error", "message": "upstream overloaded"},
+            "delta": {"text": "ignored"}
+        }),
+        "claude-sonnet-4-5",
+    )
+    .unwrap_err();
+    let anthropic_failure = anthropic_err
+        .downcast_ref::<UpstreamStreamFailure>()
+        .expect("expected structured UpstreamStreamFailure");
+    assert_eq!(anthropic_failure.0["error"]["type"], "overloaded_error");
+    assert_eq!(
+        anthropic_failure.0["error"]["message"],
+        "upstream overloaded"
+    );
+}

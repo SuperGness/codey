@@ -11,7 +11,7 @@ pub(crate) fn chat_completion_to_responses_body_with_tool_bridge(
     model: &str,
     tool_bridge: &ResponsesToolBridge,
 ) -> Result<Value> {
-    check_context_length_error(&chat)?;
+    check_upstream_stream_failure(&chat)?;
     let response_id = chat
         .get("id")
         .and_then(Value::as_str)
