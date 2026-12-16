@@ -11177,14 +11177,15 @@ async fn upstream_error_body_read_stops_at_the_total_deadline() {
     let _ = mock.await;
 }
 
-#[tokio::test]
+const ERROR_BODY_TEST_DEADLINE: Duration = Duration::from_millis(500);
+
+#[tokio::test(flavor = "current_thread")]
 async fn non_2xx_error_body_deadline_returns_a_structured_timeout() {
     let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (config, provider_id, model) = router_config(format!(
         "http://{}/v1/responses",
         upstream.local_addr().unwrap()
     ));
-    let (headers_sent, upstream_headers_sent) = oneshot::channel();
     let (stop_drip, drip_stopped) = oneshot::channel::<()>();
     let upstream_task = tokio::spawn(async move {
         let (mut socket, _) = upstream.accept().await.unwrap();
@@ -11195,14 +11196,11 @@ async fn non_2xx_error_body_deadline_returns_a_structured_timeout() {
             )
             .await
             .unwrap();
-        headers_sent.send(()).unwrap();
-        // 每 50 秒写 4 字节:每次读取都远在 90 秒读取空闲期限之内,只有总期限
-        // 能结束这次读取。
         tokio::select! {
             _ = drip_stopped => {}
             _ = async {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(50)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     if socket.write_all(b"4\r\n{\"a\"\r\n").await.is_err() {
                         break;
                     }
@@ -11216,23 +11214,17 @@ async fn non_2xx_error_body_deadline_returns_a_structured_timeout() {
         .post(format!("{}/responses", endpoint.base_url))
         .bearer_auth(&endpoint.token)
         .json(&json!({"model":model_alias(&provider_id, &model),"input":"hello"}));
-    let mut pending = tokio::spawn(async move { request.send().await.unwrap() });
-    upstream_headers_sent.await.unwrap();
-    tokio::time::pause();
-    let settled = tokio::time::timeout(
-        UPSTREAM_RESPONSE_TIMEOUT + Duration::from_secs(60),
-        &mut pending,
-    )
-    .await
-    .expect("非 2xx 错误正文读取必须由总期限结束");
-    tokio::time::resume();
+    TEST_UPSTREAM_RESPONSE_BODY_TIMEOUT.set(ERROR_BODY_TEST_DEADLINE);
+    let response = tokio::time::timeout(Duration::from_secs(10), request.send())
+        .await
+        .expect("非 2xx 错误正文读取必须由总期限结束")
+        .unwrap();
     let _ = stop_drip.send(());
-    let response = settled.expect("请求任务异常退出");
-    // 普通请求的错误正文超时和压缩路径一致,给出结构化 504,下游不会只看到
-    // 连接断开。
     assert_eq!(response.status().as_u16(), 504);
     let value = response.json::<Value>().await.unwrap();
     assert_eq!(value["error"]["code"], "upstream_timeout");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("上游响应超过总时限"), "{message}");
     upstream_task.await.unwrap();
     router.stop().await.unwrap();
 }
@@ -11295,7 +11287,7 @@ async fn compaction_upstream_http_error_releases_the_session_lock() {
     router.stop().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn compaction_error_body_drip_ends_at_the_total_deadline_and_releases_the_session() {
     let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (mut config, provider_id, model) = router_config(format!(
@@ -11303,7 +11295,6 @@ async fn compaction_error_body_drip_ends_at_the_total_deadline_and_releases_the_
         upstream.local_addr().unwrap()
     ));
     config.profiles[0].supports_remote_compaction = true;
-    let (headers_sent, upstream_headers_sent) = oneshot::channel();
     let (stop_drip, drip_stopped) = oneshot::channel::<()>();
     let upstream_task = tokio::spawn(async move {
         let (mut socket, _) = upstream.accept().await.unwrap();
@@ -11314,14 +11305,11 @@ async fn compaction_error_body_drip_ends_at_the_total_deadline_and_releases_the_
             )
             .await
             .unwrap();
-        headers_sent.send(()).unwrap();
-        // 每 50 秒写 4 字节:每次读取都远在 90 秒读取空闲期限之内,只有总期限
-        // 能结束这次读取。
         tokio::select! {
             _ = drip_stopped => {}
             _ = async {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(50)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     if socket.write_all(b"4\r\n{\"a\"\r\n").await.is_err() {
                         break;
                     }
@@ -11348,24 +11336,22 @@ async fn compaction_error_body_drip_ends_at_the_total_deadline_and_releases_the_
         .bearer_auth(&endpoint.token)
         .header("thread-id", "compaction-error-drip")
         .json(&request_body);
-    let mut pending = tokio::spawn(async move { request.send().await });
-    upstream_headers_sent.await.unwrap();
-    let started = tokio::time::Instant::now();
-    tokio::time::pause();
-    // 没有总期限时滴流会一直继续,这个等待会先在虚拟时间上到期。
-    let settled = tokio::time::timeout(
-        UPSTREAM_RESPONSE_TIMEOUT + Duration::from_secs(60),
-        &mut pending,
-    )
-    .await;
+    let original_timeout = TEST_UPSTREAM_RESPONSE_BODY_TIMEOUT.replace(ERROR_BODY_TEST_DEADLINE);
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(Duration::from_secs(10), request.send())
+        .await
+        .expect("非 2xx 压缩错误响应正文必须由总期限结束")
+        .unwrap();
     let elapsed = started.elapsed();
-    tokio::time::resume();
-    let settled = settled.expect("非 2xx 压缩错误响应正文必须由总期限结束");
-    // 请求以连接关闭收尾,这里只要求它确实结束,不限定收尾形式。
-    let _ended = settled.expect("压缩请求任务异常退出");
+    TEST_UPSTREAM_RESPONSE_BODY_TIMEOUT.set(original_timeout);
+    assert_eq!(response.status().as_u16(), 504);
+    let value = response.json::<Value>().await.unwrap();
+    assert_eq!(value["error"]["code"], "compaction_timeout");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("上游响应超过总时限"), "{message}");
     assert!(
-        elapsed >= UPSTREAM_RESPONSE_TIMEOUT - Duration::from_secs(60),
-        "错误正文读取提前结束:{elapsed:?}"
+        elapsed >= ERROR_BODY_TEST_DEADLINE,
+        "错误正文读取提前结束：{elapsed:?}"
     );
     let _ = stop_drip.send(());
     let retry = test_http_client()

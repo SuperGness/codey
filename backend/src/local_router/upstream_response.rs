@@ -24,6 +24,13 @@ impl std::fmt::Display for UpstreamResponseDeadline {
 
 impl std::error::Error for UpstreamResponseDeadline {}
 
+#[cfg(test)]
+thread_local! {
+    // Override the body budget in current-thread tests that exercise real TCP I/O.
+    pub(crate) static TEST_UPSTREAM_RESPONSE_BODY_TIMEOUT: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(UPSTREAM_RESPONSE_TIMEOUT) };
+}
+
 /// 上游响应读取超时的统一判定：请求发送失败的超时、响应体总期限和每次读取
 /// 的空闲期限都算同一种超时，调用方据此返回结构化 504。
 pub(crate) fn is_upstream_timeout_error(error: &anyhow::Error) -> bool {
@@ -38,7 +45,11 @@ pub(crate) fn is_upstream_timeout_error(error: &anyhow::Error) -> bool {
 /// by this budget already; error bodies share it so an upstream that keeps
 /// dribbling a few bytes cannot outlive the successful path.
 pub(crate) fn upstream_response_body_deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + UPSTREAM_RESPONSE_TIMEOUT
+    #[cfg(test)]
+    let timeout = TEST_UPSTREAM_RESPONSE_BODY_TIMEOUT.get();
+    #[cfg(not(test))]
+    let timeout = UPSTREAM_RESPONSE_TIMEOUT;
+    tokio::time::Instant::now() + timeout
 }
 
 pub(crate) struct PreparedUpstreamResponse {
