@@ -762,18 +762,22 @@ mod tests {
             let _ = release_rx.blocking_recv();
         });
         locked_rx.await.unwrap();
-        let waiting = tokio::spawn(Outbox::open(busy_path));
-        let independent = tokio::time::timeout(
-            Duration::from_secs(2),
-            Outbox::open(parent.join("independent.db")),
-        )
-        .await;
+        let waiting =
+            tokio::task::spawn_blocking(move || open_blocking(busy_path, Limits::default()));
+        let mut independent = tokio::spawn(Outbox::open(parent.join("independent.db")));
+        // 仅用于检测死锁，给数据库创建和磁盘同步留出时间。
+        let opened_while_locked =
+            tokio::time::timeout(Duration::from_secs(30), &mut independent).await;
         drop(release_tx);
         initializer.await.unwrap();
         waiting.await.unwrap().unwrap();
-        independent
-            .expect("another queue must open while the first path remains locked")
-            .unwrap();
+        match opened_while_locked {
+            Ok(opened) => opened.unwrap().unwrap(),
+            Err(_) => {
+                independent.await.unwrap().unwrap();
+                panic!("another queue must open while the first path remains locked");
+            }
+        };
     }
 
     #[tokio::test]
