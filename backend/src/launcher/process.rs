@@ -1268,26 +1268,85 @@ async fn prepare_cli_wrapper(
             marker_path.to_string_lossy().to_string(),
         ),
     ];
-    if let Ok(misc_model_path) = crate::codex_startup_patch::write_runtime_misc_model(misc_model) {
-        environment.push((
-            crate::codex_startup_patch::CLI_WRAPPER_MISC_MODEL_FILE_ENV.to_string(),
-            misc_model_path.to_string_lossy().to_string(),
-        ));
-    }
+    let misc_model_owned = misc_model.map(str::to_owned);
     let startup_catalog = crate::codex_startup_patch::runtime_override_string(
         runtime_config_overrides,
         "model_catalog_json",
     );
-    if let Ok(catalog_pointer_path) =
-        crate::codex_startup_patch::write_runtime_model_catalog_pointer(
-            startup_catalog.as_deref().map(std::path::Path::new),
-            false,
-        )
-    {
-        environment.push((
-            crate::codex_startup_patch::CLI_WRAPPER_MODEL_CATALOG_FILE_ENV.to_string(),
-            catalog_pointer_path.to_string_lossy().to_string(),
-        ));
+    let (misc_model_result, snapshot_error, catalog_pointer_result) =
+        tokio::task::spawn_blocking(move || {
+            let misc = crate::codex_startup_patch::write_runtime_misc_model(
+                misc_model_owned.as_deref(),
+            );
+            let active_path =
+                crate::codex_startup_patch::runtime_active_model_catalog_json_path();
+            let mut snapshot_error = None;
+            let pointer_target = match startup_catalog.as_deref() {
+                Some(source_path) => match std::fs::read(source_path)
+                    .with_context(|| format!("读取启动模型目录失败：{source_path}"))
+                    .and_then(|bytes| {
+                        crate::fs_util::atomic_write_private_with_parent(&active_path, &bytes)
+                            .map(|_| active_path.clone())
+                    }) {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        let _ = crate::fs_util::remove_file_if_exists(&active_path);
+                        snapshot_error = Some(format!("{error:#}"));
+                        Some(std::path::PathBuf::from(source_path))
+                    }
+                },
+                None => {
+                    let _ = crate::fs_util::remove_file_if_exists(&active_path);
+                    None
+                }
+            };
+            let pointer = crate::codex_startup_patch::write_runtime_model_catalog_pointer(
+                pointer_target.as_deref(),
+                false,
+            );
+            (misc, snapshot_error, pointer)
+        })
+        .await
+        .context("写入运行时包装器状态文件的任务异常退出")?;
+    match misc_model_result {
+        Ok(misc_model_path) => {
+            environment.push((
+                crate::codex_startup_patch::CLI_WRAPPER_MISC_MODEL_FILE_ENV.to_string(),
+                misc_model_path.to_string_lossy().to_string(),
+            ));
+        }
+        Err(error) => {
+            error_log::record_failure(
+                "patch_failed",
+                "write_runtime_misc_model",
+                format!("{error:#}"),
+                serde_json::json!({}),
+            );
+        }
+    }
+    if let Some(error) = snapshot_error {
+        error_log::record_failure(
+            "patch_failed",
+            "snapshot_startup_model_catalog",
+            error,
+            serde_json::json!({}),
+        );
+    }
+    match catalog_pointer_result {
+        Ok(catalog_pointer_path) => {
+            environment.push((
+                crate::codex_startup_patch::CLI_WRAPPER_MODEL_CATALOG_FILE_ENV.to_string(),
+                catalog_pointer_path.to_string_lossy().to_string(),
+            ));
+        }
+        Err(error) => {
+            error_log::record_failure(
+                "patch_failed",
+                "write_runtime_model_catalog_pointer",
+                format!("{error:#}"),
+                serde_json::json!({}),
+            );
+        }
     }
     let input_relay_required = crate::codex_startup_patch::app_server_input_relay_required(
         runtime_config_overrides,

@@ -873,3 +873,129 @@ async fn single_official_builtin_catalog_mode_does_not_inject_shared_catalog_on_
     let third_party = config_with_models(&["m1"]);
     assert!(runtime.missing_runtime_model_catalog_requires_restart(&third_party));
 }
+
+#[tokio::test]
+async fn hot_reload_if_changed_skips_unrelated_config_and_reprojects_unapplied_budgets() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let shared_catalog = home.join(model_catalog::relative_path());
+    std::fs::create_dir_all(shared_catalog.parent().unwrap()).unwrap();
+    let pointer_file = temp.path().join("runtime-model-catalog");
+    let active_json = temp.path().join("runtime-active-model-catalog.json");
+
+    let initial = config_with_models(&["old"]);
+    let startup_catalog = json!({
+        "models": [{
+            "slug": "delivery-test/old",
+            "description": "test",
+            "base_instructions": "test",
+            "prefer_websockets": false,
+            "context_window": 272000,
+            "max_context_window": 272000,
+            "auto_compact_token_limit": 244800,
+            "effective_context_window_percent": 95,
+            "supported_reasoning_levels": [{"effort": "low", "description": "low"}, {"effort": "high", "description": "high"}],
+            "codey_reasoning_base": {
+                "supported_reasoning_levels": [{"effort": "medium", "description": "medium"}]
+            },
+            "codey_context_base": {
+                "context_window": 272000,
+                "max_context_window": 272000,
+                "auto_compact_token_limit": 244800,
+                "effective_context_window_percent": 95
+            }
+        }]
+    });
+    let startup_bytes = serde_json::to_vec_pretty(&startup_catalog).unwrap();
+    std::fs::write(&shared_catalog, &startup_bytes).unwrap();
+    std::fs::write(&active_json, &startup_bytes).unwrap();
+    crate::codex_startup_patch::write_runtime_model_catalog_pointer_to(
+        &pointer_file,
+        Some(&active_json),
+        false,
+    )
+    .unwrap();
+
+    let mut renderer = Renderer::start().await;
+    let global = crate::codex_config::GlobalContextBudget::from_document(
+        &"model_context_window = 128000".parse().unwrap(),
+    );
+    let runtime = Arc::new(
+        CodeyRuntime::for_model_delivery_test(initial.clone(), &renderer.url, None)
+            .with_global_context_budget_for_test(global, false)
+            .with_runtime_catalog_sync_for_test(
+                home.clone(),
+                pointer_file.clone(),
+                active_json.clone(),
+            ),
+    );
+    let state = Arc::new(AppState {
+        config: tokio::sync::RwLock::new(initial.clone()),
+        runtime: tokio::sync::Mutex::new(Some(Arc::clone(&runtime))),
+        ..Default::default()
+    });
+
+    // 1) 无关设置变化走 hot_reload_runtime_models_locked(skip_unchanged=true) 时，不得改写指针或把 hot_reloaded 置为 true。
+    let mut unrelated = initial.clone();
+    unrelated.hide_full_access_warning = !initial.hide_full_access_warning;
+    *state.config.write().await = unrelated.clone();
+    let outcome = hot_reload_runtime_models_locked(&state, true).await;
+    assert!(!outcome.reloaded);
+    assert!(outcome.error.is_none());
+    let pointer_after_unrelated: crate::codex_startup_patch::RuntimeModelCatalogPointer =
+        serde_json::from_slice(&std::fs::read(&pointer_file).unwrap()).unwrap();
+    assert!(!pointer_after_unrelated.hot_reloaded);
+    assert_eq!(std::fs::read(&active_json).unwrap(), startup_bytes);
+
+    // 2) 共享目录被写入未建立租约的单模型预算（500k），热更新时必须按 delivered 重投影回退并保留自定义推理档位。
+    let mut polluted_shared = startup_catalog.clone();
+    polluted_shared["models"][0]["context_window"] = json!(500_000);
+    polluted_shared["models"][0]["max_context_window"] = json!(500_000);
+    polluted_shared["models"][0]["auto_compact_token_limit"] = json!(450_000);
+    polluted_shared["models"][0]["codey_context_source"] = json!("user_declared");
+    std::fs::write(
+        &shared_catalog,
+        serde_json::to_vec_pretty(&polluted_shared).unwrap(),
+    )
+    .unwrap();
+
+    let mut with_unleased_custom = config_with_models(&["old", "new"]);
+    with_unleased_custom.model_context_by_provider.insert(
+        "delivery-test".into(),
+        BTreeMap::from([(
+            "old".into(),
+            crate::config::ModelContextConfig {
+                context_window_tokens: 500_000,
+                auto_compact_token_limit: Some(450_000),
+                reserve_output_tokens: None,
+            },
+        )]),
+    );
+    *state.config.write().await = with_unleased_custom;
+    let reload = hot_reload_runtime_models(&state);
+    tokio::pin!(reload);
+    let attempt = tokio::select! {
+        attempt = renderer.next() => attempt,
+        _ = &mut reload => panic!("expected renderer update"),
+    };
+    attempt.reply.send(json!({"ok": true})).unwrap();
+    assert!(reload.await.reloaded);
+
+    let active_after: Value = serde_json::from_slice(&std::fs::read(&active_json).unwrap()).unwrap();
+    assert_eq!(
+        active_after["models"][0]["context_window"], 128_000,
+        "未建立全局租约时，共享目录中待重启的 500k 预算不得泄漏到运行期活动目录"
+    );
+    assert!(
+        active_after["models"][0]["auto_compact_token_limit"]
+            .as_i64()
+            .unwrap()
+            < 128_000,
+        "全局窗口覆写后 auto_compact_token_limit 必须同步按比例缩小"
+    );
+    assert_eq!(
+        active_after["models"][0]["supported_reasoning_levels"],
+        json!([{"effort": "low", "description": "low"}, {"effort": "high", "description": "high"}]),
+        "上下文重投影不得回退自定义 supported_reasoning_levels"
+    );
+}

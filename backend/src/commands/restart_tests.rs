@@ -1609,3 +1609,92 @@ async fn plugin_transport_hot_reload_rebinds_unchanged_route_and_preflight_prese
         "rebind_transport=true 必须在规格不变时立即重绑 LocalRouter 到新一代实例"
     );
 }
+
+#[tokio::test]
+async fn single_official_launch_allows_third_party_misc_model_after_catalog_hot_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let shared_catalog = home.join(model_catalog::relative_path());
+    std::fs::create_dir_all(shared_catalog.parent().unwrap()).unwrap();
+    let pointer_file = temp.path().join("runtime-model-catalog");
+    let active_json = temp.path().join("runtime-active-model-catalog.json");
+
+    std::fs::write(
+        &shared_catalog,
+        serde_json::to_vec(&json!({
+            "models": [
+                {
+                    "slug": "gpt-5.4",
+                    "description": "official",
+                    "base_instructions": "test",
+                    "context_window": 272000
+                },
+                {
+                    "slug": "third/m1",
+                    "description": "third party",
+                    "base_instructions": "test",
+                    "context_window": 200000
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut official = ProviderProfile::new("Official");
+    official.id = "openai".into();
+    official.source_provider_id = Some("openai".into());
+    official.auth_mode = crate::config::AUTH_MODE_OFFICIAL_ACCOUNT.into();
+    official.official_account = true;
+    official.normalize();
+
+    let initial = CodeyConfig {
+        local_router_enabled: true,
+        official_account_available_this_launch: true,
+        active_profile_id: official.id.clone(),
+        profiles: vec![official.clone()],
+        selected_models_by_provider: BTreeMap::from([("openai".into(), vec!["gpt-5.4".into()])]),
+        upstream_models_by_provider: BTreeMap::from([("openai".into(), vec!["gpt-5.4".into()])]),
+        ..CodeyConfig::default()
+    }
+    .normalize();
+    assert!(initial.uses_builtin_official_model_catalog());
+
+    let mut third = ProviderProfile::new("Third");
+    third.id = "third".into();
+    third.base_url = "https://third.example/v1".into();
+    third.api_key = "sk-test".into();
+    third.normalize();
+
+    let mut updated = initial.clone();
+    updated.profiles.push(third);
+    updated
+        .selected_models_by_provider
+        .insert("third".into(), vec!["m1".into()]);
+    updated
+        .upstream_models_by_provider
+        .insert("third".into(), vec!["m1".into()]);
+    updated.misc_model = "third/m1".into();
+
+    let runtime = Arc::new(
+        CodeyRuntime::for_model_delivery_test(initial.clone(), "", None)
+            .with_runtime_catalog_sync_for_test(home, pointer_file, active_json),
+    );
+    let state = Arc::new(AppState {
+        config: tokio::sync::RwLock::new(updated.clone()),
+        runtime: tokio::sync::Mutex::new(Some(Arc::clone(&runtime))),
+        ..Default::default()
+    });
+    assert!(!runtime.has_active_or_launch_model_catalog());
+    assert!(runtime_config_requires_restart(&state, &updated).await);
+
+    runtime
+        .sync_active_runtime_model_catalog(temp.path(), &updated)
+        .await
+        .unwrap();
+    assert!(runtime.has_active_or_launch_model_catalog());
+    assert!(
+        !runtime_config_requires_restart(&state, &updated).await,
+        "单官方启动后热加载第三方目录时，设置第三方杂事模型不应误报需要重启"
+    );
+}

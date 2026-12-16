@@ -4166,3 +4166,123 @@ test("cancelling a turn while hot-reload unsubscribes still recovers the thread 
   assert.equal(rpcCalls.some(([method]) => method === "sendFollowUpMessage"), false);
   runtime.patch.dispose();
 });
+
+test("hot-reload disposes clearPrewarmedThreads handles, reloads follow-ups without options.model across bare/alias/#2 routes, and distinguishes pre-reload 0-turn drafts from post-reload threads", async () => {
+  const initialCatalog = {
+    status: "ok",
+    models: ["gpt-5.4", "local/model-a", "openai#2/gpt-5.4"],
+    default_model: "gpt-5.4",
+    stream_max_retries: 2,
+    model_metadata: [
+      { model: "gpt-5.4", source_model: "gpt-5.4", route_provider_id: "openai", provider_id: "codey_router" },
+      { model: "local/model-a", source_model: "model-a", route_provider_id: "local", provider_id: "codey_router" },
+      { model: "openai#2/gpt-5.4", source_model: "gpt-5.4", route_provider_id: "openai#2", provider_id: "codey_router" },
+    ],
+  };
+  const updatedCatalog = { ...initialCatalog, stream_max_retries: 6 };
+  const savedByThread = new Map([
+    ["t-official", "gpt-5.4"],
+    ["t-alias", "local/model-a"],
+    ["t-hash2", "openai#2/gpt-5.4"],
+    ["t-draft", "local/model-a"],
+    ["t-post-reload", "local/model-a"],
+  ]);
+  const bridgeCalls = [];
+  const runtime = await loadPatch(initialCatalog, [statsigClient()], {
+    portableBridge: hostedPortableBridge(bridgeCalls, { status: "ok", required: false }),
+    sessionModelBridge: ({ threadId }) => ({
+      status: "ok",
+      threadId,
+      model: savedByThread.get(threadId),
+      modelProvider: "codey_router",
+    }),
+  });
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  let clearPrewarmedDisposed = 0;
+  runtime.setWindowValue("__codeyAppServerRequestClients", new Map([
+    ["local", {
+      clearPrewarmedThreads() {
+        const pending = Promise.resolve();
+        pending[Symbol.dispose] = () => { clearPrewarmedDisposed += 1; };
+        return pending;
+      },
+    }],
+  ]));
+
+  const beforeReloadSec = Math.floor(Date.now() / 1000) - 60;
+  assert.equal(await runtime.patch.setCatalog(updatedCatalog), true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(clearPrewarmedDisposed, 1, "clearPrewarmedThreads RpcPromise handle must be disposed");
+
+  const afterReloadSec = Math.floor(Date.now() / 1000) + 60;
+  const threadFixtures = new Map([
+    ["t-official", { preview: "existing", createdAt: beforeReloadSec }],
+    ["t-alias", { preview: "existing", createdAt: beforeReloadSec }],
+    ["t-hash2", { preview: "existing", createdAt: beforeReloadSec }],
+    ["t-draft", { preview: "", createdAt: beforeReloadSec }],
+    ["t-post-reload", { preview: "fresh", createdAt: afterReloadSec }],
+  ]);
+  const rpcCalls = [];
+  const rpc = {
+    getThreadExecutionState: () => Promise.resolve({ inProgress: false }),
+    sendRequest(method, params) {
+      rpcCalls.push([method, params]);
+      if (method === "thread/read") {
+        const fixture = threadFixtures.get(params.threadId) || { preview: "existing", createdAt: beforeReloadSec };
+        return Promise.resolve({
+          thread: {
+            id: params.threadId,
+            status: { type: "idle" },
+            modelProvider: "codey_router",
+            preview: fixture.preview,
+            createdAt: fixture.createdAt,
+            path: `/tmp/${params.threadId}.jsonl`,
+          },
+        });
+      }
+      return Promise.resolve({ status: "ok" });
+    },
+    sendFollowUpMessage() {
+      rpcCalls.push(["sendFollowUpMessage"]);
+      return Promise.resolve("turn-ok");
+    },
+  };
+
+  // Follow-up turns without options.model must still reload catalog using the resolved selector model.
+  for (const [threadId, expectedModel] of [
+    ["t-official", "gpt-5.4"],
+    ["t-alias", "local/model-a"],
+    ["t-hash2", "openai#2/gpt-5.4"],
+  ]) {
+    rpcCalls.length = 0;
+    assert.equal(
+      await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", threadId, { prompt: "follow up" }),
+      "turn-ok",
+      threadId,
+    );
+    const resume = rpcCalls.find(([method]) => method === "thread/resume");
+    assert.ok(resume, `${threadId} must call thread/resume after hot reload`);
+    assert.deepEqual(resume[1], {
+      threadId,
+      model: expectedModel,
+      codeyRefreshModelCatalog: true,
+    });
+  }
+
+  // Pre-hot-reload 0-turn draft skips reload on Turn 1 (empty preview), then reloads on Turn 2 once persisted.
+  rpcCalls.length = 0;
+  await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-draft", { prompt: "turn 1" });
+  assert.equal(rpcCalls.some(([method]) => method === "thread/resume"), false, "0-turn draft must not resume before rollout exists");
+
+  threadFixtures.set("t-draft", { preview: "turn 1", createdAt: beforeReloadSec });
+  rpcCalls.length = 0;
+  await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-draft", { prompt: "turn 2" });
+  assert.equal(rpcCalls.some(([method]) => method === "thread/resume"), true, "pre-reload draft must reload on Turn 2");
+
+  // Post-hot-reload thread (createdAt > lastHotReloadAtSec) skips redundant unsubscribe/resume.
+  rpcCalls.length = 0;
+  await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-post-reload", { prompt: "turn 2" });
+  assert.equal(rpcCalls.some(([method]) => method === "thread/resume"), false, "post-reload thread must not trigger redundant reload");
+
+  runtime.patch.dispose();
+});

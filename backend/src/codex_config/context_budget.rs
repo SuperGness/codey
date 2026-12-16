@@ -62,6 +62,7 @@ impl GlobalContextBudget {
 
     pub(crate) fn apply(self, model: &mut serde_json::Map<String, JsonValue>) {
         let mut effective_window = model.get("context_window").and_then(JsonValue::as_i64);
+        let previous_window = effective_window;
         let maximum = model.get("max_context_window").and_then(JsonValue::as_i64);
         if let Some(window) = self.window {
             let clamped = maximum.map_or(window, |max| window.min(max));
@@ -84,6 +85,28 @@ impl GlobalContextBudget {
                 "auto_compact_token_limit".into(),
                 effective_threshold.into(),
             );
+        } else if let (Some(clamped), Some(existing_limit)) = (
+            effective_window,
+            model
+                .get("auto_compact_token_limit")
+                .and_then(JsonValue::as_i64),
+        ) {
+            if let Some(prev) = previous_window
+                && prev > 0
+                && clamped > 0
+                && clamped < prev
+            {
+                let scaled = ((i128::from(existing_limit) * i128::from(clamped))
+                    / i128::from(prev))
+                .clamp(1, i128::from(clamped.saturating_sub(1).max(1)))
+                    as i64;
+                model.insert("auto_compact_token_limit".into(), scaled.into());
+            } else if clamped > 1 && existing_limit >= clamped {
+                model.insert(
+                    "auto_compact_token_limit".into(),
+                    clamped.saturating_sub(1).into(),
+                );
+            }
         }
     }
 }
@@ -375,5 +398,30 @@ mod tests {
         }
         .apply(&mut threshold_only);
         assert_eq!(threshold_only["auto_compact_token_limit"], 127_999);
+
+        // 仅配置 model_context_window（未配置 model_auto_compact_token_limit）时，
+        // 既有 auto_compact_token_limit 也必须按比例缩放并保持小于新窗口。
+        let mut window_only = serde_json::Map::new();
+        window_only.insert("context_window".into(), 400_000.into());
+        window_only.insert("max_context_window".into(), 400_000.into());
+        window_only.insert("auto_compact_token_limit".into(), 360_000.into());
+        GlobalContextBudget {
+            window: Some(128_000),
+            threshold: None,
+        }
+        .apply(&mut window_only);
+        assert_eq!(window_only["context_window"], 128_000);
+        assert_eq!(window_only["auto_compact_token_limit"], 115_200);
+
+        // 无旧 context_window 但已有阈值 >= 新窗口时，直接钳制到 window - 1。
+        let mut no_prev_window = serde_json::Map::new();
+        no_prev_window.insert("auto_compact_token_limit".into(), 200_000.into());
+        GlobalContextBudget {
+            window: Some(128_000),
+            threshold: None,
+        }
+        .apply(&mut no_prev_window);
+        assert_eq!(no_prev_window["context_window"], 128_000);
+        assert_eq!(no_prev_window["auto_compact_token_limit"], 127_999);
     }
 }

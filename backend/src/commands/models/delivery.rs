@@ -208,6 +208,23 @@ async fn hot_reload_runtime_models_inner(
     } else {
         None
     };
+    let runtime_catalog_changed =
+        catalog_refresh::runtime_catalog_inputs_changed(&previous, &delivered)
+            || previous.user_catalog_speed_overrides() != delivered.user_catalog_speed_overrides()
+            || previous.stream_max_retries != delivered.stream_max_retries
+            || previous.runtime_supports_websockets() != delivered.runtime_supports_websockets();
+    if skip_unchanged
+        && !runtime_catalog_changed
+        && let Ok(mut previous_catalog) =
+            renderer_catalog_with_official_send_bypass(state, &previous).await
+        && {
+            runtime.pin_renderer_context_budgets(&mut previous_catalog, &previous);
+            previous_catalog == expected_catalog
+        }
+    {
+        runtime.mark_model_config_applied(&delivered).await;
+        return ModelHotReloadOutcome::default();
+    }
     let catalog_pointer_swap = if delivered.local_router_enabled {
         match runtime
             .sync_active_runtime_model_catalog(codex_home(), &delivered)
@@ -224,17 +241,6 @@ async fn hot_reload_runtime_models_inner(
     } else {
         None
     };
-    if skip_unchanged
-        && let Ok(mut previous_catalog) =
-            renderer_catalog_with_official_send_bypass(state, &previous).await
-        && {
-            runtime.pin_renderer_context_budgets(&mut previous_catalog, &previous);
-            previous_catalog == expected_catalog
-        }
-    {
-        runtime.mark_model_config_applied(&delivered).await;
-        return ModelHotReloadOutcome::default();
-    }
     match refresh_current_renderer(&runtime, &expected_catalog).await {
         Ok(refresh) => {
             runtime.mark_model_config_applied(&delivered).await;

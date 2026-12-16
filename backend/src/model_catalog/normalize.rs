@@ -509,6 +509,35 @@ pub(super) fn apply_overrides_to_models(
     Ok(())
 }
 
+pub(crate) fn reproject_catalog_models_context(
+    models: &mut [Value],
+    config: &crate::config::CodeyConfig,
+) -> Result<()> {
+    let plugin_contexts = config.runtime_plugin_model_contexts();
+    let contexts = config.runtime_model_contexts();
+    for model in models {
+        prepare_cached_context_window(model);
+        let plugin_policy = model.get("slug").and_then(Value::as_str).and_then(|slug| {
+            plugin_contexts
+                .iter()
+                .find(|(key, _)| model_id::equal(key, slug))
+                .map(|(_, policy)| policy)
+        });
+        if let Some(policy) = plugin_policy {
+            apply_model_context(model, Some(policy))?;
+            model["codey_context_source"] = json!("plugin_declared");
+        }
+        let policy = model.get("slug").and_then(Value::as_str).and_then(|slug| {
+            contexts
+                .iter()
+                .find(|(key, _)| model_id::equal(key, slug))
+                .map(|(_, policy)| policy)
+        });
+        apply_model_context(model, policy)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn runtime_context_metadata(
     home: &Path,
 ) -> std::collections::BTreeMap<String, serde_json::Map<String, Value>> {

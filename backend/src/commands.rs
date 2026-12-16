@@ -3173,7 +3173,11 @@ fn config_requires_restart(applied: &CodeyConfig, current: &CodeyConfig) -> bool
     )
 }
 
-fn misc_model_change_requires_restart(applied: &CodeyConfig, current: &CodeyConfig) -> bool {
+fn misc_model_change_requires_restart_with_catalog(
+    applied: &CodeyConfig,
+    current: &CodeyConfig,
+    has_active_catalog: bool,
+) -> bool {
     if applied
         .misc_model
         .trim()
@@ -3188,7 +3192,7 @@ fn misc_model_change_requires_restart(applied: &CodeyConfig, current: &CodeyConf
         return true;
     }
     // 未安装自定义目录（纯内置官方目录）时，杂事模型若指向带 `/` 的第三方别名则无法免重启识别。
-    applied.uses_builtin_official_model_catalog()
+    !has_active_catalog
         && current
             .misc_model_catalog_id()
             .as_deref()
@@ -3206,6 +3210,20 @@ pub(super) fn config_requires_restart_with_route_status(
     applied: &CodeyConfig,
     current: &CodeyConfig,
 ) -> bool {
+    config_requires_restart_with_catalog_status(
+        provider_route_restart_required,
+        applied,
+        current,
+        !applied.uses_builtin_official_model_catalog(),
+    )
+}
+
+fn config_requires_restart_with_catalog_status(
+    provider_route_restart_required: bool,
+    applied: &CodeyConfig,
+    current: &CodeyConfig,
+    has_active_catalog: bool,
+) -> bool {
     provider_route_restart_required
         || applied.codex_app_path != current.codex_app_path
         || applied.user_scripts != current.user_scripts
@@ -3218,7 +3236,7 @@ pub(super) fn config_requires_restart_with_route_status(
         || applied.subagent_optimization != current.subagent_optimization
         || applied.scope_guard != current.scope_guard
         || route_speed_change_requires_restart(applied, current)
-        || misc_model_change_requires_restart(applied, current)
+        || misc_model_change_requires_restart_with_catalog(applied, current, has_active_catalog)
 }
 
 pub(super) fn provider_route_restart_required_for_runtime(
@@ -3238,11 +3256,12 @@ fn runtime_requires_restart(
     runtime.context_budget_requires_restart()
         || runtime.unleased_global_context_blocks_custom_budgets(current)
         || runtime.missing_runtime_model_catalog_requires_restart(current)
-        || config_requires_restart_with_route_status(
+        || config_requires_restart_with_catalog_status(
             provider_route_restart_required_for_runtime(&runtime.applied_config, current)
                 || runtime.subagent_routes_require_restart(current),
             &runtime.applied_config,
             current,
+            runtime.has_active_or_launch_model_catalog(),
         )
         || (current.subagent_optimization
             && pending_subagent.is_some_and(|pending| pending.matches(current)))

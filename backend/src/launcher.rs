@@ -2163,6 +2163,11 @@ impl CodeyRuntime {
             && crate::commands::config_requires_codey_catalog_on_disk(config)
     }
 
+    pub(crate) fn has_active_or_launch_model_catalog(&self) -> bool {
+        self.has_active_model_catalog.load(Ordering::Acquire)
+            || !self.applied_config.uses_builtin_official_model_catalog()
+    }
+
     fn apply_global_context_budget_to_renderer_catalog(
         &self,
         catalog: &mut serde_json::Value,
@@ -2241,16 +2246,16 @@ impl CodeyRuntime {
         #[cfg(test)]
         let (home, pointer_file, active_json_path) = match self.runtime_catalog_test_paths.as_ref()
         {
-            Some((home, pointer, active)) => (home.as_path(), pointer.clone(), active.clone()),
+            Some((home, pointer, active)) => (home.clone(), pointer.clone(), active.clone()),
             None => (
-                default_home,
+                default_home.to_path_buf(),
                 crate::codex_startup_patch::runtime_model_catalog_file_path(),
                 crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
             ),
         };
         #[cfg(not(test))]
         let (home, pointer_file, active_json_path) = (
-            default_home,
+            default_home.to_path_buf(),
             crate::codex_startup_patch::runtime_model_catalog_file_path(),
             crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
         );
@@ -2260,83 +2265,93 @@ impl CodeyRuntime {
         let stream_max_retries = (delivered.stream_max_retries
             != self.applied_config.stream_max_retries)
             .then_some(delivered.stream_max_retries);
-
-        let official_only = delivered.uses_builtin_official_model_catalog();
-        let needs_route_metadata = !delivered.runtime_model_contexts().is_empty()
-            || !delivered.runtime_plugin_model_contexts().is_empty()
-            || delivered.needs_route_speed_catalog()
-            || (official_only && model_catalog::catalog_has_official_context_default(home));
-        let use_shared = (self.startup_used_codey_catalog
-            || should_install_codey_model_catalog(official_only, true, needs_route_metadata))
-            && model_catalog::is_available(home);
-        let has_user_catalog = crate::codex_config::runtime_model_catalog_path(
-            home,
-            false,
-            None,
-            &Default::default(),
-        )?
-        .is_some();
-        let mut previous_active_json: Option<Option<Vec<u8>>> = None;
-        let resolved_path = if use_shared || has_user_catalog {
-            let required =
-                crate::codex_config::runtime_required_catalog_models(delivered, home, use_shared);
-            let contexts = delivered.runtime_enabled_model_contexts();
-            if let Some(base_path) = crate::codex_config::runtime_model_catalog_path(
-                home,
-                use_shared,
-                Some(&contexts),
-                &required,
-            )? {
-                let raw_bytes = std::fs::read(&base_path)
-                    .with_context(|| format!("读取运行时模型目录失败：{}", base_path.display()))?;
-                let original_catalog: serde_json::Value = serde_json::from_slice(&raw_bytes)
-                    .with_context(|| format!("解析运行时模型目录失败：{}", base_path.display()))?;
-                let mut projected_catalog = original_catalog.clone();
-                if let Some(models) = projected_catalog
-                    .get_mut("models")
-                    .and_then(serde_json::Value::as_array_mut)
-                    && !models.is_empty()
-                {
-                    if use_shared {
-                        let websocket_keys = delivered
-                            .runtime_websocket_model_aliases()
-                            .into_iter()
-                            .map(|alias| model_id::key(&alias))
-                            .collect::<HashSet<_>>();
-                        for model in models.iter_mut() {
-                            if let Some(slug) =
-                                model.get("slug").and_then(serde_json::Value::as_str)
+        let startup_used_codey_catalog = self.startup_used_codey_catalog;
+        let global_context_budget = self.global_context_budget;
+        let context_budget_lease_active = self.context_budget_lease_active;
+        let delivered = delivered.clone();
+        let (next_pointer, previous_active_json) = tokio::task::spawn_blocking(move || {
+            let official_only = delivered.uses_builtin_official_model_catalog();
+            let needs_route_metadata = !delivered.runtime_model_contexts().is_empty()
+                || !delivered.runtime_plugin_model_contexts().is_empty()
+                || delivered.needs_route_speed_catalog()
+                || (official_only && model_catalog::catalog_has_official_context_default(&home));
+            let use_shared = (startup_used_codey_catalog
+                || should_install_codey_model_catalog(official_only, true, needs_route_metadata))
+                && model_catalog::is_available(&home);
+            let has_user_catalog = crate::codex_config::runtime_model_catalog_path(
+                &home,
+                false,
+                None,
+                &Default::default(),
+            )?
+            .is_some();
+            let mut previous_active_json: Option<Option<Vec<u8>>> = None;
+            let resolved_path = if use_shared || has_user_catalog {
+                let required = crate::codex_config::runtime_required_catalog_models(
+                    &delivered, &home, use_shared,
+                );
+                let contexts = delivered.runtime_enabled_model_contexts();
+                if let Some(base_path) = crate::codex_config::runtime_model_catalog_path(
+                    &home,
+                    use_shared,
+                    Some(&contexts),
+                    &required,
+                )? {
+                    let raw_bytes = std::fs::read(&base_path).with_context(|| {
+                        format!("读取运行时模型目录失败：{}", base_path.display())
+                    })?;
+                    let mut projected_catalog: serde_json::Value =
+                        serde_json::from_slice(&raw_bytes).with_context(|| {
+                            format!("解析运行时模型目录失败：{}", base_path.display())
+                        })?;
+                    if let Some(models) = projected_catalog
+                        .get_mut("models")
+                        .and_then(serde_json::Value::as_array_mut)
+                        && !models.is_empty()
+                    {
+                        if use_shared {
+                            model_catalog::reproject_catalog_models_context(models, &delivered)?;
+                            let websocket_keys = delivered
+                                .runtime_websocket_model_aliases()
+                                .into_iter()
+                                .map(|alias| model_id::key(&alias))
+                                .collect::<HashSet<_>>();
+                            for model in models.iter_mut() {
+                                if let Some(slug) =
+                                    model.get("slug").and_then(serde_json::Value::as_str)
+                                {
+                                    model["prefer_websockets"] = serde_json::json!(
+                                        websocket_keys.contains(&model_id::key(slug))
+                                    );
+                                }
+                            }
+                        }
+                        if global_context_budget.is_configured() {
+                            let explicit_contexts: HashSet<String> = if context_budget_lease_active
                             {
-                                model["prefer_websockets"] = serde_json::json!(
-                                    websocket_keys.contains(&model_id::key(slug))
-                                );
-                            }
-                        }
-                    }
-                    if self.global_context_budget.is_configured() {
-                        let explicit_contexts: HashSet<String> = if self.context_budget_lease_active
-                        {
-                            contexts.keys().map(|model| model_id::key(model)).collect()
-                        } else {
-                            HashSet::new()
-                        };
-                        for model in models.iter_mut() {
-                            let Some(slug) = model
-                                .get("slug")
-                                .and_then(serde_json::Value::as_str)
-                                .map(model_id::key)
-                            else {
-                                continue;
+                                contexts.keys().map(|model| model_id::key(model)).collect()
+                            } else {
+                                HashSet::new()
                             };
-                            if explicit_contexts.contains(&slug) {
-                                continue;
-                            }
-                            if let Some(fields) = model.as_object_mut() {
-                                self.global_context_budget.apply(fields);
+                            for model in models.iter_mut() {
+                                let Some(slug) = model
+                                    .get("slug")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(model_id::key)
+                                else {
+                                    continue;
+                                };
+                                if explicit_contexts.contains(&slug) {
+                                    continue;
+                                }
+                                if let Some(fields) = model.as_object_mut() {
+                                    global_context_budget.apply(fields);
+                                }
                             }
                         }
-                    }
-                    if projected_catalog != original_catalog {
+                        let mut bytes = serde_json::to_vec_pretty(&projected_catalog)
+                            .context("序列化当前生效的运行时模型目录失败")?;
+                        bytes.push(b'\n');
                         let old_active = if active_json_path.is_file() {
                             Some(std::fs::read(&active_json_path).with_context(|| {
                                 format!(
@@ -2347,39 +2362,54 @@ impl CodeyRuntime {
                         } else {
                             None
                         };
-                        let mut bytes = serde_json::to_vec_pretty(&projected_catalog)
-                            .context("序列化当前生效的运行时模型目录失败")?;
-                        bytes.push(b'\n');
-                        crate::fs_util::atomic_write_private_with_parent(
-                            &active_json_path,
-                            &bytes,
-                        )?;
-                        previous_active_json = Some(old_active);
-                        Some(active_json_path)
+                        if old_active.as_deref() != Some(bytes.as_slice()) {
+                            crate::fs_util::atomic_write_private_with_parent(
+                                &active_json_path,
+                                &bytes,
+                            )?;
+                            previous_active_json = Some(old_active);
+                        }
+                        Some(active_json_path.clone())
                     } else {
-                        Some(base_path)
+                        None
                     }
                 } else {
                     None
                 }
             } else {
                 None
+            };
+            let next_pointer = crate::codex_startup_patch::RuntimeModelCatalogPointer {
+                path: resolved_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                hot_reloaded: resolved_path.is_some(),
+                supports_websockets,
+                stream_max_retries,
+            };
+            if let Err(error) =
+                crate::codex_startup_patch::write_runtime_model_catalog_pointer_value_to(
+                    &pointer_file,
+                    &next_pointer,
+                )
+            {
+                if let Some(old_active) = previous_active_json {
+                    let _ = match old_active {
+                        Some(bytes) => crate::fs_util::atomic_write_private_with_parent(
+                            &active_json_path,
+                            &bytes,
+                        )
+                        .map(|_| ()),
+                        None => crate::fs_util::remove_file_if_exists(&active_json_path)
+                            .map_err(anyhow::Error::from),
+                    };
+                }
+                return Err(error);
             }
-        } else {
-            None
-        };
-        let next_pointer = crate::codex_startup_patch::RuntimeModelCatalogPointer {
-            path: resolved_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            hot_reloaded: resolved_path.is_some(),
-            supports_websockets,
-            stream_max_retries,
-        };
-        crate::codex_startup_patch::write_runtime_model_catalog_pointer_value_to(
-            &pointer_file,
-            &next_pointer,
-        )?;
+            Ok::<_, anyhow::Error>((next_pointer, previous_active_json))
+        })
+        .await
+        .context("同步当前生效运行时模型目录任务异常退出")??;
         self.has_active_model_catalog
             .store(next_pointer.path.is_some(), Ordering::Release);
         let mut current = self.active_model_catalog_pointer.lock().await;
@@ -2411,24 +2441,35 @@ impl CodeyRuntime {
             crate::codex_startup_patch::runtime_model_catalog_file_path(),
             crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
         );
-        if let Some(previous_bytes) = swap.previous_active_json {
-            let restore_result = match previous_bytes {
-                Some(bytes) => {
-                    crate::fs_util::atomic_write_private_with_parent(&active_json_path, &bytes)
-                        .map(|_| ())
+        let previous_pointer_for_disk = swap.previous_pointer.clone();
+        let previous_active_json = swap.previous_active_json;
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            if let Some(previous_bytes) = previous_active_json {
+                let restore_result = match previous_bytes {
+                    Some(bytes) => crate::fs_util::atomic_write_private_with_parent(
+                        &active_json_path,
+                        &bytes,
+                    )
+                    .map(|_| ()),
+                    None => crate::fs_util::remove_file_if_exists(&active_json_path)
+                        .map_err(anyhow::Error::from),
+                };
+                if let Err(error) = restore_result {
+                    eprintln!("Codey 回滚生效运行时模型目录内容失败：{error:#}");
                 }
-                None => crate::fs_util::remove_file_if_exists(&active_json_path)
-                    .map_err(anyhow::Error::from),
-            };
-            if let Err(error) = restore_result {
-                eprintln!("Codey 回滚生效运行时模型目录内容失败：{error:#}");
             }
-        }
-        if let Err(error) = crate::codex_startup_patch::write_runtime_model_catalog_pointer_value_to(
-            &pointer_file,
-            &swap.previous_pointer,
-        ) {
-            eprintln!("Codey 回滚运行时模型目录指针失败：{error:#}");
+            if let Err(error) =
+                crate::codex_startup_patch::write_runtime_model_catalog_pointer_value_to(
+                    &pointer_file,
+                    &previous_pointer_for_disk,
+                )
+            {
+                eprintln!("Codey 回滚运行时模型目录指针失败：{error:#}");
+            }
+        })
+        .await
+        {
+            eprintln!("Codey 回滚运行时模型目录任务异常退出：{error}");
         }
         self.has_active_model_catalog
             .store(swap.previous_pointer.path.is_some(), Ordering::Release);
@@ -2763,15 +2804,23 @@ impl CodeyRuntime {
         // 会话内的官方额度数据按启动时的登录身份刷新；记下这个身份，之后
         // 切换默认账号时页面可以区分哪些官方线路已经换了凭据。
         let login_home = home.to_path_buf();
-        let session_official_account_id = tokio::task::spawn_blocking(move || {
-            crate::official_accounts::OfficialAccountStore::read_codex_login(&login_home)
-                .ok()
-                .flatten()
-                .map(|record| record.id)
-        })
-        .await
-        .ok()
-        .flatten();
+        let has_startup_catalog = startup_model_catalog_path.is_some();
+        let (session_official_account_id, active_startup_catalog_path) =
+            tokio::task::spawn_blocking(move || {
+                let official_id =
+                    crate::official_accounts::OfficialAccountStore::read_codex_login(&login_home)
+                        .ok()
+                        .flatten()
+                        .map(|record| record.id);
+                let active_path = has_startup_catalog
+                    .then(crate::codex_startup_patch::runtime_active_model_catalog_json_path)
+                    .filter(|path| path.is_file());
+                (official_id, active_path)
+            })
+            .await
+            .ok()
+            .unwrap_or((None, None));
+        let initial_catalog_pointer_path = active_startup_catalog_path.or(startup_model_catalog_path);
         let RuntimeWatchers {
             injection_statuses,
             injection_websocket_url,
@@ -2798,10 +2847,10 @@ impl CodeyRuntime {
                 global_context_budget,
                 context_budget_lease_active,
                 startup_used_codey_catalog,
-                has_active_model_catalog: AtomicBool::new(startup_model_catalog_path.is_some()),
+                has_active_model_catalog: AtomicBool::new(initial_catalog_pointer_path.is_some()),
                 active_model_catalog_pointer: Mutex::new(
                     crate::codex_startup_patch::RuntimeModelCatalogPointer {
-                        path: startup_model_catalog_path
+                        path: initial_catalog_pointer_path
                             .map(|path| path.to_string_lossy().into_owned()),
                         hot_reloaded: false,
                         supports_websockets: None,

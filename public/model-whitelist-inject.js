@@ -56,6 +56,7 @@
   let menuLabelIndexRevision = -1;
   let menuLabelIndex = null;
   let hotReloadGeneration = 0;
+  let lastHotReloadAtSec = 0;
   const hotReloadedModelGenerations = new Map();
   const threadCatalogGenerations = new Map();
   let disposed = false;
@@ -1933,19 +1934,22 @@
       upstream_model: metadata.upstream_model ?? null,
     });
   };
+  const hostedRpcResult = async (call) => {
+    const pending = call();
+    try { return await pending; } finally { try { pending?.[Symbol.dispose]?.(); } catch {} }
+  };
   const clearHostPrewarmedThreads = () => {
     const clients = globalThis.__codeyAppServerRequestClients;
     if (!clients || typeof clients.values !== "function") return;
     for (const client of clients.values()) {
       if (typeof client?.clearPrewarmedThreads === "function") {
-        Promise.resolve()
-          .then(() => client.clearPrewarmedThreads())
-          .catch(() => {});
+        void hostedRpcResult(() => client.clearPrewarmedThreads()).catch(() => {});
       }
     }
   };
   const rememberHotReloadedModels = (previousCatalog, nextCatalog) => {
     hotReloadGeneration += 1;
+    lastHotReloadAtSec = Math.floor(Date.now() / 1000);
     const providerConfigChanged = (
       previousCatalog.streamMaxRetries !== nextCatalog.streamMaxRetries
       || previousCatalog.runtimeSupportsWebsockets !== nextCatalog.runtimeSupportsWebsockets
@@ -2564,6 +2568,8 @@
       hosted?.requestedModel,
       params?.collaborationMode?.settings?.model,
       params?.model,
+      hosted?.selectorModel,
+      hosted?.target?.selectorModel,
       hosted?.target?.targetProviderId && hosted?.target?.targetModel
         ? `${hosted.target.targetProviderId}/${hosted.target.targetModel}`
         : "",
@@ -2601,9 +2607,19 @@
     ) {
       return;
     }
-    if (typeof thread?.preview !== "string" || !thread.preview.length) {
-      // 尚未落盘 rollout 的 0 轮次新会话无法通过 resume 重载，记入当前代避免后续重复探测。
+    if (
+      typeof thread?.createdAt === "number"
+      && lastHotReloadAtSec > 0
+      && thread.createdAt > lastHotReloadAtSec
+    ) {
       rememberBoundedMap(threadCatalogGenerations, threadId, hotReloadGeneration, maxTrackedThreadProviders);
+      return;
+    }
+    if (typeof thread?.preview !== "string" || !thread.preview.length) {
+      // 尚未落盘 rollout 的 0 轮次新会话无法通过 resume 重载；热更新前已创建的草稿不记入当前代，待首轮落盘后下轮重挂。
+      if (!(typeof thread?.createdAt === "number" && lastHotReloadAtSec > 0 && thread.createdAt < lastHotReloadAtSec)) {
+        rememberBoundedMap(threadCatalogGenerations, threadId, hotReloadGeneration, maxTrackedThreadProviders);
+      }
       return;
     }
     request.check();
@@ -2723,10 +2739,6 @@
   // 宿主托管会话（会话管理器在桌面宿主进程）不经页面请求客户端，资源补丁把输入框
   // 的发送与停止入口改为调用这里。只在线程空闲时准备交接：运行中的消息会被宿主引导或排队，
   // 准备凭据会拦住进行中的请求。目标无法确认时原样发送，由本地路由按历史拒绝。
-  const hostedRpcResult = async (call) => {
-    const pending = call();
-    try { return await pending; } finally { try { pending?.[Symbol.dispose]?.(); } catch {} }
-  };
   const hostedThreadIdle = async (rpc, threadId) => {
     const state = await hostedRpcResult(() => rpc.getThreadExecutionState(threadId));
     return state != null && state.inProgress !== true;
@@ -2759,7 +2771,14 @@
     const route = model && (routeForModel(model) || routeForProviderAlias(model)
       || (provider && uniqueRouteForProviderModel(provider, model)) || uniqueRouteForRawModel(model));
     return route?.routeProviderId && route.sourceModel
-      ? { threadId, targetProviderId: route.routeProviderId, targetModel: route.sourceModel }
+      ? {
+        target: {
+          threadId,
+          targetProviderId: route.routeProviderId,
+          targetModel: route.sourceModel,
+        },
+        selectorModel: route.selectorModel,
+      }
       : null;
   };
   const hostedTurnCall = async (rpc, method, threadId, options, ...rest) => {
@@ -2792,16 +2811,22 @@
       }
     }
     let target = null;
+    let selectorModel = "";
     let idle = false;
     try {
       idle = Boolean(await hostedThreadIdle(rpc, threadId));
-      if (idle) target = await hostedPortableTarget(threadId, requestedModel);
+      if (idle) {
+        const resolved = await hostedPortableTarget(threadId, requestedModel);
+        target = resolved?.target || null;
+        selectorModel = resolved?.selectorModel || "";
+      }
     } catch {
       target = null;
+      selectorModel = "";
     }
     const guarded = guardOutgoingRequest({ hostId: "local" }, "turn/start", { threadId }, proceed,
       (name, value) => hostedRpcResult(() => rpc.sendRequest(name, value)),
-      { target, idle, requestedModel, compactionSettled: () => hostedThreadIdle(rpc, threadId) });
+      { target, selectorModel, idle, requestedModel, compactionSettled: () => hostedThreadIdle(rpc, threadId) });
     return guarded ?? proceed();
   };
   const ensureRequestGate = () => {
@@ -2870,6 +2895,7 @@
       threadPersistedProviders.clear();
       hotReloadedModelGenerations.clear();
       threadCatalogGenerations.clear();
+      lastHotReloadAtSec = 0;
     },
   };
   window.__codeyModelWhitelistPatch = api;

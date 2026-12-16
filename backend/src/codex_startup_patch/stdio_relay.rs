@@ -582,17 +582,20 @@ fn inject_runtime_provider_overrides(
 fn inject_runtime_model_catalog(
     params: &mut serde_json::Map<String, serde_json::Value>,
     catalog_path: &str,
+    overwrite: bool,
 ) {
     use serde_json::Value;
 
-    let already_set = params
-        .get("config")
-        .and_then(Value::as_object)
-        .and_then(|config| config.get("model_catalog_json"))
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.trim().is_empty());
-    if already_set {
-        return;
+    if !overwrite {
+        let already_set = params
+            .get("config")
+            .and_then(Value::as_object)
+            .and_then(|config| config.get("model_catalog_json"))
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        if already_set {
+            return;
+        }
     }
     if !params.get("config").is_some_and(Value::is_object) {
         params.insert("config".into(), serde_json::json!({}));
@@ -726,7 +729,7 @@ pub(super) fn forward_app_server_input_with_catalog_file(
                                         .to_owned();
                                     let was_cold = !thread_id_for_cold.is_empty()
                                         && !live_threads.contains(&thread_id_for_cold);
-                                    rewrite_resume_params(
+                                    let is_routed_resume = rewrite_resume_params(
                                         params,
                                         runtime_overrides,
                                         codex_home,
@@ -734,17 +737,13 @@ pub(super) fn forward_app_server_input_with_catalog_file(
                                         force_catalog_refresh,
                                         catalog_pointer.path.as_deref(),
                                     );
-                                    let is_routed_resume = params
-                                        .get("modelProvider")
-                                        .and_then(serde_json::Value::as_str)
-                                        .is_some_and(crate::local_router::is_router_provider);
                                     if (force_catalog_refresh
                                         || (catalog_pointer.hot_reloaded
                                             && was_cold
                                             && is_routed_resume))
                                         && let Some(catalog_path) = catalog_pointer.path.as_deref()
                                     {
-                                        inject_runtime_model_catalog(params, catalog_path);
+                                        inject_runtime_model_catalog(params, catalog_path, true);
                                     }
                                     if is_routed_resume
                                         && (force_catalog_refresh
@@ -766,7 +765,7 @@ pub(super) fn forward_app_server_input_with_catalog_file(
                                     if (force_catalog_refresh || catalog_pointer.hot_reloaded)
                                         && let Some(catalog_path) = catalog_pointer.path.as_deref()
                                     {
-                                        inject_runtime_model_catalog(params, catalog_path);
+                                        inject_runtime_model_catalog(params, catalog_path, true);
                                     }
                                     inject_runtime_provider_overrides(
                                         params,
@@ -876,7 +875,7 @@ fn rewrite_resume_params(
     live_threads: &mut HashSet<String>,
     force_catalog_refresh: bool,
     effective_catalog_path: Option<&str>,
-) {
+) -> bool {
     use serde_json::Value;
 
     params.remove("modelProvider");
@@ -916,15 +915,18 @@ fn rewrite_resume_params(
         params.remove("model");
     }
     if let Some(config) = params.get_mut("config").and_then(Value::as_object_mut)
-        && !force_catalog_refresh
-        && (provider.is_none() || config.get("model").is_some_and(is_launcher_model))
+        && config.get("model").is_some_and(|model| {
+            model.is_null()
+                || model.as_str().is_some_and(|value| value.trim().is_empty())
+                || (!force_catalog_refresh && (provider.is_none() || is_launcher_model(model)))
+        })
     {
         config.remove("model");
     }
 
     let config = params.get("config").and_then(Value::as_object);
     let explicit_model = params.get("model").is_some_and(|value| !value.is_null())
-        || config.is_some_and(|config| config.contains_key("model"));
+        || config.is_some_and(|config| config.get("model").is_some_and(|value| !value.is_null()));
     let explicit_effort =
         config.is_some_and(|config| config.contains_key("model_reasoning_effort"));
     let cold = !live_threads.contains(&thread_id);
@@ -1004,6 +1006,11 @@ fn rewrite_resume_params(
     } else if let Some(config) = params.get_mut("config").and_then(Value::as_object_mut) {
         config.remove("model_reasoning_effort");
     }
+    routed
+        || params
+            .get("modelProvider")
+            .and_then(Value::as_str)
+            .is_some_and(crate::local_router::is_router_provider)
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -1067,34 +1074,15 @@ fn catalog_supports_reasoning_effort(
 
 #[cfg(any(windows, target_os = "macos", test))]
 fn cached_catalog_models(catalog_path: &str) -> Result<Vec<CachedCatalogModel>> {
-    #[derive(PartialEq, Eq)]
-    struct CatalogMetadataSig {
-        len: u64,
-        modified: Option<std::time::SystemTime>,
-        #[cfg(unix)]
-        dev: u64,
-        #[cfg(unix)]
-        ino: u64,
-    }
-    type CatalogCache = (String, CatalogMetadataSig, Vec<CachedCatalogModel>);
+    type CatalogCache = (
+        String,
+        crate::fs_util::FileFingerprint,
+        Vec<CachedCatalogModel>,
+    );
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CatalogCache>>> =
         std::sync::OnceLock::new();
     let metadata = std::fs::metadata(catalog_path)?;
-    #[cfg(unix)]
-    let sig = {
-        use std::os::unix::fs::MetadataExt;
-        CatalogMetadataSig {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        }
-    };
-    #[cfg(not(unix))]
-    let sig = CatalogMetadataSig {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
-    };
+    let sig = crate::fs_util::FileFingerprint::from_metadata(&metadata);
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(guard) = cache.lock()
         && let Some((cached_path, cached_sig, cached_models)) = guard.as_ref()
@@ -1165,6 +1153,10 @@ fn resolve_resume_model_with_entries(
         .map(str::to_owned)
         .or_else(|| super::runtime_override_string(overrides, "model_catalog_json"));
     let Some(catalog_path) = catalog_path else {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() && crate::model_id::parse_alias(trimmed).is_none() {
+            return Ok(Some((trimmed.to_owned(), Vec::new())));
+        }
         return Ok(None);
     };
     let models = cached_catalog_models(&catalog_path)?;
@@ -1761,6 +1753,125 @@ mod tests {
             removed_lines[1]["params"]["config"]
                 .get("model_reasoning_effort")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn single_official_no_catalog_cold_resume_injects_overrides_and_null_config_model_preserves_effort()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT, model TEXT, model_provider TEXT, rollout_path TEXT);
+            INSERT INTO threads VALUES ('t-off', 'gpt-5.4', 'codey_router', 't-off.jsonl');",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("t-off.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":"t-off","model_provider":"codey_router"}}),
+                serde_json::json!({"type":"turn_context","payload":{"model":"gpt-5.4","effort":"high"}})
+            ),
+        )
+        .unwrap();
+        let pointer_file = home.path().join("runtime-model-catalog");
+        // 单官方内置目录模式：无 model_catalog_json，仅热更新 WS 与 retries。
+        super::super::write_runtime_model_catalog_pointer_value_to(
+            &pointer_file,
+            &super::super::RuntimeModelCatalogPointer {
+                path: None,
+                hot_reloaded: false,
+                supports_websockets: Some(true),
+                stream_max_retries: Some(7),
+            },
+        )
+        .unwrap();
+        let overrides = vec![
+            r#"model_provider="codey_router""#.to_string(),
+            r#"model_providers.codey_router.name = "Codey Local Router""#.to_string(),
+            r#"model_providers.codey_router.base_url = "http://127.0.0.1:43210/v1""#.to_string(),
+            r#"model_providers.codey_router.wire_api = "responses""#.to_string(),
+            r#"model_providers.codey_router.supports_websockets = false"#.to_string(),
+            r#"model_providers.codey_router.stream_max_retries = 2"#.to_string(),
+        ];
+
+        let stream = format!(
+            "{}\n{}\n{}\n",
+            // 1) 冷恢复：必须恢复裸官方模型与 effort，并注入热更新后的 Provider 覆盖。
+            serde_json::json!({"id": 1, "method": "thread/resume", "params": {"threadId": "t-off", "model": null}}),
+            // 2) 卸载回到冷态。
+            serde_json::json!({"id": 2, "method": "thread/unsubscribe", "params": {"threadId": "t-off"}}),
+            // 3) 显式刷新且 config.model 为 null：剥离无效 config.model 并保留 effort。
+            serde_json::json!({"id": 3, "method": "thread/resume", "params": {"threadId": "t-off", "model": "gpt-5.4", "config": {"model": null}, "codeyRefreshModelCatalog": true}}),
+        );
+        let mut out = Vec::new();
+        forward_app_server_input_with_catalog_file(
+            stream.as_bytes(),
+            &mut out,
+            &overrides,
+            Some(home.path()),
+            true,
+            None,
+            Some(&pointer_file),
+        )
+        .unwrap();
+        let lines: Vec<serde_json::Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["params"]["model"], "gpt-5.4");
+        assert_eq!(lines[0]["params"]["modelProvider"], "codey_router");
+        assert_eq!(lines[0]["params"]["config"]["model_reasoning_effort"], "high");
+        assert_eq!(
+            lines[0]["params"]["config"]["model_providers"]["codey_router"]["supports_websockets"],
+            true
+        );
+        assert_eq!(
+            lines[0]["params"]["config"]["model_providers"]["codey_router"]["stream_max_retries"],
+            7
+        );
+
+        assert!(lines[2]["params"]["config"].get("model").is_none());
+        assert_eq!(lines[2]["params"]["config"]["model_reasoning_effort"], "high");
+
+        // 4) 热更新后若请求携带旧的 config.model_catalog_json，必须覆盖为当前生效指针目录。
+        let active_catalog = home.path().join("active-catalog.json");
+        std::fs::write(&active_catalog, r#"{"models":[{"slug":"gpt-5.4"}]}"#).unwrap();
+        super::super::write_runtime_model_catalog_pointer_to(
+            &pointer_file,
+            Some(&active_catalog),
+            true,
+        )
+        .unwrap();
+        let stale_input = format!(
+            "{}\n",
+            serde_json::json!({
+                "id": 4,
+                "method": "thread/start",
+                "params": {
+                    "model": "gpt-5.4",
+                    "config": { "model_catalog_json": "/stale/old-catalog.json" }
+                }
+            })
+        );
+        let mut stale_out = Vec::new();
+        forward_app_server_input_with_catalog_file(
+            stale_input.as_bytes(),
+            &mut stale_out,
+            &overrides,
+            Some(home.path()),
+            true,
+            None,
+            Some(&pointer_file),
+        )
+        .unwrap();
+        let rewritten: serde_json::Value =
+            serde_json::from_str(std::str::from_utf8(&stale_out).unwrap().trim()).unwrap();
+        assert_eq!(
+            rewritten["params"]["config"]["model_catalog_json"],
+            active_catalog.to_string_lossy().as_ref()
         );
     }
 }
