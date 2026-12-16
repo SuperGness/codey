@@ -294,7 +294,7 @@ function loadInjection({
       return now;
     }
   }
-  vm.runInNewContext(source, {
+  const context = vm.createContext({
     __codeyAppServerManagers: appServerManagers,
     Map,
     atob: (value) => Buffer.from(value, "base64").toString("binary"),
@@ -323,6 +323,8 @@ function loadInjection({
     URLSearchParams,
     window,
   });
+  const disposeSymbol = vm.runInContext("Symbol.dispose", context);
+  vm.runInContext(source, context);
   rows.forEach((row) => {
     row.dataset.codeyMessageId = window.__codeyGetMessageId(row);
   });
@@ -342,6 +344,7 @@ function loadInjection({
     alerts,
     bridgeCalls,
     confirmations,
+    disposeSymbol,
     document,
     emitMutations: (mutations) => mutationHandler?.(mutations),
     flushTimers: () => {
@@ -2632,4 +2635,29 @@ test("hosted RPC stub registered on __codeyAppServerRequestClients bypasses Reac
 
   runtime.window.__codeyAppServerRequestClients.delete("local");
   await assert.rejects(refreshController.refreshRecentConversations(), /宿主会话接口未连接/);
+  // Deleting "local" invalidates the cached request-clients hosted proxy so discovery does not keep reusing a dead handle.
+  await assert.rejects(
+    runtime.window.__codeyLoadCodexSessionController({ feature: "refresh" }),
+    { code: "codey_capability_unavailable" },
+  );
+});
+
+test("hosted account/rateLimits/read rejection propagates after one RPC without falling back to controller discovery", async () => {
+  const runtime = loadInjection({ initialSessionId: "" });
+  runtime.window.__codeyAppServerManagerHosted = true;
+  let calls = 0;
+  let disposed = 0;
+  runtime.window.__codeyAppServerRequestClients = new Map([
+    ["local", {
+      sendRequest(method) {
+        if (method === "account/rateLimits/read") calls += 1;
+        const pending = Promise.reject(new Error("401 unauthorized"));
+        pending[runtime.disposeSymbol] = () => { disposed += 1; };
+        return pending;
+      },
+    }],
+  ]);
+  await assert.rejects(runtime.window.__codeyReadAccountRateLimits(), /401 unauthorized/);
+  assert.equal(calls, 1, "hosted rate limit rejection must not resend via controller fallback");
+  assert.equal(disposed, 1, "rejected RpcPromise handle must be disposed");
 });

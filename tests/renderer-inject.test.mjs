@@ -1030,5 +1030,67 @@ test("direct App Server RPC usage fallback and MCP reload dispose Cap'n Web RpcP
   assert.equal(disposedCount, 2, "both direct RPC calls must invoke Symbol.dispose");
 });
 
+test("hosted account/rateLimits/read business rejection does not load session tools or retry, and observers include aria-modal and hidden", async () => {
+  const runtime = createRuntime();
+  assert.ok(
+    runtime.bootstrap.options.attributeFilter.includes("aria-modal"),
+    "bootstrapMutationOptions must include aria-modal",
+  );
+
+  runtime.window.__codeySessionToolsInjectLoaded = false;
+  runtime.window.__codeyAppServerManagerHosted = true;
+  let rateLimitCalls = 0;
+  let disposedCount = 0;
+  let fallbackReads = 0;
+  const bridgePaths = [];
+  runtime.window.__codeyReadAccountRateLimits = async () => {
+    fallbackReads += 1;
+    return { status: "ok" };
+  };
+  runtime.window.__codeyAppServerRequestClients = new Map([
+    ["local", {
+      sendRequest(method) {
+        if (method === "account/rateLimits/read") rateLimitCalls += 1;
+        const pending = Promise.reject(new Error("401 unauthorized"));
+        pending[runtime.disposeSymbol] = () => { disposedCount += 1; };
+        return pending;
+      },
+    }],
+  ]);
+  runtime.window.__codexSessionDeleteBridge = async (path) => {
+    bridgePaths.push(path);
+    if (path === "/account/usage") return { status: "error", message: "backend-error" };
+    return { status: "ok" };
+  };
+
+  const result = await runtime.window.__codeyRefreshAccountUsage();
+  assert.equal(result.status, "error");
+  assert.equal(rateLimitCalls, 1, "active hosted client must only send account/rateLimits/read once");
+  assert.equal(disposedCount, 1, "rejected RpcPromise handle must still be disposed");
+  assert.equal(fallbackReads, 0, "hosted business error must not fall back to __codeyReadAccountRateLimits");
+  assert.deepEqual(bridgePaths, ["/account/usage"], "hosted business error must not trigger session tools lazy load");
+
+  // Verify openStateMutationOptions includes hidden and footer hidden toggles schedule a scan after bootstrap disconnects.
+  runtime.window.__codeySessionToolsInjectLoaded = true;
+  await runtime.window.__codeyLoadSessionTools();
+  const openStateSubscriber = runtime.subscribers.find(
+    (entry) => entry !== runtime.bootstrap && !entry.disconnected,
+  );
+  assert.ok(openStateSubscriber);
+  assert.ok(
+    openStateSubscriber.options.attributeFilter.includes("hidden"),
+    "openStateMutationOptions must include hidden",
+  );
+  const navRoot = runtime.documentElement.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
+  }));
+  const footer = navRoot.appendChild(new FakeElement("div", {
+    attributes: { class: "relative z-20 shrink-0" },
+  }));
+  runtime.timers.clear();
+  openStateSubscriber.handler([attributeMutation(footer, "hidden")]);
+  assert.equal(runtime.timers.size, 1, "hidden attribute change on sidebar footer must schedule a rescan");
+});
+
 
 

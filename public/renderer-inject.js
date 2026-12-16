@@ -1063,7 +1063,10 @@
       const pending = client.sendRequest("account/rateLimits/read");
       try {
         response = await pending;
-      } catch {
+      } catch (error) {
+        if (window.__codeyAppServerManagerHosted === true && appServerRequestClient() === client) {
+          throw error;
+        }
         response = undefined;
       } finally {
         try { pending?.[Symbol.dispose]?.(); } catch {}
@@ -1703,10 +1706,12 @@
       const pending = client.sendRequest("config/mcpServer/reload", {});
       try {
         await pending;
+        return { ok: true };
+      } catch (error) {
+        if (/unknown method/i.test(String(error?.message || error))) throw error;
       } finally {
         try { pending?.[Symbol.dispose]?.(); } catch {}
       }
-      return { ok: true };
     }
     const loaded = await loadSessionTools();
     if (
@@ -2159,6 +2164,14 @@
         : mutation.target?.parentElement;
       if (mutation.type === "attributes") {
         if (
+          !bootstrapObserver
+          && mutation.attributeName === "hidden"
+          && isSidebarFooterMutationTarget(target)
+        ) {
+          invalidateHeaderMount(target || document);
+          continue;
+        }
+        if (
           mutation.attributeName === "data-state"
           || mutation.attributeName === "aria-modal"
           || mutation.attributeName == null
@@ -2231,7 +2244,7 @@
     );
   const openStateMutationOptions = {
     attributes: true,
-    attributeFilter: ["data-state", "aria-modal"],
+    attributeFilter: ["data-state", "aria-modal", "hidden"],
     childList: true,
     subtree: true,
   };
@@ -2379,6 +2392,7 @@
       "data-app-action-sidebar-project-id",
       "data-app-action-sidebar-project-row",
       "data-state",
+      "aria-modal",
       "hidden",
       "aria-hidden",
     ],

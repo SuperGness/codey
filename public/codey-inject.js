@@ -2737,6 +2737,7 @@
 
   const sessionControllerLooksUsable = (controller, feature = "session") => {
     if (!controller) return false;
+    if (controller.manager === requestClientsHostedManager && !localHostedRpcStub()) return false;
     if (feature === "usage" || feature === "mcpReload") return typeof controller.manager?.sendRequest === "function";
     if (feature === "reconcile") return sessionControllerCanReconcileCompletedConversation(controller);
     const methods = feature === "deleteMessages"
@@ -2855,7 +2856,10 @@
       const pending = client.sendRequest("account/rateLimits/read");
       try {
         return await pending;
-      } catch {
+      } catch (error) {
+        if (window.__codeyAppServerManagerHosted === true && appServerRequestClient() === client) {
+          throw error;
+        }
         // Direct RPC failed; fall through to legacy controller lookup.
       } finally {
         try { pending?.[Symbol.dispose]?.(); } catch {}
@@ -2870,7 +2874,12 @@
     }
     // Managed ChatGPT authentication, token refresh, credential-store access,
     // and request serialization stay inside Codex's own AppServerManager.
-    return controller.manager.sendRequest("account/rateLimits/read");
+    const pending = controller.manager.sendRequest("account/rateLimits/read");
+    try {
+      return await pending;
+    } finally {
+      try { pending?.[Symbol.dispose]?.(); } catch {}
+    }
   };
   window.__codeyReadAccountRateLimits = readAccountRateLimits;
 
