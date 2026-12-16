@@ -1064,11 +1064,25 @@
   };
 
   const readAccountUsageFromAppServer = async (backendResult) => {
-    const loaded = await loadSessionTools();
-    if (!loaded || typeof window.__codeyReadAccountRateLimits !== "function") {
-      return { status: "unavailable", code: "codex_usage_incompatible", message: "当前 Codex 暂时无法提供额度信息" };
+    let response;
+    const client = appServerRequestClient();
+    if (client) {
+      const pending = client.sendRequest("account/rateLimits/read");
+      try {
+        response = await pending;
+      } catch {
+        response = undefined;
+      } finally {
+        try { pending?.[Symbol.dispose]?.(); } catch {}
+      }
     }
-    const response = await window.__codeyReadAccountRateLimits();
+    if (response === undefined) {
+      const loaded = await loadSessionTools();
+      if (!loaded || typeof window.__codeyReadAccountRateLimits !== "function") {
+        return { status: "unavailable", code: "codex_usage_incompatible", message: "当前 Codex 暂时无法提供额度信息" };
+      }
+      response = await window.__codeyReadAccountRateLimits();
+    }
     const snapshot = normalizeAppServerAccountUsage(response);
     if (snapshot.status !== "ok") return snapshot;
     // 同步 Codex 管理的账号额度，让官方账号面板可以复用当前快照。
@@ -1767,7 +1781,12 @@
   const bootstrapReloadMcpServers = async () => {
     const client = appServerRequestClient();
     if (client) {
-      await client.sendRequest("config/mcpServer/reload", {});
+      const pending = client.sendRequest("config/mcpServer/reload", {});
+      try {
+        await pending;
+      } finally {
+        try { pending?.[Symbol.dispose]?.(); } catch {}
+      }
       return { ok: true };
     }
     const loaded = await loadSessionTools();

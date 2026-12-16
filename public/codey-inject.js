@@ -2654,14 +2654,7 @@
   const hostedAppServerManagers = new WeakMap();
   // 重新注入时旧脚本缓存的适配器可能缺少新方法，只信任本次脚本创建的实例。
   const ownHostedAppServerManagers = new WeakSet();
-  const hostedAppServerManager = (scope, family, hostId) => {
-    const cached = hostedAppServerManagers.get(family);
-    if (cached) return cached;
-    const rpc = () => {
-      const state = scope.get(family, hostId);
-      if (!hostedAppServerConnection(state, hostId)) throw new Error("Codex 宿主会话接口未连接");
-      return state.client.rpc;
-    };
+  const buildHostedAppServerManager = (rpc) => {
     const manager = {
       codeyHostedAppServerManager: true,
       sendRequest: (method, params) => callHostedAppServer(() => (
@@ -2672,8 +2665,35 @@
       codeyPrepareMessageDeletion: (conversationId) => prepareHostedMessageDeletion(rpc, conversationId),
       codeyFinishMessageDeletion: (conversationId, messageIds) => finishHostedMessageDeletion(rpc, conversationId, messageIds),
     };
-    hostedAppServerManagers.set(family, manager);
     ownHostedAppServerManagers.add(manager);
+    return manager;
+  };
+  const localHostedRpcStub = () => {
+    const client = window.__codeyAppServerRequestClients?.get?.("local");
+    return isAppServerRpcStub(client) ? client : null;
+  };
+  let requestClientsHostedManager = null;
+  const hostedAppServerManagerFromRequestClients = () => {
+    if (!localHostedRpcStub()) return null;
+    if (!requestClientsHostedManager) {
+      requestClientsHostedManager = buildHostedAppServerManager(() => {
+        const stub = localHostedRpcStub();
+        if (!stub) throw new Error("Codex 宿主会话接口未连接");
+        return stub;
+      });
+    }
+    return requestClientsHostedManager;
+  };
+  const hostedAppServerManager = (scope, family, hostId) => {
+    const cached = hostedAppServerManagers.get(family);
+    if (cached) return cached;
+    const rpc = () => {
+      const state = scope.get(family, hostId);
+      if (!hostedAppServerConnection(state, hostId)) throw new Error("Codex 宿主会话接口未连接");
+      return state.client.rpc;
+    };
+    const manager = buildHostedAppServerManager(rpc);
+    hostedAppServerManagers.set(family, manager);
     return manager;
   };
 
@@ -2766,7 +2786,8 @@
     if (sessionControllerLooksUsable(window.__codeyCodexSessionController, feature)) {
       return window.__codeyCodexSessionController;
     }
-    const cachedManager = appServerManagerFromReact(cachedAppServerManagerFromScope);
+    const cachedManager = hostedAppServerManagerFromRequestClients()
+      || appServerManagerFromReact(cachedAppServerManagerFromScope);
     const cachedController = cachedManager && managerSessionController(cachedManager);
     if (sessionControllerLooksUsable(cachedController, feature)) {
       window.__codeyCodexSessionController = cachedController;
@@ -2822,20 +2843,6 @@
 
   const getCodexSessionController = (feature) => loadCodexSessionController({ feature });
 
-  const readAccountRateLimits = async () => {
-    let controller;
-    try {
-      controller = await getCodexSessionController("usage");
-    } catch (error) {
-      if (error?.code !== "codey_capability_unavailable") throw error;
-      return { status: "unavailable", code: error.code, message: error.message };
-    }
-    // Managed ChatGPT authentication, token refresh, credential-store access,
-    // and request serialization stay inside Codex's own AppServerManager.
-    return controller.manager.sendRequest("account/rateLimits/read");
-  };
-  window.__codeyReadAccountRateLimits = readAccountRateLimits;
-
   const appServerRequestClient = () => {
     if (typeof window.__codeySharedRuntime?.appServerRequestClient === "function") {
       return window.__codeySharedRuntime.appServerRequestClient();
@@ -2848,6 +2855,31 @@
     const all = [...clients.values()].filter((client) => typeof client?.sendRequest === "function");
     return all.length === 1 ? all[0] : null;
   };
+
+  const readAccountRateLimits = async () => {
+    const client = appServerRequestClient();
+    if (client) {
+      const pending = client.sendRequest("account/rateLimits/read");
+      try {
+        return await pending;
+      } catch {
+        // Direct RPC failed; fall through to legacy controller lookup.
+      } finally {
+        try { pending?.[Symbol.dispose]?.(); } catch {}
+      }
+    }
+    let controller;
+    try {
+      controller = await getCodexSessionController("usage");
+    } catch (error) {
+      if (error?.code !== "codey_capability_unavailable") throw error;
+      return { status: "unavailable", code: error.code, message: error.message };
+    }
+    // Managed ChatGPT authentication, token refresh, credential-store access,
+    // and request serialization stay inside Codex's own AppServerManager.
+    return controller.manager.sendRequest("account/rateLimits/read");
+  };
+  window.__codeyReadAccountRateLimits = readAccountRateLimits;
 
   const reloadMcpServers = async () => {
     capabilityProbes.delete("mcpReload");

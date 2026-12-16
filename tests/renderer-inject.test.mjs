@@ -82,6 +82,7 @@ const createRuntime = ({ styleSheets = [] } = {}) => {
     URLSearchParams,
     window,
   });
+  const disposeSymbol = vm.runInContext("Symbol.dispose", context);
   vm.runInContext(bridgeSource, context);
   window.__codeyMutationDispatcher = {
     snapshot: () => ({ observerInstalled: true }),
@@ -101,7 +102,7 @@ const createRuntime = ({ styleSheets = [] } = {}) => {
     bootstrap.options.attributeFilter.includes("data-state"),
     "renderer bootstrap should include data-state in attributeFilter",
   );
-  return { body, bootstrap, document, documentElement, subscribers, timers, window };
+  return { body, bootstrap, disposeSymbol, document, documentElement, subscribers, timers, window };
 };
 
 const attributeMutation = (target, attributeName) => ({
@@ -970,6 +971,59 @@ test("sidebar footer mutations ignore self-inserted #codey-settings-button and r
   for (const timer of [...runtime.timers.values()]) timer.callback();
   runtime.timers.clear();
   assert.deepEqual(trailing.children, [button, resolvedQuota]);
+});
+
+test("direct App Server RPC usage fallback and MCP reload dispose Cap'n Web RpcPromise handles", async () => {
+  const runtime = createRuntime();
+  const requests = [];
+  let disposedCount = 0;
+  const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+  runtime.window.__codeyAppServerRequestClients = new Map([
+    ["local", {
+      sendRequest(method, params) {
+        requests.push([method, params]);
+        const value = method === "account/rateLimits/read"
+          ? {
+              rateLimits: {
+                planType: "plus",
+                primary: { usedPercent: 20, windowDurationMins: 300, resetsAt },
+                secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt },
+              },
+            }
+          : {};
+        const pending = Promise.resolve(value);
+        pending[runtime.disposeSymbol] = () => {
+          disposedCount += 1;
+        };
+        return pending;
+      },
+    }],
+  ]);
+  const storedSnapshots = [];
+  runtime.window.__codexSessionDeleteBridge = async (path, payload) => {
+    if (path === "/account/usage") return { status: "error", authGeneration: 7, message: "stale" };
+    if (path === "/api/store_official_account_usage") {
+      storedSnapshots.push(payload);
+      return { status: "ok" };
+    }
+    return { status: "ok" };
+  };
+
+  const usageResult = await runtime.window.__codeyRefreshAccountUsage();
+  assert.equal(usageResult.status, "ok");
+  assert.equal(usageResult.authGeneration, 7);
+  assert.equal(storedSnapshots.length, 1);
+
+  const reloadResult = await runtime.window.__codeyReloadMcpServers();
+  assert.equal(reloadResult?.ok, true);
+  assert.deepEqual(
+    requests.map(([method, params]) => [method, params === undefined ? undefined : { ...params }]),
+    [
+      ["account/rateLimits/read", undefined],
+      ["config/mcpServer/reload", {}],
+    ],
+  );
+  assert.equal(disposedCount, 2, "both direct RPC calls must invoke Symbol.dispose");
 });
 
 

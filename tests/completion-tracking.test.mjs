@@ -2585,3 +2585,51 @@ test("hosted deletion hides the deleted turns at once and reloads the conversati
   assert.deepEqual(runtime.alerts, []);
   assert.equal(runtime.getReloadCount(), 0);
 });
+
+test("hosted RPC stub registered on __codeyAppServerRequestClients bypasses React fiber discovery and follows reconnects", async () => {
+  const firstCalls = [];
+  const secondCalls = [];
+  const runtime = loadInjection({ initialSessionId: "" });
+  const firstStub = fakeRpcStub({
+    getThreadExecutionState: (id) => {
+      firstCalls.push(["getThreadExecutionState", id]);
+      return { inProgress: false, activeTurnId: null };
+    },
+    unsubscribeInactiveConversation: (id) => { firstCalls.push(["unsubscribeInactiveConversation", id]); },
+    sendRequest: (method, params) => {
+      firstCalls.push(["sendRequest", method, params]);
+      return { status: "unsubscribed" };
+    },
+    refreshRecentConversations: () => { firstCalls.push(["refreshRecentConversations"]); },
+  });
+  const secondStub = fakeRpcStub({
+    refreshRecentConversations: () => { secondCalls.push(["refreshRecentConversations"]); },
+  });
+  runtime.window.__codeyAppServerRequestClients = new Map([["local", firstStub]]);
+
+  const deletionController = await runtime.window.__codeyLoadCodexSessionController({ feature: "deleteMessages" });
+  const reconcileController = await runtime.window.__codeyLoadCodexSessionController({ feature: "reconcile" });
+  const refreshController = await runtime.window.__codeyLoadCodexSessionController({ feature: "refresh" });
+  assert.equal(deletionController.manager, reconcileController.manager);
+  assert.equal(deletionController.manager, refreshController.manager);
+  assert.equal(deletionController.reloadsConversationAfterDeletion, true);
+
+  await deletionController.prepareMessageDeletion("thread-fast");
+  await refreshController.refreshRecentConversations();
+  assert.deepEqual(
+    firstCalls.map(([name, arg]) => [name, arg]),
+    [
+      ["getThreadExecutionState", "thread-fast"],
+      ["unsubscribeInactiveConversation", "thread-fast"],
+      ["sendRequest", "thread/unsubscribe"],
+      ["refreshRecentConversations", undefined],
+    ],
+  );
+
+  runtime.window.__codeyAppServerRequestClients.set("local", secondStub);
+  await refreshController.refreshRecentConversations();
+  assert.deepEqual(secondCalls, [["refreshRecentConversations"]]);
+
+  runtime.window.__codeyAppServerRequestClients.delete("local");
+  await assert.rejects(refreshController.refreshRecentConversations(), /宿主会话接口未连接/);
+});
