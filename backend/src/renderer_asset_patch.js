@@ -61,6 +61,7 @@
   // the asset. Log and return the source unchanged so the rest still apply.
   // 只截取传入的静态资产源码，不读取输入框、会话状态或凭据。
   const rendererGateDiagnosticAnchors = [
+    "does not advertise the requested speed",
     "serviceTierAccess:",
     "supportsIndependentSpeedModes",
     "includeUltraReasoningEffort",
@@ -233,7 +234,8 @@
     { "allOf": ["includeUltraReasoningEffort:", "teamCatalog:", "1186680773"] },
     { "allOf": ["onContinueWithFullAccess:", "onContinueWithFallback:", "selectComposerModelAndReasoningEffort:"] },
     { "allOf": ["supportsIndependentSpeedModes", "ultrafast_mode", "\"default-service-tier\""] },
-    { "allOf": ["={serviceTierAccess:", ",isLoading:", ",retry:"] },
+    { "allOf": ["does not advertise the requested speed", ".serviceTiers?.find("] },
+    { "allOf": ["={serviceTierAccess:", ",isLoading:", "isPending:"] },
     { "allOf": ["\"renderer_workload_snapshot\"", ".collectAppStateSnapshot("] },
     { "allOf": ["activeInteractions=new Map", "beginCpuSampling", "this.heartbeatTimer=setInterval("] },
     { "allOf": ["totalASTLRUCacheSize:", "workerFactory:", "poolSize:"] },
@@ -1071,28 +1073,38 @@
       source.includes("\"default-service-tier\"") &&
       !source.includes("/*codey-service-tier-access*/")
     ) {
-      // Fast/Ultrafast permission comes only from ChatGPT account requirements.
-      // Codey routes declare speed tiers in the model catalog, so the shared
-      // check used by the picker, slash commands, settings and request resolver
-      // allows every tier; the model's serviceTiers still decide what exists.
+      // Picker, saved defaults and request preparation follow Codey's route
+      // catalog. Only the thread tools need the original host-policy predicate.
       patched = replaceUniqueRendererGate(
         patched,
-        /if\(null==([$A-Z_a-z][$\w]*)\)return!1;let ([$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\(([$A-Z_a-z][$\w]*)\);return"flex"===\3\|\|\1\[\2\?\?"fast"\]/g,
-        "/*codey-service-tier-access*/return!0",
+        /(function [$\w]+\(([$\w]+),([$\w]+))\)\{(?=if\(null==\2\|\|\2===[$\w]+\)return!0;if\(null==\3\)return!1;let ([$\w]+)=[$\w]+\(\2\);return"flex"===\2\|\|\3\[\4\?\?"fast"\])/g,
+        (_, head) => `${head},__codeyCheckPolicy=!1){/*codey-service-tier-access*/if(!__codeyCheckPolicy)return!0;`,
         "service tier access",
       );
     }
-    if (source.includes("={serviceTierAccess:")
-      && source.includes(",retry:")
-      && !source.includes("{fast:!0,ultrafast:!0}")
-      && /=\{serviceTierAccess:[$A-Z_a-z][$\w]*,isLoading:[$A-Z_a-z][$\w]*,retry:/.test(source)) {
-      // API key logins and pending requirements yield a null access object,
-      // which hides the speed control and settings entirely. Keep a fixed
-      // grant so visibility follows the model's own service tiers.
+    if (source.includes("does not advertise the requested speed")
+      && source.includes(".serviceTiers?.find(")
+      && !source.includes("/*codey-thread-speed*/")) {
+      // create_thread and set_thread_speed compare the actual policy with
+      // a copy with one flag disabled. Opt both calls into the native check.
       patched = replaceUniqueRendererGate(
         patched,
-        /(\b([$A-Z_a-z][$\w]*)=)[$A-Z_a-z][$\w]*&&![$A-Z_a-z][$\w]*&&null!=[$A-Z_a-z][$\w]*\?(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\([$A-Z_a-z][$\w]*\):null(?=[\s\S]{0,600}?=\{serviceTierAccess:[$A-Z_a-z][$\w]*,isLoading:[$A-Z_a-z][$\w]*,retry:)/g,
-        (_match, assignment) => `${assignment}{fast:!0,ultrafast:!0}`,
+        /(\.serviceTiers\?\.find\(([$\w]+)=>([$\w]+)\.[$\w]+\(\2\.id,\2\.name\)===[$\w]+&&)(\3\.[$\w]+\(\2\.id,)([$\w]+)\)&&!\4([$\w]+)\)(?=\))/g,
+        (_, prefix, _item, _module, call, actual, disabled) =>
+          `${prefix}/*codey-thread-speed*/${call}${actual},!0)&&!${call}${disabled},!0)`,
+        "thread speed comparison",
+      );
+    }
+    if (source.includes("={serviceTierAccess:")
+      && source.includes(",isLoading:")
+      && source.includes("isPending:")
+      && !source.includes("/*codey-service-tier-state*/")) {
+      // Keep catalog controls for API keys and pending requirements. Match
+      // the policy calculation, not other objects carrying the same fields.
+      patched = replaceUniqueRendererGate(
+        patched,
+        /([$\w]+=)[$\w]+&&!([$\w]+)&&null!=([$\w]+)\?(?:\(0,[$\w]+\.[$\w]+\)|[$\w]+\.[$\w]+)\(\3\):null(?=[^{}]{0,600}=\{serviceTierAccess:[$\w]+,isLoading:\2[,}])/g,
+        (_, assignment) => `${assignment}/*codey-service-tier-state*/{fast:!0,ultrafast:!0}`,
         "service tier access state",
       );
     }

@@ -67,22 +67,109 @@ test("rspack hosted manager marker registers/cleans up RPC clients and follows r
   assert.deepEqual(logs, []);
 });
 
-test("rspack service tier gates grant tiers declared by the model catalog", async () => {
-  const { logs, patch } = await installPatch();
-  const access = 'const k="default-service-tier";let o="default";function i(e){let t=e.requirements?.featureRequirements;return{ultrafast:"supportsIndependentSpeedModes"in e?t?.ultrafast_mode!==!1:!1}}function s(e,t){if(null==e||e===o)return!0;if(null==t)return!1;let n=l(e);return"flex"===e||t[n??"fast"]}function l(e){return e}';
-  const patchedAccess = patch(access);
-  assert.equal(patch(patchedAccess), null, "the service tier access patch is idempotent");
-  const accessCheck = Function(`${patchedAccess};return s`)();
-  assert.equal(accessCheck("fast", { fast: false }), true);
-  assert.equal(accessCheck("ultrafast", null), true);
+// The desktop ships the access predicate, resolver and menu in separate chunks.
+const tierAccess = [
+  'const k="default-service-tier";let o="default";',
+  'function i(e){let t=e.requirements?.featureRequirements,r=t?.fast_mode!==!1;',
+  'return{fast:r,ultrafast:e.supportsIndependentSpeedModes?t?.ultrafast_mode!==!1:r&&t?.ultrafast_mode!==!1}}',
+  'function s(e,t){if(null==e||e===o)return!0;if(null==t)return!1;let n=l(e);return"flex"===e||t[n??"fast"]}',
+  'function l(e,t){return e==="priority"||e==="fast"||t==="Fast"?"fast":e==="ultrafast"||t==="Ultrafast"?"ultrafast":null}',
+].join("");
+const tierResolver = [
+  'function resolve(p,c,d,l){if("standard"===c)return null;if(d?.[c]!==!0)throw Error("host denied");',
+  'let h={...d,[c]:!1},g=p?.serviceTiers?.find(e=>l.P(e.id,e.name)===c&&l.u(e.id,d)&&!l.u(e.id,h));',
+  'if(null==g)throw Error("model does not advertise the requested speed");return g.id}',
+].join("");
 
-  const state = 'function U(c,_,p,g,h,s,r,n){let t,a,u,k=()=>null;let{data:m,isPending:x}=n(s.b9,t),b=!!_?.isLoading||g&&x;c[3]!==m||c[4]!==b||c[5]!==g?(a=g&&!b&&null!=m?r.W6(m):null,c[3]=m,c[4]=b,c[5]=g,c[6]=a):a=c[6];let y=a;return c[7]!==b||c[8]!==y?(u={serviceTierAccess:y,isLoading:b,retry:k},c[7]=b,c[8]=y,c[9]=u):u=c[9],u}';
-  const patchedState = patch(state);
-  assert.equal(patch(patchedState), null, "the service tier state patch is idempotent");
-  const hook = Function(`${patchedState};return U`)();
-  const result = hook([], { isLoading: false }, null, false, null, {}, { W6: () => "native" }, () => ({ data: null, isPending: false }));
-  assert.deepEqual({ ...result.serviceTierAccess }, { fast: true, ultrafast: true }, "API key logins keep the speed control");
+test("rspack service tier tools compare native policies without filtering catalog callers", async () => {
+  const { logs, patch } = await installPatch();
+  const access = patch(tierAccess);
+  const resolver = patch(tierResolver) ?? tierResolver;
+  const api = Function(`${access};return {u:s,P:l,W:i}`)();
+  const resolve = Function(`${resolver};return resolve`)();
+  // "vip" matches by name but its ID falls back to the Fast flag. With only
+  // Ultrafast enabled it must fail the first check, not shadow the real tier.
+  const route = { serviceTiers: [
+    { id: "external" }, { id: "priority" }, { id: "vip", name: "Ultrafast" }, { id: "ultrafast" },
+  ] };
+  const enabled = Object.freeze(api.W({ requirements: null }));
+  const disabled = { requirements: { featureRequirements: { fast_mode: false } } };
+  const linked = api.W(disabled);
+  const independent = api.W({ ...disabled, supportsIndependentSpeedModes: true });
+
+  // Existing two-argument calls (including saved defaults) follow the route catalog.
+  assert.equal(api.u.length, 2);
+  assert.equal(api.u("fast", { fast: false }), true);
+  assert.equal(api.u("ultrafast", null), true);
+  for (const id of ["priority", "ultrafast", "external"]) assert.equal(api.u(id, linked), true);
+  assert.equal(resolve(route, "fast", enabled, api), "priority");
+  assert.equal(resolve({ serviceTiers: [{ id: "fast" }] }, "fast", enabled, api), "fast");
+  assert.equal(resolve(route, "ultrafast", independent, api), "ultrafast");
+  assert.equal(resolve(null, "standard", null, api), null);
+  assert.throws(() => resolve(route, "fast", independent, api), /host denied/);
+  assert.throws(() => resolve(route, "ultrafast", linked, api), /host denied/);
+  assert.throws(() => resolve(route, "fast", null, api), /host denied/);
+  for (const id of ["external", "ultrafast", "flex", "default"]) {
+    assert.throws(() => resolve({ serviceTiers: [{ id }] }, "fast", enabled, api), /does not advertise/);
+  }
+  assert.equal(patch(access), null);
+  assert.equal(patch(resolver), null);
   assert.deepEqual(logs, []);
+});
+
+const tierHook = (call, fields) => [
+  'function U(c,g,r,n){let a,u,{data:m,isPending:b,isLoadingError:x,refetch:f}=n(),k=g&&!b&&x?f:void 0;',
+  `c[3]!==m||c[4]!==b||c[5]!==g?(a=g&&!b&&null!=m?${call}:null,c[3]=m,c[4]=b,c[5]=g,c[6]=a):a=c[6];`,
+  'let y=a;return c[7]!==b||c[8]!==y||c[9]!==k?',
+  `(u={serviceTierAccess:y,isLoading:b${fields}},c[7]=b,c[8]=y,c[9]=k,c[10]=u):u=c[10],u}`,
+].join("");
+
+test("rspack service tier menu keeps catalog controls and cached loading/retry state", async () => {
+  const { logs, patch } = await installPatch();
+  const wrapper = 'function wrap(a,b){let x={serviceTierAccess:a,isLoading:b};return x}';
+  assert.equal(patch(wrapper), null);
+  for (const fields of [",retry:k", "", ",error:x,retry:k"]) {
+    const source = tierHook(fields ? "r.W6(m)" : "(0,r.W6)(m)", fields) + wrapper;
+    const patched = patch(source);
+    assert.ok(patched?.endsWith(wrapper), "only the hook should be rewritten");
+    assert.equal(patch(patched), null);
+    const hook = Function(`${patched};return U`)();
+    const cache = [], refetch = () => {};
+    function render(eligible, query) {
+      const run = () => hook(cache, eligible, { W6: value => value }, () => ({ refetch, ...query }));
+      const result = run();
+      assert.equal(run(), result, "unchanged renders reuse the compiler cache");
+      assert.deepEqual(result.serviceTierAccess, { fast: true, ultrafast: true });
+      assert.equal(result.isLoading, query.isPending);
+      return result;
+    }
+    assert.equal(render(true, { isPending: true }).retry, undefined);
+    const failed = render(true, { isPending: false, isLoadingError: true });
+    assert.equal(failed.retry, fields ? refetch : undefined);
+    assert.equal(render(true, { isPending: false, data: { fast: false, ultrafast: false } }).retry, undefined);
+    render(false, { isPending: false, data: null }); // API key
+  }
+  assert.deepEqual(logs, []);
+});
+
+test("rspack service tier gates skip ambiguous or drifted chunks and log once", async () => {
+  const { logs, patch } = await installPatch();
+  const hook = tierHook("r.W6(m)", ",retry:k");
+  // A sibling gate can admit a chunk even if it lacks the menu query anchor.
+  const unrelated = hook.replace("isPending:b", "isFetching:b");
+  assert.equal(patch(tierAccess + unrelated), patch(tierAccess) + unrelated);
+  assert.deepEqual(logs, []);
+  for (const source of [
+    tierResolver + tierResolver, tierResolver.replace("!l.u", "!l.other"),
+    hook + hook, hook.replace("r.W6(m)", "r.W6(other)"),
+    hook.replace("isLoading:b", "isLoading:x"),
+  ]) {
+    const before = logs.length;
+    assert.equal(patch(source), null);
+    assert.equal(patch(source), null);
+    assert.equal(logs.length, before + 1);
+    assert.match(logs.at(-1).message, /matched [02] times/);
+  }
 });
 
 test("rspack hosted model/list query rewrites local catalog replies before caching", async () => {

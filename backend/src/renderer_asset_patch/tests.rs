@@ -726,6 +726,13 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
         )
     );
 
+    // 线程工具可在独立分包内，旧版菜单没有 retry 字段。
+    assert!(!matcher.matches("m.serviceTiers?.find("));
+    assert!(!matcher.matches("does not advertise the requested speed"));
+    assert!(matcher.matches("m.serviceTiers?.find( does not advertise the requested speed"));
+    assert!(!matcher.matches("x={serviceTierAccess:a,isLoading:b}"));
+    assert!(matcher.matches("isPending:p x={serviceTierAccess:a,isLoading:b}"));
+
     // 性能规则必须同时命中全部前置字面量。
     assert!(!matcher.matches("durationThreshold:16 PerformanceEventTiming"));
     assert!(matcher.matches("durationThreshold:16 PerformanceEventTiming eventsSupported:"));
