@@ -825,7 +825,7 @@
         (...args) => {
           const [, prefix, , , , suffix] = args;
           const { cb } = args.at(-1);
-          return `${prefix}/*codey-virtual-turn-ro-raf*/(()=>{let __q=new Map,__f=0,__r=new ResizeObserver(__es=>{for(let __e of __es)__q.set(__e.target,__e);0===__f&&(__f=requestAnimationFrame(()=>{__f=0;if(0===__q.size)return;let __b=[...__q.values()];__q.clear(),${cb}(__b)}))});return{observe:__t=>__r.observe(__t),unobserve:__t=>{__q.delete(__t),__r.unobserve(__t)},disconnect:()=>{0!==__f&&(cancelAnimationFrame(__f),__f=0),__q.clear(),__r.disconnect()},takeRecords:()=>__r.takeRecords()}})()${suffix}`;
+          return `${prefix}/*codey-virtual-turn-ro-raf*/(()=>{let __q=new Map,__f=0,__w,__r=new ResizeObserver(__es=>{for(let __e of __es)__q.set(__e.target,__e);0===__f&&(__f=requestAnimationFrame(()=>{__f=0;if(0===__q.size)return;let __b=[...__q.values()];__q.clear(),${cb}(__b,__w)}))});return __w={observe:(__t,__o)=>__r.observe(__t,__o),unobserve:__t=>{__q.delete(__t),__r.unobserve(__t)},disconnect:()=>{0!==__f&&(cancelAnimationFrame(__f),__f=0),__q.clear(),__r.disconnect()},takeRecords:()=>__r.takeRecords()}})()${suffix}`;
         },
         "virtualized turn resize observer raf",
       );
@@ -850,10 +850,10 @@
       );
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<head>function (?<failFn>[$A-Z_a-z][$\w]*)\((?<err>[$A-Z_a-z][$\w]*)\)\{if\((?<abort>[$A-Z_a-z][$\w]*)\.signal\.aborted\|\|(?<entry>[$A-Z_a-z][$\w]*)\.abortController!==\k<abort>\|\|(?<byHash>[$A-Z_a-z][$\w]*)\.get\((?<hash>[$A-Z_a-z][$\w]*)\)!==\k<entry>\|\|null!=\k<entry>\.retryTimer\)return;let (?<isDisc>[$A-Z_a-z][$\w]*)=(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\(\k<err>\);)(?<bodyHead>\k<entry>\.retryTimer=setTimeout\(\(\)=>\{[\s\S]{0,360}?\},)\k<isDisc>\?(?<discMs>[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*):1e3(?<mid>\),\k<isDisc>&&"review-summary"!==\k<entry>\.metadata\.query\.method\?(?<idleFn>[$A-Z_a-z][$\w]*)\(\k<entry>\):)(?<inv>(?<qc>[$A-Z_a-z][$\w]*)\.invalidateQueries\(\{exact:!0,queryKey:\k<entry>\.query\.queryKey\}\))(?<tail>\}\k<entry>\.abortController=\k<abort>,)/g,
+        /(?<head>function (?<failFn>[$A-Z_a-z][$\w]*)\((?<err>[$A-Z_a-z][$\w]*)\)\{if\((?<abort>[$A-Z_a-z][$\w]*)\.signal\.aborted\|\|(?<entry>[$A-Z_a-z][$\w]*)\.abortController!==\k<abort>\|\|(?<byHash>[$A-Z_a-z][$\w]*)\.get\((?<hash>[$A-Z_a-z][$\w]*)\)!==\k<entry>\|\|null!=\k<entry>\.retryTimer\)return;let (?<isDisc>[$A-Z_a-z][$\w]*)=(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\(\k<err>\);)(?<bodyHead>\k<entry>\.retryTimer=setTimeout\(\(\)=>\{[\s\S]{0,360}?\},)\k<isDisc>\?(?<discMs>[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*):1e3\),\k<isDisc>&&"review-summary"!==\k<entry>\.metadata\.query\.method\?(?<idleFn>[$A-Z_a-z][$\w]*)\(\k<entry>\):(?<inv>(?<qc>[$A-Z_a-z][$\w]*)\.invalidateQueries\(\{exact:!0,queryKey:\k<entry>\.query\.queryKey\}\))(?<tail>\}\k<entry>\.abortController=\k<abort>,)(?<reqCall>[$A-Z_a-z][$\w]*\.request\(\{method:"subscribe-live-query"[\s\S]{0,480}?\}\))\.catch\(\k<failFn>\)/g,
         (...args) => {
-          const { head, entry, isDisc, bodyHead, discMs, mid, idleFn, inv, qc, tail } = args.at(-1);
-          return `${head}/*codey-git-live-query-storm-guard*/let __cf=${entry}.__codeyGitFailures=(${entry}.__codeyGitFailures??0)+1;${bodyHead}${isDisc}?${discMs}:Math.min(6e4,1e3*2**Math.min(6,__cf-1))${mid}(__cf>=2?(2===__cf&&${qc}.invalidateQueries({queryKey:["git","metadata",${entry}.metadata.hostConfig.id],predicate:__q=>__q.state.data?.root===${entry}.metadata.root}),${idleFn}(${entry})):${inv})${tail}${entry}.__codeyQc=${qc},`;
+          const { head, failFn, entry, isDisc, bodyHead, discMs, idleFn, inv, qc, tail, reqCall } = args.at(-1);
+          return `${head}/*codey-git-live-query-storm-guard*/let __cf=${isDisc}?0:(${entry}.__codeyGitFailures=(${entry}.__codeyGitFailures??0)+1);${bodyHead}${isDisc}?${discMs}:Math.min(6e4,1e3*2**Math.min(6,__cf-1))),${isDisc}?("review-summary"!==${entry}.metadata.query.method?${idleFn}(${entry}):${inv}):(__cf>=2?(2===__cf&&${qc}.invalidateQueries({queryKey:["git","metadata",${entry}.metadata.hostConfig.id],predicate:__q=>__q.state.data?.root===${entry}.metadata.root}),"review-summary"!==${entry}.metadata.query.method&&${idleFn}(${entry})):${inv})${tail}${entry}.__codeyQc=${qc},${reqCall}.then(__v=>(${entry}.__codeyGitFailures=0,__v),${failFn})`;
         },
         "git live query retry backoff",
       );
@@ -902,7 +902,7 @@
         /let (?<optsDecl>[$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\?\.options),(?<resolved>[$A-Z_a-z][$\w]*)=(?<resolvedExpr>(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\([$A-Z_a-z][$\w]*,(?<listData>[$A-Z_a-z][$\w]*),(?<baseSettings>[$A-Z_a-z][$\w]*)\)\?\?\k<baseSettings>),(?<modelsVar>[$A-Z_a-z][$\w]*)=\k<listData>\?\.models,/g,
         (...args) => {
           const { optsDecl, resolved, resolvedExpr, listData, modelsVar } = args.at(-1);
-          return `let ${optsDecl},${resolved}=/*codey-supported-reasoning-clamp*/((__r,__ms)=>{let __m=__ms?.find(__x=>__x.model===__r.model),__s=__m?.supportedReasoningEfforts;if(!(__s?.length>0)||null==__r.reasoningEffort||__s.some(__x=>__x.reasoningEffort===__r.reasoningEffort))return __r;let __d=__m.defaultReasoningEffort;return{...__r,reasoningEffort:null!=__d&&__s.some(__x=>__x.reasoningEffort===__d)?__d:__s.some(__x=>"medium"===__x.reasoningEffort)?"medium":__s[0].reasoningEffort}})(${resolvedExpr},${listData}?.models),${modelsVar}=${listData}?.models,`;
+          return `let ${optsDecl},${resolved}=/*codey-supported-reasoning-clamp*/((__r,__ms)=>{if(null==__r?.reasoningEffort)return __r;let __m=__ms?.find(__x=>__x.model===__r.model),__s=__m?.supportedReasoningEfforts;if(!(__s?.length>0)||__s.some(__x=>__x.reasoningEffort===__r.reasoningEffort))return __r;let __d=__m.defaultReasoningEffort;return{...__r,reasoningEffort:null!=__d&&__s.some(__x=>__x.reasoningEffort===__d)?__d:__s.some(__x=>"medium"===__x.reasoningEffort)?"medium":__s[0].reasoningEffort}})(${resolvedExpr},${listData}?.models),${modelsVar}=${listData}?.models,`;
         },
         "model settings supported reasoning clamp",
       );
@@ -916,7 +916,7 @@
       // 模型已命中目录但缺少有效默认档位时，禁止回退到不受支持的已保存 reasoningEffort（#68120）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<head>Z:function\(\{userSavedModelString:[$A-Z_a-z][$\w]*,userSavedReasoningEffort:(?<rEff>[$A-Z_a-z][$\w]*),listModelsData:(?<lData>[$A-Z_a-z][$\w]*)\}\)\{let (?<mObj>[$A-Z_a-z][$\w]*)=[\s\S]{0,180}?,(?<supp>[$A-Z_a-z][$\w]*)=\k<mObj>\?\.supportedReasoningEfforts\?\.map\([$A-Z_a-z][$\w]*=>[$A-Z_a-z][$\w]*\.reasoningEffort\),)(?<picked>[$A-Z_a-z][$\w]*)=null!=\k<rEff>&&null!=\k<supp>&&\k<supp>\.includes\(\k<rEff>\)\?\k<rEff>:\k<mObj>\?\.defaultReasoningEffort;return\{model:(?<modelExpr>[^,]+),reasoningEffort:\k<picked>\?\?\k<rEff>\?\?\k<lData>\?\.defaultModel\?\.defaultReasoningEffort\?\?"medium"(?<tail>,profile:null,isLoading:!1\}\})/g,
+        /(?<head>(?:[$A-Z_a-z][$\w]*:)?function\(\{userSavedModelString:[$A-Z_a-z][$\w]*,userSavedReasoningEffort:(?<rEff>[$A-Z_a-z][$\w]*),listModelsData:(?<lData>[$A-Z_a-z][$\w]*)\}\)\{let (?<mObj>[$A-Z_a-z][$\w]*)=[\s\S]{0,180}?,(?<supp>[$A-Z_a-z][$\w]*)=\k<mObj>\?\.supportedReasoningEfforts\?\.map\([$A-Z_a-z][$\w]*=>[$A-Z_a-z][$\w]*\.reasoningEffort\),)(?<picked>[$A-Z_a-z][$\w]*)=null!=\k<rEff>&&null!=\k<supp>&&\k<supp>\.includes\(\k<rEff>\)\?\k<rEff>:\k<mObj>\?\.defaultReasoningEffort;return\{model:(?<modelExpr>[^,]+),reasoningEffort:\k<picked>\?\?\k<rEff>\?\?\k<lData>\?\.defaultModel\?\.defaultReasoningEffort\?\?"medium"(?<tail>,profile:null,isLoading:!1\}\})/g,
         (...args) => {
           const { head, rEff, lData, mObj, supp, picked, modelExpr, tail } = args.at(-1);
           return `${head}${picked}=/*codey-saved-reasoning-fallback-clamp*/null!=${rEff}&&null!=${supp}&&${supp}.includes(${rEff})?${rEff}:null!=${mObj}?.defaultReasoningEffort&&(!${supp}?.length||${supp}.includes(${mObj}.defaultReasoningEffort))?${mObj}.defaultReasoningEffort:${supp}?.length?${supp}.includes("medium")?"medium":${supp}[0]:void 0;return{model:${modelExpr},reasoningEffort:${picked}??(${supp}?.length?${supp}[0]:${rEff})??${lData}?.defaultModel?.defaultReasoningEffort??"medium"${tail}`;
@@ -1175,6 +1175,42 @@
         return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : "";
       })
       .replace(/\\(.)/g, "$1");
+  const splitTopLevelCssSelectors = (selectorHeader) => {
+    const parts = [];
+    let start = 0;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let quote = "";
+    for (let i = 0; i < selectorHeader.length; i += 1) {
+      const ch = selectorHeader[i];
+      if (quote) {
+        if (ch === "\\") {
+          i += 1;
+        } else if (ch === quote) {
+          quote = "";
+        }
+        continue;
+      }
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "(") {
+        parenDepth += 1;
+      } else if (ch === ")") {
+        if (parenDepth > 0) parenDepth -= 1;
+      } else if (ch === "[") {
+        bracketDepth += 1;
+      } else if (ch === "]") {
+        if (bracketDepth > 0) bracketDepth -= 1;
+      } else if (ch === "," && parenDepth === 0 && bracketDepth === 0) {
+        parts.push(selectorHeader.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(selectorHeader.slice(start));
+    return parts;
+  };
   // #68133: Codex 26.1212 将大量悬停反馈写成了仅匹配 browser 窗口的规则，在 Electron 下完全失效。
   // 仅对包含 :hover 的规则头补齐 electron，保留非 hover 的 browser 布局间距规则不变。
   const browserOnlyHoverRuleHeaderPattern =
@@ -1182,7 +1218,7 @@
   // #68113: Menu.Group 编译出的无作用域 :has(div:not([role=group]))~ 会把全页含 div 的祖先
   // 纳入 Blink :has() 失效集，打字或 IME 组合触发同步布局时重算整棵文档树；收敛到菜单容器内。
   const unscopedMenuGroupHasPattern =
-    /(^|[},])\s*:has\(div:not\(\[role=group\]\)\)~/g;
+    /(^|[{};,])\s*:has\(div:not\(\[role=group\]\)\)~/g;
   const patchCodexRendererCssAsset = (source) => {
     if (source.includes(openStateCssPatchedMarker)) {
       return source;
@@ -1241,17 +1277,30 @@
       patched = patched.replace(
         browserOnlyHoverRuleHeaderPattern,
         (full, boundary, selector) => {
-          if (
-            !selector.includes(":hover") ||
-            selector.includes("[data-codex-window-type=electron]")
-          ) {
+          if (!selector.includes(":hover")) {
+            return full;
+          }
+          let branchReplaced = false;
+          const nextSelector = splitTopLevelCssSelectors(selector)
+            .map((branch) => {
+              if (
+                !branch.includes("[data-codex-window-type=browser]") ||
+                !branch.includes(":hover") ||
+                branch.includes("[data-codex-window-type=electron]")
+              ) {
+                return branch;
+              }
+              branchReplaced = true;
+              return branch.replace(
+                /\[data-codex-window-type=browser\]/g,
+                ":is([data-codex-window-type=browser],[data-codex-window-type=electron])",
+              );
+            })
+            .join(",");
+          if (!branchReplaced) {
             return full;
           }
           replaced = true;
-          const nextSelector = selector.replace(
-            /\[data-codex-window-type=browser\]/g,
-            ":is([data-codex-window-type=browser],[data-codex-window-type=electron])",
-          );
           return `${boundary}${nextSelector}`;
         },
       );

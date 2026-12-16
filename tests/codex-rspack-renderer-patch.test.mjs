@@ -1918,3 +1918,147 @@ test("rspack 26.1212 reasoning effort clamp guards unsupported model values (#68
   );
   assert.deepEqual(logs, []);
 });
+
+test("rspack 26.1212 review regressions: null modelSettings, non-Z clamp key, Git disconnect/reset, and comma-merged/layer CSS", async () => {
+  const { logs, patch } = await installPatch();
+
+  // 1) Nullish resolved modelSettings must not throw when listData.models is non-empty.
+  const hookUrl = "app://-/assets/async/248810.60471c7895.js";
+  const hookSource = [
+    "function resolveHook({el,eb,eG,R}){",
+    "let eK=el?.options,e$=R.r(eK,eb,eG)??eG,eB=eb?.models,eH=!1,eQ=!1,eY=!1;",
+    "return{catalogDefaultModel:eb?.defaultModel??null,catalogModels:eB,isLoadingQueries:eH,isWaitingForFallback:eQ,modelSettings:e$}",
+    "}",
+  ].join("");
+  const patchedHook = patch(hookSource, hookUrl);
+  const resolveHook = Function(`${patchedHook};return resolveHook`)();
+  const catalog = {
+    defaultModel: {
+      model: "gpt-6.1-sol",
+      defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+    },
+    models: [
+      {
+        model: "gpt-6.1-sol",
+        defaultReasoningEffort: "high",
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+      },
+    ],
+  };
+  assert.equal(
+    resolveHook({ el: null, eb: catalog, eG: null, R: { r: () => null } }).modelSettings,
+    null,
+    "nullish modelSettings must short-circuit without throwing TypeError",
+  );
+  assert.equal(
+    resolveHook({ el: null, eb: catalog, eG: undefined, R: { r: () => undefined } }).modelSettings,
+    undefined,
+  );
+
+  // 2) Saved reasoning fallback clamp matches non-Z export keys (e.g. eS:function(...)).
+  const nonZUrl = "app://-/assets/async/785732.9999999999.js";
+  const nonZSource = [
+    'const r={U:"gpt-6.1-sol"};',
+    "function i(e,t){return e?.find(e=>e.model===t)}",
+    'const M={eS:function({userSavedModelString:e,userSavedReasoningEffort:t,listModelsData:n}){let a=e?i(n?.models,e):n?.defaultModel??i(n?.models,r.U),s=a?.supportedReasoningEfforts?.map(e=>e.reasoningEffort),o=null!=t&&null!=s&&s.includes(t)?t:a?.defaultReasoningEffort;return{model:a?a.model:e??r.U,reasoningEffort:o??t??n?.defaultModel?.defaultReasoningEffort??"medium",profile:null,isLoading:!1}}};',
+  ].join("");
+  const patchedNonZ = patch(nonZSource, nonZUrl);
+  assert.ok(patchedNonZ?.includes("/*codey-saved-reasoning-fallback-clamp*/"));
+  assert.equal(patch(patchedNonZ, nonZUrl), null);
+  const M = Function(`${patchedNonZ};return M`)();
+  assert.equal(
+    M.eS({ userSavedModelString: "gpt-6.1-sol", userSavedReasoningEffort: "none", listModelsData: catalog }).reasoningEffort,
+    "high",
+  );
+
+  // 3) Git storm guard: isDisc===true on review-summary preserves native branch and never increments failures;
+  //    resolving subscribe-live-query resets __codeyGitFailures back to 0.
+  const gitUrl = "app://-/assets/async/448563.52dbe3f1e8.js";
+  const gitSource = [
+    "function createGitLive(e,o,i,T){",
+    "let n=new Map,c=new Map,d={};",
+    "function S(t,r){",
+    "let a=new AbortController;",
+    'function s(s){if(a.signal.aborted||r.abortController!==a||n.get(t)!==r||null!=r.retryTimer)return;let o=(0,i.dx0)(s);r.retryTimer=setTimeout(()=>{r.retryTimer=null,n.get(t)===r&&(c.delete(r.subscriptionId),r.subscriptionId=`${t}:next`,r.generation=0,r.phase="idle",c.set(r.subscriptionId,r),S(t,r))},o?i.Nr6:1e3),o&&"review-summary"!==r.metadata.query.method?T(r):e.invalidateQueries({exact:!0,queryKey:r.query.queryKey})}',
+    'r.abortController=a,o.request({method:"subscribe-live-query"}).catch(s)}',
+    'o.subscribe("git-live-query-updated",t=>{let n=c.get(t.subscriptionId);if(null!=n&&n.metadata.query.method===t.method&&!(t.generation<n.generation)){n.phase=t.phase}});',
+    'o.subscribe("git-live-query-failed",e=>{let t=c.get(e.subscriptionId);if(null==t||e.generation<t.generation)return;t.generation=e.generation,"complete"!==t.phase&&(t.phase="failed");let{query:n}=t;if(n.invalidate(),!n.isActive()||n.isStatic())return;let r=n.fetch(void 0,{cancelRefetch:!0});return r});',
+    "return{n,c,S}}",
+  ].join("");
+  const patchedGit = patch(gitSource, gitUrl);
+  const timers = [];
+  const invalidations = [];
+  const idleMarked = [];
+  let mode = "disconnect";
+  const createGitLive = Function("setTimeout", `${patchedGit};return createGitLive`)((fn, ms) => {
+    const id = timers.length + 1;
+    timers.push({ id, fn, ms });
+    return id;
+  });
+  const live = createGitLive(
+    { invalidateQueries: (arg) => invalidations.push(arg) },
+    {
+      request: () => (
+        mode === "ok"
+          ? Promise.resolve({ ok: true })
+          : Promise.reject(new Error(mode === "disconnect" ? "worker_disconnected" : "spawn_failed"))
+      ),
+      subscribe: () => {},
+    },
+    { dx0: (err) => err?.message === "worker_disconnected", Nr6: 500 },
+    (entry) => idleMarked.push(entry),
+  );
+  const reviewEntry = {
+    subscriptionId: "sub-review",
+    generation: 0,
+    phase: "idle",
+    retryTimer: null,
+    metadata: { hostConfig: { id: "local" }, root: "/repo", query: { method: "review-summary" } },
+    query: { queryKey: ["git", "review-summary", "/repo"], invalidate() {}, isActive: () => true, isStatic: () => false, fetch: () => Promise.resolve() },
+  };
+  live.n.set("r1", reviewEntry);
+  live.c.set("sub-review", reviewEntry);
+
+  // Three disconnects on review-summary must use Nr6 delay, never increment failures, never call idleFn, never invalidate git metadata.
+  for (let i = 0; i < 3; i += 1) {
+    if (i === 0) live.S("r1", reviewEntry);
+    else timers.at(-1).fn();
+    await Promise.resolve();
+    assert.equal(timers.at(-1).ms, 500);
+    assert.equal(reviewEntry.__codeyGitFailures || 0, 0);
+    assert.equal(idleMarked.length, 0);
+    assert.deepEqual(invalidations.at(-1), { exact: true, queryKey: ["git", "review-summary", "/repo"] });
+  }
+  // Real spawn error increments failures, then resolving subscribe-live-query resets __codeyGitFailures to 0.
+  mode = "spawn";
+  timers.at(-1).fn();
+  await Promise.resolve();
+  assert.equal(reviewEntry.__codeyGitFailures, 1);
+  mode = "ok";
+  timers.at(-1).fn();
+  await Promise.resolve();
+  assert.equal(reviewEntry.__codeyGitFailures, 0, "resolved subscribe-live-query must reset __codeyGitFailures");
+
+  // 4) CSS patch: comma-merged browser layout + hover selector only rewrites hover branch; @layer block-start :has() is scoped.
+  const mergedCss = "[data-codex-window-type=browser] .row,[data-codex-window-type=browser] .row:hover{color:red}";
+  const patchedMerged = patch(mergedCss, "app://-/assets/async/a1b2c3d4e501.css");
+  assert.ok(patchedMerged);
+  assert.ok(
+    patchedMerged.includes(
+      "[data-codex-window-type=browser] .row,:is([data-codex-window-type=browser],[data-codex-window-type=electron]) .row:hover{color:red}",
+    ),
+  );
+  assert.equal(patch(patchedMerged, "app://-/assets/async/a1b2c3d4e501.css"), null);
+
+  const layerCss = "@layer utilities{:has(div:not([role=group]))~.sep-layer{display:block}}";
+  const patchedLayer = patch(layerCss, "app://-/assets/async/a1b2c3d4e502.css");
+  assert.ok(patchedLayer);
+  assert.ok(
+    patchedLayer.includes(
+      "@layer utilities{:where([role=menu],[role=listbox]) :has(div:not([role=group]))~.sep-layer{display:block}}",
+    ),
+  );
+  assert.equal(patch(patchedLayer, "app://-/assets/async/a1b2c3d4e502.css"), null);
+  assert.deepEqual(logs, []);
+});
