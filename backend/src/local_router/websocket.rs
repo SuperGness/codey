@@ -1324,7 +1324,13 @@ impl WebSocketResponsesDownstream {
                             // WebSocket frames must be normalized to bare JSON
                             // before they are sent to Codex.
                             self.terminal_started |= terminal;
-                            self.native_history.observe(&event);
+                            if self.native_history.observe(&event)
+                                && !event["response"]["id"]
+                                    .as_str()
+                                    .is_some_and(is_codey_synthetic_response_id)
+                            {
+                                self.adapted_history.clear_all();
+                            }
                             let renumbered = self.steering.sequence_response_event(&mut event);
                             self.steering.observe(&event);
                             if renumbered {
@@ -1999,7 +2005,13 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
             }),
         )?;
         self.write_text(encoded).await?;
-        self.native_history.observe(&event);
+        if self.native_history.observe(&event)
+            && !event["response"]["id"]
+                .as_str()
+                .is_some_and(is_codey_synthetic_response_id)
+        {
+            self.adapted_history.clear_all();
+        }
         self.steering.observe(&event);
         Ok(())
     }
@@ -2122,7 +2134,12 @@ pub(crate) async fn proxy_native_response_to_websocket(
     let retry_advice = prepared.retry_advice.take();
     if prepared.is_sse {
         downstream.start_event_stream().await?;
-        let mut frames = SseFrameBuffer::new("Responses HTTP 上游", MAX_UPSTREAM_SSE_BUFFER_BYTES);
+        prepared.retained.get_or_insert_with(Default::default);
+        let mut frames = SseFrameBuffer::with_budget(
+            "Responses HTTP 上游",
+            MAX_UPSTREAM_RESPONSE_BYTES,
+            RetainedMemoryBudget::default(),
+        );
         let mut done = false;
         let mut terminal = false;
         while let Some(chunk) = await_upstream(

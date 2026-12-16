@@ -1057,4 +1057,100 @@ mod tests {
             "cancelled frame must remain incomplete"
         );
     }
+
+    #[test]
+    fn sse_frame_buffer_with_budget_accepts_over_two_mib_completed_frame() {
+        const SMALL_FRAME_LIMIT: usize = 2 * 1024 * 1024;
+        let big_payload = "a".repeat(SMALL_FRAME_LIMIT + 256 * 1024);
+        let sse = format!(
+            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_big\",\"output_text\":\"{big_payload}\"}}}}\n\n"
+        );
+
+        // 默认 2 MiB 上限会拒绝超大 SSE 帧。
+        let mut small = SseFrameBuffer::new("Responses HTTP 上游", SMALL_FRAME_LIMIT);
+        let err = small.next_frame(&mut sse.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("超过 Codey 安全上限"), "{err:#}");
+
+        // 带 RetainedMemoryBudget 的 128 MiB 缓冲可完整解析超大 response.completed 帧。
+        let mut large = SseFrameBuffer::with_budget(
+            "Responses HTTP 上游",
+            MAX_UPSTREAM_RESPONSE_BYTES,
+            RetainedMemoryBudget::default(),
+        );
+        let mut slice = sse.as_bytes();
+        let frame = large.next_frame(&mut slice).unwrap().expect("decoded frame");
+        assert!(frame.len() > SMALL_FRAME_LIMIT);
+        assert!(std::str::from_utf8(frame).unwrap().contains("\"resp_big\""));
+    }
+
+    #[tokio::test]
+    async fn ws_gateway_compaction_commits_adapted_history_and_native_response_clears_it() {
+        let budget = Arc::new(Semaphore::new(REQUEST_BODY_BUDGET_PERMITS));
+        let (socket, _peer) = raw_pair(budget).await;
+        let mut downstream = WebSocketResponsesDownstream::new(socket);
+
+        // 模拟压缩前待处理输入 + 网关合成的 resp_codey_* 压缩输出。
+        downstream
+            .adapted_history
+            .prepare(&mut json!({"input": [{"role": "user", "content": "long history"}]}))
+            .unwrap();
+        let compacted_output = vec![json!({
+            "type": "compaction",
+            "id": "cmp_codey_1",
+            "encrypted_content": "codey-summary-v1:c3VtbWFyeQ"
+        })];
+        downstream
+            .adapted_history
+            .reset_pending_input_for_compaction();
+        downstream
+            .adapted_history
+            .stage_output(&compacted_output)
+            .unwrap();
+        downstream
+            .adapted_history
+            .commit_response("resp_codey_compact_1");
+
+        // 下一轮携带 previous_response_id == resp_codey_compact_1 应成功续接压缩摘要。
+        let mut next_turn = json!({
+            "previous_response_id": "resp_codey_compact_1",
+            "input": [{"role": "user", "content": "continue"}]
+        });
+        assert!(
+            downstream
+                .prepare_adapted_response_context(&mut next_turn)
+                .unwrap()
+        );
+        let items = next_turn["input"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "compaction");
+        assert_eq!(items[1]["content"], "continue");
+
+        // 收到真实原生响应完成事件后，native_history.observe 返回 true，必须清理旧 adapted_history。
+        let (config, provider, model) =
+            super::super::tests::router_config("http://127.0.0.1:9/v1".into());
+        let snapshot = RouterSnapshot::from_config(&config);
+        downstream
+            .prepare_native_http_fallback(
+                &snapshot.routes[&provider],
+                &HeaderMap::new(),
+                &mut json!({"model": model, "input": [{"role": "user", "content": "native"}]}),
+            )
+            .unwrap();
+        let native_completed = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_native_real_1",
+                "object": "response",
+                "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}]
+            }
+        });
+        downstream.write_event(&native_completed).await.unwrap();
+        assert!(downstream.native_history.has_history());
+        assert_eq!(
+            downstream.adapted_history.retained_bytes(),
+            0,
+            "真实原生响应落地后必须清理旧 adapted_history"
+        );
+    }
 }

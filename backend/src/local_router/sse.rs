@@ -509,6 +509,7 @@ pub(crate) struct SseFrameBuffer {
     cursor: SseCursor,
     protocol: &'static str,
     limit: usize,
+    budget: Option<RetainedMemoryBudget>,
 }
 
 impl SseFrameBuffer {
@@ -518,6 +519,21 @@ impl SseFrameBuffer {
             cursor: SseCursor::default(),
             protocol,
             limit,
+            budget: None,
+        }
+    }
+
+    pub(crate) fn with_budget(
+        protocol: &'static str,
+        limit: usize,
+        budget: RetainedMemoryBudget,
+    ) -> Self {
+        Self {
+            bytes: Vec::new(),
+            cursor: SseCursor::default(),
+            protocol,
+            limit,
+            budget: Some(budget),
         }
     }
 
@@ -533,7 +549,18 @@ impl SseFrameBuffer {
             let pending = self.bytes.len() - self.cursor.consumed;
             check_sse_frame_size(pending + 1, self.limit, self.protocol)?;
             let (part, rest) = input.split_at(input.len().min(self.limit - pending));
+            if let Some(budget) = &mut self.budget {
+                budget.resize(
+                    self.bytes
+                        .len()
+                        .saturating_add(part.len())
+                        .max(self.bytes.capacity()),
+                )?;
+            }
             self.bytes.extend_from_slice(part);
+            if let Some(budget) = &mut self.budget {
+                budget.resize(self.bytes.len().max(self.bytes.capacity()))?;
+            }
             *input = rest;
         }
     }

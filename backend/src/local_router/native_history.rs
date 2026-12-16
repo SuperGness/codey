@@ -461,7 +461,7 @@ impl NativeResponsesHistory {
         }
     }
 
-    pub(crate) fn observe(&mut self, event: &Value) {
+    pub(crate) fn observe(&mut self, event: &Value) -> bool {
         if (event.get("error").is_some() || event.get("response").is_some())
             && [
                 event.get("error").and_then(|e| e.get("code")),
@@ -486,7 +486,7 @@ impl NativeResponsesHistory {
             self.mark_continuation_rejected();
         }
         if self.history.pending_input.is_none() {
-            return;
+            return false;
         }
         let event_type = event.get("type").and_then(Value::as_str);
         if !matches!(
@@ -506,7 +506,7 @@ impl NativeResponsesHistory {
             ) {
                 self.history.record_output_item(event);
             }
-            return;
+            return false;
         }
         let response = &event["response"];
         let compacting = self.history.pending_input.as_ref().is_some_and(|input| {
@@ -564,6 +564,7 @@ impl NativeResponsesHistory {
                 NATIVE_HISTORY_REJECTION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             self.latest = Some(history);
         }
+        remembered
     }
 }
 

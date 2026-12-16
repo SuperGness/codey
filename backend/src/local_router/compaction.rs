@@ -1438,10 +1438,33 @@ pub(crate) async fn write_gateway_compaction<D: ResponsesDownstream + ?Sized>(
     }).await?;
     match result {
         Ok(value) => {
+            if let Some(history) = downstream.adapted_history() {
+                history.reset_pending_input_for_compaction();
+                let output = value["output"]
+                    .as_array()
+                    .expect("compaction response has output");
+                if let Err(error) = history.stage_output(output) {
+                    return downstream
+                        .write_error(
+                            413,
+                            "context_budget_exceeded",
+                            error.to_string(),
+                            Some(route),
+                        )
+                        .await;
+                }
+            }
             if stream {
                 write_compaction_response_as_events(downstream, &value).await?;
             } else {
                 downstream.write_json(200, &value).await?;
+            }
+            if let Some(history) = downstream.adapted_history() {
+                history.commit_response(
+                    value["id"]
+                        .as_str()
+                        .expect("compaction response has an id"),
+                );
             }
             if let Some(attempt) = portable_attempt {
                 attempt.complete();

@@ -915,6 +915,14 @@ impl AdaptedResponsesHistory {
             .expect("releasing retained history budget cannot fail");
     }
 
+    pub(crate) fn clear_all(&mut self) {
+        self.last = None;
+        self.last_id_hash = None;
+        self.last_requires_native_http = false;
+        self.last_bytes = 0;
+        self.clear_pending();
+    }
+
     pub(crate) fn reset_pending_input_for_compaction(&mut self) {
         self.pending_input = Some(Vec::new());
         self.pending_input_bytes = 2;
