@@ -35,7 +35,7 @@ use crate::error_log;
 pub(crate) use anchors::PatchAnchorMatcher;
 use cache::{CACHE_DIR_NAME, CachedAsset, PatchCache, StoredPatch};
 
-/// 补丁脚本注入页面后暴露的纯函数入口：`(url, source) => patched | null`。
+/// 补丁入口返回改写后的文本或 null，并在本次求值结果中记录已知的失配数。
 const RENDERER_ASSET_PATCH_SCRIPT: &str = include_str!("renderer_asset_patch.js");
 /// CDP Fetch 的通配符不支持字符类；数字 chunk 先宽匹配，再在请求处理时严格筛选。
 const NUMERIC_ASSET_URL_PATTERN: &str = "app://*/assets/?*.js*";
@@ -1201,14 +1201,24 @@ async fn on_request_paused(
     }
 }
 
-const PATCH_CALL_FUNCTION: &str = "function(url,source){\
-const logs=[];const previous=globalThis.__codeyPatchLog;\
-globalThis.__codeyPatchLog=(record)=>{logs.push(String(record))};\
-try{const entry=globalThis.__codeyRendererPatchEntry;\
-if(typeof entry!==\"function\")return{installed:false,logs};\
-return{installed:true,patched:entry(url,source),logs}}\
-catch(error){logs.push(String(error));return{installed:false,logs}}\
-finally{if(previous===undefined)delete globalThis.__codeyPatchLog;else globalThis.__codeyPatchLog=previous}}";
+const PATCH_CALL_FUNCTION: &str = r#"function(url,source){
+    const outcome = {installed:false, logs:[], cachedFailures:0};
+    const previous = globalThis.__codeyPatchLog;
+    globalThis.__codeyPatchLog = record => outcome.logs.push(String(record));
+    try {
+        const entry = globalThis.__codeyRendererPatchEntry;
+        if (typeof entry === "function") {
+            outcome.patched = entry(url, source, outcome);
+            outcome.installed = true;
+        }
+    } catch (error) {
+        outcome.logs.push(String(error));
+    } finally {
+        if (previous === undefined) delete globalThis.__codeyPatchLog;
+        else globalThis.__codeyPatchLog = previous;
+    }
+    return outcome;
+}"#;
 
 async fn install_patch_entry_object(
     connection: &BrowserConnection,
@@ -1347,7 +1357,8 @@ async fn patch_response(
         Ok(outcome) => outcome,
         Err(error) => return Err(error),
     };
-    let failed_gates = outcome.logs.len() as u64;
+    // 同页重试会复用失配记录且不重复写日志，仍不得把部分成功的资源写进磁盘缓存。
+    let failed_gates = outcome.cached_failures + outcome.logs.len() as u64;
     for record in &outcome.logs {
         record_patch_log(record);
     }
@@ -1385,8 +1396,10 @@ fn take_response_source(mut body: Value) -> Result<String> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PatchOutcome {
     installed: bool,
+    cached_failures: u64,
     #[serde(default)]
     patched: Option<String>,
     #[serde(default)]

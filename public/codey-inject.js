@@ -2845,30 +2845,13 @@
     if (typeof window.__codeySharedRuntime?.appServerRequestClient === "function") {
       return window.__codeySharedRuntime.appServerRequestClient();
     }
-    const clients = window.__codeyAppServerRequestClients;
-    if (!clients || typeof clients.get !== "function") return null;
-    const local = clients.get("local");
-    if (local && typeof local.sendRequest === "function") return local;
-    if (typeof clients.values !== "function") return null;
-    const all = [...clients.values()].filter((client) => typeof client?.sendRequest === "function");
-    return all.length === 1 ? all[0] : null;
+    const local = window.__codeyAppServerRequestClients?.get("local");
+    return typeof local?.sendRequest === "function" ? local : null;
   };
 
   const readAccountRateLimits = async () => {
     const client = appServerRequestClient();
-    if (client) {
-      const pending = client.sendRequest("account/rateLimits/read");
-      try {
-        return await pending;
-      } catch (error) {
-        if (window.__codeyAppServerManagerHosted === true && appServerRequestClient() === client) {
-          throw error;
-        }
-        // Direct RPC failed; fall through to legacy controller lookup.
-      } finally {
-        try { pending?.[Symbol.dispose]?.(); } catch {}
-      }
-    }
+    if (client) return callHostedAppServer(() => client.sendRequest("account/rateLimits/read"));
     let controller;
     try {
       controller = await getCodexSessionController("usage");
@@ -2901,13 +2884,8 @@
       return { ok: true };
     };
     const client = appServerRequestClient();
-    if (client) {
-      try {
-        return await sendReload(client);
-      } catch (error) {
-        if (/unknown method/i.test(String(error?.message || error))) throw error;
-      }
-    }
+    // 请求已交给宿主后直接返回结果，避免再经同一连接重复刷新。
+    if (client) return sendReload(client);
     const controller = await loadCodexSessionController({ feature: "mcpReload" });
     if (disposed) throw unavailableCapability("mcpReload");
     try {

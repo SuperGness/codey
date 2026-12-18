@@ -21,7 +21,7 @@
     } catch {}
   };
   const maxRendererPatchFailureKeys = 64;
-  const rendererPatchFailuresByKey = new Map();
+  const rendererPatchFailuresByUrl = new Map();
   const rendererPatchSourceFingerprint = (source) => {
     // Failed-gate caching changes whether later regexes run. Include the full
     // source fingerprint so a same-sized asset from a newer Codex build cannot
@@ -34,25 +34,6 @@
     return `${source.length}:${hash >>> 0}`;
   };
   let activeRendererPatchFailures = null;
-  let activeRendererPatchKey = null;
-  const rendererPatchFailuresForKey = (key, create = true) => {
-    if (!key) return null;
-    const existing = rendererPatchFailuresByKey.get(key);
-    if (existing) {
-      // Refresh insertion order so the bounded map behaves as an LRU.
-      rendererPatchFailuresByKey.delete(key);
-      rendererPatchFailuresByKey.set(key, existing);
-      return existing;
-    }
-    if (!create) return null;
-    const failures = new Set();
-    rendererPatchFailuresByKey.set(key, failures);
-    while (rendererPatchFailuresByKey.size > maxRendererPatchFailureKeys) {
-      const oldest = rendererPatchFailuresByKey.keys().next().value;
-      rendererPatchFailuresByKey.delete(oldest);
-    }
-    return failures;
-  };
   // Each renderer gate is optional and independent. Codex bundles are minified
   // and reshape between releases, so a single drifted anchor must skip only its
   // own gate — never discard the sibling gates that are still compatible. That
@@ -61,7 +42,7 @@
   // the asset. Log and return the source unchanged so the rest still apply.
   // 只截取传入的静态资产源码，不读取输入框、会话状态或凭据。
   const rendererGateDiagnosticAnchors = [
-    "does not advertise the requested speed",
+    ".tierUnavailable(",
     "serviceTierAccess:",
     "supportsIndependentSpeedModes",
     "includeUltraReasoningEffort",
@@ -69,9 +50,9 @@
     "chatGptConversationQueryById$",
     "renderer_workload_snapshot",
     "submitDisabledReasons:",
+    "sourceWorkspaceRoot:",
     "CheckoutPersonalWebviewHost",
     "totalASTLRUCacheSize:",
-    "threadScroll.restore",
     "orbit-character-preloaded",
     "\"general-settings\",\"appearance\",\"keyboard-shortcuts\"",
     "\"orbit.navigation\"",
@@ -85,6 +66,7 @@
     "useStatsigInternalClientFactoryAsync=function(",
     "review.fileSource.breadcrumb.ariaLabel",
     "tokenizeTimeLimit:0",
+    "data-pierre-editor-surface",
     "operationSource:\"turn_diff_analytics\"",
     ".appServices.customAvatars.load()",
     "KO:()=>5e3",
@@ -97,12 +79,12 @@
     "\"lsp-configured-languages\"",
     "workedCompletedAtMs:",
     "{isTurnInProgress:",
+    "routeBookmark:{scrollTop:",
     "transcript.flushMeasuredHeights",
     "subscribe-live-query",
     "git-live-query-failed",
     "isWaitingForFallback:",
     "defaultModel?.defaultReasoningEffort??\"medium\"",
-    "sidebarElectron.workspaceOptions",
   ];
   const rendererGateFailureExcerpts = (source) => {
     const excerpts = [];
@@ -124,13 +106,7 @@
     return excerpts;
   };
   const recordIncompatibleRendererGate = (source, name, matchCount) => {
-    if (activeRendererPatchFailures == null && activeRendererPatchKey != null) {
-      activeRendererPatchFailures = rendererPatchFailuresForKey(
-        activeRendererPatchKey,
-        true,
-      );
-    }
-    activeRendererPatchFailures?.add(name);
+    activeRendererPatchFailures.add(name);
     const message =
       `Codey skipped an incompatible Codex renderer patch: ${name} gate matched ${matchCount} times`;
     const context = { matchCount };
@@ -167,7 +143,7 @@
     }
     return patched;
   };
-  const draftFactoryPattern = /\b[$A-Z_a-z][$\w]*=(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\([$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*=>\(\{isManuallyChanged:!1,modelSettings:null,serviceTier:null\}\)\)/g;
+  const draftFactoryPattern = /=(?:\(0,[$\w]+\.[\w$]+\)|[$\w]+\.[\w$]+)\([$\w]+\.[\w$]+,[$\w]+=>\(\{isManuallyChanged:!1,modelSettings:null,serviceTier:null\}\)\)/g;
   // 把未手动选择的新草稿的推理强度初值换成 medium；管理员下发的新会话设置和
   // 草稿内的手动选择保持原样。返回改写后的源码；无法唯一识别时返回匹配次数。
   const patchNativeDraftReasoningEffort = (source) => {
@@ -232,15 +208,15 @@
     { "allOf": [".interruptConversation(", "\"user-stop\":\"system\""] },
     { "allOf": ["useUserMessageAdmission:", ".sendFollowUpMessage("] },
     { "allOf": ["onRequestDispatched:", ".startTurn("] },
+    { "allOf": ["sourceWorkspaceRoot:", ".getThreadExecutionState(", "reasoningEffort:", "?.latestReasoningEffort??null", "forkConversationActions."] },
     { "allOf": ["includeUltraReasoningEffort:", "teamCatalog:", "1186680773"] },
     { "allOf": ["onContinueWithFullAccess:", "onContinueWithFallback:", "selectComposerModelAndReasoningEffort:"] },
     { "allOf": ["supportsIndependentSpeedModes", "ultrafast_mode", "\"default-service-tier\""] },
-    { "allOf": ["does not advertise the requested speed", ".serviceTiers?.find("] },
+    { "allOf": [".tierUnavailable(", ".serviceTiers?.find("] },
     { "allOf": ["={serviceTierAccess:", ",isLoading:", "isPending:"] },
     { "allOf": ["\"renderer_workload_snapshot\"", ".collectAppStateSnapshot("] },
     { "allOf": ["activeInteractions=new Map", "beginCpuSampling", "this.heartbeatTimer=setInterval("] },
     { "allOf": ["totalASTLRUCacheSize:", "workerFactory:", "poolSize:"] },
-    { "allOf": ["previousViewportHeightPx:", "threadScroll.initialRead", "threadScroll.restore"] },
     { "allOf": ["orbit-character-preloaded", "allow-same-origin"] },
     { "allOf": ["\"general-settings\",\"appearance\",\"keyboard-shortcuts\""] },
     { "allOf": ["ensureObserver(\"long-animation-frame\")", "ensureObserver(\"longtask\")"] },
@@ -254,35 +230,38 @@
     { "kind": "css", "allOf": ["[data-codex-window-type=browser]", ":hover"] },
     { "kind": "css", "allOf": [":has(div:not([role=group]))~"] },
     { "allOf": ["setAppHost:function(", "setAppServices:function("] },
-    { "allOf": ["Timed out while fetching post-login Statsig bootstrap", "Reached the post-login Statsig bootstrap deadline"] },
+    { "allOf": ["Reached the post-login Statsig bootstrap deadline", ".abort("] },
+    { "allOf": ["Timed out while fetching post-login Statsig bootstrap", ".abort("] },
     { "allOf": ["CodexStatsigProvider.async.identity"] },
     { "allOf": ["useStatsigInternalClientFactoryAsync=function(", ".initializeAsync().catch("] },
     { "allOf": ["review.fileSource.breadcrumb.ariaLabel", "currentCSSZoom", "\"--path-width\""] },
     { "allOf": ["tokenizeTimeLimit:0", "tokenizeMaxLineLength:", "cssVariablePrefix:"] },
+    { "allOf": ["\"data-pierre-editor-surface\"", "disableWorkerPool:!0", ".fileOptions,diffStyle:", "useTokenTransformer:!"] },
     { "allOf": ["operationSource:\"turn_diff_analytics\"", "turn-diff-capture-start", "turn-diff-capture-complete", "visualizationSnapshot:"] },
     { "allOf": [".appServices.customAvatars.load()", "\"custom-avatars\""] },
     { "allOf": ["KO:()=>5e3", "tR:()=>25e3", "I2:()=>\"wsl\""] },
     { "allOf": ["chatgpt-work-flat-project-sidebar-mode-v2", "SIDEBAR_PROJECT_THREAD_ORDERS", "manualThreadIds:"] },
     { "allOf": ["bluetooth_signal_ready", "hands_free", "Microphone input ended"] },
     { "allOf": ["removeConversationBrowserStateIfEmpty(", "ownerRoutePathsByConversation.delete(", "browser-sidebar-destroy-webview"] },
-    { "allOf": ["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"] },
+    { "allOf": ["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", ".requestId,resolutionState:"] },
     { "allOf": ["isComputerUseGateEnabled:", "areRequiredFeaturesEnabled:", "windows_computer_use"] },
     { "allOf": ["desktopApplication?.setFeatures(", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"] },
     { "allOf": ["\"lsp-configured-languages\"", ".configuredLanguageIds(", "\"login-required\""] },
     { "allOf": ["workedCompletedAtMs:", "finalAssistantStartedAtMs:", "\"worked-for\""] },
     { "allOf": ["{isTurnInProgress:", "assistantItem:", ".requestUserInputAsync"] },
     { "allOf": ["chatGptConversationQueryById$", "isTranscriptVisible:", "?.dismissCurrent()"] },
+    { "allOf": ["routeBookmark:{scrollTop:", "?.hasSaved()", "data-content-search-unit-key", "threadScroll.restore"] },
     { "allOf": ["\"transcript.flushMeasuredHeights\"", "case\"latest-turn-follow-content\":", "new ResizeObserver("] },
     { "allOf": ["\"subscribe-live-query\"", "\"git-live-query-failed\"", "\"git-live-query-updated\""] },
     { "allOf": ["isWaitingForFallback:", "catalogDefaultModel:", "catalogModels:"] },
-    { "allOf": ["defaultModel?.defaultReasoningEffort??\"medium\"", "supportedReasoningEfforts?.map(", "userSavedReasoningEffort:"] },
-    { "allOf": ["\"sidebarElectron.workspaceOptions\"", "\"sidebarElectron.remoteProjectOptions\"", "workspaceRootLabels:"] }
+    { "allOf": ["defaultModel?.defaultReasoningEffort??\"medium\"", "supportedReasoningEfforts?.map(", "userSavedReasoningEffort:"] }
   ]/*end-codey-renderer-patch-rules*/;
   const jsRendererPatchRules = rendererPatchRules.filter((rule) => rule.kind !== "css");
-  const hostedTurnCall = "(globalThis.__codeyModelWhitelistPatch?.hostedTurnCall??((t,m,...a)=>t[m](...a)))";
-  const hostedFollowUpSend = /\b([$A-Z_a-z][$\w]*)\.sendFollowUpMessage\((?=[$A-Z_a-z][$\w]*,\{\.\.\.[$A-Z_a-z][$\w]*,useUserMessageAdmission:)/g;
+  // 同一入口也负责远程宿主。沿用 Codex 获取客户端时的 hostId，不按 RPC 对象的身份推断。
+  const hostedTurnCall = (host) => `("local"===${host}&&globalThis.__codeyModelWhitelistPatch?.hostedTurnCall||((t,m,...a)=>t[m](...a)))`;
+  const hostedFollowUpSend = /(let (?<rpc>[$\w]+)=[$\w]+\.[\w$]+\([$\w]+,(?<host>[$\w]+)\),[^;]{1,120}?await \k<rpc>\.getFollowUpContext\([^;]{1,80};return [^;]{1,100}?await )\k<rpc>\.sendFollowUpMessage\((?=[$\w]+,\{\.\.\.[$\w]+,useUserMessageAdmission:)/g;
   const hostedFollowUpSendAnchor = /\.sendFollowUpMessage\([$A-Z_a-z][$\w]*,\{\.\.\.[$A-Z_a-z][$\w]*,useUserMessageAdmission:/;
-  const hostedTurnStart = /\b([$A-Z_a-z][$\w]*)\.startTurn\((?=[$A-Z_a-z][$\w]*,\{\.\.\.[$A-Z_a-z][$\w]*,context:\{\.\.\.[$A-Z_a-z][$\w]*\.context,onRequestDispatched:)/g;
+  const hostedTurnStart = /(let (?<rpc>[$\w]+)=[$\w]+\.[\w$]+\([$\w]+,(?<host>[$\w]+)\),[^;]{1,120}?await \k<rpc>\.getFollowUpContext\([^;]{1,140};return await )\k<rpc>\.startTurn\((?=[$\w]+,\{\.\.\.(?<options>[$\w]+),context:\{\.\.\.\k<options>\.context,onRequestDispatched:)/g;
   const hostedTurnStartAnchor = /\.startTurn\([$A-Z_a-z][$\w]*,\{\.\.\.[$A-Z_a-z][$\w]*,context:\{\.\.\.[$A-Z_a-z][$\w]*\.context,onRequestDispatched:/;
   const patchComposerQuotaGates = (patched, source) => {
     if (
@@ -337,37 +316,7 @@
     return patched;
   };
 
-  const patchThreadScrollMeasurements = (patched, source) => {
-    if (!source.includes("threadScroll.restore") || !source.includes("threadScroll.initialRead")
-      || !source.includes("previousViewportHeightPx:")) return patched;
-
-    if (!source.includes("/*codey-scroll-restore-distance*/")) {
-      // 顶部和阅读锚点各有自己的恢复距离，先选分支可以省去即将被覆盖的尺寸读取。
-      const distance = new RegExp([
-        String.raw`,(?<distance>[$\w]+)=(?<saved>null==[$\w]+\?[$\w]+:Math\.max\(0,(?<rail>[$\w]+)\.scrollHeight-\k<rail>\.clientHeight-[$\w]+\));`,
-        String.raw`(?<top>"top"===[$\w]+)\?\k<distance>=(?<maximum>Math\.max\(0,\k<rail>\.scrollHeight-\k<rail>\.clientHeight\)):`,
-        String.raw`(?<anchored>[$\w]+&&null!=(?<anchor>[$\w]+\.current))&&\(\k<distance>=(?<anchoredValue>\k<anchor>\+\([$\w]+\(\)\?\.getHeightPx\(\)\?\?0\))\);`,
-        String.raw`(?=let [$\w]+=\k<rail>\.scrollTop;(?:\(0,[$\w]+\.[$\w]+\)|[$\w]+\.[$\w]+)\("threadScroll\.restore",\(\)=>(?:\(0,[$\w]+\.[$\w]+\)|[$\w]+\.[$\w]+)\(\k<rail>,\k<distance>\)\))`,
-      ].join(""), "g");
-      patched = replaceUniqueRendererGate(patched, distance, (...args) => {
-        const { distance, top, maximum, anchored, anchoredValue, saved } = args.at(-1);
-        return `,${distance}=/*codey-scroll-restore-distance*/${top}?${maximum}:${anchored}?${anchoredValue}:${saved};`;
-      }, "thread scroll restoration distance");
-    }
-    if (!source.includes("__codeyViewportHeight")) {
-      patched = replaceUniqueRendererGate(
-        patched,
-        /let ([$\w]+)=([$\w]+)!==([$\w]+)\.clientHeight;if\(\2=\3\.clientHeight,\1&&0===\2\)/g,
-        (_match, changed, previous, viewport) =>
-          `let __codeyViewportHeight=${viewport}.clientHeight,${changed}=${previous}!==__codeyViewportHeight;${previous}=__codeyViewportHeight;if(${changed}&&0===${previous})`,
-        "thread resize viewport height",
-      );
-    }
-    return patched;
-  };
-
   const patchPerformanceAndPrewarmGates = (patched, source) => {
-    patched = patchThreadScrollMeasurements(patched, source);
     if (
       source.includes("CheckoutPersonalWebviewHost")
       && source.includes("isPrewarm:!0")
@@ -454,6 +403,25 @@
       );
     }
     if (
+      !source.includes("/*codey-long-line-editor*/")
+      && source.includes('"data-pierre-editor-surface"')
+      && source.includes("disableWorkerPool:!0")
+      && source.includes(".fileOptions,diffStyle:")
+      && source.includes("useTokenTransformer:!")
+    ) {
+      // Pierre 编辑模式在主线程处理整行，分词上限按行数计算。超长首行改用纯文本横向滚动（#68919）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(options:\{searchOptions:\{disableShortcuts:!0\},\.\.\.[$\w]+,\.\.\.([$\w]+)\.fileOptions,)(?=diffStyle:"split"===[^;]{0,600}?useTokenTransformer:!(?<state>[$\w]+)\.isReadOnly\|\|"markdown"===[$\w]+&&\2\.fileOptions\.useTokenTransformer\})/g,
+        (...args) => {
+          const { state } = args.at(-1);
+          const text = `${state}.file?.contents`;
+          return `${args[1]}/*codey-long-line-editor*/...null==${state}.externalReview&&null==${state}.selectionReview&&${text}.length>=1048576&&!/[\\r\\n]/.test(${text}.slice(0,1048576))?{overflow:"scroll",tokenizeMaxLength:0}:null,`;
+        },
+        "large single-line file editor",
+      );
+    }
+    if (
       !source.includes("/*codey-orbit-preload-skip*/")
       && source.includes("orbit-character-preloaded")
       && source.includes("allow-same-origin")
@@ -470,11 +438,11 @@
       !source.includes("/*codey-startup-prefetch-skip*/")
       && source.includes("\"general-settings\",\"appearance\",\"keyboard-shortcuts\"")
     ) {
-      // 启动阶段会批量预加载数十个设置页与对话框分包，改为打开对应页面时再按需拉取。
+      // 只短路启动时的预取分支，避免依赖其后动态分包列表的长度。
       patched = replaceUniqueRendererGate(
         patched,
-        /function ([$A-Z_a-z][$\w]*)\(\)\{[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\.prefetch\(\),function\(\)\{for\(let [$A-Z_a-z][$\w]* of\([^;]{0,800}?\[[^\]]*?[`"]general-settings[`"],[`"]appearance[`"],[`"]keyboard-shortcuts[`"]\]\)\)[\s\S]{0,3600}?\.catch\(\(\)=>void 0\)\}\(\)\}/g,
-        (_match, fnName) => `function ${fnName}(){/*codey-startup-prefetch-skip*/}`,
+        /(function [$\w]+\(\)\{)[$\w]+\.[\w$]+(?=\|\|\([$\w]+\.[\w$]+\.prefetch\(\),function\(\)\{for\(let [$\w]+ of\([^;{}]{0,800}"general-settings","appearance","keyboard-shortcuts"\]\)\))/g,
+        (_, head) => `${head}/*codey-startup-prefetch-skip*/!0`,
         "startup secondary route prefetch",
       );
     }
@@ -487,9 +455,8 @@
       // 启动阶段会为 orbit 导航额外预取多个分包与状态，改为进入页面时再按需拉取。
       patched = replaceUniqueRendererGate(
         patched,
-        /(let ([$A-Z_a-z][$\w]*)=(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\([$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*,\{name:[`"]orbit\.navigation[`"]\}\)\?\.isCapable;[$A-Z_a-z][$\w]*\[\d+\]!==\2\?\(([$A-Z_a-z][$\w]*)=\(\)=>\{)\2&&\([$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\.prefetch\(\),[\s\S]{0,200}?\.catch\(\(\)=>void 0\)\)(\},)/g,
-        (_match, prefix, _capable, _effectVar, suffix) =>
-          `${prefix}/*codey-orbit-nav-prefetch-skip*/${suffix}`,
+        /(let ([$\w]+)=[^;{}]{1,100}\{name:"orbit\.navigation"\}\)\?\.isCapable;[$\w]+\[\d+\]!==\2\?\([$\w]+=\(\)=>\{)![$\w]+\.[\w$]+(?=&&\2&&\([$\w]+\.[\w$]+\.prefetch\(\),)/g,
+        (_, head) => `${head}/*codey-orbit-nav-prefetch-skip*/!1`,
         "orbit navigation startup prefetch",
       );
     }
@@ -528,8 +495,8 @@
       // 禁用渲染进程事件循环卡顿探测（每 500ms 发送 IPC 心跳并触发 V8 栈采样）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<![!.\w$])[$A-Z_a-z][$\w]*\.rendererHangDetectionEnabled(?=\)\s*(?:\{|!function\(|function\()[\s\S]{0,320}?name:[`"]EventLoopBlockRenderer[`"])/g,
-        "/*codey-hang-detect-skip*/!1",
+        /(\.setUser\([$\w]+\),)[$\w]+\.rendererHangDetectionEnabled(?=\)\{[\s\S]{0,320}?name:"EventLoopBlockRenderer")/g,
+        (_, prefix) => `${prefix}/*codey-hang-detect-skip*/!1`,
         "renderer hang detection",
       );
     }
@@ -559,18 +526,23 @@
         "codex pages pending observation sampler",
       );
     }
-    if (
-      !source.includes("/*codey-statsig-bootstrap-deadline*/")
-      && source.includes("Reached the post-login Statsig bootstrap deadline")
-      && source.includes("Timed out while fetching post-login Statsig bootstrap")
-    ) {
-      // 登录态 Statsig 启动拉取默认阻塞最多 62.5s 才渲染路由，收敛上限让弱网快速回退默认配置。
+    // 总期限和单次请求位于不同函数。分别限制，原生超时更短时保留原值。
+    if (source.includes("Reached the post-login Statsig bootstrap deadline")
+      && source.includes(".abort(") && !source.includes("/*codey-statsig-bootstrap-deadline*/")) {
       patched = replaceUniqueRendererGate(
         patched,
-        /(Error\([`"]Reached the post-login Statsig bootstrap deadline[`"]\)\)\)\},)(?:[1-9]\d{4,}|[1-9]\d*e[4-9])(\);[\s\S]{0,600}?Error\([`"]Timed out while fetching post-login Statsig bootstrap[`"]\)\)\},)(?:[1-9]\d{3,}|[1-9]\d*e[4-9])(\)\})/g,
-        (_match, deadlinePrefix, attemptPrefix, suffix) =>
-          `${deadlinePrefix}/*codey-statsig-bootstrap-deadline*/12e3${attemptPrefix}/*codey-statsig-bootstrap-attempt*/8e3${suffix}`,
-        "statsig post-login bootstrap timeout",
+        /(Error\("Reached the post-login Statsig bootstrap deadline"\)\)\)\},)(\d+(?:e\d+)?)(?=\))/g,
+        (match, head, ms) => Number(ms) > 12000 ? `${head}/*codey-statsig-bootstrap-deadline*/12e3` : match,
+        "statsig post-login bootstrap deadline",
+      );
+    }
+    if (source.includes("Timed out while fetching post-login Statsig bootstrap")
+      && source.includes(".abort(") && !source.includes("/*codey-statsig-bootstrap-attempt*/")) {
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(\.abort\(Error\("Timed out while fetching post-login Statsig bootstrap"\)\)\},)(\d+(?:e\d+)?)(?=\))/g,
+        (match, head, ms) => Number(ms) > 8000 ? `${head}/*codey-statsig-bootstrap-attempt*/8e3` : match,
+        "statsig post-login bootstrap attempt",
       );
     }
     if (
@@ -628,22 +600,12 @@
       && source.includes("turn-diff-capture-complete")
       && source.includes("visualizationSnapshot:")
     ) {
-      // 停用每轮遥测专用的后台 Git 全仓快照、checkpoint 保留与可视化文件扫描，保留手动 Review 面板的 review_model 与 git 操作（#54955/#67949/#67924）。
+      // 在遥测入口关闭采集，避免查询会话、保存 Git 快照和扫描可视化文件。手动审查使用独立流程（#54955）。
       patched = replaceUniqueRendererGate(
         patched,
-        /capture:async function\([$\w,]+\)\{try\{return await (?:\(0,[$\w]+\.[$\w]+\)|[$\w]+\.[$\w]+)\("git"\)\.request\(\{method:"turn-diff-capture-start",params:\{[^{}]*operationSource:"turn_diff_analytics"[^{}]*\}\}\)\}catch\([$\w]+\)\{return [$\w.]+\("Failed to start turn diff analytics capture",[\s\S]{0,160}?,null\}\}\([^;]{0,200}?\),visualizationSnapshot:\(async function\([$\w,]+\)\{[\s\S]{0,2600}?"Failed to start visualization turn diff snapshot",\{safe:\{\},sensitive:\{error:[$\w]+\}\}\),null\)\)/g,
-        "capture:/*codey-turn-diff-analytics-skip*/Promise.resolve(null),visualizationSnapshot:Promise.resolve(null)",
-        "turn diff analytics start capture",
-      );
-      patched = replaceUniqueRendererGate(
-        patched,
-        /((?:let|,)\[(?<diffResult>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\]=await Promise\.all\(\[)(?:\(0,[$\w]+\.[$\w]+\)|[$\w]+\.[$\w]+)\("git"\)\.request\(\{method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics"[^{}]*\}\}\),null==[$A-Z_a-z][$\w]*\|\|![$A-Z_a-z][$\w]*\(\)\?null:\(async function\([$\w,=]+\)\{[\s\S]{0,2600}?"Failed to complete visualization turn diff snapshot",\{safe:\{\},sensitive:\{error:[$\w]+\}\}\),null\)\)\](\);)/g,
-        (...args) => {
-          const [, prefix, , suffix] = args;
-          const { diffResult } = args.at(-1);
-          return `${prefix}/*codey-turn-diff-complete-skip*/Promise.resolve(null),null]${suffix}if(null==${diffResult})return;`;
-        },
-        "turn diff analytics complete capture",
+        /(\.getTurnDiffContext,(?<active>[$\w]+)=!0,[$\w]+=new Map,[$\w]+=[$\w]+=>)\k<active>(?=&&[$\w]+\(\)&&"last-turn-only"!==[^;]{1,140},[\s\S]{1,600}?method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics")/g,
+        (_match, head) => `${head}/*codey-turn-diff-analytics-skip*/!1`,
+        "turn diff analytics eligibility",
       );
     }
     if (
@@ -682,7 +644,7 @@
       // 侧边栏切换为按最近更新排序（updated_at）时，同步按组内最新会话时间排列未固定项目组（#31836）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<helperHead>\b(?<helper>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*=>\(function\(\{getRecencyAt:[$A-Z_a-z][$\w]*,items:[$A-Z_a-z][$\w]*,manualThreadIds:[$A-Z_a-z][$\w]*,sortMode:[$A-Z_a-z][$\w]*\}\)[\s\S]{0,240}?\)\(\{getRecencyAt:(?<recency>[$A-Z_a-z][$\w]*),items:[\s\S]{0,1600}?,sortMode:(?<sortMode>[$A-Z_a-z][$\w]*)\}\),(?<outGroups>[$A-Z_a-z][$\w]*)=)(?<groupsExpr>[$A-Z_a-z][$\w]*\.map\((?<item>[$A-Z_a-z][$\w]*)=>\{let (?<sorted>[$A-Z_a-z][$\w]*)=(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\(\k<item>\.threadKeys,\k<helper>\(\k<item>\)\);return \k<sorted>===\k<item>\.threadKeys\?\k<item>:\{\.\.\.\k<item>,threadKeys:\k<sorted>\}\}\))(?=[,;])/g,
+        /(?<helperHead>(?:,|let |const )(?<helper>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*=>\(function\(\{getRecencyAt:[$A-Z_a-z][$\w]*,items:[$A-Z_a-z][$\w]*,manualThreadIds:[$A-Z_a-z][$\w]*,sortMode:[$A-Z_a-z][$\w]*\}\)[\s\S]{0,240}?\)\(\{getRecencyAt:(?<recency>[$A-Z_a-z][$\w]*),items:[\s\S]{0,1600}?,sortMode:(?<sortMode>[$A-Z_a-z][$\w]*)\}\),(?<outGroups>[$A-Z_a-z][$\w]*)=)(?<groupsExpr>[$A-Z_a-z][$\w]*\.map\((?<item>[$A-Z_a-z][$\w]*)=>\{let (?<sorted>[$A-Z_a-z][$\w]*)=(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\(\k<item>\.threadKeys,\k<helper>\(\k<item>\)\);return \k<sorted>===\k<item>\.threadKeys\?\k<item>:\{\.\.\.\k<item>,threadKeys:\k<sorted>\}\}\))(?=[,;])/g,
         (...args) => {
           const { helperHead, recency, sortMode, groupsExpr } = args.at(-1);
           return `${helperHead}((__codeyGroups)=>/*codey-project-groups-updated-sort*/"updated_at"===${sortMode}?__codeyGroups.map((__g,__i)=>({__g,__i,__r:__g.threadKeys.length>0?${recency}(__g.threadKeys[0]):-1/0})).sort((__a,__b)=>__b.__r-__a.__r||__a.__i-__b.__i).map(__e=>__e.__g):__codeyGroups)(${groupsExpr})`;
@@ -747,7 +709,7 @@
       // 回合进行中禁止将缺少 phase 标记的流式消息提前判定为最终回答完成折叠，回合结束后照常折叠（#65908）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(\{isTurnInProgress:(?<isInProgress>[$A-Z_a-z][$\w]*),assistantItem:(?<lastMsg>[$A-Z_a-z][$\w]*),[\s\S]{0,680}?\),(?:[$A-Z_a-z][$\w]*=[^,;]+,)*[$A-Z_a-z][$\w]*=\([$A-Z_a-z][$\w]*\|\|)(?<nullBranch>[$A-Z_a-z][$\w]*&&null==\k<lastMsg>(?:\?\.|\.)phase&&"async"!==\k<lastMsg>(?:\?\.|\.)delivery&&null==\k<lastMsg>(?:\?\.|\.)requestUserInputAsync)(?=\)&&)/g,
+        /(\(\{isTurnInProgress:(?<isInProgress>[$\w]+),assistantItem:(?<lastMsg>[$\w]+),[^{};]{0,480}\}\),[^;]{0,200}?\{agentActivityItems:[$\w]+,workedForItem:[$\w]+\}=\((?<show>[$\w]+)=[^,;]{0,120}?\([$\w]+\|\|)(?<nullBranch>[$\w]+&&null==\k<lastMsg>\.phase&&"async"!==\k<lastMsg>\.delivery&&null==\k<lastMsg>\.requestUserInputAsync)(?=\),[^,;]{0,120}?\(!\k<isInProgress>\|\|[$\w]+\|\|\k<show>\))/g,
         (...args) => {
           const [, prefix] = args;
           const { nullBranch, isInProgress } = args.at(-1);
@@ -782,9 +744,8 @@
       // 导出渲染侧浏览器边栏会话清理入口，供会话删除时同步销毁标签与媒体状态（#61121）。
       patched = replaceUniqueRendererGate(
         patched,
-        /([$\w.]+\.subscribe\("browser-sidebar-destroy-webview",)/g,
-        (_match, subscribeCall) =>
-          `/*codey-browser-sidebar-dispose*/globalThis.__codeyDisposeBrowserSidebarConversation=__id=>{try{this.removeConversationTabs(__id),this.emitMediaChange()}catch{}},${subscribeCall}`,
+        /\.subscribe\("browser-sidebar-destroy-webview",/g,
+        '.subscribe((/*codey-browser-sidebar-dispose*/globalThis.__codeyDisposeBrowserSidebarConversation=__id=>{this.removeConversationTabs(__id),this.emitMediaChange()},"browser-sidebar-destroy-webview"),',
         "browser sidebar conversation disposer export",
       );
     }
@@ -792,28 +753,62 @@
       !source.includes("/*codey-user-input-auto-resolve-disable*/")
       && source.includes("request-user-input-auto-resolution-changed")
       && source.includes("request-user-input-auto-resolution-snapshot")
-      && source.includes("owlBrowserCrashCounter")
+      && source.includes(".requestId,resolutionState:")
     ) {
-      // 禁用 AI 提问卡片超时自动跳过：向宿主登记 snooze 取消倒计时，并将前端状态固定为 snoozed（#29702/#31651）。
+      // 快照和增量都经同一状态写入点。按会话中的请求 ID 去重，由宿主回传实际倒计时状态。
+      // 普通问题可以暂停，带明确时限的 MCP 请求只会重新计时，不能把后者显示成已暂停。
       patched = replaceUniqueRendererGate(
         patched,
-        /(([$A-Z_a-z][$\w]*)\.appServices\.owlBrowserCrashCounter\.subscribe)/g,
-        (_match, expr, servicesHolder) => `(globalThis.__codeyAppServices=${servicesHolder}.appServices,${expr})`,
-        "desktop appServices reference for input snooze",
+        /(let (?<key>[$\w]+)=\{conversationId:(?<change>[$\w]+)\.conversationId,hostId:[$\w]+\};switch\(\k<change>\.kind\)\{case"removed":\{let [$\w]+=(?<store>[$\w]+)\.get\((?<atom>[$\w]+),\k<key>\);[^{}]{1,160}\}case"updated":)(?<write>\k<store>\.set\(\k<atom>,\k<key>,\{requestId:\k<change>\.requestId,resolutionState:\k<change>\.resolutionState\}\))/g,
+        (...args) => {
+          const [, head] = args;
+          const { key, change, store, atom, write } = args.at(-1);
+          return `${head}{/*codey-user-input-auto-resolve-disable*/let __first=${store}.get(${atom},${key})?.requestId!==${change}.requestId;${write};if(__first&&"snoozed"!==${change}.resolutionState.status)globalThis.__codeyAppServices?.requestUserInputAutoResolution?.snooze({...${key},requestId:${change}.requestId})?.[Symbol.dispose]()}`;
+        },
+        "user input auto resolution snooze",
       );
-      patched = replaceUniqueRendererGate(
+    }
+    if (
+      !source.includes("/*codey-reading-paragraph*/")
+      && source.includes("routeBookmark:{scrollTop:")
+      && source.includes("?.hasSaved()")
+      && source.includes("data-content-search-unit-key")
+      && source.includes("threadScroll.restore")
+    ) {
+      // 文件或浏览器标签页改变宽度后，消息顶部不再代表正在阅读的段落（#69033、#68054）。
+      // 只扩展离开页面时保存的书签，复用原有测量值，不保留节点和正文。两端必须同时匹配。
+      const saved = replaceUniqueRendererGate(
         patched,
-        /(case"request-user-input-auto-resolution-changed":)(if\("timed-out"===([$A-Z_a-z][$\w]*)\.change\.kind\)\{[\s\S]{0,240}?;break\}((?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*))\(([$A-Z_a-z][$\w]*),\3\.hostId,\3\.change\),"removed"===\3\.change\.kind&&[^;]+;break;case"request-user-input-auto-resolution-snapshot":for\(let\{conversationId:([$A-Z_a-z][$\w]*),requestId:([$A-Z_a-z][$\w]*),resolutionState:([$A-Z_a-z][$\w]*)\}of \3\.pendingRequests\)\4\(\5,\3\.hostId,\{kind:"updated",conversationId:\6,requestId:\7,resolutionState:\8\}\);break)/g,
-        (_match, caseHead, body, msg, _applyState, _store, snapConv, snapReq, snapState) =>
-          `${caseHead}/*codey-user-input-auto-resolve-disable*/(()=>{let __s=globalThis.__codeySnoozedInputRequests??(globalThis.__codeySnoozedInputRequests=new Set),__k=\`\${${msg}.hostId}:\${${msg}.change.requestId}\`;if("removed"===${msg}.change.kind)__s.delete(__k);else if("updated"===${msg}.change.kind&&"snoozed"!==${msg}.change.resolutionState?.status&&!__s.has(__k)){__s.size>=256&&__s.clear(),__s.add(__k);try{globalThis.__codeyAppServices?.requestUserInputAutoResolution?.snooze?.({conversationId:${msg}.change.conversationId,hostId:${msg}.hostId,requestId:${msg}.change.requestId})}catch{}}})();${body.replace(`for(let{conversationId:${snapConv},requestId:${snapReq},resolutionState:${snapState}}of ${msg}.pendingRequests)`, `for(let{conversationId:${snapConv},requestId:${snapReq},resolutionState:${snapState}}of ${msg}.pendingRequests){let __s=globalThis.__codeySnoozedInputRequests??(globalThis.__codeySnoozedInputRequests=new Set),__k=\`\${${msg}.hostId}:\${${snapReq}}\`;if("snoozed"!==${snapState}?.status&&!__s.has(__k)){__s.size>=256&&__s.clear(),__s.add(__k);try{globalThis.__codeyAppServices?.requestUserInputAutoResolution?.snooze?.({conversationId:${snapConv},hostId:${msg}.hostId,requestId:${snapReq}})}catch{}}}`)}`,
-        "user input auto resolution snooze dispatch",
+        /(\?\.hasSaved\(\)\|\|0===[$\w]+\.clientHeight\?null:\{passage:[$\w]+\?null:)([$\w]+\([$\w]+,[$\w]+\))(?=\}\})/g,
+        (_match, head, call) => `${head}/*codey-reading-paragraph*/(passage=>{
+          const element=passage.element,message=passage.routeBookmark.message;
+          if(message&&element?.localName==="p"){
+            const unit=element.closest("[data-content-search-unit-key]");
+            const index=Array.prototype.indexOf.call(unit.getElementsByTagName("p"),element);
+            if(index>=0)message.codeyParagraph={index,length:element.textContent.length,offset:passage.viewportOffsetPx};
+          }
+          return passage;
+        })(${call})`,
+        "save reading paragraph",
       );
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(case"removed":\{let [$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\.get\([$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*\);[$A-Z_a-z][$\w]*\?\.requestId===([$A-Z_a-z][$\w]*)\.requestId&&[$A-Z_a-z][$\w]*\.set\([$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*,null\);break\}case"updated":[$A-Z_a-z][$\w]*\.set\([$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*,\{requestId:\2\.requestId,resolutionState:)\2\.resolutionState(\}\))/g,
-        (_match, prefix, _change, suffix) => `${prefix}{status:"snoozed"}${suffix}`,
-        "user input auto resolution state snoozed",
-      );
+      if (saved !== patched) {
+        const restored = replaceUniqueRendererGate(
+          saved,
+          /(let\{message:(?<message>[$\w]+),scrollTop:[$\w]+\}=(?<passage>[$\w]+)\.routeBookmark,(?<unit>[$\w]+)=\k<message>&&[$\w]+\.querySelector\([^;]{1,140}\);if\(null==\k<unit>\|\|null==\k<message>\)return [^;]{1,100};\k<passage>\.element=\k<unit>,\k<passage>\.viewportOffsetPx=\k<message>\.viewportOffsetPx)(?=\})/g,
+          (original, _head, message, passage, unit) => `${original};{
+            const saved=${message}.codeyParagraph;
+            if(saved){
+              const paragraph=${unit}.getElementsByTagName("p")[saved.index];
+              if(paragraph?.textContent.length===saved.length){
+                ${passage}.element=paragraph;
+                ${passage}.viewportOffsetPx=saved.offset;
+              }
+            }
+          }`,
+          "restore reading paragraph",
+        );
+        if (restored !== saved) patched = restored;
+      }
     }
     if (
       !source.includes("/*codey-virtual-turn-ro-raf*/")
@@ -877,37 +872,20 @@
         );
       }
     }
-    if (
-      !patched.includes("/*codey-sidebar-project-label*/")
-      && source.includes("\"sidebarElectron.workspaceOptions\"")
-      && source.includes("\"sidebarElectron.remoteProjectOptions\"")
-      && source.includes("workspaceRootLabels:")
-    ) {
-      // 多个本地项目共用同一目录或重命名后，侧栏项目菜单与移除/归档确认弹窗若先读按路径索引的
-      // workspaceRootLabels 会误显示其他项目名称；改为优先取项目自身 label（#68415）。
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(?<head>"remote"===(?<proj>[$A-Z_a-z][$\w]*)\.projectKind\?\k<proj>\.label\|\|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\(\k<proj>\.path\):)null!=\k<proj>\.path&&(?<labels>[$A-Z_a-z][$\w]*)\[\k<proj>\.path\]\?\.trim\(\)\|\|\k<proj>\.label\|\|\k<proj>\.projectId/g,
-        (...args) => {
-          const { head, proj, labels } = args.at(-1);
-          return `${head}/*codey-sidebar-project-label*/(${proj}.label?.trim()||(null!=${proj}.path?${labels}[${proj}.path]?.trim():void 0)||${proj}.label||${proj}.projectId)`;
-        },
-        "sidebar project actions label",
-      );
-    }
     return patched;
   };
-  const patchCodexRendererAsset = (source, requestUrl) => {
+  const patchCodexRendererAsset = (source, requestUrl, outcome) => {
     if (!jsRendererPatchRules.some((rule) => rule.allOf.every((anchor) => source.includes(anchor)))) {
       return source;
     }
     const previousRendererPatchFailures = activeRendererPatchFailures;
-    const previousRendererPatchKey = activeRendererPatchKey;
-    const patchKey = `${requestUrl}:${rendererPatchSourceFingerprint(source)}`;
-    activeRendererPatchKey = patchKey;
-    activeRendererPatchFailures = rendererPatchFailuresByKey.size > 0
-      ? rendererPatchFailuresForKey(patchKey, false)
-      : null;
+    // 正常资源无需逐字符计算指纹。只在首次失配和同一地址重试时判别源码。
+    const cached = rendererPatchFailuresByUrl.get(requestUrl);
+    const fingerprint = cached && rendererPatchSourceFingerprint(source);
+    const failures = cached && cached.fingerprint === fingerprint ? cached.failures : new Set();
+    if (cached) rendererPatchFailuresByUrl.delete(requestUrl);
+    if (outcome) outcome.cachedFailures = failures.size;
+    activeRendererPatchFailures = failures;
     try {
     let patched = source;
     if (source.includes("isNewThreadDraft:")
@@ -943,7 +921,7 @@
       // 模型已命中目录但缺少有效默认档位时，禁止回退到不受支持的已保存 reasoningEffort（#68120）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<head>(?:[$A-Z_a-z][$\w]*:)?function\(\{userSavedModelString:[$A-Z_a-z][$\w]*,userSavedReasoningEffort:(?<rEff>[$A-Z_a-z][$\w]*),listModelsData:(?<lData>[$A-Z_a-z][$\w]*)\}\)\{let (?<mObj>[$A-Z_a-z][$\w]*)=[\s\S]{0,180}?,(?<supp>[$A-Z_a-z][$\w]*)=\k<mObj>\?\.supportedReasoningEfforts\?\.map\([$A-Z_a-z][$\w]*=>[$A-Z_a-z][$\w]*\.reasoningEffort\),)(?<picked>[$A-Z_a-z][$\w]*)=null!=\k<rEff>&&null!=\k<supp>&&\k<supp>\.includes\(\k<rEff>\)\?\k<rEff>:\k<mObj>\?\.defaultReasoningEffort;return\{model:(?<modelExpr>[^,]+),reasoningEffort:\k<picked>\?\?\k<rEff>\?\?\k<lData>\?\.defaultModel\?\.defaultReasoningEffort\?\?"medium"(?<tail>,profile:null,isLoading:!1\}\})/g,
+        /(?<head>function\(\{userSavedModelString:[$A-Z_a-z][$\w]*,userSavedReasoningEffort:(?<rEff>[$A-Z_a-z][$\w]*),listModelsData:(?<lData>[$A-Z_a-z][$\w]*)\}\)\{let (?<mObj>[$A-Z_a-z][$\w]*)=[\s\S]{0,180}?,(?<supp>[$A-Z_a-z][$\w]*)=\k<mObj>\?\.supportedReasoningEfforts\?\.map\([$A-Z_a-z][$\w]*=>[$A-Z_a-z][$\w]*\.reasoningEffort\),)(?<picked>[$A-Z_a-z][$\w]*)=null!=\k<rEff>&&null!=\k<supp>&&\k<supp>\.includes\(\k<rEff>\)\?\k<rEff>:\k<mObj>\?\.defaultReasoningEffort;return\{model:(?<modelExpr>[^,]+),reasoningEffort:\k<picked>\?\?\k<rEff>\?\?\k<lData>\?\.defaultModel\?\.defaultReasoningEffort\?\?"medium"(?<tail>,profile:null,isLoading:!1\}\})/g,
         (...args) => {
           const { head, rEff, lData, mObj, supp, picked, modelExpr, tail } = args.at(-1);
           return `${head}${picked}=/*codey-saved-reasoning-fallback-clamp*/null!=${rEff}&&null!=${supp}&&${supp}.includes(${rEff})?${rEff}:null!=${mObj}?.defaultReasoningEffort&&(!${supp}?.length||${supp}.includes(${mObj}.defaultReasoningEffort))?${mObj}.defaultReasoningEffort:${supp}?.length?${supp}.includes("medium")?"medium":${supp}[0]:void 0;return{model:${modelExpr},reasoningEffort:${picked}??(${supp}?.length?${supp}[0]:${rEff})??${lData}?.defaultModel?.defaultReasoningEffort??"medium"${tail}`;
@@ -987,7 +965,7 @@
       );
       patched = replaceUniqueRendererGate(
         patched,
-        /(let [$A-Z_a-z][$\w]*=\{hostId:(?<host>[$A-Z_a-z][$\w]*),rpc:(?<rpc>[$A-Z_a-z][$\w]*),directPortGeneration:[$A-Z_a-z][$\w]*(?:,[^{};]*)?\};)/g,
+        /(let [$\w]+=\{hostId:(?<host>[$\w]+),rpc:(?<rpc>[$\w]+),(?:[^{};]*,)?directPortGeneration:[$\w]+(?:,[^{};]*)?\};)/g,
         (...args) => {
           const [, decl] = args;
           const { host, rpc } = args.at(-1);
@@ -997,7 +975,7 @@
       );
       patched = replaceUniqueRendererGate(
         patched,
-        /(\b[$A-Z_a-z][$\w]*=\((?<host>[$A-Z_a-z][$\w]*),(?<state>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\)=>\{let (?<prev>[$A-Z_a-z][$\w]*)=\k<state>\.connection;\k<state>\.connection=null,)/g,
+        /(=\((?<host>[$\w]+),(?<state>[$\w]+),[$\w]+\)=>\{let (?<prev>[$\w]+)=\k<state>\.connection;\k<state>\.connection=null,)/g,
         (...args) => {
           const [, prefix] = args;
           const { host, prev } = args.at(-1);
@@ -1013,7 +991,7 @@
       patched = replaceUniqueRendererGate(
         patched,
         hostedFollowUpSend,
-        (_match, rpc) => `${hostedTurnCall}(${rpc},"sendFollowUpMessage",`,
+        (_match, head, rpc, host) => `${head}${hostedTurnCall(host)}(${rpc},"sendFollowUpMessage",`,
         "hosted follow-up portable handoff",
       );
     }
@@ -1023,8 +1001,24 @@
       patched = replaceUniqueRendererGate(
         patched,
         hostedTurnStart,
-        (_match, rpc) => `${hostedTurnCall}(${rpc},"startTurn",`,
+        (_match, head, rpc, host) => `${head}${hostedTurnCall(host)}(${rpc},"startTurn",`,
         "hosted turn start portable handoff",
+      );
+    }
+    if (!source.includes("/*codey-fork-effort*/")
+      && source.includes("forkConversationActions.")
+      && source.includes("sourceWorkspaceRoot:")
+      && source.includes("?.latestReasoningEffort??null")
+      && source.includes(".getThreadExecutionState(")) {
+      // 只处理从会话菜单创建分支时的继承值，不动从指定轮次分支或显式传入的设置。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /((?:let |,)(?<state>[$\w]+)=await (?<rpc>[$\w]+)\.getThreadExecutionState\((?<thread>[$\w]+)\),[$\w]+=await [$\w]+\.[\w$]+\([$\w]+,(?<host>[$\w]+),\{sourceConversationId:\k<thread>,cwd:[^{};]{1,240},collaborationMode:[$\w]+,model:\k<state>\?\.latestModel\|\|void 0,reasoningEffort:)(?<effort>\k<state>\?\.latestReasoningEffort\?\?null)(?=\}\))/g,
+        (...args) => {
+          const { state, rpc, thread, host, effort } = args.at(-1);
+          return `${args[1]}/*codey-fork-effort*/await(globalThis.__codeyModelWhitelistPatch?.hostedForkEffort?.(${rpc},${host},${thread},${state})??${effort})`;
+        },
+        "local fork reasoning after manual compaction",
       );
     }
     if (!source.includes("/*codey-hosted-interrupt*/")
@@ -1032,9 +1026,9 @@
       && source.includes("\"user-stop\":\"system\"")) {
       patched = replaceUniqueRendererGate(
         patched,
-        /(await\s+)(\([^;{}]{1,160}\))\.interruptConversation\((?=[$A-Z_a-z][$\w]*,"user"===[$A-Z_a-z][$\w]*\?"user-stop":"system",)/g,
-        (_match, awaitPrefix, rpcExpr) =>
-          `${awaitPrefix}/*codey-hosted-interrupt*/${hostedTurnCall}(${rpcExpr},"interruptConversation",`,
+        /await \(([$\w]+\?\?[$\w]+\.[\w$]+\([$\w]+,)([$\w]+\?\?[$\w]+\.get\([$\w]+\.[\w$]+,[$\w]+\))\)\)\.interruptConversation\(([$\w]+,"user"===[$\w]+\?"user-stop":"system",[$\w]+)\)/g,
+        (_match, client, host, args) =>
+          `await /*codey-hosted-interrupt*/((__host)=>${hostedTurnCall("__host")}(${client}__host),"interruptConversation",${args}))(${host})`,
         "hosted turn interrupt portable handoff",
       );
     }
@@ -1082,13 +1076,11 @@
       source.includes("onContinueWithFallback:") &&
       source.includes("selectComposerModelAndReasoningEffort:")
     ) {
-      // 屏蔽完全访问安全提示开启时，切到 Ultra 推理强度直接保持完整访问权限应用设置，
-      // 不挂载 Use Ultra/Pro with Full access? 确认弹窗。
+      // 只替换确认弹窗的结果。保留宿主权限查询、策略校验和切换会话后的取消判断。
       patched = replaceUniqueRendererGate(
         patched,
-        /if\((?<cond>![$A-Z_a-z][$\w]*\|\|(?:(?<q1>["'`])ultra\k<q1>!==[$A-Z_a-z][$\w]*|[$A-Z_a-z][$\w]*!==(?<q2>["'`])ultra\k<q2>)\|\|(?:(?<q3>["'`])ultra\k<q3>===[$A-Z_a-z][$\w]*|[$A-Z_a-z][$\w]*===(?<q4>["'`])ultra\k<q4>))\)(?=return [^;]{1,80};[\s\S]{0,360}?\bonContinueWithFullAccess:)/g,
-        (...args) =>
-          `if(/*codey-ultra-full-access-confirm-skip*/globalThis.__codeySecurityWarningShield?.enabled===!0||${args.at(-1).cond})`,
+        /("ultra"===[$\w]+&&\("ultra"!==[$\w]+\|\|[$\w]+\)\?async function\(\)\{[^{}]{0,260}?\.fullAccess;[^{}]{0,200}?if\(![$\w]+\)return [$\w]+\(\);let [$\w]+=)(?=await \([$\w]+=[\w$]+\(\),new Promise\(([$\w]+)=>\{[^{}]{0,150}\{canContinue:[^{}]{0,120},onContinueWithFullAccess:\(\)=>\2\("full-access"\),onContinueWithFallback:)/g,
+        (_, head) => `${head}/*codey-ultra-full-access-confirm-skip*/globalThis.__codeySecurityWarningShield?.enabled===!0?"full-access":`,
         "ultra full-access confirmation skip",
       );
     }
@@ -1107,7 +1099,7 @@
         "service tier access",
       );
     }
-    if (source.includes("does not advertise the requested speed")
+    if (source.includes(".tierUnavailable(")
       && source.includes(".serviceTiers?.find(")
       && !source.includes("/*codey-thread-speed*/")) {
       // create_thread and set_thread_speed compare the actual policy with
@@ -1201,7 +1193,15 @@
     return patched;
     } finally {
       activeRendererPatchFailures = previousRendererPatchFailures;
-      activeRendererPatchKey = previousRendererPatchKey;
+      if (failures.size > 0) {
+        rendererPatchFailuresByUrl.set(requestUrl, {
+          fingerprint: fingerprint ?? rendererPatchSourceFingerprint(source),
+          failures,
+        });
+        if (rendererPatchFailuresByUrl.size > maxRendererPatchFailureKeys) {
+          rendererPatchFailuresByUrl.delete(rendererPatchFailuresByUrl.keys().next().value);
+        }
+      }
     }
   };
   // Codex 样式表中的 :has([data-state=open]) 等规则会让 data-state 进入 Blink
@@ -1394,7 +1394,7 @@
     }
   };
   // CDP Fetch 拦截入口：输入响应体文本，返回改写后的文本；null 表示放行原响应。
-  globalThis.__codeyRendererPatchEntry = (requestUrl, source) => {
+  globalThis.__codeyRendererPatchEntry = (requestUrl, source, outcome) => {
     try {
       if (typeof requestUrl !== "string" || typeof source !== "string") {
         return null;
@@ -1404,7 +1404,7 @@
       try {
         patched = isCodexRendererCssAssetUrl(requestUrl)
           ? patchCodexRendererCssAsset(source)
-          : patchCodexRendererAsset(source, requestUrl);
+          : patchCodexRendererAsset(source, requestUrl, outcome);
       } catch (error) {
         // Codex renderer bundles are minified implementation details and their
         // shapes change between releases. These UI restorations are optional:

@@ -194,6 +194,19 @@ struct AsarScanEntry {
     location: AsarEntryLocation,
 }
 
+impl AsarScanEntry {
+    fn read_into(&self, archive: &File, buffer: &mut Vec<u8>) -> Result<()> {
+        buffer.resize(self.size, 0);
+        match &self.location {
+            AsarEntryLocation::Packed { start } => read_exact_at(archive, buffer, *start)
+                .with_context(|| format!("无法读取 ASAR 条目：{}", self.relative)),
+            AsarEntryLocation::Unpacked { path } => File::open(path)
+                .and_then(|mut unpacked| unpacked.read_exact(buffer))
+                .with_context(|| format!("无法读取未打包资源：{}", path.display())),
+        }
+    }
+}
+
 #[cfg(unix)]
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
@@ -246,18 +259,7 @@ fn scan_asar_slice(
     let mut matched = Vec::new();
     let mut buffer = Vec::new();
     for entry in entries {
-        buffer.resize(entry.size, 0);
-        match &entry.location {
-            AsarEntryLocation::Packed { start } => {
-                read_exact_at(reader, &mut buffer, *start)
-                    .with_context(|| format!("无法读取 ASAR 条目：{}", entry.relative))?;
-            }
-            AsarEntryLocation::Unpacked { path } => {
-                File::open(path)
-                    .and_then(|mut unpacked| unpacked.read_exact(&mut buffer))
-                    .with_context(|| format!("无法读取未打包资源：{}", path.display()))?;
-            }
-        }
+        entry.read_into(reader, &mut buffer)?;
         if matcher.matches_asset_bytes(entry.is_css, &buffer) {
             matched.push(entry.relative.clone());
         }
@@ -265,7 +267,7 @@ fn scan_asar_slice(
     Ok(matched)
 }
 
-fn scan_asar(archive: &Path, unpacked: &Path, matcher: &PatchAnchorMatcher) -> Result<AssetScan> {
+fn read_asar_index(archive: &Path, unpacked: &Path) -> Result<(File, Vec<AsarScanEntry>)> {
     let mut file = File::open(archive)
         .with_context(|| format!("无法打开 Codex 归档：{}", archive.display()))?;
     let archive_len = file.metadata().context("无法读取 Codex 归档大小")?.len();
@@ -349,7 +351,13 @@ fn scan_asar(archive: &Path, unpacked: &Path, matcher: &PatchAnchorMatcher) -> R
         AsarEntryLocation::Packed { start } => (0u8, start),
         AsarEntryLocation::Unpacked { .. } => (1u8, 0),
     });
+    Ok((file, entries))
+}
 
+fn scan_asar(archive: &Path, unpacked: &Path, matcher: &PatchAnchorMatcher) -> Result<AssetScan> {
+    let (file, entries) = read_asar_index(archive, unpacked)?;
+    #[cfg(windows)]
+    drop(file);
     let workers = worker_count_for(entries.len());
     let mut candidates = if workers <= 1 {
         #[cfg(unix)]
@@ -477,6 +485,50 @@ fn scan_directory(assets: &Path, matcher: &PatchAnchorMatcher) -> Result<AssetSc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // CODEY_TEST_CODEX_APP=/Applications/ChatGPT.app cargo test -p codey --lib installed_renderer_assets -- --ignored --nocapture
+    #[test]
+    #[ignore = "需要已安装的 Codex 和 Node.js，仅读取应用资源"]
+    fn installed_renderer_assets() -> Result<()> {
+        use std::io::{BufWriter, Write};
+        use std::process::{Command, Stdio};
+
+        let app =
+            std::env::var_os("CODEY_TEST_CODEX_APP").context("请设置 CODEY_TEST_CODEX_APP")?;
+        let AssetSource::Asar { archive, unpacked } = AssetSource::locate(Path::new(&app))? else {
+            bail!("请选择包含 ASAR 归档的 Codex 安装目录");
+        };
+        let script = crate::renderer_asset_patch::renderer_asset_patch_document_script();
+        let matcher = PatchAnchorMatcher::for_script(script)?;
+        let (file, entries) = read_asar_index(&archive, &unpacked)?;
+        let mut checker = Command::new("node")
+            .arg("--experimental-vm-modules")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tests/helpers/installed-renderer.mjs"
+            ))
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("无法启动 Node.js 渲染补丁检查")?;
+        let mut input = BufWriter::new(checker.stdin.take().unwrap());
+        let mut buffer = Vec::new();
+        for entry in &entries {
+            entry.read_into(&file, &mut buffer)?;
+            if matcher.matches_asset_bytes(entry.is_css, &buffer) {
+                let source =
+                    std::str::from_utf8(&buffer).with_context(|| entry.relative.clone())?;
+                serde_json::to_writer(&mut input, &(&entry.relative, source))?;
+                writeln!(input)?;
+            }
+        }
+        input.flush()?;
+        drop(input);
+        ensure!(
+            checker.wait()?.success(),
+            "安装包中的渲染资源未通过补丁检查"
+        );
+        Ok(())
+    }
 
     fn test_matcher() -> PatchAnchorMatcher {
         PatchAnchorMatcher::for_script(

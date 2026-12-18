@@ -977,6 +977,24 @@ test("sidebar footer mutations ignore self-inserted #codey-settings-button and r
   assert.deepEqual(trailing.children, [button, resolvedQuota]);
 });
 
+test("bootstrap keeps remote hosts separate and reports MCP reload errors without a second dispatch", async () => {
+  const { window } = createRuntime();
+  const attempts = [];
+  const clients = window.__codeyAppServerRequestClients = new Map([
+    ["remote", { sendRequest: method => attempts.push(method) }],
+  ]);
+  assert.equal(window.__codeySharedRuntime.appServerRequestClient(), null);
+  const local = {
+    sendRequest: async (method) => { attempts.push(method); throw new Error("MCP reload rejected"); },
+  };
+  clients.set("local", local);
+  assert.equal(window.__codeySharedRuntime.appServerRequestClient(), local);
+  await assert.rejects(window.__codeyReloadMcpServers(), /MCP reload rejected/);
+  assert.deepEqual(attempts, ["config/mcpServer/reload"]);
+  clients.delete("local");
+  assert.equal(window.__codeySharedRuntime.appServerRequestClient(), null);
+});
+
 test("direct App Server RPC usage fallback and MCP reload dispose Cap'n Web RpcPromise handles", async () => {
   const runtime = createRuntime();
   const requests = [];

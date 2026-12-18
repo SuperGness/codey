@@ -1,6 +1,6 @@
 // Keep Codex's native model allowlist aligned with the current Codey channel.
 (() => {
-  const patchVersion = "88";
+  const patchVersion = "89";
   const nativeSelectionOnly = window.__codeyNativeModelSelectionOnly === true;
   const officialProviderId = "openai";
   const localRouterProviderId = "codey_router";
@@ -1939,12 +1939,9 @@
     try { return await pending; } finally { try { pending?.[Symbol.dispose]?.(); } catch {} }
   };
   const clearHostPrewarmedThreads = () => {
-    const clients = globalThis.__codeyAppServerRequestClients;
-    if (!clients || typeof clients.values !== "function") return;
-    for (const client of clients.values()) {
-      if (typeof client?.clearPrewarmedThreads === "function") {
-        void hostedRpcResult(() => client.clearPrewarmedThreads()).catch(() => {});
-      }
+    const client = globalThis.__codeyAppServerRequestClients?.get("local");
+    if (typeof client?.clearPrewarmedThreads === "function") {
+      void hostedRpcResult(() => client.clearPrewarmedThreads()).catch(() => {});
     }
   };
   const rememberHotReloadedModels = (previousCatalog, nextCatalog) => {
@@ -2743,6 +2740,32 @@
     const state = await hostedRpcResult(() => rpc.getThreadExecutionState(threadId));
     return state != null && state.inProgress !== true;
   };
+  // 手动压缩会把临时轮次的 minimal 写入执行状态，但保留了原会话设置（#69084）。
+  const hostedForkEffort = async (rpc, hostId, threadId, state) => {
+    const effort = state?.latestReasoningEffort ?? null;
+    if (disposed || hostId !== "local" || effort !== "minimal" || !state.latestModel) return effort;
+    const name = catalog.modelNamesByKey.get(modelKey(state.latestModel));
+    const metadata = name && catalog.modelMetadata[name];
+    const supported = reasoningEffortDescriptors(metadata?.supported_reasoning_efforts).map(reasoningEffortName);
+    if (supported.includes(effort)) return effort;
+
+    let settings;
+    try {
+      settings = await hostedRpcResult(() => rpc.getConversationActionSettings(threadId));
+    } catch (error) {
+      // 额外的设置查询失败时，只修正目录明确不支持的档位。
+      console.warn("[Codey] cannot read parent thread settings before fork", error);
+    }
+    try {
+      const saved = settings?.latestThreadSettings;
+      if (saved?.model === state.latestModel && saved.effort && (!supported.length || supported.includes(saved.effort))) {
+        return saved.effort;
+      }
+      return supported.length ? modelDescriptor(name).defaultReasoningEffort : effort;
+    } finally {
+      settings?.[Symbol.dispose]?.();
+    }
+  };
   const hostedTurnModel = (options) => {
     for (const source of [options?.request, options]) {
       for (const model of [source?.collaborationMode?.settings?.model, source?.model]) {
@@ -2849,6 +2872,7 @@
     ensureRequestGate,
     guardOutgoingRequest,
     hostedTurnCall,
+    hostedForkEffort,
     rewriteIncomingResult: rewrittenIncomingResult,
     enhanceModelMenus: enhanceGroupedModelMenus,
     presentModel: (modelName, current) => modelPresentation(modelName, current),

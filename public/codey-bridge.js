@@ -183,13 +183,9 @@
   };
 
   const appServerRequestClient = () => {
-    const clients = window.__codeyAppServerRequestClients;
-    if (!clients || typeof clients.get !== "function") return null;
-    const local = clients.get("local");
-    if (local && typeof local.sendRequest === "function") return local;
-    if (typeof clients.values !== "function") return null;
-    const all = [...clients.values()].filter((client) => typeof client?.sendRequest === "function");
-    return all.length === 1 ? all[0] : null;
+    // 额度和 MCP 配置属于本机。重连期间即使只剩一个远程宿主也不能借用。
+    const local = window.__codeyAppServerRequestClients?.get("local");
+    return typeof local?.sendRequest === "function" ? local : null;
   };
 
   const runtimeToastId = "codey-runtime-toast";

@@ -52,6 +52,47 @@ test("third-party classification requires a current local catalog route and excl
   assert.equal(runtime.patch.isThirdPartyModel({ hostId: "local", model: "other/shared" }), false);
 });
 
+test("manual compaction cannot leak unsupported minimal effort to a local fork (#69084)", async () => {
+  const { patch } = await loadPatch({
+    status: "ok", models: ["route/astra", "route/other"], default_model: "route/astra",
+    model_metadata: [
+      { model: "route/astra", supported_reasoning_efforts: ["low", "medium", "high"], default_reasoning_effort: "medium" },
+      { model: "route/other", supported_reasoning_efforts: ["minimal", "high"] },
+    ],
+  }, [statsigClient()]);
+  let saved = { model: "route/astra", effort: "high" };
+  let calls = 0, disposed = 0, released = 0;
+  const rpc = {
+    getConversationActionSettings(id) {
+      assert.equal(id, "parent");
+      calls++;
+      const request = Promise.resolve({ latestThreadSettings: saved, [Symbol.dispose]() { released++; } });
+      request[Symbol.dispose] = () => { disposed++; };
+      return request;
+    },
+  };
+  const fork = (latestModel, latestReasoningEffort, host = "local") =>
+    patch.hostedForkEffort(rpc, host, "parent", { latestModel, latestReasoningEffort });
+  assert.equal(await fork("route/astra", "minimal", "remote"), "minimal");
+  assert.equal(await fork("route/astra", "low"), "low");
+  assert.equal(await fork("route/other", "minimal"), "minimal");
+  assert.equal(calls, 0);
+  assert.equal(await fork("route/astra", "minimal"), "high");
+  saved = { model: "different/astra", effort: "high" };
+  assert.equal(await fork("route/astra", "minimal"), "medium");
+  saved = { model: "route/astra", effort: "minimal" };
+  assert.equal(await fork("route/astra", "minimal"), "medium");
+  saved = { model: "unlisted", effort: "high" };
+  assert.equal(await fork("unlisted", "minimal"), "high");
+  assert.equal(await fork("other", "minimal"), "minimal");
+  assert.equal(disposed, calls);
+  assert.equal(released, calls);
+  rpc.getConversationActionSettings = async () => { throw new Error("host disconnected"); };
+  assert.equal(await fork("route/astra", "minimal"), "medium");
+  assert.equal(await fork("unlisted", "minimal"), "minimal");
+  patch.dispose();
+});
+
 test("official route provider ids resolve only for official routes", async () => {
   const catalog = {
     status: "ok",
@@ -794,7 +835,7 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
   }, [client], { queryClient });
   const { patch } = runtime;
 
-  assert.equal(patch.version, "88");
+  assert.equal(patch.version, "89");
   assert.equal(await patch.setCatalog({
     status: "ok",
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
@@ -4199,7 +4240,9 @@ test("hot-reload disposes clearPrewarmedThreads handles, reloads follow-ups with
   });
   runtime.setWindowValue("__codeyAppServerManagerHosted", true);
   let clearPrewarmedDisposed = 0;
+  let remoteClears = 0;
   runtime.setWindowValue("__codeyAppServerRequestClients", new Map([
+    ["remote", { clearPrewarmedThreads() { remoteClears++; } }],
     ["local", {
       clearPrewarmedThreads() {
         const pending = Promise.resolve();
@@ -4213,6 +4256,7 @@ test("hot-reload disposes clearPrewarmedThreads handles, reloads follow-ups with
   assert.equal(await runtime.patch.setCatalog(updatedCatalog), true);
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(clearPrewarmedDisposed, 1, "clearPrewarmedThreads RpcPromise handle must be disposed");
+  assert.equal(remoteClears, 0, "a local catalog update must not discard a remote host's threads");
 
   const afterReloadSec = Math.floor(Date.now() / 1000) + 60;
   const threadFixtures = new Map([

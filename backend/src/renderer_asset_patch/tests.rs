@@ -209,7 +209,7 @@ async fn stalled_startup_page_enable_never_blocks_fetch_source_gate_patching() {
     service
         .reply(
             &call_fn,
-            json!({ "result": { "value": { "installed": true, "patched": "patchedGate()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "patchedGate()", "logs": [] } } }),
         )
         .await;
     let fulfill = service.expect("Fetch.fulfillRequest").await;
@@ -347,7 +347,7 @@ async fn misses_patch_in_the_page_and_hits_fulfill_from_cache() {
     service
         .reply(
             &call_fn,
-            json!({ "result": { "value": { "installed": true, "patched": "new()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "new()", "logs": [] } } }),
         )
         .await;
     let fulfill = service.expect("Fetch.fulfillRequest").await;
@@ -417,7 +417,7 @@ async fn failed_evaluation_passes_the_original_response_through_uncached() {
     service
         .reply(
             &call_fn,
-            json!({ "result": { "value": { "installed": false, "logs": [] } } }),
+            json!({ "result": { "value": { "installed": false, "cachedFailures": 0, "logs": [] } } }),
         )
         .await;
     let pass = service.expect("Fetch.continueRequest").await;
@@ -453,13 +453,13 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service
         .reply(
             &call1,
-            json!({ "result": { "value": { "installed": true, "patched": "p1()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "p1()", "logs": [] } } }),
         )
         .await;
     let fulfill1 = service.expect("Fetch.fulfillRequest").await;
     service.reply(&fulfill1, json!({})).await;
 
-    // 第二个未命中 chunk 直接复用 objectId，不再发送 Runtime.evaluate。
+    // 第二个分包复用 objectId。页面已记住失配，不重复产生日志，仍须禁止缓存。
     let url2 = "app://-/assets/async/222222.bbbbbbbb.js";
     service.send(paused("s1", "r2", url2, true)).await;
     let b2 = service.expect("Fetch.getResponseBody").await;
@@ -469,7 +469,7 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service
         .reply(
             &call2,
-            json!({ "result": { "value": { "installed": true, "patched": "p2()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 1, "patched": "p2()", "logs": [] } } }),
         )
         .await;
     let fulfill2 = service.expect("Fetch.fulfillRequest").await;
@@ -501,11 +501,13 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service
         .reply(
             &retry_call,
-            json!({ "result": { "value": { "installed": true, "patched": "p3()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "p3()", "logs": [] } } }),
         )
         .await;
     let fulfill3 = service.expect("Fetch.fulfillRequest").await;
     service.reply(&fulfill3, json!({})).await;
+    assert_eq!(service.context.page_stats("main").unwrap().failed_gates, 1);
+    assert!(service.context.cache.load(url2).await.is_none());
     service.finish().await;
 }
 
@@ -610,7 +612,7 @@ async fn cold_responses_and_cached_requests_share_slots_without_holding_idle_per
     service
         .reply(
             &call_fn,
-            json!({ "result": { "value": { "installed": true, "patched": "new()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "new()", "logs": [] } } }),
         )
         .await;
     let fulfilled = service.expect("Fetch.fulfillRequest").await;
@@ -726,10 +728,11 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
         )
     );
 
-    // 线程工具可在独立分包内，旧版菜单没有 retry 字段。
+    // 线程工具和错误文案在不同分包，定位实际的档位校验。
     assert!(!matcher.matches("m.serviceTiers?.find("));
     assert!(!matcher.matches("does not advertise the requested speed"));
-    assert!(matcher.matches("m.serviceTiers?.find( does not advertise the requested speed"));
+    assert!(!matcher.matches("errors.tierUnavailable(c)"));
+    assert!(matcher.matches("m.serviceTiers?.find( errors.tierUnavailable(c)"));
     assert!(!matcher.matches("x={serviceTierAccess:a,isLoading:b}"));
     assert!(matcher.matches("isPending:p x={serviceTierAccess:a,isLoading:b}"));
 
@@ -742,14 +745,21 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     // Orbit preload 始终生效。
     assert!(matcher.matches("allow-same-origin \"orbit-character-preloaded\""));
 
-    // Statsig 启动收敛规则需同时命中 bootstrap deadline 与 fetch timeout 两个字面量。
+    // 总期限和单次超时各自位于独立函数，可单独命中。
     assert!(!matcher.matches("Reached the post-login Statsig bootstrap deadline"));
-    assert!(matcher.matches(
-        "Reached the post-login Statsig bootstrap deadline Timed out while fetching post-login Statsig bootstrap"
-    ));
+    assert!(matcher.matches("a.abort( Reached the post-login Statsig bootstrap deadline"));
+    assert!(matcher.matches("b.abort( Timed out while fetching post-login Statsig bootstrap"));
 
-    // 26.1212 性能/体验规则前置字面量校验。
+    // 性能与体验补丁的前置规则。
     assert!(matcher.matches("tokenizeTimeLimit:0 tokenizeMaxLineLength: cssVariablePrefix:"));
+    assert!(!matcher.matches("\"data-pierre-editor-surface\" disableWorkerPool:!0"));
+    assert!(matcher.matches(
+        "\"data-pierre-editor-surface\" disableWorkerPool:!0 .fileOptions,diffStyle: useTokenTransformer:!"
+    ));
+    assert!(!matcher.matches("forkConversationActions. .getThreadExecutionState("));
+    assert!(matcher.matches(
+        "forkConversationActions. sourceWorkspaceRoot: .getThreadExecutionState( reasoningEffort: ?.latestReasoningEffort??null"
+    ));
     assert!(!matcher.matches("KO:()=>5e3 tR:()=>25e3"));
     assert!(matcher.matches("KO:()=>5e3 tR:()=>25e3 I2:()=>\"wsl\""));
     assert!(!matcher.matches("setAppServices:function(e){}"));
@@ -792,9 +802,17 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
             "\"subscribe-live-query\" \"git-live-query-updated\" \"git-live-query-failed\""
         )
     );
-    assert!(!matcher.matches("\"sidebarElectron.workspaceOptions\" workspaceRootLabels:"));
-    assert!(matcher.matches(
+    assert!(!matcher.matches(
         "\"sidebarElectron.workspaceOptions\" \"sidebarElectron.remoteProjectOptions\" workspaceRootLabels:"
+    ));
+    assert!(
+        !matcher.matches("previousViewportHeightPx: threadScroll.initialRead threadScroll.restore")
+    );
+    assert!(matcher.matches(
+        "routeBookmark:{scrollTop: ?.hasSaved() data-content-search-unit-key threadScroll.restore"
+    ));
+    assert!(matcher.matches(
+        "request-user-input-auto-resolution-changed request-user-input-auto-resolution-snapshot n.requestId,resolutionState:n.resolutionState"
     ));
 
     // 模型目录规则、#66663 前台会话已读规则及 CSS 模态规则校验。
@@ -825,6 +843,14 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(matcher.matches_asset(
         "app://-/assets/a1b2c3d4e5f6.css",
         "[data-codex-window-type=browser] .btn:hover{opacity:1}"
+    ));
+    assert!(!matcher.matches_asset(
+        "app://-/assets/a1b2c3d4e5f6.css",
+        ".a:hover{opacity:1}[data-codex-window-type=browser] .b{margin:0}.c:hover{color:red}"
+    ));
+    assert!(matcher.matches_asset(
+        "app://-/assets/a1b2c3d4e5f6.css",
+        "[data-codex-window-type=browser] .a{}.b:hover:where([data-codex-window-type=browser] .b){}"
     ));
     assert!(matcher.matches_asset(
         "app://-/assets/8d63f1a3628f.css",

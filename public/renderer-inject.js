@@ -1063,16 +1063,10 @@
       const pending = client.sendRequest("account/rateLimits/read");
       try {
         response = await pending;
-      } catch (error) {
-        if (window.__codeyAppServerManagerHosted === true && appServerRequestClient() === client) {
-          throw error;
-        }
-        response = undefined;
       } finally {
         try { pending?.[Symbol.dispose]?.(); } catch {}
       }
-    }
-    if (response === undefined) {
+    } else {
       const loaded = await loadSessionTools();
       if (!loaded || typeof window.__codeyReadAccountRateLimits !== "function") {
         return { status: "unavailable", code: "codex_usage_incompatible", message: "当前 Codex 暂时无法提供额度信息" };
@@ -1707,8 +1701,6 @@
       try {
         await pending;
         return { ok: true };
-      } catch (error) {
-        if (/unknown method/i.test(String(error?.message || error))) throw error;
       } finally {
         try { pending?.[Symbol.dispose]?.(); } catch {}
       }

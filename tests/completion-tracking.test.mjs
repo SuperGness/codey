@@ -545,6 +545,23 @@ test("MCP reload prefers the patched AppServerRequestClient over fiber discovery
   assert.equal(runtime.window.__codeyCodexSessionController, null);
 });
 
+test("local usage and MCP reload never borrow a remote client or replay a failed request", async () => {
+  const runtime = loadInjection({ initialSessionId: "" });
+  const calls = [];
+  const clients = runtime.window.__codeyAppServerRequestClients = new Map([
+    ["remote", fakeRpcStub({ sendRequest: (method) => calls.push(method) })],
+  ]);
+  assert.equal((await runtime.window.__codeyReadAccountRateLimits()).status, "unavailable");
+  await assert.rejects(runtime.window.__codeyReloadMcpServers(), { code: "codey_capability_unavailable" });
+  assert.deepEqual(calls, []);
+  clients.set("local", fakeRpcStub({
+    sendRequest: async (method) => { calls.push(method); throw new Error("host rejected request"); },
+  }));
+  await assert.rejects(runtime.window.__codeyReloadMcpServers(), /host rejected request/);
+  await assert.rejects(runtime.window.__codeyReadAccountRateLimits(), /host rejected request/);
+  assert.deepEqual(calls, ["config/mcpServer/reload", "account/rateLimits/read"]);
+});
+
 test("MCP reload awaits the native request without restarting or resuming a task", async () => {
   const requests = [];
   let finish;

@@ -4,9 +4,7 @@ import vm from "node:vm";
 
 import { loadStartupPatchTemplate } from "./helpers/startup-patch.mjs";
 
-// Codex 26.1029 switched to rspack: every asset is a numeric chunk, string
-// literals use double quotes, comparisons put the literal first and imports are
-// called as `(0,module.export)(...)`. Fixtures mirror those shapes.
+// Fixtures follow the installed desktop's rspack chunks and exercise the rewritten code.
 const chunkUrl = "app://-/assets/async/24191.589dcc9878.js";
 
 async function installPatch({ disablePet = false } = {}) {
@@ -34,7 +32,7 @@ test("rspack hosted manager marker registers/cleans up RPC clients and follows r
     'function E(e,r){',
     'let O=v.appServices.appServerManagers;if(null==O)throw Error("Desktop host did not provide its AppServerManager service");',
     'let N=(t,n,r)=>{let i=n.connection;n.connection=null,e.set(t,{status:r,client:null}),i?.stop()};',
-    'let connect=(t,n,r)=>{let W={hostId:t,rpc:n,directPortGeneration:r};return W};',
+    'let connect=(t,n,r)=>{let account={hostId:t,rpc:O.account};let W={hostId:t,rpc:n,cloudThreadDeletion:O.cloudThreadDeletion,directPortGeneration:r,supportsTranscriptToolUpdates:!0,asyncSnapshots:!1};return W};',
     'return{dup:()=>O.dup(),connect,disconnect:N}}',
   ].join("");
   const hostedPatched = patch(hosted);
@@ -53,13 +51,19 @@ test("rspack hosted manager marker registers/cleans up RPC clients and follows r
     mgr.disconnect("local", { connection: null }, "replaced");
     assert.equal(globalThis.__codeyAppServerRequestClients, undefined);
     const rpc = { sendRequest: () => Promise.resolve({}) };
-    mgr.connect("local", rpc, 1);
+    const connected = mgr.connect("local", rpc, 1);
+    assert.equal(connected.supportsTranscriptToolUpdates, true);
+    assert.equal(connected.directPortGeneration, 1);
+    const remote = { sendRequest() {} };
+    mgr.connect("remote", remote, 2);
+    assert.equal(globalThis.__codeyAppServerRequestClients?.get("remote"), remote);
     assert.equal(globalThis.__codeyAppServerRequestClients?.get("local"), rpc);
     mgr.disconnect("local", { connection: { client: {}, stop() {} } }, "replaced");
     assert.equal(globalThis.__codeyAppServerRequestClients?.get("local"), rpc);
     const state = { connection: { client: rpc, stop() {} } };
     mgr.disconnect("local", state, "disconnected");
     assert.equal(globalThis.__codeyAppServerRequestClients?.has("local"), false);
+    assert.equal(globalThis.__codeyAppServerRequestClients?.get("remote"), remote);
   } finally {
     delete globalThis.__codeyAppServerManagerHosted;
     delete globalThis.__codeyAppServerRequestClients;
@@ -76,9 +80,10 @@ const tierAccess = [
   'function l(e,t){return e==="priority"||e==="fast"||t==="Fast"?"fast":e==="ultrafast"||t==="Ultrafast"?"ultrafast":null}',
 ].join("");
 const tierResolver = [
+  'const errors={tierUnavailable:c=>Error("unsupported tier "+c)};',
   'function resolve(p,c,d,l){if("standard"===c)return null;if(d?.[c]!==!0)throw Error("host denied");',
   'let h={...d,[c]:!1},g=p?.serviceTiers?.find(e=>l.P(e.id,e.name)===c&&l.u(e.id,d)&&!l.u(e.id,h));',
-  'if(null==g)throw Error("model does not advertise the requested speed");return g.id}',
+  'if(null==g)throw errors.tierUnavailable(c);return g.id}',
 ].join("");
 
 test("rspack service tier tools compare native policies without filtering catalog callers", async () => {
@@ -113,12 +118,12 @@ test("rspack service tier tools compare native policies without filtering catalo
   assert.throws(() => resolve(route, "ultrafast", linked, api), /host denied/);
   assert.throws(() => resolve(route, "fast", null, api), /host denied/);
   for (const id of ["external", "ultrafast", "flex", "default"]) {
-    assert.throws(() => resolve({ serviceTiers: [{ id }] }, "fast", enabled, api), /does not advertise/);
+    assert.throws(() => resolve({ serviceTiers: [{ id }] }, "fast", enabled, api), /unsupported tier fast/);
   }
   assert.equal(patch(access), null);
   assert.equal(patch(resolver), null);
 
-  // Anonymous inline predicate with constant-folded "default" and older indirect (0,mod.fn) calls also patch cleanly.
+  // The compiler can fold constants and emit indirect calls independently.
   const anonymousAccess = [
     'const k="default-service-tier";',
     'function i(e){let t=e.requirements?.featureRequirements,r=t?.fast_mode!==!1;',
@@ -127,9 +132,10 @@ test("rspack service tier tools compare native policies without filtering catalo
     'const exp={u:function(e,t){if(null==e||"default"===e)return!0;if(null==t)return!1;let n=l(e);return"flex"===e||t[n??"fast"]},P:l,W:i};',
   ].join("");
   const indirectResolver = [
+    'const errors={tierUnavailable:c=>Error("unsupported tier "+c)};',
     'function resolve(p,c,d,l){if("standard"===c)return null;if(d?.[c]!==!0)throw Error("host denied");',
     'let h={...d,[c]:!1},g=p?.serviceTiers?.find(e=>(0,l.P)(e.id,e.name)===c&&(0,l.u)(e.id,d)&&!(0,l.u)(e.id,h));',
-    'if(null==g)throw Error("model does not advertise the requested speed");return g.id}',
+    'if(null==g)throw errors.tierUnavailable(c);return g.id}',
   ].join("");
   const patchedAnonymous = patch(anonymousAccess);
   const patchedIndirect = patch(indirectResolver);
@@ -553,7 +559,7 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   const prefetchUrl = "app://-/assets/async/55935.5583618e49.js";
   const prefetchPadding = "t.e(100).catch(()=>void 0);".repeat(90);
   assert.ok(prefetchPadding.length > 2000);
-  const prefetchSource = `function e_(){ea.x.prefetch(),function(){for(let e of(O.B.prefetch(),["general-settings","appearance","keyboard-shortcuts"]))(0,en.OU)(e).catch(()=>void 0);${prefetchPadding}Promise.all([t.e(1),t.e(2)]).then(()=>t("njHN")).catch(()=>void 0)}()}`;
+  const prefetchSource = `const frame={S:!1};function e_(){frame.S||(ea.x.prefetch(),function(){for(let e of(O.B.prefetch(),[O.G(),"general-settings","appearance","keyboard-shortcuts"]))en.OU(e).catch(()=>void 0);${prefetchPadding}Promise.all([t.e(1),t.e(2)]).then(()=>t("njHN")).catch(()=>void 0)}())}`;
   const patchedPrefetch = patch(prefetchSource, prefetchUrl);
   assert.ok(patchedPrefetch?.includes("/*codey-startup-prefetch-skip*/"));
   assert.equal(patch(patchedPrefetch, prefetchUrl), null);
@@ -567,7 +573,7 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   assert.equal(prefetchCalls, 0);
 
   // 4. Orbit navigation startup prefetch: effect body becomes a no-op while preserving hook slots.
-  const orbitNavSource = 'function e_(){ea.x.prefetch(),function(){for(let e of(O.B.prefetch(),["general-settings","appearance","keyboard-shortcuts"]))(0,en.OU)(e).catch(()=>void 0);Promise.all([t.e(1)]).then(t.bind(t,"njHN")).catch(()=>void 0)}()}function run(eU,l,c,b,n,V){let O,H;let eZ=(0,l._U)(c.G,{name:"orbit.navigation"})?.isCapable;eU[18]!==eZ?(O=()=>{eZ&&(b.$O.prefetch(),n.e(271496).then(n.bind(n,"gjBn")).catch(()=>void 0),(0,V.Wy)().catch(()=>void 0))},H=[eZ],eU[18]=eZ,eU[19]=O,eU[20]=H):(O=eU[19],H=eU[20]);O();return H}';
+  const orbitNavSource = prefetchSource + 'function run(eU,l,c,b,n,V){let O,H;let eZ=l._U(c.G,{name:"orbit.navigation"})?.isCapable;eU[18]!==eZ?(O=()=>{!frame.S&&eZ&&(b.$O.prefetch(),n.e(271496).then(()=>n("gjBn")).catch(()=>void 0),V.Wy().catch(()=>void 0))},H=[eZ],eU[18]=eZ,eU[19]=O,eU[20]=H):(O=eU[19],H=eU[20]);O();return H}';
   const patchedOrbitNav = patch(orbitNavSource, "app://-/assets/async/554595.c9f05dac4c.js");
   assert.ok(patchedOrbitNav?.includes("/*codey-orbit-nav-prefetch-skip*/"));
   assert.ok(patchedOrbitNav?.includes("/*codey-startup-prefetch-skip*/"));
@@ -707,6 +713,16 @@ test("rspack Statsig startup gates bound post-login bootstrap, skip remote ident
     () => {},
   );
   assert.deepEqual(recordedDelays, [12000, 8000]);
+  // The attempt can live in an earlier helper or in another chunk entirely.
+  const attempt = 'function request(){return setTimeout(()=>{a.abort(Error("Timed out while fetching post-login Statsig bootstrap"))},1e4)}';
+  const deadline = 'function login(){return setTimeout(()=>{b.abort(new E(reason,Error("Reached the post-login Statsig bootstrap deadline")))},62500)}';
+  for (const input of [attempt, deadline, attempt + " ".repeat(27000) + deadline]) {
+    const output = patch(input);
+    const timers = Function("setTimeout", output + ";return [typeof request==='function'&&request(),typeof login==='function'&&login()]")((_, ms) => ms);
+    assert.deepEqual(timers, [input.includes(attempt) && 8000, input.includes(deadline) && 12000]);
+    assert.equal(patch(output), null);
+  }
+  assert.equal(patch(attempt.replace("1e4", "4000") + deadline.replace("62500", "9000")), null);
 
   // 2. Fallback identity non-blocking: skips remote accounts/check wait while keeping local token wait.
   const identitySource =
@@ -916,10 +932,37 @@ test("renderer patch failure cache does not reuse a same-sized newer asset", asy
   assert.equal(logs.length, 2, "the same-sized asset must get a fresh incompatibility result");
 });
 
+test("only the latest-thread fork action checks inherited effort, even when other actions share the chunk", async () => {
+  const { patch, logs } = await installPatch();
+  const source = [
+    'const label="forkConversationActions.forkConversation";',
+    'async function fork(e,r,i,d,{sourceConversationId:t,sourceWorkspaceRoot:n}){',
+    'let s=null,l=await i.getThreadExecutionState(t),u=await d.y(e,r,{sourceConversationId:t,cwd:n??void 0,workspaceRoots:null==n?void 0:[n],collaborationMode:s,model:l?.latestModel||void 0,reasoningEffort:l?.latestReasoningEffort??null});return u}',
+    'function explicit(l){return{model:l?.latestModel,reasoningEffort:l?.latestReasoningEffort??null}}',
+  ].join("");
+  const patched = patch(source);
+  assert.ok(patched?.includes("/*codey-fork-effort*/"));
+  assert.equal(patch(patched), null);
+  const { fork, explicit } = Function(`${patched};return{fork,explicit}`)();
+  const state = { latestModel: "route/astra", latestReasoningEffort: "minimal" };
+  const rpc = { getThreadExecutionState: async () => state };
+  const run = () => fork({}, "local", rpc, { y: (_scope, _host, args) => args }, { sourceConversationId: "parent", sourceWorkspaceRoot: "/repo" });
+  assert.equal((await run()).reasoningEffort, "minimal");
+  globalThis.__codeyModelWhitelistPatch = {
+    async hostedForkEffort(...args) {
+      assert.deepEqual(args, [rpc, "local", "parent", state]);
+      return "high";
+    },
+  };
+  assert.deepEqual(await run(), { sourceConversationId: "parent", cwd: "/repo", workspaceRoots: ["/repo"], collaborationMode: null, model: "route/astra", reasoningEffort: "high" });
+  assert.equal(explicit(state).reasoningEffort, "minimal");
+  assert.deepEqual(logs, []);
+});
+
 test("hosted composer sends pass through the portable handoff gate", async () => {
   const { logs, patch } = await installPatch();
-  const followUp = "async function f(e,n,i,o){let l=d(e,n),m=null;return f=await l.sendFollowUpMessage(i,{...o,useUserMessageAdmission:c(e,n),writingBlockContextPrepared:m!=null}),f}";
-  const turnStart = "async function f(e,n,r,a){let c=d(e,n);return await c.startTurn(r,{...a,context:{...a.context,onRequestDispatched:a.context?.onRequestDispatched},request:{...a.request}})}async function p(e,n,r,a){let s=d(e,n);await s.startEmptyTurn(r,a)}";
+  const followUp = "async function f(e,n,i,o){let l=d.V(e,n),m=await l.getFollowUpContext(i,!0);return f=await l.sendFollowUpMessage(i,{...o,useUserMessageAdmission:c(e,n),writingBlockContextPrepared:m!=null}),f}";
+  const turnStart = "async function f(e,n,r,a){let c=d.V(e,n),s=await c.getFollowUpContext(r,!0),u=a.request.additionalContext;return await c.startTurn(r,{...a,context:{...a.context,onRequestDispatched:a.context?.onRequestDispatched},request:{...a.request}})}async function p(e,n,r,a){let s=d.V(e,n);await s.startEmptyTurn(r,a)}";
   const cases = [
     ["app://-/assets/async/49792.d8d33ace73.js", followUp, "sendFollowUpMessage", { prompt: "hi" }],
     ["app://-/assets/async/102734.cdd4b920b9.js", turnStart, "startTurn", { request: { input: [] } }],
@@ -929,8 +972,8 @@ test("hosted composer sends pass through the portable handoff gate", async () =>
     assert.ok(patched?.includes(`"${method}",`), method);
     assert.equal(patch(patched, url), null, `${method} patch is idempotent`);
     const calls = [];
-    const rpc = { [method]: async (...args) => { calls.push(["native", ...args]); return "sent"; } };
-    const run = Function("d", "c", `${patched};return f`)(() => rpc, () => true);
+    const rpc = { getFollowUpContext: async () => null, [method]: async (...args) => { calls.push(["native", ...args]); return "sent"; } };
+    const run = Function("d", "c", `${patched};return f`)({ V: () => rpc }, () => true);
     delete globalThis.__codeyModelWhitelistPatch;
     assert.equal(await run({}, "local", "thread", options), "sent", `${method} works without the gate`);
     globalThis.__codeyModelWhitelistPatch = {
@@ -941,12 +984,13 @@ test("hosted composer sends pass through the portable handoff gate", async () =>
     };
     try {
       assert.equal(await run({}, "local", "thread", options), "sent");
+      assert.equal(await run({}, "ssh:host", "remote", options), "sent");
     } finally {
       delete globalThis.__codeyModelWhitelistPatch;
     }
     assert.deepEqual(
       calls.map(([kind, name]) => (kind === "gate" ? `gate:${name}` : kind)),
-      ["native", `gate:${method}`, "native"],
+      ["native", `gate:${method}`, "native", "native"],
     );
   }
   const lock = "function t(e){return!r.has(e)&&(r.add(e),!0)}";
@@ -954,13 +998,13 @@ test("hosted composer sends pass through the portable handoff gate", async () =>
 
   // Hosted interruptConversation routes through hostedTurnCall too.
   const interruptUrl = "app://-/assets/async/448563.52dbe3f1e8.js";
-  const interruptSource = 'async function stop(e,{conversationId:t,hostId:n,initiatedBy:s,client:o,expectedTurnId:l}){return await (o??(0,r.V)(e,n)).interruptConversation(t,"user"===s?"user-stop":"system",l)}';
+  const interruptSource = 'async function stop(e,{conversationId:t,hostId:n,initiatedBy:s,client:o,expectedTurnId:l}){return await (o??r.V(e,n??e.get(i.n9,t))).interruptConversation(t,"user"===s?"user-stop":"system",l)}';
   const patchedInterrupt = patch(interruptSource, interruptUrl);
   assert.ok(patchedInterrupt?.includes("/*codey-hosted-interrupt*/"));
   assert.equal(patch(patchedInterrupt, interruptUrl), null, "hosted interrupt patch is idempotent");
   const stopCalls = [];
   const stopRpc = { interruptConversation: async (...args) => { stopCalls.push(["native", ...args]); return "turn-stop"; } };
-  const runStop = Function("r", `${patchedInterrupt};return stop`)({ V: () => stopRpc });
+  const runStop = Function("r", "i", `${patchedInterrupt};return stop`)({ V: () => stopRpc }, { n9: "host" });
   globalThis.__codeyModelWhitelistPatch = {
     hostedTurnCall: async (target, name, threadId, reason, expectedTurnId) => {
       stopCalls.push(["gate", name, threadId, reason, expectedTurnId]);
@@ -969,12 +1013,17 @@ test("hosted composer sends pass through the portable handoff gate", async () =>
   };
   try {
     assert.equal(await runStop({}, { conversationId: "t1", hostId: "local", initiatedBy: "user", expectedTurnId: "turn-9" }), "turn-stop");
+    let lookups = 0;
+    const store = { get: () => { lookups++; return "ssh:host"; } };
+    assert.equal(await runStop(store, { conversationId: "t2", initiatedBy: "system", expectedTurnId: "turn-2" }), "turn-stop");
+    assert.equal(lookups, 1);
   } finally {
     delete globalThis.__codeyModelWhitelistPatch;
   }
   assert.deepEqual(stopCalls, [
     ["gate", "interruptConversation", "t1", "user-stop", "turn-9"],
     ["native", "t1", "user-stop", "turn-9"],
+    ["native", "t2", "system", "turn-2"],
   ]);
   assert.deepEqual(logs, []);
 });
@@ -1007,26 +1056,35 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
 
   // (c) Turn diff analytics full-repo Git snapshot short-circuit (#54955)
   const turnDiffSource = [
-    "async function runTurnDiff(gitReq,visStart,visDone,analytics,retain){",
-    'let ctx={sessionStartDiff:"start",capture:async function(e,t,n,r,i,a){try{return await (0,gitReq.V)("git").request({method:"turn-diff-capture-start",params:{baseTurnId:i,checkpointKey:r,cwd:n,hostConfig:t,operationSource:"turn_diff_analytics",turnId:a}})}catch(e){return console.warn("Failed to start turn diff analytics capture",{safe:{},sensitive:{error:e}}),null}}(1,2,"/repo","k","b","t1"),visualizationSnapshot:(async function(e,t){return await visStart()})(1,2).catch(e=>(console.warn("Failed to start visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))};',
-    'let[u,c]=await Promise.all([ctx.capture,ctx.visualizationSnapshot]);let{sessionStartDiff:k}=ctx,[p,h]=await Promise.all([(0,gitReq.V)("git").request({method:"turn-diff-capture-complete",params:{capture:u??"forced",hostConfig:2,operationSource:"turn_diff_analytics",retainCheckpoint:retain()}}),null==c||!retain()?null:(async function(e,t,n=null,r){return await visDone()})(1,c).catch(e=>(console.warn("Failed to complete visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))]);if(!retain())return"not-retained";if("error"===p.diff.type)return analytics();return k??"sent"}',
+    'function makeDiff(s,git,vis,enabled){let x=s.getTurnDiffContext,X=!0,Z=new Map,en=t=>X&&enabled()&&"last-turn-only"!==s.mode,',
+    'drop=r=>git.request({method:"turn-diff-capture-complete",params:{capture:r,operationSource:"turn_diff_analytics"}});',
+    'return{start(n,r){if(!en(n))return;Z.set(r,{capture:x(n,r).then(()=>git.request({method:"turn-diff-capture-start",params:{operationSource:"turn_diff_analytics"}})),visualizationSnapshot:vis()})},',
+    'async complete(r){let a=Z.get(r);if(null==a)return;let[u,d]=await Promise.all([a.capture,a.visualizationSnapshot]);if(null==u)return;await drop(u)},',
+    'review(){return git.request({method:"turn-diff-capture-start",params:{operationSource:"review_model"}})},size(){return Z.size}}}',
   ].join("");
   const patchedTurnDiff = patch(turnDiffSource, mainChunkUrl);
   assert.ok(patchedTurnDiff?.includes("/*codey-turn-diff-analytics-skip*/"));
-  assert.ok(patchedTurnDiff?.includes("/*codey-turn-diff-complete-skip*/"));
   assert.equal(patch(patchedTurnDiff, mainChunkUrl), null);
-  let gitCalls = 0;
-  let visCalls = 0;
-  const runTurnDiff = Function(`${patchedTurnDiff};return runTurnDiff`)();
-  await runTurnDiff(
-    { V: () => ({ request: async () => { gitCalls += 1; return { diff: { type: "ok" } }; } }) },
-    async () => { visCalls += 1; return {}; },
-    async () => { visCalls += 1; return "diff"; },
-    () => { gitCalls += 1; },
-    () => true,
-  );
-  assert.equal(gitCalls, 0);
-  assert.equal(visCalls, 0);
+  const runTurnDiff = async (source) => {
+    const calls = [];
+    const diff = Function(`${source};return makeDiff`)()(
+      { getTurnDiffContext: async () => calls.push("context") },
+      { request: async ({ method, params }) => calls.push([method, params.operationSource]) },
+      async () => calls.push("visualization"),
+      () => true,
+    );
+    diff.start("thread", "turn");
+    await diff.complete("turn");
+    await diff.review();
+    return { calls, size: diff.size() };
+  };
+  const review = ["turn-diff-capture-start", "review_model"];
+  assert.deepEqual(await runTurnDiff(turnDiffSource), {
+    calls: ["context", "visualization", ["turn-diff-capture-start", "turn_diff_analytics"],
+      ["turn-diff-capture-complete", "turn_diff_analytics"], review],
+    size: 1,
+  });
+  assert.deepEqual(await runTurnDiff(patchedTurnDiff), { calls: [review], size: 0 });
 
   // (d) Slim pet customAvatars.load() short-circuit (#61498)
   const avatarsSource =
@@ -1273,7 +1331,7 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   const collapseSource = [
     "function shouldCollapse(input){",
     "let e=input.isTurnInProgress,t=input.assistantItem,n=input.hasSteps,r=\"final_answer\"===t.phase;",
-    'let m=Object({isTurnInProgress:e,assistantItem:t,hasSteps:n}),i=(r||n&&null==t.phase&&"async"!==t.delivery&&null==t.requestUserInputAsync)&&!0;',
+    'let i,p,extra=!1,m=Object({isTurnInProgress:e,assistantItem:t,hasSteps:n}),enabled=!0,{agentActivityItems:a,workedForItem:b}=(i=enabled&&!extra&&(r||n&&null==t.phase&&"async"!==t.delivery&&null==t.requestUserInputAsync),p=!extra&&(!e||extra||i)?[1]:[],{agentActivityItems:p,workedForItem:null});',
     "return i}",
   ].join("");
   const patchedCollapse = patch(collapseSource, mainChunkUrl);
@@ -1311,7 +1369,7 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   assert.ok(patchedDispose?.includes("/*codey-browser-sidebar-dispose*/"));
   assert.ok(
     patchedDispose.includes(
-      "globalThis.__codeyDisposeBrowserSidebarConversation=__id=>{try{this.removeConversationTabs(__id),this.emitMediaChange()}catch{}}",
+      "globalThis.__codeyDisposeBrowserSidebarConversation=__id=>{this.removeConversationTabs(__id),this.emitMediaChange()}",
     ),
   );
   assert.ok(
@@ -1348,10 +1406,9 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
     delete globalThis.__codeyDisposeBrowserSidebarConversation;
   }
 
-  // (g.3) AI question card autoResolve timeout snooze & state cap (#29702/#31651)
+  // (g.3) AI question cards share the same state handler for snapshots and updates.
   const autoResolveSource = [
-    "function mount(nh,tl,eY,t,atom){",
-    "nh.appServices.owlBrowserCrashCounter.subscribe(()=>{});",
+    "function mount(tl,eY,t,atom){",
     "function applyBgXp(e,h,n){let r={conversationId:n.conversationId,hostId:h};switch(n.kind){case\"removed\":{let x=e.get(atom,r);x?.requestId===n.requestId&&e.set(atom,r,null);break}case\"updated\":e.set(atom,r,{requestId:n.requestId,resolutionState:n.resolutionState})}}",
     "tl.S=applyBgXp;",
     'return function handle(e){switch(e.type){case"request-user-input-auto-resolution-changed":if("timed-out"===e.change.kind){(0,eY.we)(t,{hostId:e.hostId,requestId:e.change.requestId},e.change.timeoutMs);break}(0,tl.S)(t,e.hostId,e.change),"removed"===e.change.kind&&(0,eY.cC)(t,{hostId:e.hostId,requestId:e.change.requestId});break;case"request-user-input-auto-resolution-snapshot":for(let{conversationId:n,requestId:r,resolutionState:i}of e.pendingRequests)(0,tl.S)(t,e.hostId,{kind:"updated",conversationId:n,requestId:r,resolutionState:i});break}}}',
@@ -1366,13 +1423,16 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
       get: (_a, k) => storeState.get(`${k.hostId}:${k.conversationId}`) ?? null,
       set: (_a, k, v) => storeState.set(`${k.hostId}:${k.conversationId}`, v),
     };
-    const handle = Function(`${patchedAutoResolve};return mount`)()(
-      {
-        appServices: {
-          owlBrowserCrashCounter: { subscribe() {} },
-          requestUserInputAutoResolution: { snooze: (arg) => snoozedCalls.push(arg) },
+    let disposed = 0;
+    globalThis.__codeyAppServices = {
+      requestUserInputAutoResolution: {
+        snooze(arg) {
+          snoozedCalls.push(arg);
+          return { [Symbol.dispose]() { disposed++; } };
         },
       },
+    };
+    const handle = Function(`${patchedAutoResolve};return mount`)()(
       {},
       { we() {}, cC() {} },
       store,
@@ -1400,13 +1460,31 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
       },
     });
     assert.deepEqual(snoozedCalls, [{ conversationId: "conv-1", hostId: "local", requestId: "req-1" }]);
+    assert.equal(disposed, 1);
+    assert.deepEqual(storeState.get("local:conv-1").resolutionState, { status: "scheduled", deadlineMs: 99999 });
+    const snapshot = (status) => handle({
+      type: "request-user-input-auto-resolution-snapshot",
+      hostId: "local",
+      pendingRequests: [{ conversationId: "conv-1", requestId: "req-1", resolutionState: { status } }],
+    });
+    snapshot("snoozed");
     assert.deepEqual(storeState.get("local:conv-1"), {
       requestId: "req-1",
       resolutionState: { status: "snoozed" },
     });
+    assert.equal(snoozedCalls.length, 1);
+    handle({
+      type: "request-user-input-auto-resolution-changed", hostId: "local",
+      change: { kind: "removed", conversationId: "conv-1", requestId: "req-1" },
+    });
+    snapshot("waiting-for-inactivity");
+    assert.equal(snoozedCalls.length, 2);
+    assert.equal(disposed, 2);
+    snapshot("scheduled");
+    assert.equal(storeState.get("local:conv-1").resolutionState.status, "scheduled");
+    assert.equal(snoozedCalls.length, 2);
   } finally {
     delete globalThis.__codeyAppServices;
-    delete globalThis.__codeySnoozedInputRequests;
   }
 
   // (g.4) Active ChatGPT conversation reactive mark-read guard (#66663)
@@ -1727,58 +1805,54 @@ test("rspack Git live-query storm guard applies exponential backoff and invalida
   );
 });
 
-test("rspack sidebar project actions label prioritizes project.label over shared workspaceRootLabels (#68415)", async () => {
+test("large single-line Pierre files use plain text and horizontal scroll without changing edits (#68919)", async () => {
   const { logs, patch } = await installPatch();
-  const url = "app://-/assets/async/832345.d5b6982085.js";
   const source = [
-    "function resolveProjectActionsLabel(e,pO){",
-    "let{project:g,workspaceRootLabels:v}=e;",
-    'let t="remote"===g.projectKind?g.label||pO.O(g.path):null!=g.path&&v[g.path]?.trim()||g.label||g.projectId;',
-    'let a="local"===g.projectKind?"sidebarElectron.workspaceOptions":"sidebarElectron.remoteProjectOptions";',
-    "return{label:t,ariaId:a,workspaceRootLabels:v}}",
+    'function editor(nG,e,sg,ns,iK){return{"data-pierre-editor-surface":nG.isReadOnly?void 0:"",',
+    'disableWorkerPool:!0,onItemEditChange:e.onEdit,options:{searchOptions:{disableShortcuts:!0},...sg,...e.fileOptions,',
+    'diffStyle:"split"===ns?"split":"unified",itemMetrics:{lineHeight:18},useTokenTransformer:!nG.isReadOnly||"markdown"===iK&&e.fileOptions.useTokenTransformer}}}',
   ].join("");
-  const patched = patch(source, url);
-  assert.ok(patched?.includes("/*codey-sidebar-project-label*/"));
-  assert.equal(patch(patched, url), null, "#68415 sidebar project actions label patch is idempotent");
+  const patched = patch(source);
+  assert.ok(patched?.includes("/*codey-long-line-editor*/"));
+  assert.equal(patch(patched), null);
+  assert.equal(patch(source.replace("disableWorkerPool:!0", "disableWorkerPool:!1")), null);
+  const render = Function(`${patched};return editor`)();
+  const onEdit = () => {};
+  const base = Object.freeze({ overflow: "wrap", tokenizeMaxLength: 100000, theme: "light" });
+  const renderFile = (file, extra) => render(
+    { file, isReadOnly: false, ...extra }, { fileOptions: {}, onEdit }, base, "split", "json",
+  );
+  const contents = JSON.stringify({ value: "x".repeat(4_145_729) });
+  const file = Object.freeze({ contents });
+  const large = renderFile(file);
+  assert.equal(large.options.overflow, "scroll");
+  assert.equal(large.options.tokenizeMaxLength, 0);
+  assert.equal(large.options.theme, "light");
+  assert.equal(large.options.useTokenTransformer, true);
+  assert.equal(large.onItemEditChange, onEdit);
+  assert.equal(large["data-pierre-editor-surface"], "");
+  assert.equal(file.contents, contents);
+  assert.equal(renderFile({ contents: contents + "\n" }).options.overflow, "scroll");
+  for (const regular of [
+    renderFile(null),
+    renderFile({ contents: "x".repeat(1048575) }),
+    renderFile({ contents: "x\r\n".repeat(400000) }),
+    renderFile(file, { selectionReview: {} }),
+    renderFile(file, { externalReview: {} }),
+  ]) {
+    assert.equal(regular.options.overflow, "wrap");
+    assert.equal(regular.options.tokenizeMaxLength, 100000);
+  }
   assert.deepEqual(logs, []);
-  new vm.Script(patched);
+});
 
-  const resolveProjectActionsLabel = Function(`${patched};return resolveProjectActionsLabel`)();
-  const pO = { O: (p) => String(p).split("/").at(-1) };
-  const sharedLabels = { "/shared/repo": "Project A" };
-
-  assert.equal(
-    resolveProjectActionsLabel(
-      { project: { projectKind: "local", projectId: "p-b", path: "/shared/repo", label: "Project B" }, workspaceRootLabels: sharedLabels },
-      pO,
-    ).label,
-    "Project B",
-    "local project uses its own label instead of another project's workspaceRootLabels entry",
-  );
-  assert.equal(
-    resolveProjectActionsLabel(
-      { project: { projectKind: "local", projectId: "p-blank", path: "/shared/repo", label: "   " }, workspaceRootLabels: sharedLabels },
-      pO,
-    ).label,
-    "Project A",
-    "blank local label falls back to workspaceRootLabels[path]",
-  );
-  assert.equal(
-    resolveProjectActionsLabel(
-      { project: { projectKind: "local", projectId: "p-id", path: "/other/repo", label: "" }, workspaceRootLabels: sharedLabels },
-      pO,
-    ).label,
-    "p-id",
-    "missing label and workspaceRootLabels falls back to projectId",
-  );
-  assert.equal(
-    resolveProjectActionsLabel(
-      { project: { projectKind: "remote", projectId: "r-1", path: "/srv/app", label: "" }, workspaceRootLabels: sharedLabels },
-      pO,
-    ).label,
-    "app",
-    "remote project keeps basename fallback unchanged",
-  );
+test("native project labels and scroll measurements pass through untouched", async () => {
+  const { logs, patch } = await installPatch();
+  const labels = 'function label(g){return g.label||("remote"===g.projectKind?base(g.path):g.projectId)}const ids=["sidebarElectron.workspaceOptions","sidebarElectron.remoteProjectOptions"];';
+  const restore = 'P.S("threadScroll.restore",()=>{let t=W.F(rail),r=initial;"top"===origin?r=t.range:null!=saved&&(r=Math.max(0,t.range-saved));return W.i(rail,r,t)});';
+  assert.equal(patch(labels), null);
+  assert.equal(patch(restore), null);
+  assert.deepEqual(logs, []);
 });
 
 test("startup_player mounts custom video on restoreLastRoute primary URLs and skips auxiliary windows", async () => {
@@ -1892,14 +1966,13 @@ test("rspack ultra full-access confirmation gate short-circuits only when securi
   const url = "app://-/assets/async/440541.547c4916e6.js";
   const source = [
     'function sU9s({agentMode:F,currentEffort:V,permissionProfileId:U,getNonFullAccessFallbackMode:W,setAgentMode:$,setModelAndReasoningEffort:_,openModal:qf,scope:R,Modal:x}){',
-    'let G="full-access"===F&&(null==U||U.startsWith(":")),z=()=>!0;',
-    'let Z=function(e,l,n,t){',
-    'let o={...t},i=async function(t){n();return _(e,l,t)};',
-    'if(!G||"ultra"!==l||"ultra"===V)return i(o);',
-    'let a=W();',
-    'return new Promise((e,l)=>{let n=!1,t=()=>{n=!0,i(o).then(e,l)};qf(R,x,{canContinue:null!=a&&z(),onClose:()=>{n||e(!1)},onContinueWithFullAccess:t,onContinueWithFallback:()=>{null!=a&&z()&&($(a),t())}})})',
-    '};',
-    'return{selectComposerModelAndReasoningEffort:Z}}',
+    'let G="full-access"===F,z=()=>!0,N=!1;',
+    'return{selectComposerModelAndReasoningEffort:function(e,l,n,o){',
+    'let i=async function(t){n();return _(e,l,t)},s=t=>{if(t)$(t);return i(o)};',
+    'return "ultra"===l&&("ultra"!==V||N)?async function(){let a,t=null==U?G:(await R.getPermissions(U)).fullAccess;',
+    'if(o?.current?.()===!1)return!1;if(!t)return s();',
+    'let r=await (a=W(),new Promise(t=>{let b=()=>t(null);qf(R,x,{canContinue:null!=a&&z(),onClose:b,onContinueWithFullAccess:()=>t("full-access"),onContinueWithFallback:()=>t(z()?a:null)},{onDispose:b})}));',
+    'return null!=r&&o?.current?.()!==!1&&("full-access"===r?i(o):s(r))}():i(o)}}}',
   ].join("");
 
   const patched = patch(source, url);
@@ -1908,7 +1981,7 @@ test("rspack ultra full-access confirmation gate short-circuits only when securi
   assert.deepEqual(logs, []);
 
   const factory = Function(`${patched};return sU9s`)();
-  const runCase = async ({ agentMode = "full-access", currentEffort = "high", targetEffort = "ultra", shield }) => {
+  const runCase = async ({ agentMode = "full-access", currentEffort = "high", targetEffort = "ultra", shield, getPermissions, current }) => {
     if (shield === undefined) delete globalThis.__codeySecurityWarningShield;
     else globalThis.__codeySecurityWarningShield = shield;
     const applied = [];
@@ -1918,7 +1991,7 @@ test("rspack ultra full-access confirmation gate short-circuits only when securi
     const hook = factory({
       agentMode,
       currentEffort,
-      permissionProfileId: null,
+      permissionProfileId: getPermissions ? "thread" : null,
       getNonFullAccessFallbackMode: () => "auto",
       setAgentMode: (mode) => agentModeChanges.push(mode),
       setModelAndReasoningEffort: async (model, effort) => {
@@ -1928,7 +2001,7 @@ test("rspack ultra full-access confirmation gate short-circuits only when securi
       openModal: (_scope, _Modal, props) => {
         modalCalls.push(props);
       },
-      scope: {},
+      scope: { getPermissions },
       Modal: {},
     });
     const promise = hook.selectComposerModelAndReasoningEffort(
@@ -1937,7 +2010,7 @@ test("rspack ultra full-access confirmation gate short-circuits only when securi
       () => {
         pickerClosed += 1;
       },
-      {},
+      { current },
     );
     return { applied, agentModeChanges, modalCalls, get pickerClosed() { return pickerClosed; }, promise };
   };
@@ -1949,6 +2022,19 @@ test("rspack ultra full-access confirmation gate short-circuits only when securi
   assert.deepEqual(skipped.agentModeChanges, []);
   assert.equal(skipped.modalCalls.length, 0);
   assert.equal(skipped.pickerClosed, 1);
+  let queries = 0;
+  const stale = await runCase({
+    shield: { enabled: true },
+    getPermissions: async () => { queries++; return { fullAccess: true }; },
+    current: () => false,
+  });
+  assert.equal(await stale.promise, false);
+  assert.equal(queries, 1);
+  assert.equal(stale.applied.length, 0);
+  const fallback = await runCase({ shield: { enabled: false } });
+  fallback.modalCalls[0].onContinueWithFallback();
+  assert.equal(await fallback.promise, true);
+  assert.deepEqual(fallback.agentModeChanges, ["auto"]);
 
   // 开关关闭或控制器未就绪时保留原生确认弹窗。
   for (const shield of [{ enabled: false }, undefined]) {

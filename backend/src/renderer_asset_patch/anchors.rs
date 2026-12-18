@@ -1,7 +1,6 @@
 //! 渲染资产补丁的复合前置规则解析与预编译匹配器。
 //!
-//! 采用纯标准库 Wu-Manber 2 字节块跳跃表（64 KiB 驻留 L1/L2 缓存）在单趟亚线性跳跃中
-//! 同步筛选全部复合前置规则，避免对上万个未命中 ASAR chunk 逐条执行 43 趟全缓冲扫描。
+//! JS 用 Wu-Manber 跳跃表同时筛选多条规则。CSS 规则少，按选择器范围查找。
 
 use std::sync::Arc;
 
@@ -69,7 +68,7 @@ impl WuManberRuleSet {
             .map(|rule| Finder::new(&rule.primary).into_owned())
             .collect();
         let min_primary_len = rules.iter().map(|r| r.primary.len()).min().unwrap_or(0);
-        // 规则数 <= 4（例如仅 2 条 CSS 规则）或主锚点过短时直接用 SIMD Finder 更快。
+        // 规则数少或主锚点过短时直接用 SIMD Finder 更快。
         if rules.len() <= 4 || min_primary_len < 3 || rules.len() > u16::MAX as usize {
             return Self {
                 rules,
@@ -173,7 +172,7 @@ impl WuManberRuleSet {
 #[derive(Debug)]
 struct CompiledMatcher {
     js_rules: WuManberRuleSet,
-    css_rules: WuManberRuleSet,
+    css_rules: Vec<Vec<Finder<'static>>>,
     digest_hex: String,
 }
 
@@ -201,19 +200,24 @@ impl PatchAnchorMatcher {
             bail!("复合前置规则表不能为空");
         }
         let mut js_raw = Vec::new();
-        let mut css_raw = Vec::new();
+        let mut css_rules = Vec::new();
         for rule in &raw_rules {
             if rule.all_of.is_empty() || rule.all_of.iter().any(String::is_empty) {
                 bail!("复合前置规则的 allOf 不能为空，也不能含空字符串");
             }
-            let bytes_list: Vec<Vec<u8>> = rule
-                .all_of
-                .iter()
-                .map(|lit| lit.as_bytes().to_vec())
-                .collect();
             match rule.kind {
-                AssetRuleKind::Js => js_raw.push(bytes_list),
-                AssetRuleKind::Css => css_raw.push(bytes_list),
+                AssetRuleKind::Js => js_raw.push(
+                    rule.all_of
+                        .iter()
+                        .map(|lit| lit.as_bytes().to_vec())
+                        .collect(),
+                ),
+                AssetRuleKind::Css => css_rules.push(
+                    rule.all_of
+                        .iter()
+                        .map(|lit| Finder::new(lit).into_owned())
+                        .collect(),
+                ),
             }
         }
         let encoded = serde_json::to_vec(&raw_rules).unwrap_or_default();
@@ -226,7 +230,7 @@ impl PatchAnchorMatcher {
         Ok(Self {
             inner: Arc::new(CompiledMatcher {
                 js_rules: WuManberRuleSet::compile(js_raw),
-                css_rules: WuManberRuleSet::compile(css_raw),
+                css_rules,
                 digest_hex,
             }),
         })
@@ -237,7 +241,20 @@ impl PatchAnchorMatcher {
     }
 
     pub(crate) fn matches_css_bytes(&self, bytes: &[u8]) -> bool {
-        self.inner.css_rules.matches(bytes)
+        // 与脚本中选择器的边界一致。窗口类型和 :hover 分属两条规则时无需拦截整份样式表。
+        self.inner.css_rules.iter().any(|rule| {
+            let (primary, rest) = rule.split_first().expect("已校验 CSS 规则非空");
+            if rest.is_empty() {
+                return primary.find(bytes).is_some();
+            }
+            primary.find_iter(bytes).any(|at| {
+                let start = memchr::memrchr3(b'{', b'}', b';', &bytes[..at]).map_or(0, |i| i + 1);
+                let end =
+                    memchr::memchr3(b'{', b'}', b';', &bytes[at..]).map_or(bytes.len(), |i| at + i);
+                rest.iter()
+                    .all(|finder| finder.find(&bytes[start..end]).is_some())
+            })
+        })
     }
 
     pub(crate) fn matches_asset_bytes(&self, is_css: bool, bytes: &[u8]) -> bool {
