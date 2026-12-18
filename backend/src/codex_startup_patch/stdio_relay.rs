@@ -896,10 +896,12 @@ fn rewrite_resume_params(
     });
     let provider = session.as_ref().and_then(|session| session.provider());
     let routed = provider.is_some_and(crate::local_router::is_router_provider);
-    let launcher_model = (!routed)
+    // 桌面恢复请求的顶层 model 为 null 时，config 可能只复制了启动默认值。
+    // 顶层显式选择（包括用户选回默认模型）和目录热刷新仍优先。
+    let launcher_model = (!routed || params.get("model").is_some_and(Value::is_null))
         .then(|| super::runtime_override_string(overrides, "model"))
         .flatten()
-        .filter(|model| crate::model_id::parse_alias(model).is_some());
+        .filter(|model| routed || crate::model_id::parse_alias(model).is_some());
     let is_launcher_model = |value: &Value| {
         value.as_str().is_some_and(|model| {
             launcher_model
@@ -986,7 +988,7 @@ fn rewrite_resume_params(
             }
         }
     }
-    // 旧版 Codex 在指定模型或推理强度时会跳过历史设置，必须同时提供原提供方。
+    // 覆盖模型或推理强度会影响 Codex 恢复历史设置，同时传入索引确认的原提供方。
     // 无法确认模型时让 Codex 自行恢复，避免推理强度覆盖连带切换模型和提供方。
     if let Some(provider) = provider
         && has_model_override
@@ -1198,6 +1200,68 @@ fn resolve_resume_model_with_entries(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn resume_distinguishes_copied_launch_defaults_from_an_explicit_model() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        rusqlite::Connection::open(home.path().join("state_5.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT, model_provider TEXT);
+                 INSERT INTO threads VALUES ('saved', 'codey_router');",
+            )
+            .unwrap();
+        remember_app_server_settings(
+            &serde_json::to_vec(&json!({"method":"thread/settings/updated", "params":{
+                "threadId":"saved","threadSettings":{"model":"route/chosen","effort":"high"}
+            }}))
+            .unwrap(),
+            home.path(),
+        );
+        let catalog = home.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            r#"{"models":[{"slug":"route/chosen"},{"slug":"route/default"}]}"#,
+        )
+        .unwrap();
+        let overrides = [
+            "model=\"route/default\"".to_string(),
+            format!(
+                "model_catalog_json={}",
+                toml_edit::Value::from(catalog.to_str().unwrap())
+            ),
+        ];
+        let resume = |mut params: serde_json::Value, refresh| {
+            params["threadId"] = "saved".into();
+            rewrite_resume_params(
+                params.as_object_mut().unwrap(),
+                &overrides,
+                Some(home.path()),
+                &mut HashSet::new(),
+                refresh,
+                None,
+            );
+            params
+        };
+        let copied = json!({"model":null,"config":{"model":"route/default","model_reasoning_effort":"medium","x":1}});
+        let restored = resume(copied.clone(), false);
+        assert_eq!(restored["model"], "route/chosen");
+        assert_eq!(restored["modelProvider"], "codey_router");
+        assert_eq!(
+            restored["config"],
+            json!({"model_reasoning_effort":"high","x":1})
+        );
+        assert_eq!(resume(copied, true)["config"]["model"], "route/default");
+        let explicit = resume(json!({"model":"route/default"}), false);
+        assert_eq!(explicit["model"], "route/default");
+        let configured = resume(
+            json!({"model":null,"config":{"model":"route/other"}}),
+            false,
+        );
+        assert_eq!(configured["config"]["model"], "route/other");
+        assert!(configured["model"].is_null());
+    }
 
     #[test]
     fn oversized_output_line_streams_before_one_megabyte_and_preserves_bytes() {

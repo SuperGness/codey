@@ -10,7 +10,7 @@ import test from "node:test";
 
 // Opt in with CODEY_TEST_NATIVE_CLI and a freshly built CODEY_TEST_BINARY.
 // All app-server state and model requests stay in a temporary home and localhost.
-test("native restart restores confirmed choices and legacy turn models", {
+test("native restart restores confirmed choices and turn models without overriding newer native settings", {
   skip: !process.env.CODEY_TEST_NATIVE_CLI || !process.env.CODEY_TEST_BINARY,
   timeout: 120_000,
 }, async () => {
@@ -128,20 +128,37 @@ test("native restart restores confirmed choices and legacy turn models", {
     assert.equal(reopened.thread.model, selectedModel,
     "closing and reopening a session also restores its confirmed choice");
     assert.equal(reopened.reasoningEffort, "high", "closing and reopening retains the unsent effort change");
-    const legacyThread = await createHistory(selectedModel, "low");
+    const historyThread = await createHistory(selectedModel, "low");
+    const nativeThread = await createHistory(selectedModel, "high");
     await first.stop();
-    await rm(join(home, "codey-session-models", `${legacyThread}.json`), { force: true });
+    await rm(join(home, "codey-session-models", `${historyThread}.json`), { force: true });
 
-    // Reproduce the native reset and stale database before testing our cold restore.
+    // 原生恢复现在也会写入 thread_settings_applied。它是一次新选择，不能用来模拟只有索引过期。
     const unwrapped = await start(false);
-    for (const threadId of [selectedThread, legacyThread]) {
-      const result = await unwrapped.call("thread/resume", { threadId, model: null, config: { model: defaultModel } });
-      assert.equal(result.thread.model, defaultModel);
+    for (const threadId of [selectedThread, historyThread]) {
+      const result = await unwrapped.call("thread/resume", { threadId, model: null });
+      assert.equal(result.thread.model, selectedModel);
+      assert.equal(result.reasoningEffort, threadId === selectedThread ? "high" : "low");
     }
+    const reset = await unwrapped.call("thread/resume", {
+      threadId: nativeThread, model: null, config: { model: defaultModel },
+    });
+    assert.equal(reset.thread.model, defaultModel);
+    assert.equal(reset.reasoningEffort, "medium");
     await unwrapped.stop();
 
+    // 仅修改临时索引，保留真实 CLI 写入的会话记录。
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(join(home, "state_5.sqlite"));
+    try {
+      const stale = db.prepare("UPDATE threads SET model=?, reasoning_effort=? WHERE id IN (?, ?)");
+      assert.equal(stale.run(defaultModel, "medium", selectedThread, historyThread).changes, 2);
+    } finally {
+      db.close();
+    }
+
     const restarted = await start(true);
-    for (const threadId of [selectedThread, legacyThread]) {
+    for (const threadId of [selectedThread, historyThread]) {
       const result = await restarted.call("thread/resume", { threadId, model: null,
         config: { model: defaultModel, model_reasoning_effort: "medium" } });
       assert.equal(result.model, selectedModel);
@@ -149,16 +166,19 @@ test("native restart restores confirmed choices and legacy turn models", {
       assert.equal(result.reasoningEffort, threadId === selectedThread ? "high" : "low",
         "restore effort with its model even when UI copies the global default");
     }
+    const newer = await restarted.call("thread/resume", { threadId: nativeThread, model: null });
+    assert.equal(newer.thread.model, defaultModel, "a newer native setting wins over older Codey selections");
+    assert.equal(newer.reasoningEffort, "medium");
     const fresh = await restarted.call("thread/start", { cwd: home, approvalPolicy: "never", sandbox: "read-only" });
     assert.equal(fresh.thread.model, defaultModel, "restoring a session must not change the default");
     assert.equal(fresh.reasoningEffort, "medium", "restoring effort must not change new-session defaults");
     await restarted.call("thread/settings/update", { threadId: selectedThread, effort: "xhigh" });
-    assert.equal((await restarted.call("thread/resume", { threadId: legacyThread, model: null })).reasoningEffort,
+    assert.equal((await restarted.call("thread/resume", { threadId: historyThread, model: null })).reasoningEffort,
       "low", "effort changes must stay isolated by session");
     await restarted.call("thread/settings/update", { threadId: selectedThread, model: defaultModel });
     assert.equal((await restarted.call("thread/resume", { threadId: selectedThread, model: null })).thread.model,
       defaultModel, "same-process resume preserves the current unsent selection");
-    assert.equal((await restarted.call("thread/resume", { threadId: legacyThread, model: null })).thread.model,
+    assert.equal((await restarted.call("thread/resume", { threadId: historyThread, model: null })).thread.model,
       selectedModel, "changing one session must not affect another");
   } finally {
     for (const client of clients) await client.stop();
