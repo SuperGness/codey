@@ -41,6 +41,7 @@ function loadInjection({
   const pendingTimeouts = new Map();
   let nextTimeoutId = 1;
   let mutationCallback = null;
+  let observedAttributes;
   let nowMs = Number.isFinite(now) ? now : Date.now();
   class FakeDate extends Date {
     constructor(...args) {
@@ -117,7 +118,9 @@ function loadInjection({
       constructor(callback) {
         mutationCallback = callback;
       }
-      observe() {}
+      observe(_target, options) {
+        observedAttributes = options.attributeFilter;
+      }
     },
     performance: { getEntriesByType: () => [] },
     URL,
@@ -131,7 +134,9 @@ function loadInjection({
       nowMs += milliseconds;
     },
     document,
-    notifyMutations: (mutations) => mutationCallback?.(mutations),
+    notifyMutations: (mutations) => mutationCallback?.(mutations.filter((mutation) => (
+      mutation.type !== "attributes" || observedAttributes.includes(mutation.attributeName)
+    ))),
     runDueTimeouts() {
       const due = [...pendingTimeouts].filter(([, timer]) => timer.dueAt <= nowMs);
       due.forEach(([timeoutId, { callback }]) => {
@@ -1033,6 +1038,35 @@ test("loads visible thread timestamps through the Codey bridge", async () => {
     "3 小时",
   );
   assert.equal(document.threadRowQueries, 1);
+});
+
+test("loads new thread times when only the archive attribute has the canonical ID", async () => {
+  const now = Date.UTC(2026, 11, 18, 12);
+  const firstId = "019f948c-dba4-73c0-83e3-804e6ad6a5be";
+  const secondId = "019f948c-dba4-73c0-83e3-804e6ad6a5bf";
+  const first = sidebarThreadEntry({ sessionId: "local:client-new-thread:first" });
+  const second = sidebarThreadEntry({ sessionId: "local:client-new-thread:second" });
+  const attribute = "data-sidebar-archive-thread-id";
+  first.row.setAttribute(attribute, firstId);
+  const calls = [];
+  const { notifyMutations } = loadInjection({
+    now,
+    rows: [first.row, second.row],
+    bridgeHandler: timestampBridge(({ sessionIds }) => {
+      calls.push([...sessionIds]);
+      return Object.fromEntries(sessionIds.map((id) => [id, id === firstId ? now - 120_000 : now]));
+    }),
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [[firstId]]);
+  assert.equal(first.content.querySelector("[data-codey-thread-updated-at]")?.textContent, "2 分");
+  assert.equal(second.content.querySelector("[data-codey-thread-updated-at]"), null);
+
+  second.row.setAttribute(attribute, secondId);
+  notifyMutations([{ type: "attributes", target: second.row, attributeName: attribute }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [[firstId], [secondId]]);
+  assert.equal(second.content.querySelector("[data-codey-thread-updated-at]")?.textContent, "刚刚");
 });
 
 test("reads a remote task timestamp from the official React row without a bridge request", async () => {

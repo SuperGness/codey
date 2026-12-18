@@ -100,6 +100,7 @@
     "[data-app-action-sidebar-project-list-id]",
   ].join(", ");
   const sidebarThreadRowSelector = "[data-app-action-sidebar-thread-row]";
+  const sidebarArchiveThreadIdAttribute = "data-sidebar-archive-thread-id";
   const sidebarProjectListSelector = "[data-app-action-sidebar-project-list-id]";
   const sidebarProjectShowAllAttribute = "data-app-action-sidebar-project-show-all";
   const taskListSectionHeadings = new Set([
@@ -1649,6 +1650,9 @@
       row.getAttribute("data-app-action-sidebar-thread-id"),
     );
     if (!rowSessionId.startsWith("client-new-thread:")) return rowSessionId;
+    // 新对话的侧栏行可能一直沿用临时 ID，归档操作已使用正式会话 ID。
+    const archiveId = normalizeThreadSessionId(row.getAttribute(sidebarArchiveThreadIdAttribute));
+    if (isCanonicalThreadSessionId(archiveId)) return archiveId;
     let fiber = reactFiberFromElement(row);
     for (let depth = 0; fiber && depth < 18; depth += 1, fiber = fiber.return) {
       const sessionId = canonicalThreadSessionIdFromReactValue(fiber.memoizedProps)
@@ -5441,6 +5445,7 @@
       "data-app-action-sidebar-thread-active",
       "data-app-action-sidebar-thread-host-id",
       "data-app-action-sidebar-thread-id",
+      sidebarArchiveThreadIdAttribute,
       "data-app-action-sidebar-thread-kind",
       "data-app-action-sidebar-thread-title",
       "data-app-action-sidebar-project-id",
