@@ -2,16 +2,6 @@
    Responsive Adaptations
    ========================================================================== */
 
-@container settings-content (max-width: 680px) {
-  .settings-page .official-account-usage-container {
-    padding-left: 0;
-  }
-
-  .settings-page .official-account-usage-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
 @media (max-width: 760px) {
   .route-item-drag-handle {
     margin-left: -6px;

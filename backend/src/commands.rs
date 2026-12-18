@@ -1273,6 +1273,7 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
             }
         }
         "query_official_account_usage"
+        | "query_official_account_subscription"
         | "store_official_account_usage"
         | "list_official_accounts"
         | "refresh_official_account_routes"

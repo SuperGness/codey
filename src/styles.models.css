@@ -1223,29 +1223,11 @@
   gap: 12px;
 }
 
-.official-accounts-title-group {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.official-accounts-avatar-pill {
-  display: none;
-}
-
 .official-accounts-heading-text {
   display: flex;
   flex-direction: column;
   min-width: 0;
   gap: 2px;
-}
-
-.official-accounts-title-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 .official-accounts-title {
@@ -1283,14 +1265,21 @@
 }
 
 .official-accounts-empty {
-  display: block;
-  padding: 14px 16px;
-  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 18px 16px;
+  border-radius: 12px;
   background: var(--codey-panel);
-  border: 0;
   font-size: 12.5px;
   line-height: 1.5;
   color: var(--mac-text-secondary);
+}
+
+.official-accounts-empty strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mac-text-primary);
 }
 
 .official-accounts-error,
@@ -1304,63 +1293,70 @@
   color: var(--codey-red);
 }
 
+/* 账号列表：身份 | 短时额度 | 长周期额度 | 操作。各行以 subgrid 共用列宽，操作区宽度不同也能上下对齐。 */
 .settings-page .official-account-list {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
+  --official-account-gap: 24px;
+  display: grid;
+  grid-template-columns: minmax(220px, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) auto;
+  column-gap: var(--official-account-gap);
   margin: 0;
   padding: 0;
-  overflow: visible;
-  border: 0;
   border-top: 1px solid var(--codey-border-subtle);
   border-bottom: 1px solid var(--codey-border-subtle);
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
   list-style: none;
 }
 
-/* 独立账号横向仪表行：左身份标签 + 中间双栏额度条（5h | 7d） + 右侧操作 */
 .settings-page .official-account-item {
-  position: relative;
   display: grid;
-  grid-template-columns: minmax(210px, 1.15fr) minmax(260px, 1.7fr) auto;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: center;
-  column-gap: 16px;
   row-gap: 12px;
-  min-height: 54px;
-  padding: 10px 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  transition: background-color 140ms ease;
+  padding: 14px 0;
 }
 
 .settings-page .official-account-item + .official-account-item {
   border-top: 1px solid var(--codey-border-subtle);
 }
 
+.settings-page .official-account-item .official-account-usage-container {
+  grid-column: span 2;
+}
+
 @container settings-content (max-width: 720px) {
-  .settings-page .official-account-item {
+  .settings-page .official-account-list {
+    --official-account-gap: 16px;
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
-  .settings-page .official-account-item .official-account-usage-container {
-    grid-column: 1 / -1;
-    grid-row: 2;
+  .settings-page .official-account-item .official-account-identity {
+    grid-column: 1;
+    grid-row: 1;
   }
 
   .settings-page .official-account-item .official-account-controls {
     grid-column: 2;
     grid-row: 1;
   }
+
+  .settings-page .official-account-item .official-account-usage-container {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    padding-left: 46px;
+  }
 }
 
-/* 失效账号没有额度条，身份列按内容收窄，把宽度让给失效说明与恢复入口。 */
-@container settings-content (min-width: 721px) {
-  .settings-page .official-account-item.is-invalid {
-    grid-template-columns: minmax(190px, auto) minmax(240px, 1fr) auto;
+@container settings-content (max-width: 480px) {
+  .settings-page .official-account-item .official-account-usage-container {
+    padding-left: 0;
+  }
+
+  .official-account-usage-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .official-account-meter.is-empty {
+    display: none;
   }
 }
 
@@ -1368,109 +1364,123 @@
   cursor: pointer;
 }
 
-.settings-page .official-account-item:not(.is-switchable):hover::before {
+.settings-page .official-account-item:not(.is-switchable):not(.is-invalid):hover::before {
   background: transparent;
-}
-
-.settings-page .official-account-item.is-switchable:focus-visible {
-  outline: 2px solid var(--mac-blue);
-  outline-offset: -2px;
 }
 
 .settings-page .official-account-item.is-invalid::before,
 .settings-page .official-account-item.is-invalid:hover::before {
-  background: color-mix(in srgb, var(--codey-red-soft) 60%, transparent);
+  background: color-mix(in srgb, var(--codey-red-soft) 55%, transparent);
+}
+
+.official-account-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* 字母头像区分账号；默认账号用实心墨色，作为当前登录身份的主标识。 */
+.official-account-avatar {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--codey-surface-sunken);
+  color: var(--mac-text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  user-select: none;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.official-account-item.is-default .official-account-avatar {
+  background: var(--codey-text);
+  color: var(--codey-surface);
+}
+
+.official-account-item.is-invalid .official-account-avatar {
+  background: var(--codey-red-soft);
+  color: var(--codey-red);
+}
+
+.official-account-main {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+
+.official-account-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.official-account-line strong {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--mac-text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.official-account-item.is-invalid .official-account-line strong {
+  color: var(--codey-red);
+}
+
+.official-account-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
 }
 
 /* 默认账号标记；is-pending 表示改动要等 Codex 重启生效。 */
 .official-account-default-corner {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   height: 18px;
   padding: 0 7px;
   border: 0;
   border-radius: var(--codey-pill);
+  font: inherit;
   font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0;
+  white-space: nowrap;
   user-select: none;
 }
 
 .official-account-default-corner.is-ready {
   background: var(--codey-green-soft);
-  border-color: var(--codey-green-border);
   color: var(--codey-green);
 }
 
 .official-account-default-corner.is-pending {
   background: var(--codey-amber-soft);
-  border-color: var(--codey-amber-border);
   color: var(--codey-amber);
 }
 
 .official-account-default-corner.is-invalid {
   background: var(--codey-red-soft);
-  border-color: var(--codey-red-border);
   color: var(--codey-red);
 }
 
-.official-account-controls {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-}
-
-@container settings-content (max-width: 640px) {
-  .settings-page .official-account-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.official-account-item-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-}
-
-.official-account-item-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 1;
-  min-width: 0;
-}
-
-.official-account-item-icon-pill {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  border: 0;
-  border-radius: 10px;
-  background: var(--codey-surface-sunken);
-  flex-shrink: 0;
-}
-
-.official-account-item.is-default .official-account-item-icon-pill {
-  background: rgba(var(--codey-ink-rgb), 0.09);
-}
-
-.official-account-avatar {
-  color: var(--mac-text-secondary);
-  transition: color 0.14s ease;
-}
-
-.official-account-item.is-default .official-account-avatar {
-  color: var(--codey-text);
-}
-
-/* 官方明确拒绝凭据的账号：淡红底标识失效，同时隐藏切换默认入口。 */
-.official-account-item.is-invalid .official-account-avatar,
-.official-account-item.is-invalid .official-account-line strong {
-  color: var(--codey-red);
+.official-account-expiry {
+  color: var(--mac-text-tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
 }
 
 .official-account-plan-badge {
@@ -1479,18 +1489,16 @@
   gap: 3.5px;
   flex-shrink: 0;
   box-sizing: border-box;
-  font-family: var(--codey-font-mono);
   font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.02em;
-  padding: 0 8px;
-  height: 19px;
-  line-height: 19px;
+  font-variant-numeric: tabular-nums;
+  padding: 0 7px;
+  height: 18px;
+  line-height: 18px;
   border-radius: var(--codey-pill);
   border: 0;
   user-select: none;
   white-space: nowrap;
-  transition: all 0.15s ease;
 }
 
 .official-account-plan-badge .official-account-plan-icon {
@@ -1503,24 +1511,10 @@
   border-color: var(--codey-purple-border);
 }
 
-[data-theme="dark"] .official-account-plan-badge.is-plus {
-  background: var(--codey-purple-soft);
-  color: var(--codey-purple);
-  border-color: var(--codey-purple-border);
-}
-
-.official-account-plan-badge.is-pro {
-  box-shadow: none;
-}
-
 .official-account-plan-badge.is-pro-100 {
   background: #f1f3f6;
   color: #3a4454;
   border-color: #cfd5df;
-}
-
-[data-theme="dark"] .official-account-plan-badge.is-pro {
-  box-shadow: none;
 }
 
 [data-theme="dark"] .official-account-plan-badge.is-pro-100 {
@@ -1577,53 +1571,25 @@
   border-color: var(--codey-border);
 }
 
-.official-account-main {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-}
-
-.official-account-line,
-.official-account-tags {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
-
-.official-account-line strong {
-  overflow: hidden;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--mac-text-primary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* SIWC 官方直连：状态标签本身就是开关，点击在启用/停用间切换。 */
 .official-account-siwc-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
   box-sizing: border-box;
-  font-family: var(--codey-font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  padding: 0 8px;
-  height: 19px;
-  line-height: 17px;
-  border-radius: var(--codey-pill);
+  height: 18px;
+  padding: 0 7px 0 6px;
   border: 1px dashed var(--codey-border-strong);
+  border-radius: var(--codey-pill);
   background: transparent;
   color: var(--mac-text-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
 }
 
 .official-account-siwc-chip:hover:not(:disabled) {
@@ -1645,39 +1611,14 @@
   color: var(--codey-red);
 }
 
-.official-account-siwc-chip:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
-[data-theme="dark"] .official-account-siwc-chip {
-  border-color: var(--codey-border-strong);
-}
-
-[data-theme="dark"] .official-account-siwc-chip.is-active {
-  border-color: transparent;
-  background: var(--codey-green-soft);
-}
-
-[data-theme="dark"] .official-account-siwc-chip.is-invalid {
-  border-color: transparent;
-  background: var(--codey-red-soft);
+.official-account-siwc-chip.is-invalid:hover:not(:disabled) {
+  border-color: var(--codey-red-border);
   color: var(--codey-red);
 }
 
-.official-account-usage-refresh-btn {
-  color: var(--mac-text-tertiary);
-  border-radius: 5px;
-  transition: color 0.15s ease, background 0.15s ease;
-}
-
-.official-account-usage-refresh-btn:hover:not(:disabled) {
-  color: var(--mac-text-primary);
-  background: rgba(var(--codey-ink-rgb), 0.06);
-}
-
-[data-theme="dark"] .official-account-usage-refresh-btn:hover:not(:disabled) {
-  background: rgba(242, 240, 235, 0.08);
+.official-account-siwc-chip:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .official-account-usage-container {
@@ -1688,14 +1629,13 @@
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   font-size: 11.5px;
-  line-height: 1.4;
+  line-height: 1.45;
   color: var(--mac-text-secondary);
 }
 
-.official-account-usage.is-muted,
-.official-account-usage .is-muted {
+.official-account-usage.is-muted {
   opacity: 0.75;
 }
 
@@ -1709,13 +1649,14 @@
 }
 
 .official-account-usage-action {
+  padding: 0;
   border: none;
   background: none;
-  padding: 0;
+  color: inherit;
   font: inherit;
   font-weight: 600;
-  color: inherit;
   text-decoration: underline;
+  text-underline-offset: 2px;
   cursor: pointer;
 }
 
@@ -1723,188 +1664,193 @@
   opacity: 0.8;
 }
 
-/* 每个限额窗口一张小卡：双栏并排（5h | 7d）进度仪表盘 */
 .official-account-usage-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px var(--official-account-gap, 24px);
   width: 100%;
 }
 
-.official-account-usage-cell {
+.official-account-usage-grid.is-stale .official-account-meter {
+  opacity: 0.6;
+}
+
+/* 单个额度窗口：名称与剩余比例 / 进度条 / 重置时间三行，不再套底色卡片。 */
+.official-account-meter {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
-  padding: 8px 11px;
-  border: 0;
-  border-radius: 10px;
-  background: var(--codey-panel);
 }
 
-.official-account-usage-cell-head {
+.official-account-meter-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  line-height: 1.25;
 }
 
-.official-account-usage-window {
-  font-size: 11.5px;
-  font-weight: 620;
-  color: var(--mac-text-primary);
-  white-space: nowrap;
-}
-
-.official-account-usage-percent {
-  display: inline-flex;
-  align-items: center;
-  font-family: var(--codey-font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  padding: 1px 5px;
-  border-radius: 3px;
-  white-space: nowrap;
-}
-
-.official-account-usage-percent.is-normal {
-  background: var(--codey-green-soft);
-  color: var(--codey-green);
-}
-
-[data-theme="dark"] .official-account-usage-percent.is-normal {
-  background: var(--codey-green-soft);
-  color: var(--codey-green);
-}
-
-.official-account-usage-percent.is-warning {
-  background: var(--codey-amber-soft);
-  color: var(--codey-amber);
-}
-
-[data-theme="dark"] .official-account-usage-percent.is-warning {
-  background: var(--codey-amber-soft);
-  color: var(--codey-amber);
-}
-
-.official-account-usage-percent.is-danger {
-  background: var(--codey-red-soft);
-  color: var(--codey-red);
-}
-
-[data-theme="dark"] .official-account-usage-percent.is-danger {
-  background: var(--codey-red-soft);
-  color: var(--codey-red);
-}
-
-.official-account-progress-track {
-  width: 100%;
-  height: 5px;
-  background: rgba(var(--codey-ink-rgb), 0.075);
-  border-radius: 2px;
+.official-account-meter-label {
   overflow: hidden;
+  color: var(--mac-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.official-account-meter-value {
   flex-shrink: 0;
+  color: var(--mac-text-primary);
+  font-size: 13px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
-[data-theme="dark"] .official-account-progress-track {
-  background: rgba(242, 240, 235, 0.08);
+.official-account-meter-value small {
+  margin-right: 4px;
+  color: var(--mac-text-tertiary);
+  font-size: 11px;
+  font-weight: 500;
 }
 
-.official-account-progress-fill {
+.official-account-meter.is-warning .official-account-meter-value {
+  color: var(--codey-amber);
+}
+
+.official-account-meter.is-danger .official-account-meter-value {
+  color: var(--codey-red);
+}
+
+.official-account-meter-track {
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--codey-pill);
+  background: rgba(var(--codey-ink-rgb), 0.08);
+}
+
+.official-account-meter-fill {
   height: 100%;
-  border-radius: 2px;
-  transition: width 0.35s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.official-account-progress-fill.is-normal {
+  border-radius: inherit;
   background: var(--codey-tint-green);
+  transition: width 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.official-account-progress-fill.is-warning {
+.official-account-meter.is-warning .official-account-meter-fill {
   background: var(--codey-tint-orange);
 }
 
-.official-account-progress-fill.is-danger {
+.official-account-meter.is-danger .official-account-meter-fill {
   background: var(--codey-tint-red);
 }
 
-/* 重置信息：相对时间靠左、具体时刻靠右；单元格放不下时具体时刻整体换到下一行，不截断。 */
-.official-account-usage-cell-foot {
+/* 相对时间靠左、具体时刻靠右；放不下时具体时刻整体换行，不截断。 */
+.official-account-meter-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 1px 6px;
+  gap: 1px 8px;
+  min-height: 15px;
+  color: var(--mac-text-secondary);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
-  color: var(--mac-text-secondary);
-  min-height: 15px;
 }
 
-.official-account-usage-reset {
+.official-account-meter-reset {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   white-space: nowrap;
 }
 
-.official-account-usage-clock {
+.official-account-meter-reset svg {
   flex-shrink: 0;
-  opacity: 0.75;
-  color: var(--mac-text-secondary);
+  opacity: 0.7;
 }
 
-.official-account-usage-reset-none {
-  opacity: 0.6;
-}
-
-.official-account-usage-reset-time {
+.official-account-meter-time {
   color: var(--mac-text-tertiary);
   white-space: nowrap;
+}
+
+.official-account-skeleton-line {
+  display: block;
+  width: 42%;
+  height: 10px;
+  margin: 2px 0;
+  border-radius: 4px;
+  background: rgba(var(--codey-ink-rgb), 0.07);
+}
+
+.official-account-skeleton-line.is-short {
+  width: 64%;
+}
+
+.official-account-meter.is-skeleton > * {
+  animation: official-account-skeleton 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes official-account-skeleton {
+  from { opacity: 1; }
+  to { opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .official-account-meter.is-skeleton > * {
+    animation: none;
+  }
+
+  .official-account-meter-fill {
+    transition: none;
+  }
 }
 
 .official-account-usage-stale {
   grid-column: 1 / -1;
   color: var(--mac-text-tertiary);
   font-size: 11px;
-  white-space: nowrap;
 }
 
+.official-account-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.official-account-set-default-btn,
+.official-account-usage-refresh-btn,
+.official-account-export-btn,
 .official-account-delete-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  border-radius: 6px;
   color: var(--mac-text-tertiary);
-  transition: all 0.15s ease;
-  border-radius: 5px;
+  transition: color 140ms ease, background-color 140ms ease;
 }
 
-.official-account-export-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--mac-text-tertiary);
-  transition: all 0.15s ease;
-  border-radius: 5px;
-}
-
+.official-account-usage-refresh-btn:hover:not(:disabled),
 .official-account-export-btn:hover:not(:disabled) {
   color: var(--mac-text-primary);
-  background: rgba(var(--codey-ink-rgb), 0.06);
+  background: rgba(var(--codey-ink-rgb), 0.07);
 }
 
-[data-theme="dark"] .official-account-export-btn:hover:not(:disabled) {
-  background: rgba(242, 240, 235, 0.08);
+.official-account-set-default-btn:hover:not(:disabled) {
+  color: var(--codey-blue);
+  background: var(--codey-blue-soft);
+}
+
+.official-account-item.is-switchable:hover .official-account-set-default-btn:not(:disabled) {
+  color: var(--codey-blue);
 }
 
 .official-account-delete-btn:hover:not(:disabled) {
-  color: var(--codey-red);
-  background: var(--codey-red-soft);
-}
-
-[data-theme="dark"] .official-account-delete-btn:hover:not(:disabled) {
   color: var(--codey-red);
   background: var(--codey-red-soft);
 }

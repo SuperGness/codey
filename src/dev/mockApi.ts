@@ -1110,6 +1110,12 @@ if (import.meta.env.DEV) {
         previewDeriveOfficialProfiles();
         return { status: "ok", accounts: previewOfficialAccounts, defaultAccountId: previewDefaultOfficialAccountId(), officialAccountAvailable: true, config: previewConfig, modelState: previewModelState, restartRequired: false };
       }
+      if (command === "query_official_account_subscription") {
+        const account = previewOfficialAccounts.find((item) => item.id === args.accountId);
+        if (!account || account.invalid) return { status: "failed", message: "官方账号不可用" };
+        const days = account.isDefault ? 24 : 5;
+        return { status: "ok", subscriptionExpiresAt: Math.floor(Date.now() / 1000) + days * 86400 };
+      }
       if (command === "query_official_account_usage") {
         const fetchedAt = Math.floor(Date.now() / 1000);
         const accountId = String(args.accountId || "default");

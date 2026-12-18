@@ -264,6 +264,187 @@ test("deactivating a retained account page stops queued usage requests and reope
   await flush();
 });
 
+test("账号面板按本地时间显示套餐到期日，重新打开复用结果，手动刷新重新查询", async context => {
+  const { h, calls } = await accountPanelHarness(context, ["personal"]);
+  const open = async (planType, authGeneration = 1) => {
+    h.props.active = false;
+    h.render();
+    h.props.active = true;
+    h.render();
+    assert.equal(calls.at(-1).command, "query_official_account_usage");
+    calls.at(-1).resolve({ status: "ok", planType, authGeneration });
+    await flush(); h.render();
+  };
+  await open("plus");
+  assert.match(h.text, /正在查询到期时间/);
+  assert.equal(calls[1].command, "query_official_account_subscription");
+  assert.equal(calls[1].args.accountId, "personal");
+  const expiresAt = new Date(2099, 0, 3, 5, 7).getTime() / 1000;
+  calls[1].resolve({ subscriptionExpiresAt: expiresAt });
+  await flush(); h.render();
+  assert.match(h.text, /套餐到期 2099-01-03 05:07/);
+
+  await open("plus");
+  assert.equal(calls.length, 3);
+  assert.match(h.text, /套餐到期 2099-01-03 05:07/);
+  elementProps(h.find(props => props["aria-label"] === "刷新额度")[0]).onClick();
+  assert.equal(calls[3].args.forceRefresh, true);
+  calls[3].resolve({ status: "ok", planType: "plus", authGeneration: 1 });
+  await flush(); h.render();
+  assert.equal(calls[4].command, "query_official_account_subscription");
+  calls[4].resolve({ subscriptionExpiresAt: null });
+  await flush(); h.render();
+  assert.match(h.text, /官方未提供到期时间/);
+  assert.doesNotMatch(h.text, /2099-/);
+
+  await open("plus", 2);
+  assert.equal(calls.at(-1).command, "query_official_account_subscription");
+  calls.at(-1).resolve({ subscriptionExpiresAt: expiresAt });
+  await flush(); h.render();
+  await open("free", 2);
+  assert.equal(calls.at(-1).command, "query_official_account_usage");
+  assert.doesNotMatch(h.text, /2099-|正在查询到期时间/);
+});
+
+test("订阅查询失败保留额度，切走后停止排队的订阅查询", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const { h, calls } = await accountPanelHarness(context, ["one", "two", "three"]);
+  const usage = { status: "ok", planType: "pro", primary: { windowMinutes: 300, usedPercent: 12 } };
+  h.props.active = true; h.render();
+  calls[0].resolve(usage);
+  await flush(); h.render();
+  assert.equal(calls[1].command, "query_official_account_subscription");
+  context.mock.timers.tick(200);
+  await flush();
+  assert.equal(calls[2].args.accountId, "two", "等待订阅期间仍可查询其他账号的额度");
+  calls[2].resolve(usage);
+  await flush(); h.render();
+  calls[1].reject(new Error("官方订阅接口返回 403"));
+  await flush(); h.render();
+  assert.match(h.text, /到期时间查询失败/);
+  assert.equal(h.find(props => props.snapshot?.primary?.usedPercent === 12).length, 2);
+  assert.equal(calls[3].command, "query_official_account_subscription");
+  assert.equal(calls[3].args.accountId, "two");
+  context.mock.timers.tick(200);
+  await flush();
+  calls[4].resolve(usage);
+  await flush(); h.render();
+  h.props.active = false; h.render();
+  calls[3].resolve({ subscriptionExpiresAt: new Date(2099, 0, 3, 5, 7).getTime() / 1000 });
+  await flush(); h.render();
+  assert.equal(calls.length, 5, "不再查询第三个账号的订阅");
+  assert.doesNotMatch(h.text, /2099-/);
+});
+
+test("订阅失败后一分钟内只刷新额度，更换凭据后立即重查订阅", async context => {
+  context.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const { h, calls } = await accountPanelHarness(context);
+  const reopen = async (authGeneration = 1) => {
+    h.props.active = false; h.render();
+    h.props.active = true; h.render();
+    assert.equal(calls.at(-1).command, "query_official_account_usage");
+    calls.at(-1).resolve({ status: "ok", planType: "plus", authGeneration });
+    await flush(); h.render();
+  };
+  await reopen();
+  calls[1].reject(new Error("官方订阅接口返回 403"));
+  await flush(); h.render();
+  context.mock.timers.tick(59_999);
+  await reopen();
+  assert.equal(calls.length, 3);
+  assert.match(h.text, /到期时间查询失败/);
+  elementProps(h.find(props => props["aria-label"] === "刷新额度")[0]).onClick();
+  assert.equal(calls[3].args.forceRefresh, true);
+  calls[3].resolve({ status: "ok", planType: "plus", authGeneration: 1 });
+  await flush(); h.render();
+  assert.equal(calls.length, 4);
+  context.mock.timers.tick(1);
+  await reopen();
+  assert.equal(calls[5].command, "query_official_account_subscription");
+  calls[5].reject(new Error("官方订阅接口返回 403"));
+  await flush();
+  await reopen(2);
+  assert.equal(calls[7].command, "query_official_account_subscription");
+  calls[7].resolve({ subscriptionExpiresAt: null });
+  await flush(); h.render();
+  assert.match(h.text, /官方未提供到期时间/);
+});
+
+test("排队中的账号可手动刷新，轮到原任务时不重复查询", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const { h, calls } = await accountPanelHarness(context, ["one", "two"]);
+  const usage = { status: "ok", planType: "plus", authGeneration: 1 };
+  h.props.active = true; h.render();
+  calls[0].resolve(usage);
+  await flush();
+  context.mock.timers.tick(200);
+  await flush();
+  calls[2].resolve(usage);
+  await flush(); h.render();
+  const buttons = h.find(props => props.className === "official-account-usage-refresh-btn").map(elementProps);
+  assert.equal(buttons[0].disabled, true);
+  assert.equal(buttons[1].disabled, false);
+  buttons[1].onClick();
+  assert.deepEqual(calls[3].args, { accountId: "two", forceRefresh: true });
+  calls[3].resolve(usage);
+  await flush(); h.render();
+  assert.equal(calls[4].command, "query_official_account_subscription");
+  assert.equal(calls[4].args.accountId, "two");
+  calls[4].resolve({ subscriptionExpiresAt: null });
+  await flush(); h.render();
+  calls[1].resolve({ subscriptionExpiresAt: null });
+  await flush(); h.render();
+  assert.equal(calls.length, 5);
+  assert.equal(h.find(props => props["aria-label"] === "刷新额度" && !props.disabled).length, 2);
+});
+
+test("重新打开面板时自动订阅队列不等待上次的慢请求", async context => {
+  const { h, calls } = await accountPanelHarness(context);
+  for (let i = 0; i < 2; i++) {
+    h.props.active = true; h.render();
+    calls.at(-1).resolve({ status: "ok", planType: "plus" });
+    await flush(); h.render();
+    assert.equal(calls.at(-1).command, "query_official_account_subscription");
+    if (i === 0) { h.props.active = false; h.render(); }
+  }
+  calls[3].resolve({ subscriptionExpiresAt: null });
+  await flush();
+  calls[1].reject(new Error("上次请求超时"));
+  await flush(); h.render();
+  assert.match(h.text, /官方未提供到期时间/);
+  assert.equal(h.find(props => props["aria-label"] === "刷新额度" && !props.disabled).length, 1);
+});
+
+test("手动刷新后切走，旧请求不能覆盖重新打开后查到的订阅或缓存", async context => {
+  const { h, calls } = await accountPanelHarness(context);
+  const usage = { status: "ok", planType: "plus", authGeneration: 1 };
+  const reopen = async () => {
+    h.props.active = false; h.render();
+    h.props.active = true; h.render();
+    calls.at(-1).resolve(usage);
+    await flush(); h.render();
+  };
+  await reopen();
+  calls.at(-1).resolve({ subscriptionExpiresAt: null });
+  await flush(); h.render();
+  elementProps(h.find(props => props["aria-label"] === "刷新额度")[0]).onClick();
+  calls.at(-1).resolve(usage);
+  await flush(); h.render();
+  const old = calls.at(-1);
+  assert.equal(old.command, "query_official_account_subscription");
+  await reopen();
+  assert.notEqual(calls.at(-1), old);
+  assert.equal(calls.at(-1).command, "query_official_account_subscription");
+  calls.at(-1).resolve({ subscriptionExpiresAt: new Date(2099, 0, 3, 5, 7).getTime() / 1000 });
+  await flush(); h.render();
+  old.resolve({ subscriptionExpiresAt: null });
+  await flush(); h.render();
+  assert.match(h.text, /套餐到期 2099-/);
+  await reopen();
+  assert.equal(calls.at(-1).command, "query_official_account_usage");
+  assert.match(h.text, /套餐到期 2099-/);
+});
+
 for (const completion of ["resolve", "reject"]) {
   test(`account mutation supersedes an earlier route refresh ${completion}`, async context => {
     const { h, calls, changed, remembered, invalidateUsage } = await accountPanelHarness(context);

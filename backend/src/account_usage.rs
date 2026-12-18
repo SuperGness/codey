@@ -9,9 +9,12 @@ use base64::{
     Engine as _,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
-use reqwest::{Client, StatusCode, header::ACCEPT};
+use reqwest::{Client, RequestBuilder, StatusCode, header::ACCEPT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+mod subscription;
+pub(crate) use subscription::query_subscription_expiry;
 
 static LAST_GOOD_USAGE_ENDPOINT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -720,6 +723,14 @@ fn account_usage_failure_backoff(consecutive_failures: u32) -> Duration {
     Duration::from_secs(seconds)
 }
 
+fn official_account_request(request: RequestBuilder, token: &str) -> RequestBuilder {
+    request
+        .timeout(Duration::from_secs(8))
+        .header(ACCEPT, "application/json")
+        .header("user-agent", "codex_cli_rs")
+        .bearer_auth(token)
+}
+
 pub async fn fetch_official_account_usage(
     client: &Client,
     auth_path: &Path,
@@ -736,12 +747,7 @@ pub async fn fetch_official_account_usage(
     for offset in 0..USAGE_ENDPOINTS.len() {
         let index = (start + offset) % USAGE_ENDPOINTS.len();
         let endpoint = USAGE_ENDPOINTS[index];
-        let mut request = client
-            .get(endpoint)
-            .timeout(Duration::from_secs(8))
-            .header(ACCEPT, "application/json")
-            .header("user-agent", "codex_cli_rs")
-            .bearer_auth(&auth.access_token);
+        let mut request = official_account_request(client.get(endpoint), &auth.access_token);
         if let Some(account_id) = auth.account_id.as_deref() {
             request = request.header("chatgpt-account-id", account_id);
         }
@@ -796,12 +802,7 @@ async fn fetch_reset_credits_expiry(
 ) -> Option<u64> {
     let base = USAGE_ENDPOINTS[usage_endpoint_index].rsplit_once('/')?.0;
     let endpoint = format!("{base}/rate-limit-reset-credits");
-    let mut request = client
-        .get(&endpoint)
-        .timeout(Duration::from_secs(8))
-        .header(ACCEPT, "application/json")
-        .header("user-agent", "codex_cli_rs")
-        .bearer_auth(&auth.access_token);
+    let mut request = official_account_request(client.get(&endpoint), &auth.access_token);
     if let Some(account_id) = auth.account_id.as_deref() {
         request = request.header("chatgpt-account-id", account_id);
     }
@@ -1154,7 +1155,7 @@ mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
 
-    fn unsigned_jwt(payload: Value) -> String {
+    pub(super) fn unsigned_jwt(payload: Value) -> String {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
         format!("{header}.{payload}.signature")

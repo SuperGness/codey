@@ -38,6 +38,10 @@ pub(super) async fn invoke(
             }
             (Err(error), _) | (_, Err(error)) => Err(error),
         },
+        "query_official_account_subscription" => {
+            let account_id = string_argument(args, "accountId")?;
+            query_official_account_subscription(state, account_id).await
+        }
         "store_official_account_usage" => match (
             argument::<u64>(args, "authGeneration"),
             argument::<crate::account_usage::AccountUsageSnapshot>(args, "snapshot"),
@@ -110,6 +114,28 @@ pub(super) async fn invoke(
         },
         _ => Err(format!("未知 Codey API 命令：{command}")),
     }
+}
+
+// 账号面板先查额度，凭据已在该流程同步或刷新。订阅查询只读，不因订阅接口
+// 拒绝访问而标记账号失效，也不占用页头共用的额度缓存锁。
+async fn query_official_account_subscription(
+    state: &Arc<AppState>,
+    account_id: String,
+) -> Result<Value, String> {
+    let store = state.official_accounts();
+    let record = tokio::task::spawn_blocking(move || store.get(&account_id))
+        .await
+        .map_err(|error| format!("读取官方账号任务异常退出：{error}"))?
+        .map_err(|error| error.to_string())?
+        .ok_or("找不到要查询的官方账号")?;
+    if let Some(reason) = record.invalid_reason() {
+        return Err(reason.to_string());
+    }
+    let proxy = super::official_account_usage_proxy(state, &record.id).await;
+    let expires_at = crate::account_usage::query_subscription_expiry(&record, proxy.as_deref())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "status": "ok", "subscriptionExpiresAt": expires_at }))
 }
 
 fn accounts_payload(store: &OfficialAccountStore) -> Result<Value, String> {

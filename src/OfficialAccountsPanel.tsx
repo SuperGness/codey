@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { IconAlertCircle, IconBrandOpenai, IconClipboard, IconClock, IconDownload, IconFolderOpen, IconLogin2 as IconLogin, IconPlus, IconRefresh, IconSparkles, IconTrash } from "@tabler/icons-react";
+import { IconAlertCircle, IconBrandOpenai, IconClipboard, IconClock, IconDownload, IconFolderOpen, IconLoader2, IconLogin2 as IconLogin, IconPlus, IconRefresh, IconSparkles, IconTrash, IconUserCheck } from "@tabler/icons-react";
 
 import { invoke } from "./api";
 import { errorText } from "./appUtils";
@@ -10,10 +10,15 @@ import { downloadResource } from "./features/codex-extensions/download";
 import { maskEmail } from "./sensitiveText";
 import type { Confirmation, OfficialAccount, OfficialAccountsResult } from "./App.types";
 
+type Subscription = { subscriptionExpiresAt: number | null; error?: string };
+type SubscriptionCacheEntry = { key: string; until: number; result: Subscription };
+
 type AccountUsageSnapshot = {
   status: string; message?: string; reason?: string; fetchedAt?: number; stale?: boolean;
   // 官方额度接口随额度一起返回的当前套餐，比账号记录里添加账号时的快照新。
   planType?: string;
+  authGeneration?: number;
+  subscription?: Subscription | "loading";
   primary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
   secondary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
 };
@@ -27,7 +32,17 @@ type OfficialAccountCredentialExport = {
 
 // 账号较多时连续额度查询容易触发官方风控，逐条读取之间留出间隔。
 const USAGE_QUERY_STAGGER_MS = 200;
+const SUBSCRIPTION_CACHE_MS = 15 * 60_000;
+const SUBSCRIPTION_RETRY_MS = 60_000;
 const MANUAL_CREDENTIAL_MAX_BYTES = 64 * 1024;
+
+function createUsageSession() {
+  return {
+    cancelled: false,
+    subscriptionQueue: Promise.resolve(),
+    requests: new Map<string, number>(),
+  };
+}
 
 function normalizePlan(plan?: string) {
   const value = plan?.trim().toLowerCase() || "";
@@ -57,6 +72,16 @@ function planTagClass(plan?: string) {
   if (p === "promax") return "official-account-plan-badge is-pro is-pro-500";
   if (p === "team" || p === "business" || p === "enterprise") return "official-account-plan-badge is-team";
   return "official-account-plan-badge is-default";
+}
+
+function formatSubscriptionExpiry(subscription: Subscription | "loading") {
+  if (subscription === "loading") return "正在查询到期时间…";
+  if (subscription.error) return "到期时间查询失败";
+  if (subscription.subscriptionExpiresAt === null) return "官方未提供到期时间";
+  const date = new Date(subscription.subscriptionExpiresAt * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  return `套餐到期 ${day} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function formatSpecificResetTime(resetsAt?: number): { full: string; short: string; exact: string; relative: string } | null {
@@ -130,6 +155,67 @@ function invalidUsageSnapshot(account: OfficialAccount): AccountUsageSnapshot {
   };
 }
 
+type UsageWindow = NonNullable<AccountUsageSnapshot["primary"]>;
+
+// 短时窗口固定在左栏、长周期窗口固定在右栏，多个账号的同类额度上下对齐。
+function usageSlots(snapshot: AccountUsageSnapshot): [UsageWindow | null, UsageWindow | null] {
+  const windows = [snapshot.primary, snapshot.secondary]
+    .filter((window): window is UsageWindow => Boolean(window))
+    .sort((left, right) => left.windowMinutes - right.windowMinutes);
+  if (windows.length !== 1) return [windows[0] ?? null, windows[1] ?? null];
+  return windows[0].windowMinutes < 1440 ? [windows[0], null] : [null, windows[0]];
+}
+
+function UsageMeter({ window }: { window: UsageWindow }) {
+  const usedPercent = Math.round(window.usedPercent);
+  const remainingPercent = Math.max(0, Math.min(100, 100 - usedPercent));
+  const resetInfo = formatSpecificResetTime(window.resetsAt);
+  const label = windowLabel(window.windowMinutes);
+  const toneClass = remainingPercent <= 10 ? "is-danger" : remainingPercent <= 30 ? "is-warning" : "is-normal";
+  const title = window.resetsAt
+    ? `重置时间：${new Date(window.resetsAt * 1000).toLocaleString("zh-CN")}（已消耗 ${usedPercent}%，剩余 ${remainingPercent}%）`
+    : `已消耗 ${usedPercent}%，剩余 ${remainingPercent}%`;
+  const resetLabel = resetInfo
+    ? resetInfo.relative
+      ? resetInfo.relative.endsWith("重置") ? resetInfo.relative : `${resetInfo.relative}重置`
+      : resetInfo.short
+    : null;
+  return (
+    <div className={`official-account-meter ${toneClass}`} title={title}>
+      <div className="official-account-meter-head">
+        <span className="official-account-meter-label">{label}</span>
+        <span className="official-account-meter-value">
+          <small>剩余</small>
+          {remainingPercent}%
+        </span>
+      </div>
+      <div
+        className="official-account-meter-track"
+        role="meter"
+        aria-label={`${label}剩余额度`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={remainingPercent}
+      >
+        <div className="official-account-meter-fill" style={{ width: `${remainingPercent}%` }} />
+      </div>
+      <div className="official-account-meter-foot">
+        {resetLabel ? (
+          <>
+            <span className="official-account-meter-reset">
+              <IconClock size={11} aria-hidden="true" />
+              <span>{resetLabel}</span>
+            </span>
+            {resetInfo?.relative && <span className="official-account-meter-time">{resetInfo.exact}</span>}
+          </>
+        ) : (
+          <span className="official-account-meter-time">暂无重置信息</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function UsageLine({
   snapshot,
   onRetry,
@@ -137,10 +223,24 @@ function UsageLine({
   snapshot: AccountUsageSnapshot | null;
   onRetry?: () => void;
 }) {
-  if (!snapshot) return <small className="official-account-usage">正在读取额度…</small>;
+  if (!snapshot) {
+    return (
+      <div className="official-account-usage-grid" role="status">
+        <span className="sr-only">正在读取额度…</span>
+        {[0, 1].map((index) => (
+          <div key={index} className="official-account-meter is-skeleton" aria-hidden="true">
+            <span className="official-account-skeleton-line" />
+            <div className="official-account-meter-track" />
+            <span className="official-account-skeleton-line is-short" />
+          </div>
+        ))}
+      </div>
+    );
+  }
   if (snapshot.status !== "ok") {
     return (
       <small className="official-account-usage is-muted">
+        <IconAlertCircle size={12} className="official-account-usage-error-icon" aria-hidden="true" />
         <span>{snapshot.message || "额度暂不可用"}</span>
         {onRetry ? (
           <button
@@ -157,64 +257,16 @@ function UsageLine({
       </small>
     );
   }
-  const windows = [snapshot.primary, snapshot.secondary].filter(
-    (window): window is NonNullable<typeof window> => Boolean(window),
-  );
-  if (windows.length === 0) return <small className="official-account-usage is-muted">官方未返回额度窗口</small>;
+  const slots = usageSlots(snapshot);
+  if (!slots[0] && !slots[1]) return <small className="official-account-usage is-muted">官方未返回额度窗口</small>;
   return (
-    <div className="official-account-usage-grid">
-      {windows.map((window, index) => {
-        const remainingPercent = Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
-        const resetInfo = formatSpecificResetTime(window.resetsAt);
-        const toneClass =
-          remainingPercent <= 10
-            ? "is-danger"
-            : remainingPercent <= 30
-              ? "is-warning"
-              : "is-normal";
-        const fullTimeTitle = window.resetsAt
-          ? `重置时间：${new Date(window.resetsAt * 1000).toLocaleString("zh-CN")}（已消耗 ${Math.round(window.usedPercent)}%，剩余 ${remainingPercent}%）`
-          : `已消耗 ${Math.round(window.usedPercent)}%，剩余 ${remainingPercent}%`;
-        const resetLabel = resetInfo
-          ? resetInfo.relative
-            ? resetInfo.relative.endsWith("重置")
-              ? resetInfo.relative
-              : `${resetInfo.relative}重置`
-            : resetInfo.short
-          : null;
-        return (
-          <div
-            key={`${window.windowMinutes}-${index}`}
-            className="official-account-usage-cell"
-            title={fullTimeTitle}
-          >
-            <div className="official-account-usage-cell-head">
-              <span className="official-account-usage-window">{windowLabel(window.windowMinutes)}</span>
-              <span className={`official-account-usage-percent ${toneClass}`}>剩余 {remainingPercent}%</span>
-            </div>
-            <div className="official-account-progress-track" aria-hidden="true">
-              <div
-                className={`official-account-progress-fill ${toneClass}`}
-                style={{ width: `${remainingPercent}%` }}
-              />
-            </div>
-            <div className="official-account-usage-cell-foot">
-              {resetLabel ? (
-                <>
-                  <span className="official-account-usage-reset">
-                    <IconClock size={11} className="official-account-usage-clock" aria-hidden="true" />
-                    <span>{resetLabel}</span>
-                  </span>
-                  {resetInfo?.relative && <span className="official-account-usage-reset-time">{resetInfo.exact}</span>}
-                </>
-              ) : (
-                <span className="official-account-usage-reset-none">暂无重置信息</span>
-              )}
-            </div>
-          </div>
-        );
-      })}
-      {snapshot.stale ? <span className="official-account-usage-stale">上次成功数据</span> : null}
+    <div className={`official-account-usage-grid${snapshot.stale ? " is-stale" : ""}`}>
+      {slots.map((window, index) =>
+        window
+          ? <UsageMeter key={`${window.windowMinutes}-${index}`} window={window} />
+          : <div key={`empty-${index}`} className="official-account-meter is-empty" aria-hidden="true" />,
+      )}
+      {snapshot.stale ? <span className="official-account-usage-stale">额度刷新失败，显示上次成功数据</span> : null}
     </div>
   );
 }
@@ -250,7 +302,9 @@ function OfficialAccountsPanelComponent({
   const [pending, setPending] = useState<string | null>(null);
   const [confirmAccount, setConfirmAccount] = useState<OfficialAccount | null>(null);
   const [usages, setUsages] = useState<Record<string, AccountUsageSnapshot | null>>({});
-  const [usagePending, setUsagePending] = useState<Record<string, number>>({});
+  const [usagePending, setUsagePending] = useState<Record<string, boolean>>({});
+  const usageSession = useRef(createUsageSession());
+  const subscriptions = useRef(new Map<string, SubscriptionCacheEntry>());
   const [login, setLogin] = useState<LoginStart | null>(null);
   const [loginError, setLoginError] = useState("");
   const [copied, setCopied] = useState(false);
@@ -265,8 +319,6 @@ function OfficialAccountsPanelComponent({
   const [siwcCopied, setSiwcCopied] = useState(false);
   const [confirmSiwcAccount, setConfirmSiwcAccount] = useState<OfficialAccount | null>(null);
   const [confirmDefaultAccount, setConfirmDefaultAccount] = useState<OfficialAccount | null>(null);
-  const [switchTipTarget, setSwitchTipTarget] = useState<string | null>(null);
-  const [switchTipOpen, setSwitchTipOpen] = useState<string | null>(null);
   const loginRef = useRef<LoginStart | null>(null);
   loginRef.current = login;
   const siwcLoginRef = useRef<(LoginStart & { accountId: string }) | null>(null);
@@ -277,53 +329,95 @@ function OfficialAccountsPanelComponent({
   const accountsRef = useRef<OfficialAccount[]>([]);
   accountsRef.current = accounts ?? [];
 
-  const refreshUsage = useCallback(async (accountId: string, force: boolean, isCancelled: () => boolean = () => false) => {
-    if (isCancelled()) return;
-    setUsagePending((current) => ({ ...current, [accountId]: (current[accountId] ?? 0) + 1 }));
+  const refreshUsage = useCallback(async (accountId: string, force: boolean) => {
+    const session = usageSession.current;
+    const previous = session.requests.get(accountId) ?? 0;
+    if (session.cancelled || (!force && previous > 0)) return;
+    // 手动刷新取代同一账号尚未开始的自动查询，旧结果也不能写回缓存。
+    const request = previous + 1;
+    session.requests.set(accountId, request);
+    const isCurrent = () => !session.cancelled && session.requests.get(accountId) === request;
+    const setLoading = (loading: boolean) => {
+      if (isCurrent()) setUsagePending((current) => ({ ...current, [accountId]: loading }));
+    };
+    setLoading(true);
     setUsages((current) => ({ ...current, [accountId]: current[accountId] ?? null }));
     try {
-      const snapshot = await invoke<AccountUsageSnapshot>("query_official_account_usage", {
+      const usage = await invoke<AccountUsageSnapshot>("query_official_account_usage", {
         accountId,
         forceRefresh: force,
       });
-      if (isCancelled()) return;
+      if (!isCurrent()) return;
+      const known = accountsRef.current.find((account) => account.id === accountId);
+      const plan = normalizePlan(usage.planType || known?.planType);
+      const canQuery = known && !known.invalid && !usage.reason && plan !== "free";
+      const key = `${known?.addedAt}:${usage.authGeneration}:${plan}`;
+      const cached = subscriptions.current.get(accountId);
+      const snapshot = { ...usage };
+      // 手动刷新可跳过成功缓存，失败后仍需等待短暂的重试间隔。
+      if (canQuery && cached?.key === key && cached.until > Date.now() && (!force || cached.result.error)) {
+        snapshot.subscription = cached.result;
+      } else {
+        subscriptions.current.delete(accountId);
+        if (canQuery && (force || (usage.status === "ok" && !usage.stale))) {
+          snapshot.subscription = "loading";
+        }
+      }
       setUsages((current) => ({ ...current, [accountId]: snapshot }));
       // 后端确认账号失效后重算线路：卡片随即标红、隐藏切换默认入口，失效
       // 账号的线路同时从列表里移除。只在状态发生变化时重算一次，已标记失效的
       // 账号再次返回失效原因不会重复触发。
-      const known = accountsRef.current.find((account) => account.id === accountId);
       const becameInvalid =
         snapshot.reason === "official_account_invalid" && !known?.invalid;
       const recovered = Boolean(known?.invalid) && snapshot.status === "ok";
       if (becameInvalid || recovered) {
         void refreshRoutes();
       }
+      if (snapshot.subscription !== "loading") return;
+
+      // 等待其他账号的订阅时仍可手动刷新，只在当前账号实际查询时禁用按钮。
+      const querySubscription = async () => {
+        if (!isCurrent()) return;
+        if (!force) setLoading(true);
+        let result: Subscription;
+        try {
+          result = await invoke<Subscription>("query_official_account_subscription", { accountId });
+        } catch (error) {
+          result = { subscriptionExpiresAt: null, error: errorText(error) };
+        }
+        if (!isCurrent()) return;
+        if (!force) setLoading(false);
+        const expiresAt = result.subscriptionExpiresAt;
+        const until = Date.now() + (result.error ? SUBSCRIPTION_RETRY_MS : SUBSCRIPTION_CACHE_MS);
+        subscriptions.current.set(accountId, {
+          key, result, until: expiresAt === null ? until : Math.min(until, expiresAt * 1000),
+        });
+        setUsages((current) => ({ ...current, [accountId]: { ...snapshot, subscription: result } }));
+      };
+      if (force) await querySubscription();
+      else session.subscriptionQueue = session.subscriptionQueue.then(querySubscription);
     } catch (error) {
-      if (isCancelled()) return;
+      if (!isCurrent()) return;
       setUsages((current) => ({ ...current, [accountId]: { status: "error", message: errorText(error) } }));
     } finally {
-      if (!isCancelled()) {
-        setUsagePending((current) => ({ ...current, [accountId]: Math.max(0, (current[accountId] ?? 0) - 1) }));
-      }
+      setLoading(false);
     }
   }, [refreshRoutes]);
 
-  // 官方额度和套餐只在「线路与模型」菜单打开期间获取：每次打开都按当前账号
-  // 列表重取一遍（后端 60 秒缓存之外的请求会真的打到官方），菜单关闭后不再
-  // 后台轮询，账号卡片里的套餐也只在打开菜单时更新。查询跟随账号 id 与失效
-  // 状态，检测到失效后重读列表不会重启整轮查询。
+  // 只在账号面板打开时按序查询，切走或替换账号时取消旧列表的后续查询。
   const accountListKey =
-    accounts?.map((account) => `${account.id}:${account.invalid ? 1 : 0}`).join("\n") ?? "";
+    accounts?.map((account) => `${account.id}:${account.addedAt}:${account.invalid ? 1 : 0}`).join("\n") ?? "";
   useEffect(() => {
     if (!active) return;
     const list = accountsRef.current;
     if (list.length === 0) return;
-    let cancelled = false;
+    const session = createUsageSession();
+    usageSession.current = session;
     void (async () => {
-      // 逐个账号顺序读取额度，并在两次请求之间留出间隔，避免同时向官方接口发起多个请求。
+      // 额度和订阅各自串行、两队列可并行，慢订阅不会延误其他账号的额度。
       let queried = 0;
       for (const account of list) {
-        if (cancelled) return;
+        if (session.cancelled) return;
         if (account.invalid) {
           // 失效账号不再查询额度，卡片直接显示本地失效原因。
           setUsages((current) => ({ ...current, [account.id]: invalidUsageSnapshot(account) }));
@@ -331,14 +425,14 @@ function OfficialAccountsPanelComponent({
         }
         if (queried > 0) {
           await new Promise((resolve) => setTimeout(resolve, USAGE_QUERY_STAGGER_MS));
-          if (cancelled) return;
+          if (session.cancelled) return;
         }
         queried += 1;
-        await refreshUsage(account.id, false, () => cancelled);
+        await refreshUsage(account.id, false);
       }
     })();
     return () => {
-      cancelled = true;
+      session.cancelled = true;
       setUsagePending({});
     };
   }, [active, accountListKey, refreshUsage]);
@@ -683,33 +777,15 @@ function OfficialAccountsPanelComponent({
     const timer = window.setTimeout(() => setSiwcCopied(false), 2000);
     return () => window.clearTimeout(timer);
   }, [siwcCopied]);
-  useEffect(() => {
-    if (!active || disabled || !switchTipTarget) {
-      setSwitchTipOpen(null);
-      return;
-    }
-    const timer = window.setTimeout(() => setSwitchTipOpen(switchTipTarget), 400);
-    return () => window.clearTimeout(timer);
-  }, [active, disabled, switchTipTarget]);
 
   return (
     <div className="official-accounts-panel" aria-label="官方账号">
       <div className="official-accounts-header">
-        <div className="official-accounts-title-group">
-          <div className="official-accounts-avatar-pill" aria-hidden="true">
-            <IconBrandOpenai size={15} />
-          </div>
-          <div className="official-accounts-heading-text">
-            <div className="official-accounts-title-row">
-              <span className="official-accounts-title">官方账号</span>
-              {accounts && accounts.length > 0 && (
-                <Badge variant="secondary">{accounts.length} 个账号</Badge>
-              )}
-            </div>
-            <small className="official-accounts-subtitle">
-              管理 ChatGPT 官方账号身份与使用额度
-            </small>
-          </div>
+        <div className="official-accounts-heading-text">
+          <span className="official-accounts-title">官方账号</span>
+          <small className="official-accounts-subtitle">
+            管理 ChatGPT 账号，查看使用额度和套餐到期时间
+          </small>
         </div>
         <div className="official-accounts-actions">
           <Tooltip content="把 Codex 里已登录的 ChatGPT 账号加入列表">
@@ -736,7 +812,10 @@ function OfficialAccountsPanelComponent({
         <small className="official-accounts-empty" role="status">正在读取官方账号…</small>
       )}
       {accounts && accounts.length === 0 && !loadError && (
-        <small className="official-accounts-empty">尚未添加官方账号。添加后每个账号都会成为一条官方线路，设为默认只决定 Codex 的登录身份和页头额度来源。</small>
+        <div className="official-accounts-empty">
+          <strong>尚未添加官方账号</strong>
+          <span>添加后每个账号都会成为一条官方线路，设为默认只决定 Codex 的登录身份和页头额度来源。</span>
+        </div>
       )}
 
       {accounts && accounts.length > 0 && (
@@ -748,8 +827,9 @@ function OfficialAccountsPanelComponent({
             const snapshotPlan = usages[account.id]?.status === "ok" ? usages[account.id]?.planType : undefined;
             const planType = snapshotPlan || account.planType;
             const plan = formatPlan(planType);
-            const usageLoading = Boolean(usagePending[account.id]);
             const usageSnapshot = usages[account.id] ?? null;
+            const subscription = usageSnapshot?.subscription;
+            const usageLoading = Boolean(usagePending[account.id]);
             const siwcStatus = account.siwcStatus ?? "none";
             const siwcBusy = pending === `siwc:${account.id}` || pending === `siwc-remove:${account.id}`;
             // 后端标记失效或额度查询刚发现凭据被拒时，额度行换成失效交互。
@@ -768,132 +848,88 @@ function OfficialAccountsPanelComponent({
                 : siwcStatus === "invalid"
                   ? `${account.siwcInvalidReason || "官方直连授权已失效"}，点击重新授权`
                   : "通过 Sign in with ChatGPT 二次授权，对话走 OpenAI 官方通道；额度查询等继续使用现有登录";
+            const initial = (label.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
             return (
-              <Tooltip
-                key={account.id}
-                asChild
-                content={switchable ? "点击切换为默认账号" : undefined}
-                open={active && !disabled && switchTipOpen === account.id}
-                onOpenChange={(open) => {
-                  if (!open) {
-                    setSwitchTipTarget((current) => current === account.id ? null : current);
-                    setSwitchTipOpen((current) => current === account.id ? null : current);
-                  }
-                }}
-              >
               <li
+                key={account.id}
                 className={`official-account-item${account.isDefault ? " is-default" : ""}${account.invalid ? " is-invalid" : ""}${switchable ? " is-switchable" : ""}`}
-                {...(switchable
-                  ? {
-                      role: "button",
-                      tabIndex: 0,
-                      "aria-label": `将 ${label} 设为默认官方账号`,
-                      onPointerOverCapture: (event: React.PointerEvent) => {
-                        if (event.pointerType === "touch") return;
-                        const target = event.target as HTMLElement;
-                        const nestedTrigger = target.closest("[data-slot='tooltip-trigger']");
-                        const overControl = target.closest("button, a, input, textarea") ||
-                          (nestedTrigger && nestedTrigger !== event.currentTarget);
-                        setSwitchTipTarget(overControl ? null : account.id);
-                        if (overControl) setSwitchTipOpen(null);
-                      },
-                      onPointerLeave: () => {
-                        setSwitchTipTarget(null);
-                        setSwitchTipOpen(null);
-                      },
-                      onFocusCapture: (event: React.FocusEvent) => {
-                        const target = event.target === event.currentTarget ? account.id : null;
-                        setSwitchTipTarget(target);
-                        setSwitchTipOpen(target);
-                      },
-                      onBlurCapture: (event: React.FocusEvent) => {
-                        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                          setSwitchTipTarget(null);
-                          setSwitchTipOpen(null);
-                        }
-                      },
-                      onClick: (event: React.MouseEvent) => {
-                        // li 自身也是 role=button，不能把卡片算进交互元素。
-                        if ((event.target as HTMLElement).closest("button, a, input, textarea")) return;
-                        // 拖选文本时的点击不弹确认窗。
-                        if (window.getSelection()?.toString()) return;
-                        setSwitchTipTarget(null);
-                        setSwitchTipOpen(null);
-                        askSetDefault(account);
-                      },
-                      onKeyDown: (event: React.KeyboardEvent) => {
-                        if (event.target !== event.currentTarget) return;
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          setSwitchTipTarget(null);
-                          setSwitchTipOpen(null);
-                          askSetDefault(account);
-                        }
-                      },
-                    }
-                  : {})}
+                onClick={switchable ? (event) => {
+                  if ((event.target as HTMLElement).closest("button, a, input, textarea")) return;
+                  // 拖选文本时的点击不弹确认窗。
+                  if (window.getSelection()?.toString()) return;
+                  askSetDefault(account);
+                } : undefined}
               >
-                <div className="official-account-item-top">
-                  <div className="official-account-item-left">
-                    <div className="official-account-item-icon-pill" aria-hidden="true">
-                      <IconBrandOpenai size={16} className="official-account-avatar" />
+                <div className="official-account-identity">
+                  <span className="official-account-avatar" aria-hidden="true">{initial}</span>
+                  <div className="official-account-main">
+                    <div className="official-account-line">
+                      <strong title={label}>{label}</strong>
+                      {account.isDefault && (
+                        <span
+                          className={`official-account-default-corner${account.invalid ? " is-invalid" : officialAccountAvailable ? " is-ready" : " is-pending"}`}
+                          title={
+                            account.invalid
+                              ? "默认官方账号（凭据已失效）"
+                              : officialAccountAvailable
+                                ? "默认官方账号，Codex 以此账号登录"
+                                : "默认官方账号，Codex 重启后生效"
+                          }
+                        >
+                          默认
+                        </span>
+                      )}
                     </div>
-                    <div className="official-account-main">
-                      <div className="official-account-line">
-                        <strong title={label}>{label}</strong>
-                      </div>
-                      <div className="official-account-tags">
-                        {account.isDefault && (
-                          <span
-                            className={`official-account-default-corner${account.invalid ? " is-invalid" : officialAccountAvailable ? " is-ready" : " is-pending"}`}
-                            title={
-                              account.invalid
-                                ? "默认官方账号（凭据已失效）"
-                                : officialAccountAvailable
-                                  ? "默认官方账号，Codex 以此账号登录"
-                                  : "默认官方账号，Codex 重启后生效"
+                    <div className="official-account-tags">
+                      {plan && (
+                        <span className={planTagClass(planType)}>
+                          {isProPlan(planType) ? (
+                            <IconSparkles size={11} stroke={2.2} className="official-account-plan-icon" aria-hidden="true" />
+                          ) : null}
+                          <span>{plan}</span>
+                        </span>
+                      )}
+                      {account.invalid && (
+                        <Badge variant="destructive" title={account.invalidReason}>
+                          已失效
+                        </Badge>
+                      )}
+                      {!account.invalid && (
+                        <Tooltip content={siwcTip} asChild>
+                          <button
+                            type="button"
+                            className={`official-account-siwc-chip is-${siwcStatus}`}
+                            disabled={disabled || siwcBusy}
+                            aria-label={
+                              siwcStatus === "active"
+                                ? "停用官方直连"
+                                : siwcStatus === "invalid"
+                                  ? "重新授权官方直连"
+                                  : "启用官方直连"
+                            }
+                            onClick={() =>
+                              siwcStatus === "active" ? handleRemoveSiwc(account) : void startSiwc(account)
                             }
                           >
-                            默认
-                          </span>
-                        )}
-                        {plan && (
-                          <span className={planTagClass(planType)}>
-                            {isProPlan(planType) ? (
-                              <IconSparkles size={11} stroke={2.2} className="official-account-plan-icon" aria-hidden="true" />
-                            ) : null}
-                            <span>{plan}</span>
-                          </span>
-                        )}
-                        {account.invalid && (
-                          <Badge variant="destructive" title={account.invalidReason}>
-                            已失效
-                          </Badge>
-                        )}
-                        {!account.invalid && (
-                          <Tooltip content={siwcTip} asChild>
-                            <button
-                              type="button"
-                              className={`official-account-siwc-chip is-${siwcStatus}`}
-                              disabled={disabled || siwcBusy}
-                              aria-label={
-                                siwcStatus === "active"
-                                  ? "停用官方直连"
-                                  : siwcStatus === "invalid"
-                                    ? "重新授权官方直连"
-                                    : "启用官方直连"
-                              }
-                              onClick={() =>
-                                siwcStatus === "active" ? handleRemoveSiwc(account) : void startSiwc(account)
-                              }
-                            >
-                              <IconBrandOpenai size={11} className={siwcBusy ? "animate-spin" : undefined} aria-hidden="true" />
-                              <span>{siwcStatus === "invalid" ? "官方直连 · 已失效" : "官方直连"}</span>
-                            </button>
-                          </Tooltip>
-                        )}
-                      </div>
+                            {siwcBusy ? (
+                              <IconLoader2 size={11} className="animate-spin" aria-hidden="true" />
+                            ) : siwcStatus === "active" ? (
+                              <IconBrandOpenai size={11} aria-hidden="true" />
+                            ) : siwcStatus === "invalid" ? (
+                              <IconAlertCircle size={11} aria-hidden="true" />
+                            ) : (
+                              <IconPlus size={11} aria-hidden="true" />
+                            )}
+                            <span>{siwcStatus === "invalid" ? "直连已失效" : "官方直连"}</span>
+                          </button>
+                        </Tooltip>
+                      )}
                     </div>
+                    {!usageInvalid && subscription && (
+                      <small className="official-account-expiry" title={subscription === "loading" ? undefined : subscription.error}>
+                        {formatSubscriptionExpiry(subscription)}
+                      </small>
+                    )}
                   </div>
                 </div>
                 <div className="official-account-usage-container">
@@ -927,19 +963,35 @@ function OfficialAccountsPanelComponent({
                   ) : (
                     <UsageLine
                       snapshot={usageSnapshot}
-                      onRetry={() => void refreshUsage(account.id, true)}
+                      onRetry={usageLoading ? undefined : () => void refreshUsage(account.id, true)}
                     />
                   )}
                 </div>
                 <div className="official-account-controls">
+                  {switchable && (
+                    <Tooltip content="设为默认账号，Codex 将以此账号登录">
+                      <Button
+                        variant="link"
+                        size="icon-sm"
+                        className="official-account-set-default-btn"
+                        disabled={disabled}
+                        loading={pending === `default:${account.id}`}
+                        aria-label={`将 ${label} 设为默认官方账号`}
+                        onClick={() => askSetDefault(account)}
+                      >
+                        <IconUserCheck size={14} aria-hidden="true" />
+                      </Button>
+                    </Tooltip>
+                  )}
                   {!account.invalid && !usageInvalid && (
-                    <Tooltip content={usageLoading ? "正在刷新额度…" : "刷新额度"}>
+                    <Tooltip content={usageLoading ? "正在刷新额度和套餐…" : "刷新额度和套餐到期时间"}>
                       <Button
                         variant="link"
                         size="icon-sm"
                         className="official-account-usage-refresh-btn"
                         disabled={disabled || usageLoading}
                         aria-label={usageLoading ? "正在刷新额度" : "刷新额度"}
+                        aria-description="同时刷新套餐到期时间"
                         aria-busy={usageLoading}
                         onClick={() => void refreshUsage(account.id, true)}
                       >
@@ -981,7 +1033,6 @@ function OfficialAccountsPanelComponent({
                   </Button>
                 </div>
               </li>
-              </Tooltip>
             );
           })}
         </ul>
