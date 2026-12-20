@@ -1487,13 +1487,19 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
     delete globalThis.__codeyAppServices;
   }
 
-  // (g.4) Active ChatGPT conversation reactive mark-read guard (#66663)
-  const activeMarkReadUrl = "app://-/assets/async/282069.dc269f3623.js";
+  assert.deepEqual(logs, []);
+});
+
+test("rspack ChatGPT mark-read uses the module enum even when a component variable shadows it (#66663)", async () => {
+  const { logs, patch } = await installPatch();
+  const activeMarkReadUrl = "app://-/assets/async/602126.63e70a5bde.js";
   const activeMarkReadSource = [
     "function createMarkReadEffect(o,a,c,u,d,h,X){",
     'const PIN_ERR=Symbol("pin and history disagree");',
     "function check(t,e,q,z,w){let p=z.current_node??t(d.Od,e);if(z.async_status!==X.Y.UNREAD||z.history_revision!==w)return q;let k=t(d.r4,e);return[PIN_ERR,p,k]}",
     "return function mount(y,f,v){",
+    // 26.1215 的组件把未读状态模块的变量名复用于 effect 依赖数组。
+    "let X=[f,v,y];",
     "let marker={isTranscriptVisible:v,dismiss:()=>y.get(h.m)?.dismissCurrent()};",
     "if(!v)return()=>{};",
     'let e=y.watch(e=>{let{get:t}=e,n=!0===t(o.$O);if(d.q(y,f,n),!n)return;let r=!1;return y.watch(e=>{let{get:t}=e;if(r)return;let n=t(d.jS,f);null!=n&&"tpp"!==t(d.uh,f)&&null!=t(c.chatGptConversationQueryById$,n).data&&(r=!0,null==y.get(a.sx,f)&&u.L4(y,n).catch(()=>{r=!1}))})});',
@@ -1638,6 +1644,9 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   tppScope.set("asyncStatus", "tpp-1", "unread");
   await flushMicrotasks();
   assert.deepEqual(markReadCalls, ["tpp-1"], "unread tpp conversation clears unread status via convId");
+  tppScope.set("convQuery", "srv-tpp-1", { data: { async_status: XMod.Y.UNREAD } });
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, ["tpp-1", "tpp-1"], "server unread status also uses the module enum");
   unmountTpp();
 
   assert.deepEqual(logs, []);

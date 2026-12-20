@@ -85,7 +85,7 @@
   let openStateObserver = null;
   let ensureOpenStateObserver = null;
   let headerMountDirty = true;
-  let mountedButtonHost = null;
+  let mountedButton = null;
   const openWithinAttribute = "data-codey-open-within";
   const activeModalAttribute = "data-codey-active-modal";
   const openStateCssPatchedMarker = "--codey-css-open-state-has-patched";
@@ -150,6 +150,7 @@
       #${buttonId}[data-codey-sidebar-slot="true"]:hover { background: var(--color-background-secondary-ghost-hover, rgba(127, 127, 127, .14)); color: var(--color-text-emphasis, CanvasText); opacity: 1; }
       #${buttonId}[data-codey-sidebar-slot="true"]::after { top: 4px; right: 4px; }
       #${buttonId}:hover { background: rgba(127, 127, 127, .14); opacity: 1; }
+      #${buttonId}[data-codey-sidebar-slot="false"] { --codey-icon-size: 20px; position: fixed; top: calc(50% - 18px); right: 12px; z-index: 30; width: 36px; height: 36px; margin: 0; border-radius: 50%; background: var(--color-background-primary, Canvas); box-shadow: 0 0 0 1px color-mix(in srgb, CanvasText 12%, transparent), 0 2px 8px #0002; }
       #${buttonId}:active { transform: translateY(1px); }
       #${buttonId}:focus-visible { outline: 2px solid rgba(139, 151, 255, .72); outline-offset: 2px; }
       #${buttonId} .codey-settings-icon { display: block; flex: 0 0 auto; width: var(--codey-icon-size); height: var(--codey-icon-size); object-fit: contain; }
@@ -1538,16 +1539,23 @@
     return button.dataset.codeySidebarSlot === "true" && isConnectedToDocument(parent);
   };
 
+  // 侧边栏可能只通过 CSS 收起。按钮离开视口或侧边栏重新出现时再检查位置。
+  let observedMount = null;
+  const mountObserver = typeof IntersectionObserver === "function"
+    ? new IntersectionObserver((entries) => {
+        for (const { target, isIntersecting } of entries) {
+          if (target !== observedMount) continue;
+          if (target === mountedButton ? !isIntersecting : isIntersecting) invalidateHeaderMount();
+        }
+      })
+    : null;
+
   const mountButton = () => {
     addStyle();
-    const existingButton = document.getElementById(buttonId);
+    // 保留节点引用，侧边栏被整体移除后仍能移走按钮，避免旧侧边栏恢复时出现两个入口。
+    const existingButton = mountedButton || document.getElementById(buttonId);
     if (mountedButtonIsUsable(existingButton)) return;
     const mount = findSidebarFooterButtonMount();
-    if (!mount) {
-      mountedButtonHost = null;
-      existingButton?.remove?.();
-      return;
-    }
     let button = existingButton;
     if (!button) {
       button = document.createElement("button");
@@ -1566,15 +1574,33 @@
       button.addEventListener("pointerdown", preloadSettingsOverlay, { passive: true });
       button.addEventListener("focus", preloadSettingsOverlay);
     }
-    button.dataset.codeySidebarSlot = "true";
-    mountedButtonHost = mount.target;
-    button.__codeyRailStack = mount.target;
-    button.__codeyRailAnchor = mount.before;
-    if (button.parentElement !== mount.target || button.nextElementSibling !== mount.before) {
-      if (mount.before) {
-        mount.target.insertBefore(button, mount.before);
-      } else {
-        mount.target.appendChild(button);
+    mountedButton = button;
+    if (mount) {
+      button.dataset.codeySidebarSlot = "true";
+      if (button.parentElement !== mount.target || button.nextElementSibling !== mount.before) {
+        if (mount.before) mount.target.insertBefore(button, mount.before);
+        else mount.target.appendChild(button);
+      }
+    }
+    // 空操作组可能由 :empty 隐藏，插入后才能判断按钮是否实际可见。
+    const rect = mount && railMountRect(button);
+    if (!rect || rect.right <= 0 || rect.bottom <= 0
+      || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
+      const host = document.body || document.documentElement;
+      button.dataset.codeySidebarSlot = "false";
+      button.__codeyRailStack = null;
+      button.__codeyRailAnchor = null;
+      if (button.parentElement !== host) host.appendChild(button);
+    } else {
+      button.__codeyRailStack = mount.target;
+      button.__codeyRailAnchor = mount.before;
+    }
+    if (mountObserver) {
+      const target = button.__codeyRailStack ? button : document.querySelector(sidebarNavigationRootSelector);
+      if (target !== observedMount) {
+        mountObserver.disconnect();
+        observedMount = target;
+        if (target) mountObserver.observe(target);
       }
     }
     applyUpdateBadge(button);
@@ -1764,6 +1790,7 @@
 
   const isSidebarFooterMutationTarget = (target) => {
     if (!(target instanceof HTMLElement)) return false;
+    const mountedButtonHost = mountedButton.__codeyRailStack;
     if (mountedButtonHost && (target === mountedButtonHost || mountedButtonHost.contains?.(target))) {
       return true;
     }
@@ -2212,8 +2239,10 @@
         !bootstrapObserver
         && (
           ((mutation.removedNodes?.length ?? 0) > 0
-            && mountedButtonHost
-            && !isConnectedToDocument(mountedButtonHost))
+            && !isConnectedToDocument(mountedButton))
+          || (!mountedButton.__codeyRailStack && Array.from(mutation.addedNodes).some(
+            (node) => node.matches?.(sidebarNavigationRootSelector) || node.querySelector?.(sidebarNavigationRootSelector),
+          ))
           || (
             isSidebarFooterMutationTarget(target)
             && (headerNodesChanged(mutation.addedNodes) || headerNodesChanged(mutation.removedNodes))
@@ -2343,8 +2372,7 @@
       }
       if (
         ((mutation.removedNodes?.length ?? 0) > 0
-          && mountedButtonHost
-          && !isConnectedToDocument(mountedButtonHost))
+          && !isConnectedToDocument(mountedButton))
         || (isSidebarFooterMutationTarget(target) && nativeChildrenChanged)
       ) {
         headerMountDirty = true;
@@ -2363,8 +2391,8 @@
         if (
           element.matches?.(sidebarNavigationRootSelector)
           || element.querySelector?.(sidebarNavigationRootSelector)
-          || !mountedButtonHost
-          || !isConnectedToDocument(mountedButtonHost)
+          || !mountedButton.__codeyRailStack
+          || !isConnectedToDocument(mountedButton)
         ) {
           headerMountDirty = true;
         }
@@ -2416,6 +2444,7 @@
   window.__codeyPatchOpenStateStylesheets = patchLoadedOpenStateStylesheets;
   window.__codeySyncOpenWithinContainers = syncOpenWithinContainers;
 
+  window.addEventListener?.("resize", () => invalidateHeaderMount());
   window.addEventListener?.("focus", () => {
     void loadSessionTools();
     scan();
