@@ -7,22 +7,17 @@ mod wecom;
 use anyhow::Result;
 use reqwest::{Client, RequestBuilder};
 
+use super::dispatcher::{DeliveryError, DeliveryFailure};
 use super::{NotificationChannelConfig, NotificationChannelKind, NotificationEvent};
+
+// 成功时保留服务给出的业务码。拒绝和无法确认送达必须分开，后者不能自动重发。
+type Confirmation = Result<Option<i64>, DeliveryError>;
 
 pub(super) trait NotificationChannelAdapter: Send + Sync {
     fn display_name(&self) -> &'static str;
     fn configuration_error(&self) -> Option<&'static str>;
-    fn settle_on_success_status_error(&self, _body: &str) -> bool {
-        false
-    }
-    fn retry_with_fresh_context_on_success_status_error(&self, _body: &str) -> bool {
-        false
-    }
-    fn pause_on_stale_token_success_status_error(&self, _body: &str) -> bool {
-        false
-    }
     fn build_request(&self, client: &Client, event: &NotificationEvent) -> Result<RequestBuilder>;
-    fn validate_response(&self, body: &str) -> std::result::Result<(), String>;
+    fn validate_response(&self, body: &str) -> Confirmation;
     fn sanitize_error(&self, error: &str) -> String;
 }
 

@@ -320,19 +320,14 @@ fn waiting_notification_keys(
 
 async fn baseline_waiting_notifications(
     state: &Arc<AppState>,
-    pending_approvals: &[pending_approval::PendingApproval],
-) {
-    let baseline = waiting_notification_keys(pending_approvals);
-    if baseline.is_empty() {
-        return;
-    }
-
-    if let Ok(outbox) = delivery::outbox(state).await {
-        let _ = outbox
-            .record_baseline_keys(baseline.into_iter().collect(), delivery::now_ms())
-            .await;
-    }
+    keys: &HashSet<String>,
+) -> Result<(), String> {
+    delivery::outbox(state)
+        .await?
+        .record_baseline_keys(keys.iter().cloned().collect(), delivery::now_ms())
+        .await
 }
+
 pub(super) fn webhook_watcher_should_run(config: &CodeyConfig) -> bool {
     config.webhook.has_enabled_channel()
 }
@@ -409,8 +404,8 @@ pub(super) async fn start_waiting_webhook_watcher(
             *watcher_state.recent_session_event_cache.lock().await = Some(event_cache);
             return;
         }
-        baseline_waiting_notifications(&watcher_state, &baseline_events.pending_approvals).await;
-        let mut queued_waiting = waiting_notification_keys(&baseline_events.pending_approvals);
+        let mut baseline = waiting_notification_keys(&baseline_events.pending_approvals);
+        let mut queued_waiting = baseline.clone();
         // 先完成注册监听后的补查，再恢复队列，避免按预热期间的旧状态发送等待提示。
         let mut worker: Option<tokio::task::JoinHandle<()>> = None;
         let mut turn_tracker =
@@ -433,12 +428,48 @@ pub(super) async fn start_waiting_webhook_watcher(
             if *watcher_state.notification_delivery_stop.borrow() {
                 break;
             }
-            if worker.as_ref().is_some_and(|worker| worker.is_finished()) {
-                if let Some(finished) = worker.take() {
-                    let _ = finished.await;
+            // 基线持久化失败时继续观察新事件，下一轮只重试启动时看到的那批记录。
+            if !baseline.is_empty() {
+                match baseline_waiting_notifications(&watcher_state, &baseline).await {
+                    Ok(()) => baseline.clear(),
+                    Err(error) => {
+                        notification_observation(
+                            "notification.baseline_failed",
+                            json!({
+                                "count":baseline.len(), "retryScheduled":true
+                            }),
+                        );
+                        #[cfg(not(test))]
+                        crate::error_log::record_failure_async(
+                            "notification.storage_error",
+                            "record_baseline",
+                            error,
+                            json!({"count":baseline.len()}),
+                        )
+                        .await;
+                        #[cfg(test)]
+                        let _ = error;
+                    }
                 }
-                if let Ok(queue) = delivery::outbox(&watcher_state).await {
-                    let _ = queue.mark_inflight_uncertain(delivery::now_ms()).await;
+            }
+            if worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+                // 上一次提交失败时，保留已结束的任务句柄，直到所有未确认的认领都已处理。
+                let queue = watcher_state
+                    .notification_outbox
+                    .get()
+                    .expect("发送任务已打开通知队列");
+                if let Err(error) = queue.mark_inflight_uncertain(delivery::now_ms()).await {
+                    delivery::record_storage_failure("recover", error, None).await;
+                    next_scan_delay = ACTIVE_SESSION_SCAN_DELAY;
+                    continue;
+                }
+                if let Some(finished) = worker.take()
+                    && let Err(error) = finished.await
+                {
+                    notification_observation(
+                        "notification.worker_failed",
+                        json!({"operation":"run","panicked":error.is_panic()}),
+                    );
                 }
             }
             let healthy = file_watcher
@@ -484,7 +515,10 @@ pub(super) async fn start_waiting_webhook_watcher(
             *watcher_state.notification_waiting_snapshot.write().await =
                 WaitingNotificationSnapshot::from_events(&events);
             if worker.is_none() {
-                worker = delivery::start(Arc::clone(&watcher_state)).await.ok();
+                match delivery::start(Arc::clone(&watcher_state)).await {
+                    Ok(started) => worker = Some(started),
+                    Err(error) => delivery::record_storage_failure("open", error, None).await,
+                }
             }
             // 扫描只等待本地入队，远端响应和重试由独立发送任务处理。
             let mut enqueue_pending =
@@ -512,6 +546,8 @@ pub(super) async fn start_waiting_webhook_watcher(
                     "notification.enqueue_error",
                     json!({"retryScheduled":true}),
                 );
+                ACTIVE_SESSION_SCAN_DELAY
+            } else if !baseline.is_empty() {
                 ACTIVE_SESSION_SCAN_DELAY
             } else if healthy {
                 next_full_scan.saturating_duration_since(tokio::time::Instant::now())
@@ -846,71 +882,84 @@ async fn notify_webhook_completion(
     state: &Arc<AppState>,
     payload: &Value,
 ) -> Result<Value, String> {
-    let session_id = payload
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .trim_start_matches("local:")
-        .to_string();
-    let turn_id = payload
-        .get("turnId")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let (session_id, turn_id) = notification_ids(payload);
     if session_id.is_empty() || turn_id.is_empty() {
-        return Err("任务完成通知缺少会话或轮次 ID".to_string());
+        return Err("任务完成通知缺少会话或轮次 ID".into());
     }
-    let confirmed_by_rollout = payload
-        .get("confirmedByRollout")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !confirmed_by_rollout {
-        return Ok(json!({
-            "status":"skipped",
-            "reason":"awaiting-authoritative-rollout-terminal"
-        }));
+    if payload["confirmedByRollout"] != true {
+        return Ok(json!({"status":"skipped","reason":"awaiting-authoritative-rollout-terminal"}));
     }
-    let requested_duration_ms = payload
-        .get("durationMs")
-        .and_then(Value::as_u64)
-        .unwrap_or_default() as u128;
-    let rollout_error = payload
-        .get("rolloutError")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|error| !error.is_empty())
-        .map(ToString::to_string);
-    let requested_model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let requested_reasoning_effort = payload
-        .get("reasoningEffort")
-        .or_else(|| payload.get("reasoning_effort"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let (model, reasoning_effort) =
-        webhook_session_configuration(requested_model, requested_reasoning_effort);
-    let (channels, profile_id, model) = {
+    let kind = if payload["rolloutError"]
+        .as_str()
+        .is_some_and(|error| !error.trim().is_empty())
+    {
+        "session.failed"
+    } else {
+        "session.completed"
+    };
+    enqueue_session_notification(
+        state,
+        payload,
+        session_id,
+        format!("terminal:{session_id}:{turn_id}"),
+        kind,
+    )
+    .await
+}
+
+async fn notify_webhook_waiting(state: &Arc<AppState>, payload: &Value) -> Result<Value, String> {
+    let (session_id, turn_id) = notification_ids(payload);
+    if session_id.is_empty() {
+        return Err("等待介入通知缺少会话 ID".into());
+    }
+    let waiting_id = payload["waitingId"].as_str().unwrap_or("waiting").trim();
+    let turn_id = if payload["turnId"].is_string() {
+        turn_id
+    } else {
+        "active"
+    };
+    let key = waiting_notification_key(session_id, turn_id, waiting_id);
+    enqueue_session_notification(state, payload, session_id, key, "session.waiting").await
+}
+
+fn notification_ids(payload: &Value) -> (&str, &str) {
+    (
+        payload["sessionId"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches("local:"),
+        payload["turnId"].as_str().unwrap_or_default().trim(),
+    )
+}
+
+async fn enqueue_session_notification(
+    state: &Arc<AppState>,
+    payload: &Value,
+    session_id: &str,
+    key: String,
+    kind: &'static str,
+) -> Result<Value, String> {
+    let (model, effort) = webhook_session_configuration(
+        payload["model"].as_str().unwrap_or_default(),
+        payload
+            .get("reasoningEffort")
+            .or_else(|| payload.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let (targets, profile_id, model) = {
         let config = state.config.read().await;
+        let targets = delivery::targets(&config.webhook.channels);
+        if targets.is_empty() {
+            return Ok(json!({"status":"skipped","reason":"disabled"}));
+        }
         (
-            config.webhook.channels.clone(),
-            config
-                .active_profile()
-                .map(|profile| profile.id)
-                .unwrap_or_default(),
+            targets,
+            config.active_profile().map(|p| p.id).unwrap_or_default(),
             webhook_display_model(&config, &model),
         )
     };
-    if !channels
-        .iter()
-        .any(|channel| channel.enabled && channel.is_configured())
-    {
-        return Ok(json!({"status":"skipped","reason":"disabled"}));
-    }
-    let key = format!("terminal:{session_id}:{turn_id}");
     if delivery::outbox(state)
         .await?
         .has_event(key.clone())
@@ -919,116 +968,25 @@ async fn notify_webhook_completion(
         return Ok(json!({"status":"duplicate"}));
     }
     let title_started = Instant::now();
-    let session_name = webhook_session_name(state, &session_id).await;
+    let session_name = webhook_session_name(state, session_id).await;
     let title_ms = elapsed_ms(title_started);
     let enqueue_started = Instant::now();
-    let kind = if rollout_error.is_some() {
-        "session.failed"
-    } else {
-        "session.completed"
-    };
+    let duration = payload["durationMs"].as_u64().unwrap_or_default();
     let event = NotificationEvent::new(
         kind,
         session_id,
         profile_id,
         model,
-        requested_duration_ms,
-        rollout_error,
+        u128::from(duration),
+        None,
     )
     .with_session_name(session_name)
-    .with_reasoning_effort(reasoning_effort);
-    let result = delivery::enqueue(state, key.clone(), event, channels).await;
+    .with_reasoning_effort(effort);
+    let result = delivery::enqueue(state, key.clone(), event, targets).await;
     observe_notification_candidate(&key, kind, payload, title_ms, enqueue_started, &result);
     result
 }
 
-async fn notify_webhook_waiting(state: &Arc<AppState>, payload: &Value) -> Result<Value, String> {
-    let session_id = payload
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .trim_start_matches("local:")
-        .to_string();
-    if session_id.is_empty() {
-        return Err("等待介入通知缺少会话 ID".to_string());
-    }
-    let turn_id = payload
-        .get("turnId")
-        .and_then(Value::as_str)
-        .unwrap_or("active")
-        .trim();
-    let waiting_id = payload
-        .get("waitingId")
-        .and_then(Value::as_str)
-        .unwrap_or("waiting")
-        .trim();
-    let duration_ms = payload
-        .get("durationMs")
-        .and_then(Value::as_u64)
-        .unwrap_or_default() as u128;
-    let requested_model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    let requested_reasoning_effort = payload
-        .get("reasoningEffort")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let (model, reasoning_effort) =
-        webhook_session_configuration(requested_model, requested_reasoning_effort);
-    let (channels, profile_id, model) = {
-        let config = state.config.read().await;
-        (
-            config.webhook.channels.clone(),
-            config
-                .active_profile()
-                .map(|profile| profile.id)
-                .unwrap_or_default(),
-            webhook_display_model(&config, &model),
-        )
-    };
-    if !channels
-        .iter()
-        .any(|channel| channel.enabled && channel.is_configured())
-    {
-        return Ok(json!({"status":"skipped","reason":"disabled"}));
-    }
-
-    let notification_key = waiting_notification_key(&session_id, turn_id, waiting_id);
-    if delivery::outbox(state)
-        .await?
-        .has_event(notification_key.clone())
-        .await?
-    {
-        return Ok(json!({"status":"duplicate"}));
-    }
-    let title_started = Instant::now();
-    let session_name = webhook_session_name(state, &session_id).await;
-    let title_ms = elapsed_ms(title_started);
-    let enqueue_started = Instant::now();
-    let event = NotificationEvent::new(
-        "session.waiting",
-        session_id,
-        profile_id,
-        model,
-        duration_ms,
-        None,
-    )
-    .with_session_name(session_name)
-    .with_reasoning_effort(reasoning_effort);
-    let result = delivery::enqueue(state, notification_key.clone(), event, channels).await;
-    observe_notification_candidate(
-        &notification_key,
-        "session.waiting",
-        payload,
-        title_ms,
-        enqueue_started,
-        &result,
-    );
-    result
-}
 #[cfg(test)]
 mod tests {
     include!("webhooks/observation_tests.rs");
@@ -1217,7 +1175,7 @@ mod tests {
             state,
             "terminal:session:turn".into(),
             event.clone(),
-            vec![channel],
+            delivery::targets(&[channel]),
         )
         .await
         .unwrap();
@@ -1999,7 +1957,10 @@ mod tests {
             duration_ms: 100,
         };
 
-        baseline_waiting_notifications(&state, std::slice::from_ref(&before_start)).await;
+        let baseline = waiting_notification_keys(std::slice::from_ref(&before_start));
+        baseline_waiting_notifications(&state, &baseline)
+            .await
+            .unwrap();
 
         let outbox = delivery::outbox(&state).await.unwrap();
         assert!(

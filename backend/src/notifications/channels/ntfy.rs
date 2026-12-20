@@ -2,7 +2,10 @@ use anyhow::Result;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 
-use super::{NotificationChannelAdapter, bounded_remote_message, redact_secret};
+use super::{
+    Confirmation, DeliveryError, DeliveryFailure, NotificationChannelAdapter,
+    bounded_remote_message, redact_secret,
+};
 use crate::notifications::formatting::{format_duration, format_timestamp, plain_text_value};
 use crate::notifications::{NotificationChannelConfig, NotificationEvent};
 
@@ -42,7 +45,7 @@ impl NotificationChannelAdapter for NtfyChannel<'_> {
         Ok(request)
     }
 
-    fn validate_response(&self, body: &str) -> std::result::Result<(), String> {
+    fn validate_response(&self, body: &str) -> Confirmation {
         validate_ntfy_response(body)
     }
 
@@ -78,20 +81,24 @@ fn ntfy_body(event: &NotificationEvent, topic: &str) -> Value {
     })
 }
 
-fn validate_ntfy_response(body: &str) -> std::result::Result<(), String> {
-    let value =
-        serde_json::from_str::<Value>(body).map_err(|_| "ntfy 返回了无法解析的响应".to_string())?;
+fn validate_ntfy_response(body: &str) -> Confirmation {
+    let value = serde_json::from_str::<Value>(body)
+        .map_err(|_| DeliveryError::uncertain("ntfy 返回了无法解析的响应"))?;
     if let Some(error) = value.get("error").and_then(Value::as_str) {
-        return Err(format!("ntfy 返回错误：{}", bounded_remote_message(error)));
+        return Err(DeliveryError::new(
+            DeliveryFailure::Retryable,
+            value.get("code").and_then(Value::as_i64),
+            format!("ntfy 返回错误：{}", bounded_remote_message(error)),
+        ));
     }
     let published = value
         .get("id")
         .and_then(Value::as_str)
         .is_some_and(|id| !id.trim().is_empty());
     if published {
-        return Ok(());
+        return Ok(None);
     }
-    Err("ntfy 响应缺少消息编号".to_string())
+    Err(DeliveryError::uncertain("ntfy 响应缺少消息编号"))
 }
 
 #[cfg(test)]
@@ -195,6 +202,7 @@ mod tests {
         assert!(
             validate_ntfy_response(r#"{"code":40101,"http":401,"error":"unauthorized"}"#)
                 .unwrap_err()
+                .message
                 .contains("unauthorized")
         );
         assert!(validate_ntfy_response("not json").is_err());

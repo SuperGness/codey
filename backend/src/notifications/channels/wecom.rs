@@ -2,7 +2,10 @@ use anyhow::Result;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 
-use super::{NotificationChannelAdapter, bounded_remote_message, redact_url};
+use super::{
+    Confirmation, DeliveryError, DeliveryFailure, NotificationChannelAdapter,
+    bounded_remote_message, redact_url,
+};
 use crate::notifications::formatting::{format_duration, format_timestamp, markdown_text_value};
 use crate::notifications::{NotificationChannelConfig, NotificationEvent};
 
@@ -36,7 +39,7 @@ impl NotificationChannelAdapter for WecomChannel<'_> {
             .json(&wecom_body(event)))
     }
 
-    fn validate_response(&self, body: &str) -> std::result::Result<(), String> {
+    fn validate_response(&self, body: &str) -> Confirmation {
         validate_wecom_response(body)
     }
 
@@ -80,23 +83,27 @@ fn wecom_markdown(event: &NotificationEvent) -> String {
     )
 }
 
-fn validate_wecom_response(body: &str) -> std::result::Result<(), String> {
+fn validate_wecom_response(body: &str) -> Confirmation {
     let value = serde_json::from_str::<Value>(body)
-        .map_err(|_| "企业微信机器人返回了无法解析的响应".to_string())?;
+        .map_err(|_| DeliveryError::uncertain("企业微信机器人返回了无法解析的响应"))?;
     let code = value
         .get("errcode")
         .and_then(Value::as_i64)
-        .ok_or_else(|| "企业微信机器人响应缺少状态码".to_string())?;
+        .ok_or_else(|| DeliveryError::uncertain("企业微信机器人响应缺少状态码"))?;
     if code == 0 {
-        return Ok(());
+        return Ok(Some(code));
     }
     let message = value
         .get("errmsg")
         .and_then(Value::as_str)
         .unwrap_or("未知错误");
-    Err(format!(
-        "企业微信机器人返回错误 {code}：{}",
-        bounded_remote_message(message)
+    Err(DeliveryError::new(
+        DeliveryFailure::Retryable,
+        Some(code),
+        format!(
+            "企业微信机器人返回错误 {code}：{}",
+            bounded_remote_message(message)
+        ),
     ))
 }
 
@@ -178,6 +185,7 @@ mod tests {
         assert!(
             validate_wecom_response(r#"{"errcode":93000,"errmsg":"invalid webhook url"}"#)
                 .unwrap_err()
+                .message
                 .contains("93000")
         );
         assert!(validate_wecom_response("not json").is_err());

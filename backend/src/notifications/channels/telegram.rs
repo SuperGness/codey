@@ -2,7 +2,10 @@ use anyhow::Result;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 
-use super::{NotificationChannelAdapter, bounded_remote_message, redact_secret};
+use super::{
+    Confirmation, DeliveryError, DeliveryFailure, NotificationChannelAdapter,
+    bounded_remote_message, redact_secret,
+};
 use crate::notifications::formatting::{format_duration, format_timestamp, plain_text_value};
 use crate::notifications::{NotificationChannelConfig, NotificationEvent};
 
@@ -38,7 +41,7 @@ impl NotificationChannelAdapter for TelegramChannel<'_> {
             .json(&telegram_body(event, &self.config.chat_id)))
     }
 
-    fn validate_response(&self, body: &str) -> std::result::Result<(), String> {
+    fn validate_response(&self, body: &str) -> Confirmation {
         validate_telegram_response(body)
     }
 
@@ -80,28 +83,31 @@ fn telegram_text(event: &NotificationEvent) -> String {
     )
 }
 
-fn validate_telegram_response(body: &str) -> std::result::Result<(), String> {
+fn validate_telegram_response(body: &str) -> Confirmation {
     let value = serde_json::from_str::<Value>(body)
-        .map_err(|_| "Telegram Bot API 返回了无法解析的响应".to_string())?;
+        .map_err(|_| DeliveryError::uncertain("Telegram Bot API 返回了无法解析的响应"))?;
     let ok = value
         .get("ok")
         .and_then(Value::as_bool)
-        .ok_or_else(|| "Telegram Bot API 响应缺少成功状态".to_string())?;
+        .ok_or_else(|| DeliveryError::uncertain("Telegram Bot API 响应缺少成功状态"))?;
     if ok {
-        return Ok(());
+        return Ok(None);
     }
-    let error_code = value
-        .get("error_code")
-        .and_then(Value::as_i64)
+    let code = value.get("error_code").and_then(Value::as_i64);
+    let error_code = code
         .map(|code| code.to_string())
         .unwrap_or_else(|| "未知".to_string());
     let description = value
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or("未知错误");
-    Err(format!(
-        "Telegram Bot API 返回错误 {error_code}：{}",
-        bounded_remote_message(description)
+    Err(DeliveryError::new(
+        DeliveryFailure::Retryable,
+        code,
+        format!(
+            "Telegram Bot API 返回错误 {error_code}：{}",
+            bounded_remote_message(description)
+        ),
     ))
 }
 
@@ -138,6 +144,7 @@ mod tests {
                 r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#
             )
             .unwrap_err()
+            .message
             .contains("chat not found")
         );
         assert!(validate_telegram_response("not json").is_err());

@@ -2,6 +2,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use super::*;
+use crate::notifications::DeliveryFailure;
 use crate::notifications::outbox::{DeliveryOutcome, DeliveryTarget, Outbox, OutboxDelivery};
 
 pub(super) fn now_ms() -> i64 {
@@ -43,27 +44,33 @@ pub(super) fn binding_hash(channel: &NotificationChannelConfig) -> String {
     )
 }
 
+pub(super) fn targets(channels: &[NotificationChannelConfig]) -> Vec<DeliveryTarget> {
+    channels
+        .iter()
+        .filter(|channel| channel.enabled && channel.is_configured())
+        .map(|channel| DeliveryTarget {
+            channel_id: channel.id.clone(),
+            binding_hash: binding_hash(channel),
+        })
+        .collect()
+}
+
 pub(super) async fn enqueue(
     state: &Arc<AppState>,
     key: String,
     event: NotificationEvent,
-    channels: Vec<NotificationChannelConfig>,
+    targets: Vec<DeliveryTarget>,
 ) -> Result<Value, String> {
-    let targets = channels
-        .into_iter()
-        .filter(|channel| channel.enabled && channel.is_configured())
-        .map(|channel| DeliveryTarget {
-            channel_id: channel.id.clone(),
-            binding_hash: binding_hash(&channel),
-        })
-        .collect();
     let event_id = event.event_id.clone();
     let inserted = outbox(state)
         .await?
         .enqueue(key, event, targets, now_ms())
         .await?;
+    if !inserted {
+        return Ok(json!({"status":"duplicate"}));
+    }
     state.notification_delivery_wake.notify_one();
-    Ok(json!({"status": if inserted { "queued" } else { "duplicate" }, "eventId":event_id}))
+    Ok(json!({"status":"queued", "eventId":event_id}))
 }
 
 pub(super) async fn start(state: Arc<AppState>) -> Result<tokio::task::JoinHandle<()>, String> {
@@ -107,8 +114,8 @@ async fn run(state: Arc<AppState>, queue: Outbox, mut stop: watch::Receiver<bool
                 .await
             {
                 Ok(deliveries) => deliveries,
-                Err(_) => {
-                    record_storage_failure();
+                Err(error) => {
+                    record_storage_failure("claim_due", error, None).await;
                     break;
                 }
             };
@@ -124,8 +131,8 @@ async fn run(state: Arc<AppState>, queue: Outbox, mut stop: watch::Receiver<bool
         let due = if active.len() < MAX_CONCURRENT_WEBHOOK_DELIVERIES {
             match queue.next_due_ms(busy.iter().cloned().collect()).await {
                 Ok(due) => due,
-                Err(_) => {
-                    record_storage_failure();
+                Err(error) => {
+                    record_storage_failure("next_due", error, None).await;
                     break;
                 }
             }
@@ -136,15 +143,24 @@ async fn run(state: Arc<AppState>, queue: Outbox, mut stop: watch::Receiver<bool
             biased;
             _ = stopped(&mut stop) => break,
             Some(result) = active.join_next(), if !active.is_empty() => {
-                let Ok((delivery, outcome, elapsed_ms)) = result else {
-                    // 任务异常退出时停止投递，由下方统一处理未确认的认领。
-                    break;
+                let (delivery, outcome, elapsed_ms) = match result {
+                    Ok(sent) => sent,
+                    Err(error) => {
+                        notification_observation("notification.worker_failed", json!({"operation":"send","panicked":error.is_panic()}));
+                        break;
+                    }
                 };
-                record_delivery(&delivery, outcome, elapsed_ms);
-                if queue.finish(&delivery, outcome, now_ms()).await.is_err() {
-                    record_storage_failure();
-                    break;
-                }
+                // 达到重试上限或到期会改变最终状态。只记录已经提交的结果。
+                let reason = match queue.finish(&delivery, outcome, now_ms()).await {
+                    Ok(reason) => reason,
+                    Err(error) => {
+                        record_storage_failure("finish", error, Some(&delivery)).await;
+                        break;
+                    }
+                };
+                notification_observation("notification.delivery_settled", json!({
+                    "deliveryKeyHash":delivery.delivery_key,"attempt":delivery.attempt,"outcome":reason,"deliveryMs":elapsed_ms
+                }));
                 busy.remove(&delivery.target.channel_id);
             }
             _ = state.notification_delivery_wake.notified() => {},
@@ -154,8 +170,8 @@ async fn run(state: Arc<AppState>, queue: Outbox, mut stop: watch::Receiver<bool
     // 等网络任务全部退出后再提交不确定状态，避免取消期间继续发送。
     active.abort_all();
     while active.join_next().await.is_some() {}
-    if queue.mark_inflight_uncertain(now_ms()).await.is_err() {
-        record_storage_failure();
+    if let Err(error) = queue.mark_inflight_uncertain(now_ms()).await {
+        record_storage_failure("mark_inflight_uncertain", error, None).await;
     }
 }
 
@@ -216,6 +232,12 @@ pub(super) async fn send_current(
         };
     }
     let Ok(client) = current_notification_http_client(state).await else {
+        notification_observation(
+            "notification.client_failed",
+            json!({
+                "deliveryKeyHash":delivery.delivery_key,"attempt":delivery.attempt
+            }),
+        );
         return DeliveryOutcome::Retryable {
             retry_after_ms: None,
         };
@@ -223,25 +245,28 @@ pub(super) async fn send_current(
     if *state.notification_delivery_stop.borrow() {
         return DeliveryOutcome::Uncertain;
     }
-    record_dispatch(delivery, channel.kind);
+    notification_observation(
+        "notification.dispatch",
+        json!({
+            "deliveryKeyHash":delivery.delivery_key, "eventId":delivery.event.event_id,
+            "channelType":channel.kind, "attempt":delivery.attempt, "queueWaitMs":now_ms().saturating_sub(delivery.created_at_ms).max(0)
+        }),
+    );
     let dispatcher = NotificationDispatcher::with_client(client, channel.clone());
-    match dispatcher.send_once(&delivery.event).await {
+    match dispatcher
+        .send_once(&delivery.event, delivery.attempt)
+        .await
+    {
         Ok(()) => DeliveryOutcome::Delivered,
-        Err(error)
-            if channel.kind == NotificationChannelKind::WechatClaw
-                && error.indicates_stale_token() =>
-        {
+        Err(error) if error.kind == DeliveryFailure::StaleToken => {
             let remaining = super::super::pause_wechat_claw_notification_channel(state, &channel)
                 .await
-                .unwrap_or_else(|| Duration::from_secs(60 * 60));
+                .expect("已验证微信 ClawBot 的绑定地址");
             DeliveryOutcome::Retryable {
                 retry_after_ms: Some(remaining.as_millis() as u64),
             }
         }
-        Err(error)
-            if channel.kind == NotificationChannelKind::WechatClaw
-                && error.should_retry_with_fresh_context() =>
-        {
+        Err(error) if error.kind == DeliveryFailure::RefreshContext => {
             // 明确拒绝后刷新上下文，下一次持久认领使用最新值，避免内部重试叠加。
             let token_already_refreshed =
                 state
@@ -257,7 +282,21 @@ pub(super) async fn send_current(
                             && saved.context_token.trim() != channel.context_token.trim()
                     });
             if !token_already_refreshed {
-                let _ = super::super::refresh_wechat_claw_channel_context(state, &channel).await;
+                let result = match super::super::refresh_wechat_claw_channel_context(
+                    state, &channel,
+                )
+                .await
+                {
+                    Ok(true) => "updated",
+                    Ok(false) => "unchanged",
+                    Err(_) => "failed",
+                };
+                notification_observation(
+                    "notification.context_refresh",
+                    json!({
+                        "deliveryKeyHash":delivery.delivery_key,"attempt":delivery.attempt,"outcome":result
+                    }),
+                );
             }
             DeliveryOutcome::Retryable {
                 retry_after_ms: None,
@@ -267,38 +306,20 @@ pub(super) async fn send_current(
     }
 }
 
-fn record_dispatch(delivery: &OutboxDelivery, kind: NotificationChannelKind) {
-    let detail = json!({"deliveryKeyHash":delivery.delivery_key, "eventId":delivery.event.event_id,
-        "channelType":kind, "attempt":delivery.attempt, "queueWaitMs":now_ms().saturating_sub(delivery.created_at_ms).max(0)});
+pub(super) async fn record_storage_failure(
+    operation: &'static str,
+    error: String,
+    delivery: Option<&OutboxDelivery>,
+) {
+    let details = json!({
+        "operation":operation, "sendingPaused":true,
+        "deliveryKeyHash":delivery.map(|item| &item.delivery_key),
+        "attempt":delivery.map(|item| item.attempt)
+    });
+    notification_observation("notification.storage_error", details.clone());
     #[cfg(not(test))]
-    let _ =
-        codey_runtime_core::diagnostic_log::append_diagnostic_log("notification.dispatch", detail);
+    crate::error_log::record_failure_async("notification.storage_error", operation, error, details)
+        .await;
     #[cfg(test)]
-    let _ = detail;
-}
-
-fn record_delivery(delivery: &OutboxDelivery, outcome: DeliveryOutcome, elapsed_ms: u64) {
-    let outcome = match outcome {
-        DeliveryOutcome::Delivered => "delivered",
-        DeliveryOutcome::Retryable { .. } => "retry_scheduled",
-        DeliveryOutcome::Uncertain => "uncertain",
-        DeliveryOutcome::PermanentFailure => "permanent_failure",
-        DeliveryOutcome::Cancelled => "cancelled",
-    };
-    let detail = json!({"deliveryKeyHash":delivery.delivery_key,"attempt":delivery.attempt,"outcome":outcome,"deliveryMs":elapsed_ms});
-    #[cfg(not(test))]
-    let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
-        "notification.delivery_settled",
-        detail,
-    );
-    #[cfg(test)]
-    let _ = detail;
-}
-
-fn record_storage_failure() {
-    #[cfg(not(test))]
-    let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
-        "notification.storage_error",
-        json!({"sendingPaused":true}),
-    );
+    let _ = error;
 }

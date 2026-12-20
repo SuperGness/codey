@@ -153,7 +153,7 @@ impl Outbox {
             let (pending, retained, deliveries): (i64, i64, i64) = transaction
                 .query_row(
                     "SELECT
-                        (SELECT COUNT(*) FROM notification_deliveries WHERE state IN ('pending', 'inflight')),
+                        (SELECT COUNT(*) FROM notification_deliveries WHERE state='pending' OR state='inflight'),
                         (SELECT COUNT(*) FROM notification_events),
                         (SELECT COUNT(*) FROM notification_deliveries)",
                     [],
@@ -262,38 +262,33 @@ impl Outbox {
             for event_key in expired {
                 settle_event(&transaction, &event_key, now_ms)?;
             }
-            let busy: HashSet<_> = busy_channels.into_iter().collect();
+            // 先按渠道定位第一条到期记录，再按上次认领顺序分配名额。
+            // 同一事务内排除已认领的渠道，避免多个任务同时发送给同一接收人。
             let candidates = {
+                let excluded = serde_json::to_string(&busy_channels).expect("channel IDs serialize");
                 let mut statement = transaction.prepare(
-                    "WITH eligible AS (
-                        SELECT d.*, ROW_NUMBER() OVER (
-                            PARTITION BY d.channel_id ORDER BY d.next_attempt_ms, d.created_at_ms, d.delivery_key
-                        ) AS channel_rank
-                        FROM notification_deliveries d
-                        WHERE d.state = 'pending' AND d.next_attempt_ms <= ?1
-                        AND NOT EXISTS (SELECT 1 FROM notification_deliveries active
-                            WHERE active.channel_id = d.channel_id AND active.state = 'inflight')
-                    )
-                    SELECT d.delivery_key, d.event_key, e.payload, d.channel_id, d.binding_hash,
-                        d.attempt, d.created_at_ms
-                    FROM eligible d JOIN notification_events e USING (event_key)
-                    JOIN notification_channels c USING (channel_id)
-                    WHERE d.channel_rank = 1
-                    ORDER BY c.last_claim_seq, d.next_attempt_ms, d.created_at_ms, d.delivery_key",
+                    "SELECT d.delivery_key, d.event_key, e.payload, d.channel_id, d.binding_hash,
+                            d.attempt, d.created_at_ms
+                     FROM notification_channels c
+                     JOIN notification_deliveries d ON d.rowid = (
+                         SELECT p.rowid FROM notification_deliveries p
+                         WHERE p.channel_id = c.channel_id AND p.state = 'pending' AND p.next_attempt_ms <= ?1
+                         ORDER BY p.next_attempt_ms, p.created_at_ms, p.delivery_key LIMIT 1
+                     )
+                     JOIN notification_events e USING (event_key)
+                     WHERE c.channel_id NOT IN (SELECT value FROM json_each(?2))
+                       AND NOT EXISTS (SELECT 1 FROM notification_deliveries active
+                           WHERE active.channel_id = c.channel_id AND active.state = 'inflight')
+                     ORDER BY c.last_claim_seq, d.next_attempt_ms, d.created_at_ms, d.delivery_key
+                     LIMIT ?3",
                 ).map_err(db_error)?;
-                let rows = statement.query_map([now_ms], |row| {
+                let rows = statement.query_map(params![now_ms, excluded, limit.min(MAX_CLAIM_BATCH)], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, u32>(5)?, row.get::<_, i64>(6)?))
                 }).map_err(db_error)?;
                 let mut candidates = Vec::new();
                 for row in rows {
-                    if candidates.len() >= limit.min(MAX_CLAIM_BATCH) {
-                        break;
-                    }
                     let (delivery_key, event_key, payload, channel_id, binding_hash, attempt, created_at_ms) = row.map_err(db_error)?;
-                    if busy.contains(&channel_id) {
-                        continue;
-                    }
                     let event = serde_json::from_str(&payload)
                         .map_err(|_| "通知队列事件数据损坏，已停止发送".to_string())?;
                     candidates.push(OutboxDelivery {
@@ -329,7 +324,7 @@ impl Outbox {
         delivery: &OutboxDelivery,
         outcome: DeliveryOutcome,
         now_ms: i64,
-    ) -> Result<(), String> {
+    ) -> Result<&'static str, String> {
         let delivery = delivery.clone();
         self.run(move |connection, _| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
@@ -360,7 +355,8 @@ impl Outbox {
                 return Err("通知投递认领已过期，未修改队列状态".to_string());
             }
             settle_event(&transaction, &delivery.event_key, now_ms)?;
-            transaction.commit().map_err(db_error)
+            transaction.commit().map_err(db_error)?;
+            Ok(reason)
         }).await
     }
 
@@ -369,29 +365,21 @@ impl Outbox {
         excluded_channels: Vec<String>,
     ) -> Result<Option<i64>, String> {
         self.run(move |connection, _| {
-            let excluded: HashSet<_> = excluded_channels.into_iter().collect();
-            let mut statement = connection
-                .prepare(
-                    "SELECT d.channel_id, MIN(d.next_attempt_ms) FROM notification_deliveries d
-                 WHERE d.state = 'pending' AND NOT EXISTS (
-                    SELECT 1 FROM notification_deliveries active
-                    WHERE active.channel_id = d.channel_id AND active.state = 'inflight')
-                 GROUP BY d.channel_id",
+            let excluded =
+                serde_json::to_string(&excluded_channels).expect("channel IDs serialize");
+            connection
+                .query_row(
+                    "SELECT MIN((SELECT d.next_attempt_ms FROM notification_deliveries d
+                    WHERE d.channel_id = c.channel_id AND d.state = 'pending'
+                    ORDER BY d.next_attempt_ms LIMIT 1))
+                 FROM notification_channels c
+                 WHERE c.channel_id NOT IN (SELECT value FROM json_each(?1))
+                   AND NOT EXISTS (SELECT 1 FROM notification_deliveries active
+                       WHERE active.channel_id = c.channel_id AND active.state = 'inflight')",
+                    [excluded],
+                    |row| row.get(0),
                 )
-                .map_err(db_error)?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })
-                .map_err(db_error)?;
-            let mut next = None;
-            for row in rows {
-                let (channel, due) = row.map_err(db_error)?;
-                if !excluded.contains(&channel) {
-                    next = Some(next.map_or(due, |current: i64| current.min(due)));
-                }
-            }
-            Ok(next)
+                .map_err(db_error)
         })
         .await
     }
@@ -576,10 +564,13 @@ fn open_blocking(path: PathBuf, limits: Limits) -> Result<Outbox, String> {
             expires_at_ms INTEGER NOT NULL, settled_at_ms INTEGER, settled_reason TEXT,
             UNIQUE(event_key, channel_id)
          );
-         CREATE INDEX IF NOT EXISTS notification_deliveries_due ON notification_deliveries(next_attempt_ms, channel_id)
+         CREATE INDEX IF NOT EXISTS notification_deliveries_channel_due
+            ON notification_deliveries(channel_id, next_attempt_ms, created_at_ms, delivery_key)
             WHERE state = 'pending';
-         CREATE INDEX IF NOT EXISTS notification_deliveries_active ON notification_deliveries(state)
-            WHERE state IN ('pending', 'inflight');
+         CREATE INDEX IF NOT EXISTS notification_deliveries_expiry ON notification_deliveries(state, expires_at_ms)
+            WHERE state = 'pending' OR state = 'inflight';
+         DROP INDEX IF EXISTS notification_deliveries_due;
+         DROP INDEX IF EXISTS notification_deliveries_active;
          CREATE INDEX IF NOT EXISTS notification_deliveries_channel ON notification_deliveries(channel_id, state);
          CREATE INDEX IF NOT EXISTS notification_deliveries_event ON notification_deliveries(event_key, state);
          COMMIT;"
@@ -634,6 +625,55 @@ mod tests {
             connection.query_row("SELECT state, attempt, settled_reason FROM notification_deliveries WHERE channel_id = ?1", [channel],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(db_error)
         }).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "本地队列实测，保持 SQLite FULL 同步，计时不含造数和发出通知"]
+    async fn notification_claim_latency() {
+        for (pending, channels) in [(64, 4), (10_000, 4), (10_000, 128)] {
+            let (_dir, outbox) = queue().await;
+            let payload = serde_json::to_string(&event()).unwrap();
+            outbox.run(move |db, _| {
+                let tx = db.transaction().map_err(db_error)?;
+                tx.execute("WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n+1<?1)
+                    INSERT INTO notification_channels SELECT n,0 FROM ids", [channels]).map_err(db_error)?;
+                tx.execute("WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM ids WHERE n+1<?1)
+                    INSERT INTO notification_events SELECT n,?2,n,NULL FROM ids", params![pending, payload]).map_err(db_error)?;
+                tx.execute("INSERT INTO notification_deliveries
+                    SELECT printf('%064x',created_at_ms),event_key,created_at_ms%?1,printf('%064x',0),
+                        'pending',0,created_at_ms,created_at_ms,999999,NULL,NULL FROM notification_events",
+                    [channels]).map_err(db_error)?;
+                tx.commit().map_err(db_error)
+            }).await.unwrap();
+            let mut due_times = Vec::new();
+            let mut claim_times = Vec::new();
+            for batch in 0..10 {
+                let start = std::time::Instant::now();
+                let due = outbox.next_due_ms(vec![]).await.unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(due, Some(batch * 4));
+                let start = std::time::Instant::now();
+                let claimed = outbox.claim_due(50_000, 4, vec![]).await.unwrap();
+                if batch != 0 {
+                    due_times.push(elapsed);
+                    claim_times.push(start.elapsed());
+                }
+                assert_eq!(claimed.len(), 4);
+                for (offset, item) in claimed.iter().enumerate() {
+                    assert_eq!(item.created_at_ms, batch * 4 + offset as i64);
+                    outbox
+                        .finish(item, DeliveryOutcome::Delivered, 50_000)
+                        .await
+                        .unwrap();
+                }
+            }
+            due_times.sort_unstable();
+            claim_times.sort_unstable();
+            eprintln!(
+                "notification pending={pending} channels={channels} next_due={:?} claim={:?}",
+                due_times[4], claim_times[4]
+            );
+        }
     }
 
     #[tokio::test]
@@ -918,7 +958,7 @@ mod tests {
         for attempt in 1..=MAX_ATTEMPTS {
             let delivery = outbox.claim_due(now, 1, vec![]).await.unwrap().remove(0);
             assert_eq!(delivery.attempt, attempt);
-            outbox
+            let reason = outbox
                 .finish(
                     &delivery,
                     DeliveryOutcome::Retryable {
@@ -928,6 +968,14 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            assert_eq!(
+                reason,
+                if attempt < MAX_ATTEMPTS {
+                    "retry_scheduled"
+                } else {
+                    "attempt_limit"
+                }
+            );
             if attempt < MAX_ATTEMPTS {
                 now = outbox.next_due_ms(vec![]).await.unwrap().unwrap();
             }

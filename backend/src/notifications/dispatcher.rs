@@ -10,94 +10,62 @@ use crate::system_proxy_client::SystemProxyClient;
 
 const MAX_NOTIFICATION_RESPONSE_BYTES: usize = 256 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryFailure {
+    Retryable,
+    Permanent,
+    Uncertain,
+    StaleToken,
+    RefreshContext,
+}
+
 #[derive(Debug)]
-pub struct NotificationDeliveryError {
-    message: String,
-    settle_delivery: bool,
-    retry_with_fresh_context: bool,
-    stale_token: bool,
-    uncertain: bool,
+pub(crate) struct DeliveryError {
+    pub(crate) kind: DeliveryFailure,
+    pub(super) message: String,
+    pub(super) code: Option<i64>,
     retry_after_ms: Option<u64>,
 }
 
-impl NotificationDeliveryError {
-    fn retryable(message: String) -> Self {
+impl DeliveryError {
+    pub(super) fn new(
+        kind: DeliveryFailure,
+        code: Option<i64>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
-            message,
-            settle_delivery: false,
-            retry_with_fresh_context: false,
-            stale_token: false,
-            uncertain: false,
+            kind,
+            code,
+            message: message.into(),
             retry_after_ms: None,
         }
     }
 
-    fn settled(message: String) -> Self {
-        Self {
-            message,
-            settle_delivery: true,
-            retry_with_fresh_context: false,
-            stale_token: false,
-            uncertain: true,
-            retry_after_ms: None,
-        }
-    }
-
-    fn retry_with_fresh_context(message: String) -> Self {
-        Self {
-            message,
-            settle_delivery: false,
-            retry_with_fresh_context: true,
-            stale_token: false,
-            uncertain: false,
-            retry_after_ms: None,
-        }
-    }
-
-    fn stale_token(message: String) -> Self {
-        Self {
-            message,
-            settle_delivery: false,
-            retry_with_fresh_context: false,
-            stale_token: true,
-            uncertain: false,
-            retry_after_ms: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn should_settle_delivery(&self) -> bool {
-        self.settle_delivery
-    }
-
-    pub fn should_retry_with_fresh_context(&self) -> bool {
-        self.retry_with_fresh_context
-    }
-
-    pub fn indicates_stale_token(&self) -> bool {
-        self.stale_token
+    pub(super) fn uncertain(message: impl Into<String>) -> Self {
+        Self::new(DeliveryFailure::Uncertain, None, message)
     }
 
     pub(crate) fn outcome(&self) -> super::outbox::DeliveryOutcome {
-        if self.uncertain {
-            super::outbox::DeliveryOutcome::Uncertain
-        } else if self.settle_delivery {
-            super::outbox::DeliveryOutcome::PermanentFailure
-        } else {
-            super::outbox::DeliveryOutcome::Retryable {
+        use super::outbox::DeliveryOutcome;
+        match self.kind {
+            DeliveryFailure::Permanent => DeliveryOutcome::PermanentFailure,
+            DeliveryFailure::Uncertain => DeliveryOutcome::Uncertain,
+            DeliveryFailure::Retryable
+            | DeliveryFailure::RefreshContext
+            | DeliveryFailure::StaleToken => DeliveryOutcome::Retryable {
                 retry_after_ms: self.retry_after_ms,
-            }
+            },
         }
     }
 }
 
-impl std::fmt::Display for NotificationDeliveryError {
+impl std::fmt::Display for DeliveryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.message)
     }
 }
 
-impl std::error::Error for NotificationDeliveryError {}
+impl std::error::Error for DeliveryError {}
 
 #[derive(Clone)]
 pub struct NotificationDispatcher {
@@ -120,177 +88,81 @@ impl NotificationDispatcher {
     pub(crate) async fn send_once(
         &self,
         event: &NotificationEvent,
-    ) -> std::result::Result<(), NotificationDeliveryError> {
+        attempt: u32,
+    ) -> Result<(), DeliveryError> {
         let adapter = adapter_for(&self.config);
-        self.send_with_adapter(event, adapter.as_ref()).await
-    }
-
-    async fn send_with_adapter(
-        &self,
-        event: &NotificationEvent,
-        adapter: &dyn NotificationChannelAdapter,
-    ) -> std::result::Result<(), NotificationDeliveryError> {
-        let last_error;
-        let mut retry_after_ms = None;
-        {
-            let request = adapter
-                .build_request(&self.client, event)
-                .map_err(|error| {
-                    self.record_attempt(event, 1, "request_build_failed", None, None);
-                    let mut failure = NotificationDeliveryError::settled(format!(
-                        "{}消息发送失败：{}",
-                        adapter.display_name(),
+        let name = adapter.display_name();
+        let request = adapter
+            .build_request(&self.client, event)
+            .map_err(|error| {
+                self.record_attempt(event, attempt, "request_build_failed", None, None);
+                DeliveryError::new(
+                    DeliveryFailure::Permanent,
+                    None,
+                    format!(
+                        "{name}消息发送失败：{}",
                         adapter.sanitize_error(&error.to_string())
-                    ));
-                    failure.uncertain = false;
-                    failure
-                })?;
-            match request.send().await {
-                Ok(response) => {
-                    let status = response.status();
-                    retry_after_ms = response
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(parse_retry_after_ms);
-                    match crate::http_response::read_bounded_body(
-                        response,
-                        MAX_NOTIFICATION_RESPONSE_BYTES,
-                        "通知服务响应",
-                    )
-                    .await
-                    {
-                        Ok(response_body) => {
-                            let response_body = String::from_utf8_lossy(&response_body);
-                            let validation =
-                                validate_http_response(adapter, status, &response_body);
-                            let outcome = if validation.is_ok() {
-                                "delivered"
-                            } else if status.is_success()
-                                && (adapter
-                                    .pause_on_stale_token_success_status_error(&response_body)
-                                    || adapter.retry_with_fresh_context_on_success_status_error(
-                                        &response_body,
-                                    ))
-                            {
-                                "retryable_error"
-                            } else if (status.is_success()
-                                && adapter.settle_on_success_status_error(&response_body))
-                                || is_permanent_client_error(status)
-                            {
-                                "settled_error"
-                            } else {
-                                "retryable_error"
-                            };
-                            self.record_attempt(
-                                event,
-                                1,
-                                outcome,
-                                Some(status),
-                                notification_response_code(&response_body),
-                            );
-                            match validation {
-                                Ok(()) => return Ok(()),
-                                Err(error) => {
-                                    if status.is_success()
-                                        && adapter.pause_on_stale_token_success_status_error(
-                                            &response_body,
-                                        )
-                                    {
-                                        return Err(NotificationDeliveryError::stale_token(
-                                            format!(
-                                                "{}消息发送失败：{error}",
-                                                adapter.display_name()
-                                            ),
-                                        ));
-                                    }
-                                    if status.is_success()
-                                        && adapter.retry_with_fresh_context_on_success_status_error(
-                                            &response_body,
-                                        )
-                                    {
-                                        return Err(
-                                            NotificationDeliveryError::retry_with_fresh_context(
-                                                format!(
-                                                    "{}消息发送失败：{error}",
-                                                    adapter.display_name()
-                                                ),
-                                            ),
-                                        );
-                                    }
-                                    if status.is_success()
-                                        && adapter.settle_on_success_status_error(&response_body)
-                                    {
-                                        return Err(NotificationDeliveryError::settled(format!(
-                                            "{}消息发送失败，已停止自动重试：{error}",
-                                            adapter.display_name()
-                                        )));
-                                    }
-                                    if is_permanent_client_error(status) {
-                                        // A rejected token, unknown chat or malformed
-                                        // payload will not fix itself; retrying every
-                                        // scan only burns the ledger with fsyncs.
-                                        let mut failure = NotificationDeliveryError::settled(
-                                            format!(
-                                                "{}消息发送失败（HTTP {}，已停止自动重试）：{error}",
-                                                adapter.display_name(),
-                                                status.as_u16()
-                                            ),
-                                        );
-                                        failure.uncertain = false;
-                                        return Err(failure);
-                                    }
-                                    last_error = Some(error);
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            self.record_attempt(
-                                event,
-                                1,
-                                "response_read_uncertain",
-                                Some(status),
-                                None,
-                            );
-                            return Err(NotificationDeliveryError::settled(format!(
-                                "{}消息发送结果不确定，已停止自动重试：{}",
-                                adapter.display_name(),
-                                adapter.sanitize_error(&format!(
-                                    "{}响应读取失败：{error}",
-                                    adapter.display_name()
-                                ))
-                            )));
-                        }
-                    }
-                }
-                Err(error) => {
-                    let outcome = if error.is_timeout() {
-                        "timeout_uncertain"
-                    } else if error.is_connect() {
-                        "connect_failed"
-                    } else {
-                        "transport_uncertain"
-                    };
-                    self.record_attempt(event, 1, outcome, None, None);
-                    if error.is_timeout() || !error.is_connect() {
-                        return Err(NotificationDeliveryError::settled(format!(
-                            "{}消息发送结果不确定，已停止自动重试：{}",
-                            adapter.display_name(),
-                            adapter.sanitize_error(&error.to_string())
-                        )));
-                    }
-                    last_error = Some(adapter.sanitize_error(&error.to_string()));
-                }
+                    ),
+                )
+            })?;
+        let response = request.send().await.map_err(|error| {
+            let (kind, outcome, text) = if error.is_timeout() {
+                (
+                    DeliveryFailure::Uncertain,
+                    "timeout_uncertain",
+                    "消息发送超时，送达结果不确定，已停止自动重试",
+                )
+            } else if error.is_connect() {
+                (DeliveryFailure::Retryable, "connect_failed", "连接失败")
+            } else {
+                (
+                    DeliveryFailure::Uncertain,
+                    "transport_uncertain",
+                    "消息发送结果不确定，已停止自动重试",
+                )
+            };
+            self.record_attempt(event, attempt, outcome, None, None);
+            DeliveryError::new(
+                kind,
+                None,
+                format!(
+                    "{name}{text}：{}",
+                    adapter.sanitize_error(&error.without_url().to_string())
+                ),
+            )
+        })?;
+        let status = response.status();
+        let retry_after_ms = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_retry_after_ms);
+        let body = crate::http_response::read_bounded_body(
+            response,
+            MAX_NOTIFICATION_RESPONSE_BYTES,
+            "通知服务响应",
+        )
+        .await;
+        let result = validate_http_response(adapter.as_ref(), status, body.as_deref());
+        let (outcome, code) = match &result {
+            Ok(code) => ("delivered", *code),
+            Err(error) => {
+                let outcome = match error.kind {
+                    DeliveryFailure::Uncertain if body.is_err() => "response_read_uncertain",
+                    DeliveryFailure::Uncertain => "confirmation_uncertain",
+                    DeliveryFailure::Permanent => "permanent_failure",
+                    DeliveryFailure::StaleToken => "stale_token",
+                    DeliveryFailure::RefreshContext => "refresh_context",
+                    DeliveryFailure::Retryable => "retryable_error",
+                };
+                (outcome, error.code)
             }
-        }
-        let error = last_error.unwrap_or_else(|| "未知错误".to_string());
-        let mut failure = NotificationDeliveryError::retryable(format!(
-            "{}消息发送失败：{}",
-            adapter.display_name(),
-            adapter.sanitize_error(&error)
-        ));
-        failure.retry_after_ms = retry_after_ms;
-        Err(failure)
+        };
+        self.record_attempt(event, attempt, outcome, Some(status), code);
+        result.map(|_| ()).map_err(|mut error| {
+            error.retry_after_ms = retry_after_ms;
+            error
+        })
     }
 
     fn record_attempt(
@@ -334,15 +206,7 @@ impl NotificationDispatcher {
         )
         .with_session_name("通知渠道测试")
         .with_reasoning_effort("high");
-        let mut tester = self.clone();
-        tester.config.enabled = true;
-        // A test click must finish promptly and report the real first error.
-        // Background notifications only retry failures known not to be timeouts.
-        let adapter = adapter_for(&tester.config);
-        tester
-            .send_with_adapter(&event, adapter.as_ref())
-            .await
-            .map_err(anyhow::Error::new)?;
+        self.send_once(&event, 1).await?;
         Ok(json!({"status":"ok", "eventId": event.event_id}))
     }
 }
@@ -407,13 +271,6 @@ pub(crate) async fn shared_notification_http_client() -> Result<Client> {
     Ok(shared.current_for_any_host().await)
 }
 
-fn notification_response_code(body: &str) -> Option<i64> {
-    let value = serde_json::from_str::<Value>(body).ok()?;
-    ["code", "StatusCode", "errcode", "ret", "error_code"]
-        .iter()
-        .find_map(|key| value.get(*key).and_then(Value::as_i64))
-}
-
 fn notification_attempt_diagnostic(
     event: &NotificationEvent,
     channel: super::NotificationChannelKind,
@@ -442,18 +299,42 @@ fn notification_attempt_diagnostic(
 fn validate_http_response(
     adapter: &dyn NotificationChannelAdapter,
     status: StatusCode,
-    body: &str,
-) -> std::result::Result<(), String> {
-    let channel_result = adapter.validate_response(body);
-    if status.is_success() {
-        return channel_result.map_err(|error| adapter.sanitize_error(&error));
-    }
-
-    let error = match channel_result {
-        Ok(()) => format!("{}返回 HTTP {status}", adapter.display_name()),
-        Err(detail) => format!("{}返回 HTTP {status}：{detail}", adapter.display_name()),
+    body: Result<&[u8], &anyhow::Error>,
+) -> Result<Option<i64>, DeliveryError> {
+    let confirmation = match body {
+        Ok(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| DeliveryError::uncertain("确认响应不是有效的 UTF-8"))
+            .and_then(|text| adapter.validate_response(text)),
+        Err(error) => Err(DeliveryError::uncertain(error.to_string())),
     };
-    Err(adapter.sanitize_error(&error))
+    let name = adapter.display_name();
+    let mut error = if status.is_success() {
+        match confirmation {
+            Ok(code) => return Ok(code),
+            Err(error) => error,
+        }
+    } else {
+        let kind = if is_permanent_client_error(status) {
+            DeliveryFailure::Permanent
+        } else if body.is_err() && status != StatusCode::TOO_MANY_REQUESTS {
+            // 429 明确拒绝了请求。网关超时再断流时，消息仍可能已经送达。
+            DeliveryFailure::Uncertain
+        } else {
+            DeliveryFailure::Retryable
+        };
+        let (code, message) = match confirmation {
+            Ok(code) => (code, format!("HTTP {status}")),
+            Err(error) => (error.code, format!("HTTP {status}，{}", error.message)),
+        };
+        DeliveryError::new(kind, code, message)
+    };
+    let reason = match error.kind {
+        DeliveryFailure::Uncertain => "消息发送结果不确定，已停止自动重试",
+        DeliveryFailure::Permanent => "消息发送失败，已停止自动重试",
+        _ => "消息发送失败",
+    };
+    error.message = format!("{name}{reason}：{}", adapter.sanitize_error(&error.message));
+    Err(error)
 }
 
 #[cfg(test)]
@@ -472,6 +353,64 @@ mod tests {
                 .to_string()
                 .contains("Webhook")
         );
+    }
+
+    #[tokio::test]
+    async fn unclear_success_and_interrupted_rejections_preserve_delivery_semantics() {
+        use super::super::{NotificationChannelKind, outbox::DeliveryOutcome};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 服务已收到消息。网关断流时，只有明确的拒绝才能据此安排后续投递。
+        let mut cases = tokio::task::JoinSet::new();
+        for (status, body, declared) in [
+            ("200 OK", "{}", 2),
+            ("200 OK", "not json", 8),
+            ("200 OK", "{\"id\":", 32),
+            ("401 Unauthorized", "{", 32),
+            ("429 Too Many Requests", "{", 32),
+            ("503 Service Unavailable", "{}", 2),
+            ("408 Request Timeout", "{", 32),
+            ("500 Internal Server Error", "{", 32),
+            ("502 Bad Gateway", "{", 32),
+            ("504 Gateway Timeout", "{", 32),
+        ] {
+            cases.spawn(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 4096];
+                    assert!(socket.read(&mut request).await.unwrap() > 0);
+                    let head = format!("HTTP/1.1 {status}\r\nRetry-After: 7\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n");
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    for byte in body.as_bytes() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        socket.write_all(&[*byte]).await.unwrap();
+                    }
+                });
+                let dispatcher = NotificationDispatcher::with_client(
+                    Client::builder().no_proxy().build().unwrap(),
+                    NotificationChannelConfig {
+                        kind: NotificationChannelKind::Ntfy,
+                        url: format!("http://{address}"),
+                        chat_id: "local-test".to_string(),
+                        allow_insecure_test_url: true,
+                        ..NotificationChannelConfig::default()
+                    },
+                );
+                let event = NotificationEvent::new("session.failed", "session", "profile", "model", 0, None);
+                let error = dispatcher.send_once(&event, 1).await.unwrap_err();
+                server.await.unwrap();
+                assert!(matches!((status, error.outcome()),
+                    ("429 Too Many Requests" | "503 Service Unavailable", DeliveryOutcome::Retryable { retry_after_ms: Some(7000) })
+                    | ("401 Unauthorized", DeliveryOutcome::PermanentFailure)
+                    | ("200 OK" | "408 Request Timeout" | "500 Internal Server Error"
+                        | "502 Bad Gateway" | "504 Gateway Timeout", DeliveryOutcome::Uncertain)
+                ), "{status} {body} {:?}", error.outcome());
+            });
+        }
+        while let Some(result) = cases.join_next().await {
+            result.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -525,9 +464,12 @@ mod tests {
             None,
         );
 
-        let error = dispatcher.send_once(&event).await.unwrap_err();
+        let error = dispatcher.send_once(&event, 1).await.unwrap_err();
 
-        assert!(error.should_settle_delivery());
+        assert!(matches!(
+            error.kind,
+            DeliveryFailure::Permanent | DeliveryFailure::Uncertain
+        ));
         assert!(error.to_string().contains("已停止自动重试"));
         assert!(matches!(
             error.outcome(),
@@ -579,9 +521,12 @@ mod tests {
             None,
         );
 
-        let error = dispatcher.send_once(&event).await.unwrap_err();
+        let error = dispatcher.send_once(&event, 1).await.unwrap_err();
 
-        assert!(error.should_settle_delivery());
+        assert!(matches!(
+            error.kind,
+            DeliveryFailure::Permanent | DeliveryFailure::Uncertain
+        ));
         assert!(error.to_string().contains("HTTP 401"));
         assert!(matches!(
             error.outcome(),
@@ -616,7 +561,7 @@ mod tests {
         );
         let event =
             NotificationEvent::new("session.failed", "session", "profile", "model", 0, None);
-        let error = dispatcher.send_once(&event).await.unwrap_err();
+        let error = dispatcher.send_once(&event, 1).await.unwrap_err();
         assert!(matches!(
             error.outcome(),
             super::super::outbox::DeliveryOutcome::Retryable {
@@ -698,9 +643,12 @@ mod tests {
             None,
         );
 
-        let error = dispatcher.send_once(&event).await.unwrap_err();
+        let error = dispatcher.send_once(&event, 1).await.unwrap_err();
 
-        assert!(error.should_settle_delivery());
+        assert!(matches!(
+            error.kind,
+            DeliveryFailure::Permanent | DeliveryFailure::Uncertain
+        ));
         assert!(error.to_string().contains("无法解析"));
         assert_eq!(server.await.unwrap(), 1);
     }
@@ -750,10 +698,13 @@ mod tests {
             None,
         );
 
-        let error = dispatcher.send_once(&event).await.unwrap_err();
+        let error = dispatcher.send_once(&event, 1).await.unwrap_err();
 
-        assert!(error.indicates_stale_token());
-        assert!(!error.should_settle_delivery());
+        assert_eq!(error.kind, DeliveryFailure::StaleToken);
+        assert!(matches!(
+            error.outcome(),
+            super::super::outbox::DeliveryOutcome::Retryable { .. }
+        ));
         assert!(error.to_string().contains("-14"));
         assert!(server.await.unwrap());
     }
@@ -805,10 +756,13 @@ mod tests {
             None,
         );
 
-        let error = dispatcher.send_once(&event).await.unwrap_err();
+        let error = dispatcher.send_once(&event, 1).await.unwrap_err();
 
-        assert!(!error.should_settle_delivery());
-        assert!(error.should_retry_with_fresh_context());
+        assert!(matches!(
+            error.outcome(),
+            super::super::outbox::DeliveryOutcome::Retryable { .. }
+        ));
+        assert_eq!(error.kind, DeliveryFailure::RefreshContext);
         assert!(error.to_string().contains("暂时无法准备投递"));
         assert_eq!(server.await.unwrap(), 1);
     }
@@ -859,9 +813,10 @@ mod tests {
         let adapter = adapter_for(&config);
 
         let error =
-            validate_http_response(adapter.as_ref(), StatusCode::OK, "not json").unwrap_err();
+            validate_http_response(adapter.as_ref(), StatusCode::OK, Ok(b"not json")).unwrap_err();
 
-        assert!(error.contains("无法解析"));
+        assert!(error.message.contains("无法解析"));
+        assert_eq!(error.kind, DeliveryFailure::Uncertain);
     }
 
     #[test]
@@ -876,20 +831,25 @@ mod tests {
         )
         .with_session_name("private-title");
         let body = r#"{"code":9499,"msg":"private-remote-text"}"#;
+        let config = NotificationChannelConfig::default();
+        let adapter = adapter_for(&config);
         let detail = notification_attempt_diagnostic(
             &event,
             NotificationChannelKind::Feishu,
             2,
             "retryable_error",
             Some(StatusCode::OK),
-            notification_response_code(body),
+            adapter.validate_response(body).unwrap_err().code,
         );
         assert_eq!(detail["eventId"], event.event_id);
         assert_eq!(detail["responseCode"], 9499);
         assert_eq!(detail["httpStatus"], 200);
         assert!(!detail.to_string().contains("private-"));
         assert_eq!(
-            notification_response_code(r#"{"code":"private-token"}"#),
+            adapter
+                .validate_response(r#"{"code":"private-token"}"#)
+                .unwrap_err()
+                .code,
             None
         );
     }
@@ -909,8 +869,13 @@ mod tests {
         })
         .to_string();
 
-        let error = validate_http_response(adapter.as_ref(), StatusCode::BAD_REQUEST, &response)
-            .unwrap_err();
+        let error = validate_http_response(
+            adapter.as_ref(),
+            StatusCode::BAD_REQUEST,
+            Ok(response.as_bytes()),
+        )
+        .unwrap_err()
+        .message;
 
         assert!(!error.contains(secret_url));
         assert!(error.contains("***"));

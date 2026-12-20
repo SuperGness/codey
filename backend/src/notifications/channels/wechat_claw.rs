@@ -5,7 +5,10 @@ use anyhow::Result;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 
-use super::{NotificationChannelAdapter, bounded_remote_message, redact_secret, redact_url};
+use super::{
+    Confirmation, DeliveryError, DeliveryFailure, NotificationChannelAdapter,
+    bounded_remote_message, redact_secret, redact_url,
+};
 use crate::notifications::formatting::{format_duration, format_timestamp, plain_text_value};
 use crate::notifications::ilink;
 use crate::notifications::{
@@ -66,19 +69,7 @@ impl NotificationChannelAdapter for WechatClawChannel<'_> {
         )
     }
 
-    fn settle_on_success_status_error(&self, body: &str) -> bool {
-        !wechat_claw_response_has_explicit_failure(body)
-    }
-
-    fn retry_with_fresh_context_on_success_status_error(&self, body: &str) -> bool {
-        wechat_claw_response_needs_context_refresh(body)
-    }
-
-    fn pause_on_stale_token_success_status_error(&self, body: &str) -> bool {
-        wechat_claw_response_has_code(body, -14)
-    }
-
-    fn validate_response(&self, body: &str) -> std::result::Result<(), String> {
+    fn validate_response(&self, body: &str) -> Confirmation {
         validate_wechat_claw_response(body)
     }
 
@@ -157,89 +148,71 @@ fn truncate_text(text: &str) -> String {
     }
 }
 
-fn validate_wechat_claw_response(body: &str) -> std::result::Result<(), String> {
+fn validate_wechat_claw_response(body: &str) -> Confirmation {
     if body.trim().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let value = serde_json::from_str::<Value>(body)
-        .map_err(|_| "微信 ClawBot 返回了无法解析的响应".to_string())?;
-    let Some(payload) = value.as_object() else {
-        return Err("微信 ClawBot 返回了无效的响应结构".to_string());
-    };
-    if payload.is_empty() {
-        return Ok(());
-    }
-    let message = value
-        .get("errmsg")
-        .or_else(|| value.get("err_msg"))
-        .or_else(|| value.get("message"))
-        .and_then(Value::as_str)
+        .map_err(|_| DeliveryError::uncertain("微信 ClawBot 返回了无法解析的响应"))?;
+    let payload = value
+        .as_object()
+        .ok_or_else(|| DeliveryError::uncertain("微信 ClawBot 返回了无效的响应结构"))?;
+    let message = ["errmsg", "err_msg", "message"]
+        .into_iter()
+        .find_map(|key| payload.get(key)?.as_str())
         .unwrap_or("未知错误");
-    for key in ["ret", "errcode", "err_code"] {
-        let Some(raw_result) = value.get(key) else {
+    // 部分服务同时返回多个状态。凭据失效优先于刷新上下文，不能被前面的 0 遮蔽。
+    let mut code = None;
+    let mut malformed = false;
+    for raw in ["ret", "errcode", "err_code"]
+        .into_iter()
+        .filter_map(|key| payload.get(key))
+    {
+        let Some(n) = raw.as_i64().or_else(|| raw.as_str()?.trim().parse().ok()) else {
+            malformed = true;
             continue;
         };
-        let result = wechat_claw_response_code(raw_result)
-            .ok_or_else(|| "微信 ClawBot 返回了无效的业务状态".to_string())?;
-        if result != 0 {
-            if result == -2 && message.trim().eq_ignore_ascii_case("prepare failed") {
-                return Err(
-                    "微信 ClawBot 暂时无法准备投递。请重新扫码，并按提示先在微信中向 ClawBot 发送一条消息完成激活；若仍失败，请稍后重试".to_string(),
-                );
-            }
-            return Err(format!(
-                "微信 ClawBot 返回错误 {result}：{}",
-                bounded_remote_message(message)
-            ));
+        if n == -14 {
+            code = Some(n);
+            break;
+        }
+        if n == -2 || code.is_none_or(|old| old == 0) {
+            code = Some(n);
         }
     }
-    Ok(())
-}
-
-fn wechat_claw_response_has_explicit_failure(body: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return false;
+    let Some(result) = code.filter(|n| *n != 0) else {
+        if malformed {
+            return Err(DeliveryError::uncertain(
+                "微信 ClawBot 返回了无效的业务状态",
+            ));
+        }
+        if payload.get("error").is_some_and(|value| !value.is_null()) {
+            return Err(DeliveryError::uncertain(
+                "微信 ClawBot 返回错误，无法确认送达",
+            ));
+        }
+        return Ok(code);
     };
-    ["ret", "errcode", "err_code"]
-        .into_iter()
-        .filter_map(|key| value.get(key))
-        .filter_map(wechat_claw_response_code)
-        .any(|result| result != 0)
-}
-
-fn wechat_claw_response_needs_context_refresh(body: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return false;
+    if result == -2 && message.trim().eq_ignore_ascii_case("prepare failed") {
+        return Err(DeliveryError::new(
+            DeliveryFailure::RefreshContext,
+            code,
+            "微信 ClawBot 暂时无法准备投递。请重新扫码，并按提示先在微信中向 ClawBot 发送一条消息完成激活；若仍失败，请稍后重试",
+        ));
+    }
+    let kind = if result == -14 {
+        DeliveryFailure::StaleToken
+    } else {
+        DeliveryFailure::Retryable
     };
-    let message = value
-        .get("errmsg")
-        .or_else(|| value.get("err_msg"))
-        .or_else(|| value.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    ["ret", "errcode", "err_code"]
-        .into_iter()
-        .filter_map(|key| value.get(key))
-        .filter_map(wechat_claw_response_code)
-        .any(|result| result == -2 && message.eq_ignore_ascii_case("prepare failed"))
-}
-
-fn wechat_claw_response_has_code(body: &str, expected: i64) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    ["ret", "errcode", "err_code"]
-        .into_iter()
-        .filter_map(|key| value.get(key))
-        .filter_map(wechat_claw_response_code)
-        .any(|result| result == expected)
-}
-
-fn wechat_claw_response_code(value: &Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+    Err(DeliveryError::new(
+        kind,
+        code,
+        format!(
+            "微信 ClawBot 返回错误 {result}：{}",
+            bounded_remote_message(message)
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -305,26 +278,29 @@ mod tests {
         let config = configured_channel();
         let channel = WechatClawChannel::new(&config);
 
-        assert!(channel.settle_on_success_status_error("not json"));
-        assert!(channel.settle_on_success_status_error("null"));
-        assert!(!channel.settle_on_success_status_error(r#"{"ret":-2,"errmsg":"prepare failed"}"#));
-        assert!(!channel.settle_on_success_status_error(r#"{"ret":-14,"errmsg":"token expired"}"#));
-        assert!(channel.retry_with_fresh_context_on_success_status_error(
-            r#"{"ret":-2,"errmsg":"prepare failed"}"#
-        ));
-        assert!(!channel.retry_with_fresh_context_on_success_status_error(
-            r#"{"ret":-14,"errmsg":"token expired"}"#
-        ));
-        assert!(
-            channel.pause_on_stale_token_success_status_error(
-                r#"{"ret":-14,"errmsg":"token expired"}"#
-            )
-        );
-        assert!(
-            !channel.pause_on_stale_token_success_status_error(
-                r#"{"ret":-2,"errmsg":"prepare failed"}"#
-            )
-        );
+        for (body, expected) in [
+            ("not json", DeliveryFailure::Uncertain),
+            ("null", DeliveryFailure::Uncertain),
+            (
+                r#"{"ret":-2,"errmsg":"prepare failed"}"#,
+                DeliveryFailure::RefreshContext,
+            ),
+            (
+                r#"{"ret":-14,"errmsg":"token expired"}"#,
+                DeliveryFailure::StaleToken,
+            ),
+            (r#"{"ret":0,"err_code":"-14"}"#, DeliveryFailure::StaleToken),
+            (
+                r#"{"ret":-2,"errcode":-14,"errmsg":"prepare failed"}"#,
+                DeliveryFailure::StaleToken,
+            ),
+        ] {
+            let error = channel.validate_response(body).unwrap_err();
+            assert_eq!(error.kind, expected, "{body}");
+            if expected == DeliveryFailure::StaleToken {
+                assert_eq!(error.code, Some(-14));
+            }
+        }
     }
 
     #[test]
@@ -370,11 +346,13 @@ mod tests {
         assert!(
             validate_wechat_claw_response(r#"{"ret":-14,"errmsg":"token expired"}"#)
                 .unwrap_err()
+                .message
                 .contains("-14")
         );
         assert!(
             validate_wechat_claw_response(r#"{"ret":-2,"errmsg":"prepare failed"}"#)
                 .unwrap_err()
+                .message
                 .contains("重新扫码")
         );
         assert!(validate_wechat_claw_response("not json").is_err());
