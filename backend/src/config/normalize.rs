@@ -696,12 +696,8 @@ impl CodeyConfig {
             });
     }
 
-    /// Whether the Codex host should retain its native OpenAI login state.
-    ///
-    /// Disabling an official model route must not sign the Codex host out: the
-    /// host login also owns sidebar capabilities. Route availability is still
-    /// decided independently by runtime_profiles. The loopback gateway uses
-    /// its Codey-only token, and upstream authentication is selected per route.
+    /// Codex 的侧栏等功能依赖本次启动的登录身份。禁用官方线路只影响
+    /// runtime_profiles 返回的线路，转发凭据仍由各线路独立选择。
     pub(crate) fn router_requires_openai_auth(&self) -> bool {
         self.official_account_available_this_launch
     }
