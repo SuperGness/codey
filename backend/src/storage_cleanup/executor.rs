@@ -3,9 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::codex_threads::KnownThreads;
 use super::codex_threads::{
     DatabaseOutcome, compact_database, delete_orphan_history, delete_orphan_state_threads,
+    registered_database_ids, session_index_ids,
 };
 use super::tree::{TreeDeleteOutcome, delete_tree};
 use super::updates_cleaner::update_activity_blocks;
@@ -856,11 +856,27 @@ fn execute_tree_action(
         }
     };
 
+    let protected = if entry.category == super::CleanupCategory::DeletedSessionData {
+        match super::extra_scopes::referenced_session_files(root, targets) {
+            Ok(paths) => paths,
+            Err(reason) => {
+                push_root_verify_skipped(entry, targets.len(), all_paths(), reason, skipped);
+                return;
+            }
+        }
+    } else {
+        HashSet::new()
+    };
     run_tree_targets(
         entry,
-        targets
-            .iter()
-            .map(|target| (target, delete_tree(root, target))),
+        targets.iter().map(|target| {
+            let result = if protected.contains(target.path.as_path()) {
+                Err("扫描后会话或附件已重新被引用，已保留".to_string())
+            } else {
+                delete_tree(root, target)
+            };
+            (target, result)
+        }),
         cleaned,
         skipped,
         failed,
@@ -883,9 +899,10 @@ fn force_delete(snapshot: &ScanSnapshot, force: &ForceTarget) -> Result<TreeDele
         ForceGuard::StartupBackupUnreferenced => {
             with_startup_backup_unreferenced(&roots.codey_config_dir, &force.target.path, delete)?
         }
-        ForceGuard::SessionUnregistered(session_id) => {
-            let registered = KnownThreads::load_registered(&roots.codex_home)?;
-            if registered.contains(session_id) {
+        ForceGuard::SessionUnregistered(ids) => {
+            let mut registered = registered_database_ids(&roots.codex_home)?;
+            registered.extend(session_index_ids(&roots.codex_home)?);
+            if ids.iter().any(|id| registered.contains(id)) {
                 return Err("该会话已重新登记到 Codex，已保留".to_string());
             }
             delete()

@@ -390,10 +390,12 @@ fn read_saved_model(
         Some((model, provider, effort)) => model_response(thread_id, model, provider, effort),
         None => json!({"status":"missing", "threadId":thread_id}),
     };
-    let Some(rollout) =
-        rollout.or_else(|| crate::message_delete::find_rollout_file_by_session_id(home, thread_id))
-    else {
-        return Ok(fallback());
+    let rollout = match rollout {
+        Some(path) => path,
+        None => match crate::message_delete::find_rollout_file_by_session_id(home, thread_id)? {
+            Some(path) => path,
+            None => return Ok(fallback()),
+        },
     };
     let path = checked_path(home, &rollout)?;
     let model = read_rollout_model(&path, thread_id)?;
@@ -699,11 +701,12 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
             break;
         }
     }
-    let Some(rollout) = rollout
-        .filter(|p| p.is_file())
-        .or_else(|| crate::message_delete::find_rollout_file_by_session_id(&home, thread_id))
-    else {
-        return Ok(None);
+    let rollout = match rollout {
+        Some(path) if path.try_exists()? => path,
+        _ => match crate::message_delete::find_rollout_file_by_session_id(&home, thread_id)? {
+            Some(path) => path,
+            None => return Ok(None),
+        },
     };
     let mut identity = RolloutIdentity::default();
     let mut source = None;

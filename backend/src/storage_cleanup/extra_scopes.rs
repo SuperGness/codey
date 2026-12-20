@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::codex_threads::{
-    KnownThreads, codex_database_files, collect_referenced_attachment_ids, inspect_orphan_history,
-    inspect_orphan_state_records, is_uuid, reclaimable_bytes, uuids_in,
+    KnownThreads, collect_referenced_attachment_ids, inspect_orphan_history,
+    inspect_orphan_state_records, reclaimable_bytes,
 };
 use super::scanner::{ProtectedDetail, ScanCollector, path_detail, summarize_details_basis};
 use super::tree::{TreeScanError, collect_tree, lock_if_released};
@@ -19,6 +19,7 @@ use super::{
 use crate::fs_util::{
     FileFingerprint, ensure_managed_non_symlink_path, is_symlink_or_reparse_point,
 };
+use crate::session_sources::{codex_database_files, is_uuid, uuids_in};
 
 /// 遗留数据最近一次写入距今不足该时长时，可能仍有其他 Codey 版本在使用，不纳入清理。
 const LEGACY_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -542,41 +543,76 @@ fn is_empty_real_dir(path: &Path) -> bool {
         .is_some_and(|mut entries| entries.next().is_none())
 }
 
-/// 扫描 `~/.codex/attachments` 下无引用的孤立附件目录与空目录；读取粘贴附件索引失败时跳过以防误删。
+fn attachment_references(codex: &Path) -> Result<HashSet<String>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PastedIndex {
+        attachment_paths: Vec<String>,
+    }
+    let path = codex.join("attachments/pasted-text-attachments.json");
+    let mut ids = collect_referenced_attachment_ids(codex)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !is_symlink_or_reparse_point(&meta) => {
+            let bytes = crate::fs_util::read_bounded(&path, 8 * 1024 * 1024)
+                .map_err(|error| format!("读取 {} 失败，{error}", path.display()))?;
+            let index: PastedIndex = serde_json::from_slice(&bytes).map_err(|error| {
+                format!(
+                    "{} 中的 attachmentPaths 必须是路径数组，{error}",
+                    path.display()
+                )
+            })?;
+            for text in index.attachment_paths {
+                ids.extend(uuids_in(&text));
+            }
+        }
+        Ok(_) => return Err(format!("粘贴附件索引不是普通文件，{}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("读取 {} 属性失败，{error}", path.display())),
+    }
+    Ok(ids)
+}
+
+// 预览后索引、会话或附件登记可能变化，单独复核文件指纹无法发现这些变化。
+pub(super) fn referenced_session_files<'a>(
+    home: &Path,
+    targets: &'a [TreeTarget],
+) -> Result<HashSet<&'a Path>, String> {
+    let known = KnownThreads::load(home)?;
+    if known.is_empty() {
+        return Err("已无法确认任何存活会话，请重新扫描".into());
+    }
+    let dir = home.join("attachments");
+    let attachments = if targets.iter().any(|target| target.path.starts_with(&dir)) {
+        attachment_references(home)?
+    } else {
+        HashSet::new()
+    };
+    Ok(targets
+        .iter()
+        .map(|t| t.path.as_path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            uuids_in(&name)
+                .iter()
+                .any(|id| known.contains(id) || attachments.contains(id))
+        })
+        .collect())
+}
+
 fn orphan_attachment_dirs(codex: &Path, known: &KnownThreads) -> Result<Vec<PathBuf>, String> {
     let attachments_dir = codex.join("attachments");
     match fs::symlink_metadata(&attachments_dir) {
         Ok(meta) if meta.is_dir() && !is_symlink_or_reparse_point(&meta) => {}
-        Ok(_) => return Ok(Vec::new()),
+        Ok(_) => {
+            return Err(format!(
+                "附件路径不是普通目录，{}",
+                attachments_dir.display()
+            ));
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(format!("无法读取附件目录：{error}")),
     }
-
-    let mut pasted_referenced = HashSet::<String>::new();
-    let pasted_index = attachments_dir.join("pasted-text-attachments.json");
-    match fs::symlink_metadata(&pasted_index) {
-        Ok(meta) if meta.is_file() && !is_symlink_or_reparse_point(&meta) => {
-            let bytes = crate::fs_util::read_bounded(&pasted_index, 8 * 1024 * 1024)
-                .map_err(|error| format!("无法读取粘贴附件索引：{error}"))?;
-            let value: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|error| format!("无法解析粘贴附件索引：{error}"))?;
-            if let Some(paths) = value
-                .get("attachmentPaths")
-                .and_then(serde_json::Value::as_array)
-            {
-                for entry in paths {
-                    if let Some(text) = entry.as_str() {
-                        pasted_referenced.extend(uuids_in(text));
-                    }
-                }
-            }
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("无法读取粘贴附件索引：{error}")),
-    }
-
-    let db_referenced = collect_referenced_attachment_ids(codex)?;
+    let referenced = attachment_references(codex)?;
     let mut orphans = Vec::new();
     for child in list_children(&attachments_dir, is_uuid) {
         let Ok(meta) = fs::symlink_metadata(&child) else {
@@ -585,18 +621,11 @@ fn orphan_attachment_dirs(codex: &Path, known: &KnownThreads) -> Result<Vec<Path
         if !meta.is_dir() || is_symlink_or_reparse_point(&meta) {
             continue;
         }
-        if is_empty_real_dir(&child) {
-            orphans.push(child);
-            continue;
-        }
         let lower = child
             .file_name()
             .map(|name| name.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if !pasted_referenced.contains(&lower)
-            && !db_referenced.contains(&lower)
-            && !known.contains(&lower)
-        {
+        if !referenced.contains(&lower) && !known.contains(&lower) {
             orphans.push(child);
         }
     }
@@ -618,7 +647,11 @@ pub(super) fn scan_deleted_session_data(
     cancel: &CancelFlag,
 ) {
     let codex = &roots.codex_home;
-    let known = match KnownThreads::load(codex) {
+    let dbs = match codex_database_files(codex) {
+        Ok(dbs) => dbs,
+        Err(reason) => return c.unscanned("已删除会话的残留数据", codex, reason),
+    };
+    let known = match KnownThreads::from_databases(codex, &dbs) {
         Ok(known) if !known.is_empty() => known,
         Ok(_) => return,
         Err(reason) => return c.unscanned("已删除会话的残留数据", codex, reason),
@@ -634,7 +667,7 @@ pub(super) fn scan_deleted_session_data(
     };
 
     let mut resolved = Vec::new();
-    for db in codex_database_files(codex) {
+    for db in dbs {
         if cancel.is_cancelled() {
             return;
         }
@@ -645,6 +678,7 @@ pub(super) fn scan_deleted_session_data(
         let Ok(meta) = fs::symlink_metadata(&db) else {
             continue;
         };
+        let relative = db.strip_prefix(codex).unwrap_or(&db).display().to_string();
         if name.starts_with("thread_history_") {
             let history = match inspect_orphan_history(&db, &known) {
                 Ok(history) => history,
@@ -659,7 +693,7 @@ pub(super) fn scan_deleted_session_data(
             let count = history.thread_ids.len();
             resolved.push(ResolvedChild {
                 sub_item: CleanupSubItem {
-                    id: format!("deleted-sessions:history:{name}"),
+                    id: format!("deleted-sessions:history:{relative}"),
                     title: "线程历史中的已删除会话".to_string(),
                     path: db.display().to_string(),
                     count,
@@ -692,7 +726,6 @@ pub(super) fn scan_deleted_session_data(
             if state_orphans.thread_ids.is_empty() {
                 continue;
             }
-            let relative = db.strip_prefix(codex).unwrap_or(&db).display().to_string();
             let count = state_orphans.thread_ids.len();
             resolved.push(ResolvedChild {
                 sub_item: CleanupSubItem {
@@ -795,10 +828,11 @@ pub(super) fn scan_database_space(
         basis: "数据库中已删除记录留下的空闲页或尚未截断的膨胀 WAL 日志",
         impact: "不删除任何业务记录，只缩小数据库或 WAL 文件；整理期间读写可能短暂等待",
     };
-    let mut candidates: Vec<(&Path, PathBuf)> = codex_database_files(codex)
-        .into_iter()
-        .map(|db| (codex.as_path(), db))
-        .collect();
+    let mut candidates = Vec::new();
+    match codex_database_files(codex) {
+        Ok(dbs) => candidates.extend(dbs.into_iter().map(|db| (codex.as_path(), db))),
+        Err(reason) => c.unscanned("Codex 数据库空闲空间", codex, reason),
+    }
     let outbox_db = roots.codey_config_dir.join("notification-outbox.sqlite3");
     if fs::symlink_metadata(&outbox_db)
         .ok()

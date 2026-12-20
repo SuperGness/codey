@@ -643,9 +643,9 @@ const usageUnavailablePresentations: Record<string, { label: string; message: st
     label: "观测丢弃",
     message: "日志观测队列繁忙。为避免影响请求转发，本次 Token 数据已放弃。",
   },
-  response_observer_queue_full: {
-    label: "观测丢弃",
-    message: "日志观测队列繁忙。为避免影响请求转发，本次 Token 数据已放弃。",
+  invalid_token_usage: {
+    label: "用量无效",
+    message: "上游提供的 Token 数量不完整、格式错误或超出可记录范围，本次用量未计入统计。",
   },
   usage_projection_failed: {
     label: "解析失败",
@@ -662,8 +662,9 @@ const usageUnavailablePresentations: Record<string, { label: string; message: st
 };
 
 function usageUnavailablePresentation(reason?: string | null) {
-  if (reason && usageUnavailablePresentations[reason]) {
-    return usageUnavailablePresentations[reason];
+  const key = reason === "response_observer_queue_full" ? "observer_queue_full" : reason;
+  if (key && Object.prototype.hasOwnProperty.call(usageUnavailablePresentations, key)) {
+    return usageUnavailablePresentations[key];
   }
   return {
     label: "不可用",

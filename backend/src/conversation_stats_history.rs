@@ -4,6 +4,7 @@ use super::{
     TurnRequestTotals, TurnWindow, lock_unpoisoned, normalize_session_id,
 };
 use crate::sha2::{Digest, Sha256};
+use anyhow::{Context, Result};
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
@@ -78,18 +79,18 @@ struct FileVersion {
 }
 
 impl FileVersion {
-    fn from_path(path: &Path) -> Option<Self> {
+    fn from_path(path: &Path) -> Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         #[cfg(windows)]
-        let file = std::fs::File::open(path).ok()?;
+        let file = std::fs::File::open(path)?;
         #[cfg(windows)]
-        let metadata = file.metadata().ok()?;
+        let metadata = file.metadata()?;
         #[cfg(not(windows))]
-        let metadata = path.metadata().ok()?;
-        Some(Self {
+        let metadata = path.metadata()?;
+        Ok(Self {
             len: metadata.len(),
-            modified: metadata.modified().ok()?,
+            modified: metadata.modified()?,
             created: metadata.created().ok(),
             #[cfg(unix)]
             identity: (
@@ -110,8 +111,7 @@ impl FileVersion {
                 // file 在调用期间持有有效句柄，information 提供完整的可写输出空间。
                 unsafe {
                     GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information)
-                }
-                .ok()?;
+                }?;
                 (
                     information.dwVolumeSerialNumber,
                     (u64::from(information.nFileIndexHigh) << 32)
@@ -122,39 +122,49 @@ impl FileVersion {
     }
 }
 
-pub(crate) async fn snapshot_with_history(
-    home: PathBuf,
-    session_id: String,
+pub(crate) fn snapshot_with_history(
+    home: &Path,
+    session_id: &str,
     registry: Option<Arc<ConversationStatsRegistry>>,
-) -> Option<ConversationStatsSnapshot> {
-    tokio::task::spawn_blocking(move || {
-        let canonical_home = home.canonicalize().ok();
-        let history = canonical_home
-            .as_deref()
-            .and_then(|canonical| cached_history_with_canonical(canonical, &session_id));
-        let last_turn = history
-            .as_ref()
-            .and_then(|snapshot| snapshot.last_turn.clone());
-        let runtime =
-            registry.and_then(|registry| registry.snapshot_with_turn(&session_id, last_turn));
-        let mut snapshot = merge(history, runtime)?;
-        if let Some(canonical) = canonical_home.as_deref()
-            && let Some(turn) = &snapshot.last_turn
-            && let Some(window) = TurnWindow::from_snapshot(turn)
+) -> Result<Option<ConversationStatsSnapshot>> {
+    let canonical = match home.canonicalize() {
+        Ok(home) => Some(home),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("读取 Codex 会话目录失败"),
+    };
+    let history = match &canonical {
+        Some(home) => cached_history_with_canonical(home, session_id)?,
+        None => None,
+    };
+    let last_turn = history
+        .as_ref()
+        .and_then(|snapshot| snapshot.last_turn.clone());
+    let runtime = registry.and_then(|registry| registry.snapshot_with_turn(session_id, last_turn));
+    let Some(mut snapshot) = merge(history, runtime) else {
+        return Ok(None);
+    };
+    if let Some(home) = canonical
+        && let Some(turn) = &snapshot.last_turn
+        && let Some(window) = TurnWindow::from_snapshot(turn)
+    {
+        match cached_turn_with_canonical(&home, session_id, &window, turn.runtime_boundary.as_ref())
         {
-            let recorded = cached_turn_with_canonical(
-                canonical,
-                &session_id,
-                &window,
-                turn.runtime_boundary.as_ref(),
-            );
-            apply_recorded_turn(&mut snapshot, recorded);
+            Ok(recorded) => apply_recorded_turn(&mut snapshot, recorded),
+            Err(error) => {
+                crate::error_log::record_failure(
+                    "conversation_stats_incomplete",
+                    "read_last_turn_logs",
+                    format!("{error:#}"),
+                    serde_json::json!({"source": "route_request_logs"}),
+                );
+                apply_recorded_turn(&mut snapshot, None);
+                if let Some(turn) = &mut snapshot.last_turn {
+                    turn.coverage = "partial";
+                }
+            }
         }
-        Some(snapshot)
-    })
-    .await
-    .ok()
-    .flatten()
+    }
+    Ok(Some(snapshot))
 }
 
 #[derive(Default)]
@@ -170,8 +180,8 @@ impl CachedTurn {
         window: &TurnWindow,
         boundary: Option<&RuntimeHistoryBoundary>,
         now: Instant,
-        query: impl FnOnce() -> Option<TurnRequestTotals>,
-    ) -> Option<TurnRequestTotals> {
+        query: impl FnOnce() -> Result<Option<TurnRequestTotals>>,
+    ) -> Result<Option<TurnRequestTotals>> {
         if self
             .at
             .is_some_and(|at| now.saturating_duration_since(at) < LOG_LOOKUP_TTL)
@@ -179,12 +189,12 @@ impl CachedTurn {
                 old_window == window && old_boundary.as_ref() == boundary
             })
         {
-            return self.value;
+            return Ok(self.value);
         }
-        self.value = query();
+        self.value = query()?;
         self.at = Some(now);
         self.key = Some((window.clone(), boundary.cloned()));
-        self.value
+        Ok(self.value)
     }
 }
 
@@ -202,9 +212,11 @@ fn cached_turn_with_canonical(
     session_id: &str,
     window: &TurnWindow,
     boundary: Option<&RuntimeHistoryBoundary>,
-) -> Option<TurnRequestTotals> {
+) -> Result<Option<TurnRequestTotals>> {
     let session_id = normalize_session_id(session_id);
-    crate::uuid::Uuid::parse_str(session_id).ok()?;
+    if crate::uuid::Uuid::parse_str(session_id).is_err() {
+        return Ok(None);
+    }
     let root = codey_runtime_core::paths::default_app_state_dir();
     let key = (
         canonical_home.to_path_buf(),
@@ -318,16 +330,18 @@ fn merge(
 #[cfg(test)]
 fn cached_history(home: &Path, session_id: &str) -> Option<ConversationStatsSnapshot> {
     let canonical = home.canonicalize().ok()?;
-    cached_history_with_canonical(&canonical, session_id)
+    cached_history_with_canonical(&canonical, session_id).unwrap()
 }
 
 fn cached_history_with_canonical(
     home: &Path,
     session_id: &str,
-) -> Option<ConversationStatsSnapshot> {
+) -> Result<Option<ConversationStatsSnapshot>> {
     let session_id = normalize_session_id(session_id);
-    // 原生会话使用 UUID，拒绝路径形态及非本地会话标识。
-    crate::uuid::Uuid::parse_str(session_id).ok()?;
+    // 远程会话只使用运行期统计，不参与本机文件查找。
+    if crate::uuid::Uuid::parse_str(session_id).is_err() {
+        return Ok(None);
+    }
     let key = (home.to_path_buf(), session_id.to_string());
     let entry = {
         let mut cache = lock_unpoisoned(CACHE.get_or_init(Default::default));
@@ -340,37 +354,28 @@ fn cached_history_with_canonical(
         Arc::clone(cache.entry(key).or_default())
     };
     let mut cached = lock_unpoisoned(&entry);
-    if cached.lookup_at.is_none_or(|at| at.elapsed() >= LOOKUP_TTL) {
-        let path = locate_rollout(home, session_id);
+    // 已归档、移动或被换成目录外链接时立即重新定位，不等待下次定期刷新。
+    let current = cached
+        .path
+        .as_deref()
+        .map(|path| canonical_rollout(home, path))
+        .transpose()?
+        .flatten();
+    if current != cached.path || cached.lookup_at.is_none_or(|at| at.elapsed() >= LOOKUP_TTL) {
+        let path = locate_rollout(home, session_id)?;
         if cached.path != path {
-            cached.version = None;
-            cached.append_checkpoint = None;
-            cached.snapshot = None;
-            cached.activity = Default::default();
+            *cached = CachedHistory {
+                path,
+                ..Default::default()
+            };
         }
-        cached.path = path;
         cached.lookup_at = Some(Instant::now());
     }
-    cached.path.as_ref()?;
-    // 文件可能刚被归档移动，不等待定位缓存到期；每次重新验证路径，
-    // 也拒绝替换为外部符号链接的文件。
-    let path = cached
-        .path
-        .as_ref()
-        .and_then(|path| canonical_rollout(home, path));
-    let path = match path {
-        Some(path) => path,
-        None => {
-            cached.path = locate_rollout(home, session_id);
-            cached.lookup_at = Some(Instant::now());
-            cached.version = None;
-            cached.append_checkpoint = None;
-            cached.snapshot = None;
-            cached.activity = Default::default();
-            canonical_rollout(home, cached.path.as_ref()?)?
-        }
+    let Some(path) = cached.path.clone() else {
+        return Ok(None);
     };
-    let version = FileVersion::from_path(&path)?;
+    let version = FileVersion::from_path(&path)
+        .with_context(|| format!("读取会话文件属性失败：{}", path.display()))?;
     if cached.version.as_ref() != Some(&version) {
         let appended = cached.version.as_ref().is_some_and(|old| {
             #[cfg(any(unix, windows))]
@@ -388,19 +393,24 @@ fn cached_history_with_canonical(
         if !appended {
             cached.activity = Default::default();
         }
-        let append_checkpoint = AppendCheckpoint::read(&path, version.len).ok();
-        let activity_ok = cached.activity.read_append(&path, session_id).is_ok();
-        let mut snapshot = activity_ok
-            .then(|| cached.activity.usage_snapshot.clone())
-            .flatten()
-            .unwrap_or_else(|| ConversationStatsSnapshot {
-                usage_source: "unknown",
-                usage_scope: "unknown",
-                ..Default::default()
-            });
-        if activity_ok {
-            cached.activity.apply(&mut snapshot);
+        let checkpoint = AppendCheckpoint::read(&path, version.len)
+            .with_context(|| format!("读取会话文件边界失败：{}", path.display()))?;
+        if let Err(error) = cached.activity.read_append(&path, session_id) {
+            // 读取可能已推进部分偏移，下一次需要从头恢复。
+            *cached = CachedHistory::default();
+            return Err(error).with_context(|| format!("读取会话统计失败：{}", path.display()));
         }
+        let mut snapshot =
+            cached
+                .activity
+                .usage_snapshot
+                .clone()
+                .unwrap_or_else(|| ConversationStatsSnapshot {
+                    usage_source: "unknown",
+                    usage_scope: "unknown",
+                    ..Default::default()
+                });
+        cached.activity.apply(&mut snapshot);
         cached.snapshot = (snapshot.total_tokens.is_some()
             || snapshot.input_tokens.is_some()
             || snapshot.output_tokens.is_some()
@@ -409,52 +419,56 @@ fn cached_history_with_canonical(
             || snapshot.tool_duration_ms.is_some()
             || snapshot.last_turn.is_some())
         .then_some(snapshot);
-        // 读取中失败不能固化偏移和版本，下次轮询重新读取。
-        cached.version = activity_ok.then_some(version);
-        cached.append_checkpoint = activity_ok.then_some(append_checkpoint).flatten();
+        cached.version = Some(version);
+        cached.append_checkpoint = Some(checkpoint);
     }
-    cached.snapshot.clone()
+    Ok(cached.snapshot.clone())
 }
 
-fn canonical_rollout(home: &Path, path: &Path) -> Option<PathBuf> {
-    path.canonicalize()
-        .ok()
-        .filter(|path| path.starts_with(home) && path.is_file())
+fn canonical_rollout(home: &Path, path: &Path) -> Result<Option<PathBuf>> {
+    match path.canonicalize() {
+        Ok(path) if path.starts_with(home) && path.metadata()?.is_file() => Ok(Some(path)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("定位会话文件失败：{}", path.display())),
+    }
 }
 
-fn locate_rollout(home: &Path, session_id: &str) -> Option<PathBuf> {
+fn locate_rollout(home: &Path, session_id: &str) -> Result<Option<PathBuf>> {
     for db in codex_session_db_paths_from_home(home) {
-        let Ok(connection) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
+        // 数据库发现始终包含旧版默认路径，纯文件会话没有这个库。
+        if !db.try_exists()? {
             continue;
-        };
-        let _ = connection.busy_timeout(Duration::from_millis(100));
-        let path = connection
+        }
+        let connection = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("打开会话索引失败：{}", db.display()))?;
+        connection.busy_timeout(Duration::from_millis(100))?;
+        let columns = crate::sqlite_util::table_columns(&connection, "threads")?;
+        if !columns.contains("id") || !columns.contains("rollout_path") {
+            continue;
+        }
+        let path: Option<Option<String>> = connection
             .query_row(
                 "SELECT rollout_path FROM threads WHERE id=?1 LIMIT 1",
                 [session_id],
-                |row| row.get::<_, String>(0),
+                |row| row.get(0),
             )
             .optional()
-            .ok()
-            .flatten();
-        if let Some(path) = path {
-            let path = home.join(path);
-            if let Some(path) = canonical_rollout(home, &path) {
-                return Some(path);
-            }
+            .with_context(|| format!("查询会话正文位置失败：{}", db.display()))?;
+        if let Some(Some(path)) = path
+            && let Some(path) = canonical_rollout(home, &home.join(path))?
+        {
+            return Ok(Some(path));
         }
     }
-    // 没有目录映射时，同一会话可能保留多个恢复副本；选择最近写入的副本。
-    crate::message_delete::find_rollout_files_by_session_id(home, session_id)
-        .into_iter()
-        .filter_map(|path| {
-            let path = canonical_rollout(home, &path)?;
-            let modified = path.metadata().ok()?.modified().ok()?;
-            Some((modified, path))
-        })
-        .max()
-        .map(|(_, path)| path)
+    // 同一会话可能保留多个恢复副本，选择最近写入的副本。
+    let mut latest = None;
+    for path in crate::message_delete::find_rollout_files_by_session_id(home, session_id)? {
+        if let Some(path) = canonical_rollout(home, &path)? {
+            latest = latest.max(Some((path.metadata()?.modified()?, path)));
+        }
+    }
+    Ok(latest.map(|(_, path)| path))
 }
 
 #[cfg(test)]
@@ -584,7 +598,8 @@ mod tests {
             ID,
             &window,
             boundary.as_ref(),
-        );
+        )
+        .unwrap();
         apply_recorded_turn(&mut merged, historical);
         let result = merged.last_turn.as_ref().unwrap();
         assert_eq!(result.average_output_tokens_per_second, Some(175.0));
@@ -598,12 +613,14 @@ mod tests {
             ID,
             &window,
             boundary.as_ref(),
-        );
+        )
+        .unwrap();
         assert_eq!(historical, after_flush);
         let mut restored = history;
         apply_recorded_turn(
             &mut restored,
-            crate::route_request_log::last_turn_recorded_stats(log_root.path(), ID, &window, None),
+            crate::route_request_log::last_turn_recorded_stats(log_root.path(), ID, &window, None)
+                .unwrap(),
         );
         let restored = restored.last_turn.unwrap();
         assert_eq!(restored.average_output_tokens_per_second, Some(175.0));
@@ -621,44 +638,60 @@ mod tests {
             completed_at_unix_ms: None,
         };
         let mut queries = 0;
+        assert!(
+            cache
+                .get_or_query(&window, None, now, || anyhow::bail!("read failed"))
+                .is_err()
+        );
+        assert!(cache.at.is_none());
         for _ in 0..10_000 {
-            cache.get_or_query(&window, None, now, || {
-                queries += 1;
-                None
-            });
+            cache
+                .get_or_query(&window, None, now, || {
+                    queries += 1;
+                    Ok(None)
+                })
+                .unwrap();
         }
         assert_eq!(queries, 1);
         window.completed_at_unix_ms = Some(500);
-        cache.get_or_query(&window, None, now, || {
-            queries += 1;
-            None
-        });
+        cache
+            .get_or_query(&window, None, now, || {
+                queries += 1;
+                Ok(None)
+            })
+            .unwrap();
         window.id = "next".into();
         window.started_at_unix_ms = 600;
         window.completed_at_unix_ms = None;
-        cache.get_or_query(&window, None, now, || {
-            queries += 1;
-            None
-        });
+        cache
+            .get_or_query(&window, None, now, || {
+                queries += 1;
+                Ok(None)
+            })
+            .unwrap();
         let boundary = RuntimeHistoryBoundary {
             timestamp_unix_ms: 650,
             request_ids: std::collections::HashSet::from(["request".into()]),
             exclude_entire_millisecond: false,
         };
-        cache.get_or_query(&window, Some(&boundary), now, || {
-            queries += 1;
-            None
-        });
-        assert_eq!(queries, 4);
-        cache.get_or_query(
-            &window,
-            Some(&boundary),
-            now + Duration::from_secs(30),
-            || {
+        cache
+            .get_or_query(&window, Some(&boundary), now, || {
                 queries += 1;
-                None
-            },
-        );
+                Ok(None)
+            })
+            .unwrap();
+        assert_eq!(queries, 4);
+        cache
+            .get_or_query(
+                &window,
+                Some(&boundary),
+                now + Duration::from_secs(30),
+                || {
+                    queries += 1;
+                    Ok(None)
+                },
+            )
+            .unwrap();
         assert_eq!(queries, 5);
     }
 
@@ -800,6 +833,22 @@ mod tests {
         assert_eq!(merged.output_tokens_per_second, Some(12.0));
         assert_eq!(merged.updated_at_unix_ms, 1_000);
         assert_eq!(merged.usage_scope, "session");
+    }
+
+    #[test]
+    fn history_read_error_is_distinct_from_an_empty_session_and_can_recover() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        std::fs::write(&dir, "not a directory").unwrap();
+        let error = snapshot_with_history(home.path(), ID, None).unwrap_err();
+        assert!(error.to_string().contains("sessions"));
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(format!("rollout-{ID}.jsonl")), event(117)).unwrap();
+        let snapshot = snapshot_with_history(home.path(), ID, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.total_tokens, Some(117));
     }
 
     #[test]

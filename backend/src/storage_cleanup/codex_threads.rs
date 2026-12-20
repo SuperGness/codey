@@ -10,6 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::fs_util::{FileFingerprint, ensure_managed_non_symlink_path};
+use crate::session_sources::{
+    SESSION_REFERENCE_COLUMNS, codex_database_files, file_session_ids, is_uuid, uuids_in,
+    visit_all_files,
+};
 use crate::sqlite_util::table_columns;
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -48,33 +52,6 @@ const AUX_THREAD_TABLES: [&str; 4] = [
     "thread_turn_summaries",
 ];
 
-pub(super) fn is_uuid(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-}
-
-/// 提取文件名中出现的所有 UUID（子代理 rollout 文件名同时带父、子会话 ID）。
-pub(super) fn uuids_in(name: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let bytes = name.as_bytes();
-    let mut index = 0;
-    while index + 36 <= bytes.len() {
-        if let Some(candidate) = name.get(index..index + 36)
-            && is_uuid(candidate)
-        {
-            found.push(candidate.to_ascii_lowercase());
-            index += 36;
-        } else {
-            index += 1;
-        }
-    }
-    found
-}
-
 pub(super) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open_with_flags(
         path,
@@ -93,28 +70,35 @@ fn open_read_write(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-fn is_database_file(name: &str) -> bool {
-    name == ".codex-global-state.sqlite"
-        || ((name.ends_with(".sqlite") || name.ends_with(".sqlite3") || name.ends_with(".db"))
-            && !name.starts_with('.'))
-}
-
-/// Codex 数据目录根部与 `sqlite/` 子目录中的数据库文件。
-pub(super) fn codex_database_files(codex_home: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for dir in [codex_home.to_path_buf(), codex_home.join("sqlite")] {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_database_file(&name) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                files.push(entry.path());
-            }
+pub(super) fn session_index_ids(home: &Path) -> Result<Vec<String>, String> {
+    let path = home.join("session_index.jsonl");
+    let file = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            fs::File::open(&path).map_err(|error| format!("打开会话索引失败：{error}"))?
         }
+        Ok(_) => return Err(format!("会话索引不是普通文件：{}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("读取会话索引属性失败：{error}")),
+    };
+    use std::io::BufRead;
+    let mut ids = Vec::new();
+    for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
+        let number = index + 1;
+        let line = line.map_err(|error| format!("读取会话索引第 {number} 行失败：{error}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|error| format!("解析会话索引第 {number} 行失败：{error}"))?;
+        let id = row
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("会话索引第 {number} 行缺少有效的 id"))?;
+        ids.push(id.to_ascii_lowercase());
     }
-    files.sort();
-    files
+    Ok(ids)
 }
 
 fn collect_column(
@@ -161,53 +145,17 @@ fn subagent_parent_id(source: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-fn load_external_live_ids(codex_home: &Path, dbs: &[PathBuf]) -> Result<HashSet<String>, String> {
+fn load_external_live_ids(codex_home: &Path) -> Result<HashSet<String>, String> {
     let mut ids = HashSet::new();
-    for dir in ["sessions", "archived_sessions"] {
-        let mut stack = vec![codex_home.join(dir)];
-        while let Some(current) = stack.pop() {
-            let entries = match fs::read_dir(&current) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(format!("无法读取会话目录 {}：{error}", current.display()));
-                }
-            };
-            for entry in entries {
-                let entry = entry.map_err(|error| format!("无法读取会话目录：{error}"))?;
-                let kind = entry
-                    .file_type()
-                    .map_err(|error| format!("无法读取会话目录：{error}"))?;
-                if kind.is_dir() {
-                    stack.push(entry.path());
-                } else {
-                    ids.extend(uuids_in(&entry.file_name().to_string_lossy()));
-                }
-            }
-        }
-    }
-
-    let index = codex_home.join("session_index.jsonl");
-    match fs::read_to_string(&index) {
-        Ok(text) => {
-            for line in text.lines() {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
-                    && let Some(id) = value.get("id").and_then(serde_json::Value::as_str)
-                {
-                    ids.insert(id.to_ascii_lowercase());
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("无法读取会话索引：{error}")),
-    }
-
-    for db in dbs {
-        let connection =
-            open_read_only(db).map_err(|error| format!("无法读取 {}：{error}", db.display()))?;
-        collect_column(&connection, "local_thread_catalog", "thread_id", &mut ids)
-            .map_err(|error| format!("无法读取 {} 中的桌面会话目录：{error}", db.display()))?;
-    }
+    visit_all_files(codex_home, |entry| {
+        ids.extend(file_session_ids(
+            entry,
+            &entry.file_name().to_string_lossy(),
+        )?);
+        Ok(())
+    })
+    .map_err(|error| format!("{error:#}"))?;
+    ids.extend(session_index_ids(codex_home)?);
     Ok(ids)
 }
 
@@ -221,19 +169,27 @@ pub(super) struct KnownThreads {
 
 impl KnownThreads {
     pub(super) fn load(codex_home: &Path) -> Result<Self, String> {
-        let dbs = codex_database_files(codex_home);
-        let external_live = load_external_live_ids(codex_home, &dbs)?;
-        let mut live_ids = external_live.clone();
+        Self::from_databases(codex_home, &codex_database_files(codex_home)?)
+    }
+
+    pub(super) fn from_databases(codex_home: &Path, dbs: &[PathBuf]) -> Result<Self, String> {
+        let mut live_ids = load_external_live_ids(codex_home)?;
         let mut edges = HashMap::<String, Vec<String>>::new();
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        for db in &dbs {
+        for db in dbs {
             let connection = open_read_only(db)
                 .map_err(|error| format!("无法读取 {}：{error}", db.display()))?;
-            let mut read = || -> rusqlite::Result<()> {
+            let mut read = || -> anyhow::Result<()> {
+                collect_column(
+                    &connection,
+                    "local_thread_catalog",
+                    "thread_id",
+                    &mut live_ids,
+                )?;
                 let threads_cols = table_columns(&connection, "threads")?;
                 let spawn_cols = table_columns(&connection, "thread_spawn_edges")?;
                 let has_spawn_edges = spawn_cols.contains("parent_thread_id")
@@ -271,30 +227,21 @@ impl KnownThreads {
                     return Ok(());
                 }
 
-                let updated_at_expr = if threads_cols.contains("updated_at") {
-                    "updated_at"
-                } else {
-                    "NULL"
-                };
-                let updated_at_ms_expr = if threads_cols.contains("updated_at_ms") {
-                    "updated_at_ms"
-                } else {
-                    "NULL"
-                };
-                let source_expr = if threads_cols.contains("source") {
-                    "source"
-                } else {
-                    "NULL"
-                };
-                let attached_parent_expr = if threads_cols.contains("attached_thread_parent_id") {
-                    "attached_thread_parent_id"
-                } else {
-                    "NULL"
-                };
-                let sql = format!(
-                    "SELECT id, rollout_path, {updated_at_expr}, {updated_at_ms_expr}, \
-                     {source_expr}, {attached_parent_expr} FROM threads"
-                );
+                let optional = [
+                    "updated_at",
+                    "updated_at_ms",
+                    "source",
+                    "attached_thread_parent_id",
+                ]
+                .map(|column| {
+                    if threads_cols.contains(column) {
+                        column
+                    } else {
+                        "NULL"
+                    }
+                })
+                .join(", ");
+                let sql = format!("SELECT id, rollout_path, {optional} FROM threads");
                 let mut stmt = connection.prepare(&sql)?;
                 let rows = stmt.query_map([], |row| {
                     Ok((
@@ -333,13 +280,18 @@ impl KnownThreads {
                         .or_else(|| updated_at.filter(|secs| *secs > 0));
                     let recently_updated = updated_secs
                         .is_some_and(|ts| now_secs.saturating_sub(ts) < THREAD_RECENT_GRACE_SECS);
-                    let rollout_exists = !trimmed_rollout.is_empty()
-                        && fs::symlink_metadata(trimmed_rollout).is_ok();
-                    let directly_live = external_live.contains(&id)
-                        || trimmed_rollout.is_empty()
-                        || rollout_exists
-                        || recently_updated;
-                    if directly_live {
+                    if live_ids.contains(&id) {
+                        continue;
+                    }
+                    // Codex 索引也会存相对路径。只有确实不存在才允许列为残留。
+                    let exists = || match fs::symlink_metadata(codex_home.join(trimmed_rollout)) {
+                        Ok(_) => Ok(true),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                        Err(error) => Err(anyhow::anyhow!(
+                            "无法核对会话 {id} 的正文路径 {trimmed_rollout}：{error}"
+                        )),
+                    };
+                    if trimmed_rollout.is_empty() || recently_updated || exists()? {
                         live_ids.insert(id);
                     }
                 }
@@ -363,52 +315,10 @@ impl KnownThreads {
         Ok(Self { ids: live_ids })
     }
 
-    /// 只包含 Codex 数据库与会话索引中登记的会话，不包含仅凭正文文件名识别的会话。
-    pub(super) fn load_registered(codex_home: &Path) -> Result<Self, String> {
-        let mut ids = HashSet::new();
-        for db in codex_database_files(codex_home) {
-            let connection = open_read_only(&db)
-                .map_err(|error| format!("无法读取 {}：{error}", db.display()))?;
-            let mut read = || -> rusqlite::Result<()> {
-                collect_column(&connection, "threads", "id", &mut ids)?;
-                collect_column(
-                    &connection,
-                    "thread_spawn_edges",
-                    "parent_thread_id",
-                    &mut ids,
-                )?;
-                collect_column(
-                    &connection,
-                    "thread_spawn_edges",
-                    "child_thread_id",
-                    &mut ids,
-                )?;
-                collect_column(&connection, "local_thread_catalog", "thread_id", &mut ids)?;
-                Ok(())
-            };
-            read().map_err(|error| format!("无法读取 {} 中的会话记录：{error}", db.display()))?;
-        }
-
-        let index = codex_home.join("session_index.jsonl");
-        match fs::read_to_string(&index) {
-            Ok(text) => {
-                for line in text.lines() {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
-                        && let Some(id) = value.get("id").and_then(serde_json::Value::as_str)
-                    {
-                        ids.insert(id.to_ascii_lowercase());
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("无法读取会话索引：{error}")),
-        }
-
-        Ok(Self { ids })
-    }
-
     pub(super) fn contains(&self, id: &str) -> bool {
-        self.ids.contains(&id.to_ascii_lowercase())
+        self.ids.contains(id)
+            || (id.bytes().any(|b| b.is_ascii_uppercase())
+                && self.ids.contains(&id.to_ascii_lowercase()))
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -416,12 +326,27 @@ impl KnownThreads {
     }
 }
 
+/// 预览和执行使用相同的登记来源，保留没有正文但仍被其他表引用的会话。
+pub(super) fn registered_database_ids(home: &Path) -> Result<HashSet<String>, String> {
+    let mut ids = HashSet::new();
+    for db in codex_database_files(home)? {
+        let connection =
+            open_read_only(&db).map_err(|error| format!("无法读取 {}：{error}", db.display()))?;
+        for &(table, column) in SESSION_REFERENCE_COLUMNS {
+            collect_column(&connection, table, column, &mut ids).map_err(|error| {
+                format!("读取 {} 的 {table}.{column} 失败：{error}", db.display())
+            })?;
+        }
+    }
+    Ok(ids)
+}
+
 /// 收集 Codex 数据库 `thread_attachments` 表中仍在引用的附件 UUID。
 pub(super) fn collect_referenced_attachment_ids(
     codex_home: &Path,
 ) -> Result<HashSet<String>, String> {
     let mut ids = HashSet::new();
-    for db in codex_database_files(codex_home) {
+    for db in codex_database_files(codex_home)? {
         let connection =
             open_read_only(&db).map_err(|error| format!("无法读取 {}：{error}", db.display()))?;
         let cols = table_columns(&connection, "thread_attachments")
@@ -472,33 +397,33 @@ pub(super) fn inspect_orphan_history(
     known: &KnownThreads,
 ) -> rusqlite::Result<OrphanHistory> {
     let connection = open_read_only(db)?;
-    let tables = history_tables(&connection)?;
-    let mut all = HashSet::new();
-    for table in &tables {
-        collect_column(&connection, table, "thread_id", &mut all)?;
-    }
-    let mut thread_ids: Vec<String> = all
-        .into_iter()
-        .filter(|id| is_uuid(id) && !known.contains(id))
-        .collect();
-    thread_ids.sort();
-
+    let mut orphans = HashSet::new();
     let mut estimated_bytes = 0u64;
-    for table in &tables {
+    for table in THREAD_HISTORY_TABLES {
         let columns = table_columns(&connection, table)?;
+        if !columns.contains("thread_id") {
+            continue;
+        }
+        // 只读 ID 和字节数，不把正文取回内存，也不对每个孤立 ID 重扫全表。
         let payload = if columns.contains("item_json") {
-            "LENGTH(item_json) + 96"
+            "96 + COALESCE(octet_length(item_json), 0)"
         } else {
             "128"
         };
-        let mut statement = connection.prepare(&format!(
-            "SELECT COALESCE(SUM({payload}), 0) FROM {table} WHERE thread_id = ?1"
+        let mut stmt = connection.prepare(&format!(
+            "SELECT thread_id, {payload} FROM {table} WHERE thread_id IS NOT NULL"
         ))?;
-        for id in &thread_ids {
-            let bytes: i64 = statement.query_row([id], |row| row.get(0))?;
-            estimated_bytes = estimated_bytes.saturating_add(u64::try_from(bytes).unwrap_or(0));
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if is_uuid(&id) && !known.contains(&id) {
+                orphans.insert(id);
+                estimated_bytes += row.get::<_, u64>(1)?;
+            }
         }
     }
+    let mut thread_ids = orphans.into_iter().collect::<Vec<_>>();
+    thread_ids.sort_unstable();
     Ok(OrphanHistory {
         thread_ids,
         estimated_bytes,
@@ -517,12 +442,12 @@ pub(super) fn inspect_orphan_state_records(
     let threads_cols = table_columns(&connection, "threads")?;
     if threads_cols.contains("id") && threads_cols.contains("rollout_path") {
         let preview_expr = if threads_cols.contains("preview") {
-            "LENGTH(COALESCE(preview, ''))"
+            "COALESCE(octet_length(preview), 0)"
         } else {
             "0"
         };
         let first_msg_expr = if threads_cols.contains("first_user_message") {
-            "LENGTH(COALESCE(first_user_message, ''))"
+            "COALESCE(octet_length(first_user_message), 0)"
         } else {
             "0"
         };
@@ -535,9 +460,8 @@ pub(super) fn inspect_orphan_state_records(
             let (Some(id), bytes) = row? else {
                 continue;
             };
-            let lower = id.to_ascii_lowercase();
-            if is_uuid(&lower) && !known.contains(&lower) {
-                orphan_ids.insert(lower);
+            if is_uuid(&id) && !known.contains(&id) {
+                orphan_ids.insert(id);
                 estimated_bytes = estimated_bytes.saturating_add(u64::try_from(bytes).unwrap_or(0));
             }
         }
@@ -557,8 +481,7 @@ pub(super) fn inspect_orphan_state_records(
             let (Some(parent), Some(child)) = row? else {
                 continue;
             };
-            let p = parent.to_ascii_lowercase();
-            let c = child.to_ascii_lowercase();
+            let (p, c) = (parent, child);
             if !known.contains(&p) && !known.contains(&c) {
                 if is_uuid(&p) {
                     orphan_ids.insert(p);
@@ -585,9 +508,8 @@ pub(super) fn inspect_orphan_state_records(
             let (Some(tid), count) = row? else {
                 continue;
             };
-            let lower = tid.to_ascii_lowercase();
-            if is_uuid(&lower) && !known.contains(&lower) {
-                orphan_ids.insert(lower);
+            if is_uuid(&tid) && !known.contains(&tid) {
+                orphan_ids.insert(tid);
                 estimated_bytes = estimated_bytes
                     .saturating_add(u64::try_from(count).unwrap_or(0).saturating_mul(256));
             }
@@ -843,7 +765,7 @@ pub(super) fn delete_orphan_state_threads(
     })
 }
 
-/// 重新核对会话来源后逐个删除已删除会话的历史记录，最后回收空闲页。
+/// 重新核对会话来源后分批删除已删除会话的历史记录，最后回收空闲页。
 pub(super) fn delete_orphan_history(
     codex_home: &Path,
     db: &Path,
@@ -865,12 +787,16 @@ pub(super) fn delete_orphan_history(
         let transaction = connection
             .transaction()
             .map_err(|error| format!("数据库正忙：{error}"))?;
-        for id in batch {
-            for table in &tables {
-                transaction
-                    .execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [id])
-                    .map_err(|error| format!("删除会话 {id} 的历史失败：{error}"))?;
-            }
+        let placeholders = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        for table in &tables {
+            transaction
+                .execute(
+                    &format!("DELETE FROM {table} WHERE thread_id IN ({placeholders})"),
+                    rusqlite::params_from_iter(batch),
+                )
+                .map_err(|error| format!("删除 {table} 中的会话历史失败：{error}"))?;
         }
         transaction
             .commit()

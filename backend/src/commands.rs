@@ -28,7 +28,7 @@ use codey_runtime_core::app_paths::{
     build_codex_executable, normalize_codex_app_path_checked,
     resolve_validated_codex_app_dir_with_saved_checked,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, RwLock, oneshot, watch};
 
@@ -501,55 +501,57 @@ impl AppState {
                 })
                 .await
             }
+            _ => self.session_request(&path, payload).await.unwrap_or_else(|message| json!({
+                "status":"failed","code":"invalid_argument","message":format!("{path} 参数错误：{message}")
+            })),
+        }
+    }
+
+    async fn session_request(
+        self: &Arc<Self>,
+        path: &str,
+        mut payload: Value,
+    ) -> Result<Value, String> {
+        Ok(match path {
             "/session/stats" => {
                 if payload.get("sessionId").is_none() && payload.get("threadId").is_some() {
-                    return json!({
-                        "status": "failed",
-                        "code": "invalid_argument",
-                        "message": "/session/stats 参数错误：需要字段 \"sessionId\"，检测到误传了 \"threadId\"",
-                    });
+                    return Err("需要字段 \"sessionId\"，检测到误传了 \"threadId\"".into());
                 }
                 if let Some(raw) = payload.get("sessionId")
                     && !raw.is_null()
                     && !raw.is_string()
                 {
-                    return json!({
-                        "status": "failed",
-                        "code": "invalid_argument",
-                        "message": "/session/stats 参数错误：\"sessionId\" 必须是字符串",
-                    });
+                    return Err("\"sessionId\" 必须是字符串".into());
                 }
                 let session_id = bridge_string(&payload, "sessionId");
                 if session_id.is_empty() {
-                    return json!({"status":"ok", "stats": null});
+                    return Ok(json!({"status":"ok", "stats": null}));
                 }
                 let runtime = self.runtime.lock().await.clone();
                 let runtime_stats =
                     runtime.and_then(|runtime| runtime.conversation_stats_registry());
-                let stats = crate::conversation_stats::snapshot_with_history(
-                    codex_home().to_path_buf(),
-                    session_id,
-                    runtime_stats,
-                )
-                .await;
-                json!({"status":"ok", "stats": stats})
+                blocking_value("读取会话统计", move || {
+                    let stats = crate::conversation_stats::snapshot_with_history(
+                        codex_home(),
+                        &session_id,
+                        runtime_stats,
+                    )?;
+                    Ok(json!({"status":"ok", "stats": stats}))
+                })
+                .await
             }
             "/session/model" => {
                 if payload.get("threadId").is_none() && payload.get("sessionId").is_some() {
-                    return json!({
-                        "status": "failed",
-                        "code": "invalid_argument",
-                        "message": "/session/model 参数错误：需要字段 \"threadId\"，检测到误传了 \"sessionId\"",
-                    });
+                    return Err("需要字段 \"threadId\"，检测到误传了 \"sessionId\"".into());
                 }
-                let thread_id = bridge_string(&payload, "threadId");
+                let thread_id = string_argument(&payload, "threadId")?;
                 let home = codex_home();
                 blocking_value("读取会话模型", move || {
                     crate::session_model::read(home, &thread_id)
                 })
                 .await
             }
-            "/session/titles" => cache_session_titles(self, &payload).await,
+            "/session/titles" => cache_session_titles(self, &payload).await?,
             "/session/timestamps" => {
                 let session_ids =
                     bridge_string_array(&payload, "sessionIds", MAX_VISIBLE_SESSION_TIMESTAMPS);
@@ -566,7 +568,7 @@ impl AppState {
                 }
             }
             "/session/export/start" => {
-                let session_id = bridge_string(&payload, "sessionId");
+                let session_id = string_argument(&payload, "sessionId")?;
                 let home = codex_home();
                 blocking_value("准备会话导出", move || {
                     session_transfer::start_export_transfer(home, &session_id)
@@ -574,10 +576,8 @@ impl AppState {
                 .await
             }
             "/session/export/chunk" => {
-                let transfer_id = bridge_string(&payload, "transferId");
-                let Some(offset) = bridge_u64(&payload, "offset") else {
-                    return api_error_message("缺少会话导出分块偏移");
-                };
+                let transfer_id = string_argument(&payload, "transferId")?;
+                let offset = bridge_u64(&payload, "offset").ok_or("offset 必须是非负整数")?;
                 let home = codex_home();
                 blocking_value("读取会话导出分块", move || {
                     session_transfer::read_export_transfer_chunk(home, &transfer_id, offset)
@@ -585,7 +585,7 @@ impl AppState {
                 .await
             }
             "/session/export/finish" | "/session/export/abort" => {
-                let transfer_id = bridge_string(&payload, "transferId");
+                let transfer_id = string_argument(&payload, "transferId")?;
                 let home = codex_home();
                 blocking_value("清理会话导出", move || {
                     session_transfer::finish_export_transfer(home, &transfer_id)?;
@@ -601,11 +601,12 @@ impl AppState {
                 .await
             }
             "/session/import/chunk" => {
-                let transfer_id = bridge_string(&payload, "transferId");
-                let data = bridge_string(&payload, "data");
-                let Some(offset) = bridge_u64(&payload, "offset") else {
-                    return api_error_message("缺少会话导入分块偏移");
+                let transfer_id = string_argument(&payload, "transferId")?;
+                let data = match payload.get_mut("data").map(Value::take) {
+                    Some(Value::String(data)) if !data.is_empty() => data,
+                    _ => return Err("data 必须是非空 Base64 字符串".into()),
                 };
+                let offset = bridge_u64(&payload, "offset").ok_or("offset 必须是非负整数")?;
                 let home = codex_home();
                 blocking_value("写入会话导入分块", move || {
                     session_transfer::append_import_transfer_chunk(
@@ -618,8 +619,10 @@ impl AppState {
                 .await
             }
             "/session/import/finish" => {
-                let transfer_id = bridge_string(&payload, "transferId");
-                let project_path = bridge_string(&payload, "projectPath");
+                let transfer_id = string_argument(&payload, "transferId")?;
+                let project_path = optional_argument::<Option<String>>(&payload, "projectPath")?
+                    .flatten()
+                    .unwrap_or_default();
                 let home = codex_home();
                 blocking_value("完成会话导入", move || {
                     session_transfer::finish_import_transfer(home, &project_path, &transfer_id)
@@ -627,7 +630,7 @@ impl AppState {
                 .await
             }
             "/session/import/abort" => {
-                let transfer_id = bridge_string(&payload, "transferId");
+                let transfer_id = string_argument(&payload, "transferId")?;
                 let home = codex_home();
                 blocking_value("清理会话导入", move || {
                     session_transfer::abort_import_transfer(home, &transfer_id)?;
@@ -636,39 +639,14 @@ impl AppState {
                 .await
             }
             "/session/delete-messages" => {
-                let session_id = bridge_string(&payload, "sessionId");
-                let message_ids = match payload.get("messageIds") {
-                    None | Some(Value::Null) => Vec::new(),
-                    Some(Value::Array(items)) => {
-                        let mut parsed = Vec::with_capacity(items.len());
-                        for (idx, item) in items.iter().enumerate() {
-                            let Some(id) = item.as_str() else {
-                                return json!({
-                                    "status": "failed",
-                                    "code": "invalid_argument",
-                                    "message": format!(
-                                        "/session/delete-messages 参数错误：messageIds[{idx}] 必须是字符串"
-                                    ),
-                                });
-                            };
-                            parsed.push(id.to_string());
-                        }
-                        parsed
-                    }
-                    Some(_) => {
-                        return json!({
-                            "status": "failed",
-                            "code": "invalid_argument",
-                            "message": "/session/delete-messages 参数错误：\"messageIds\" 必须是字符串数组",
-                        });
-                    }
-                };
-                delete_selected_messages(session_id, message_ids)
-                    .await
-                    .unwrap_or_else(api_error_message)
+                let (session_id, message_ids) = deletion_arguments(&payload)?;
+                blocking_value("删除会话消息", move || {
+                    delete_messages_persistently(codex_home(), &session_id, &message_ids)
+                })
+                .await
             }
             _ => json!({"status":"failed","message":format!("未知 Codey 路由：{path}")}),
-        }
+        })
     }
 }
 
@@ -1204,12 +1182,21 @@ fn persisted_config_changed(previous: &CodeyConfig, next: &CodeyConfig) -> bool 
 }
 
 pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Value {
-    let result = match command {
+    invoke_command(state, command, args)
+        .await
+        .unwrap_or_else(api_error_message)
+}
+
+async fn invoke_command(
+    state: &Arc<AppState>,
+    command: &str,
+    args: Value,
+) -> Result<Value, String> {
+    match command {
         "load_codey_config" => load_codey_config(state).await,
-        "save_codey_config" => match codey_config_save_input(&args) {
-            Ok(input) => save_codey_config_input(state, input).await,
-            Err(error) => Err(error),
-        },
+        "save_codey_config" => {
+            save_codey_config_input(state, codey_config_save_input(&args)?).await
+        }
         "sync_current_provider"
         | "set_route_enabled"
         | "reorder_route_models"
@@ -1219,57 +1206,46 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "save_default_model"
         | "save_official_route_models" => models::invoke(state, command, &args).await,
         "runtime_status" => {
-            let refresh_injection_status = args
-                .get("refreshInjectionStatus")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            runtime_status_with_options(state, refresh_injection_status).await
+            let refresh = optional_argument(&args, "refreshInjectionStatus")?.unwrap_or(false);
+            runtime_status_with_options(state, refresh).await
         }
         "open_route_request_logs" => {
             open_route_request_logs(state, args.get("theme").and_then(Value::as_str)).await
         }
         "query_route_request_logs" => {
-            match serde_json::from_value::<RouteRequestLogQuery>(args.clone()) {
-                Ok(query) => query_route_request_logs(state, query).await,
-                Err(error) => Err(format!("请求日志查询参数无效：{error}")),
-            }
+            let query = serde_json::from_value(args)
+                .map_err(|error| format!("请求日志查询参数无效：{error}"))?;
+            query_route_request_logs(state, query).await
         }
         "query_route_request_log_models" => {
-            match serde_json::from_value::<crate::route_request_log::RouteRequestLogModelQuery>(
-                args.clone(),
-            ) {
-                Ok(query) => {
-                    let backend = state.config.read().await.route_request_log.backend;
-                    let root = codey_runtime_core::paths::default_app_state_dir();
-                    tokio::task::spawn_blocking(move || {
-                        crate::route_request_log::query_route_request_log_models(
-                            &root, backend, query,
-                        )
-                        .and_then(|page| serde_json::to_value(page).map_err(Into::into))
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| {
-                        result.map_err(|error| format!("查询模型候选失败：{error:#}"))
-                    })
-                }
-                Err(error) => Err(format!("模型候选查询参数无效：{error}")),
-            }
+            let query = serde_json::from_value(args)
+                .map_err(|error| format!("模型候选查询参数无效：{error}"))?;
+            let backend = state.config.read().await.route_request_log.backend;
+            let root = codey_runtime_core::paths::default_app_state_dir();
+            tokio::task::spawn_blocking(move || {
+                let page = crate::route_request_log::query_route_request_log_models(
+                    &root, backend, query,
+                )?;
+                serde_json::to_value(page).map_err(anyhow::Error::from)
+            })
+            .await
+            .map_err(|error| format!("查询模型候选任务异常退出：{error}"))?
+            .map_err(|error| format!("查询模型候选失败：{error:#}"))
         }
         "query_route_request_log_stats" => {
-            match serde_json::from_value::<RouteRequestLogQuery>(args.clone()) {
-                Ok(query) => query_route_request_log_stats(state, query).await,
-                Err(error) => Err(format!("请求日志统计参数无效：{error}")),
-            }
+            let query = serde_json::from_value(args)
+                .map_err(|error| format!("请求日志统计参数无效：{error}"))?;
+            query_route_request_log_stats(state, query).await
         }
         "clear_route_request_logs" => clear_route_request_logs(state).await,
         "restart_codey" => schedule_restart_codey_runtime(state).await,
         "repair_codex_config" => config_repair::repair_codex_config(state).await,
         "test_notification_channel" => {
-            match argument::<NotificationChannelConfig>(&args, "channel") {
-                Ok(channel) => test_notification_channel(state, channel).await,
-                Err(error) => Err(error),
-            }
+            test_notification_channel(
+                state,
+                argument::<NotificationChannelConfig>(&args, "channel")?,
+            )
+            .await
         }
         "query_official_account_usage"
         | "query_official_account_subscription"
@@ -1289,25 +1265,23 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "cancel_official_account_siwc"
         | "remove_official_account_siwc" => official_accounts::invoke(state, command, &args).await,
         "start_wechat_claw_login" => start_wechat_claw_login(state).await,
-        "poll_wechat_claw_login" => match string_argument(&args, "loginId") {
-            Ok(login_id) => poll_wechat_claw_login(state, login_id).await,
-            Err(error) => Err(error),
-        },
-        "optimize_prompt" => match string_argument(&args, "text") {
-            Ok(text) => optimize_prompt_command(state, text).await,
-            Err(error) => Err(error),
-        },
+        "poll_wechat_claw_login" => {
+            poll_wechat_claw_login(state, string_argument(&args, "loginId")?).await
+        }
+        "optimize_prompt" => optimize_prompt_command(state, string_argument(&args, "text")?).await,
         "test_prompt_optimization" => {
-            match optional_argument::<PromptOptimizationConfig>(&args, "config") {
-                Ok(draft) => test_prompt_optimization_command(state, draft).await,
-                Err(error) => Err(error),
-            }
+            test_prompt_optimization_command(
+                state,
+                optional_argument::<PromptOptimizationConfig>(&args, "config")?,
+            )
+            .await
         }
         "fetch_prompt_optimization_models" => {
-            match optional_argument::<PromptOptimizationConfig>(&args, "config") {
-                Ok(draft) => fetch_prompt_optimization_models_command(state, draft).await,
-                Err(error) => Err(error),
-            }
+            fetch_prompt_optimization_models_command(
+                state,
+                optional_argument::<PromptOptimizationConfig>(&args, "config")?,
+            )
+            .await
         }
         "check_for_updates"
         | "get_device_machine_no"
@@ -1336,8 +1310,7 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "execute_storage_cleanup"
         | "reveal_storage_cleanup_path" => storage_cleanup::invoke(state, command, &args).await,
         _ => Err(format!("未知 Codey API 命令：{command}")),
-    };
-    result.unwrap_or_else(api_error_message)
+    }
 }
 
 pub async fn open_route_request_logs(
@@ -1836,7 +1809,6 @@ impl CodeyConfigSaveInput {
 fn codey_config_save_input(args: &Value) -> Result<CodeyConfigSaveInput, String> {
     let config_value = args
         .get("config")
-        .cloned()
         .ok_or_else(|| "缺少参数：config".to_string())?;
     let fields = config_value
         .as_object()
@@ -1851,7 +1823,7 @@ fn codey_config_save_input(args: &Value) -> Result<CodeyConfigSaveInput, String>
     let subagent_model_present = fields.contains_key("subagentModel");
     let subagent_reasoning_effort_present = fields.contains_key("subagentReasoningEffort");
     let misc_model_present = fields.contains_key("miscModel");
-    let config = serde_json::from_value(config_value)
+    let config = CodeyConfig::deserialize(config_value)
         .map_err(|error| format!("参数 config 无效：{error}"))?;
     Ok(CodeyConfigSaveInput {
         config,
@@ -3280,88 +3252,101 @@ async fn runtime_config_requires_restart(state: &Arc<AppState>, current: &CodeyC
 #[cfg(test)]
 mod restart_tests;
 
-async fn cache_session_titles(state: &Arc<AppState>, payload: &Value) -> Value {
-    let Some(titles) = payload.get("titles").and_then(Value::as_array) else {
-        return api_error_message("会话标题同步缺少 titles");
-    };
-    let mut cached = state.session_titles.write().await;
-    for title in titles {
-        let session_id = title
+async fn cache_session_titles(state: &Arc<AppState>, payload: &Value) -> Result<Value, String> {
+    let titles = payload
+        .get("titles")
+        .and_then(Value::as_array)
+        .ok_or("titles 必须是数组")?;
+    const MAX_TITLES: usize = 4096;
+    let mut updates = HashMap::with_capacity(titles.len().min(MAX_TITLES));
+    for (index, item) in titles.iter().enumerate() {
+        let session_id = item
             .get("sessionId")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .trim_start_matches("local:");
-        let session_name = title
+            .map(|s| s.trim().trim_start_matches("local:").trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("titles[{index}].sessionId 必须是非空字符串"))?;
+        let title = item
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if session_id.is_empty() || session_name.is_empty() {
-            continue;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("titles[{index}].title 必须是非空字符串"))?;
+        updates.insert(session_id, title);
+        if updates.len() > MAX_TITLES {
+            return Err(format!("titles 一次最多同步 {MAX_TITLES} 个会话"));
         }
-        if cached.len() >= 4096 && !cached.contains_key(session_id) {
-            cached.clear();
-        }
-        cached.insert(session_id.to_string(), session_name.to_string());
     }
-    json!({"status":"ok"})
+    let mut cached = state.session_titles.write().await;
+    if cached.len()
+        + updates
+            .keys()
+            .filter(|id| !cached.contains_key(**id))
+            .count()
+        > MAX_TITLES
+    {
+        cached.clear();
+    }
+    cached.extend(
+        updates
+            .into_iter()
+            .map(|(id, name)| (id.to_owned(), name.to_owned())),
+    );
+    Ok(json!({"status":"ok"}))
 }
 
-pub async fn delete_selected_messages(
-    session_id: String,
-    message_ids: Vec<String>,
-) -> Result<Value, String> {
-    let home = codex_home();
-    let result = tokio::task::spawn_blocking(move || {
-        delete_messages_persistently(home, &session_id, &message_ids)
-    })
-    .await
-    .map_err(|error| format!("消息删除任务异常退出：{error}"))?
-    .map_err(|error| error.to_string())?;
-    serde_json::to_value(result).map_err(|error| error.to_string())
+fn deletion_arguments(payload: &Value) -> Result<(String, Vec<String>), String> {
+    let session_id = string_argument(payload, "sessionId")?;
+    let items = payload
+        .get("messageIds")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .ok_or("messageIds 必须是非空字符串数组")?;
+    let ids = items
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            id.as_str()
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("messageIds[{index}] 必须是非空字符串"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((session_id, ids))
 }
 
 fn argument<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
-    serde_json::from_value(
-        args.get(name)
-            .cloned()
-            .ok_or_else(|| format!("缺少参数：{name}"))?,
-    )
-    .map_err(|error| format!("参数 {name} 无效：{error}"))
+    optional_argument(args, name)?.ok_or_else(|| format!("缺少参数：{name}"))
 }
 
 fn optional_argument<T: DeserializeOwned>(args: &Value, name: &str) -> Result<Option<T>, String> {
     args.get(name)
-        .cloned()
-        .map(serde_json::from_value)
+        .map(T::deserialize)
         .transpose()
         .map_err(|error| format!("参数 {name} 无效：{error}"))
 }
 
 fn string_argument(args: &Value, name: &str) -> Result<String, String> {
-    args.get(name)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(ToString::to_string)
-        .ok_or_else(|| format!("缺少参数：{name}"))
+    match args.get(name) {
+        None | Some(Value::Null) => Err(format!("缺少参数：{name}")),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.clone()),
+        _ => Err(format!("参数 {name} 无效，必须是非空字符串")),
+    }
 }
 
 fn api_error_message(error: impl ToString) -> Value {
     json!({"status":"failed","message":error.to_string()})
 }
 
-async fn blocking_value<T, F>(operation: &str, task: F) -> Value
+async fn blocking_value<T, F>(operation: &'static str, task: F) -> Value
 where
     T: Serialize + Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
-    let operation = operation.to_string();
-    let task_operation = operation.clone();
     match tokio::task::spawn_blocking(move || {
         task().and_then(|result| {
             serde_json::to_value(result)
-                .map_err(|error| anyhow::anyhow!("{task_operation}结果序列化失败：{error}"))
+                .map_err(|error| anyhow::anyhow!("{operation}结果序列化失败：{error}"))
         })
     })
     .await

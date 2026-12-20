@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::codex_app::scan_codex_app_cache;
-use super::codex_threads::KnownThreads;
 use super::extra_scopes::{
     scan_codex_caches, scan_codex_config_backups, scan_codex_temp_files, scan_database_space,
     scan_deleted_session_data, scan_legacy_residues, scan_rotated_logs,
     scan_uninstalled_plugin_data,
 };
 use super::overview::{attribute_cleanable_bytes, scan_storage_overview};
+use super::session_audit::inspect_sessions_readonly;
 use super::tree::{TreeScanError, collect_tree};
 use super::updates_cleaner::scan_updates_directory;
 use super::{
@@ -28,7 +28,6 @@ use crate::renderer_asset_patch::{
     is_recognized_cache_file, is_recognized_cache_temp_file,
 };
 use crate::route_request_log::inspect_route_request_log_files;
-use crate::session_index_cleanup::inspect_sessions_readonly;
 use crate::session_transfer::{SessionTransferFileStatus, inspect_transfer_files_readonly};
 
 const STAGE_UPDATES: &str = "更新安装包";
@@ -1138,17 +1137,16 @@ fn scan_sessions_audit(c: &mut ScanCollector, roots: &StorageCleanupRoots, cance
     if cancel.is_cancelled() {
         return;
     }
-    // Codex 会话表或索引里仍有记录的正文属于现存会话，只能查看不能删除。
-    let registered = KnownThreads::load_registered(&roots.codex_home).ok();
+    for (path, reason) in audit.unreadable_headers {
+        c.unscanned("Codex 会话头部", &path, reason);
+    }
     for (idx, orphan) in audit.orphan_rollouts.into_iter().enumerate() {
         let scope_kind = if orphan.archived {
             "归档会话"
         } else {
             "普通会话"
         };
-        let deletable = registered
-            .as_ref()
-            .is_some_and(|known| !known.contains(&orphan.session_id));
+        let deletable = !orphan.related_ids.is_empty();
         let mut detail = path_detail(
             &orphan.file_path,
             orphan.size_bytes,
@@ -1185,12 +1183,10 @@ fn scan_sessions_audit(c: &mut ScanCollector, roots: &StorageCleanupRoots, cance
             ),
             vec![ProtectedDetail::new(
                 detail,
-                deletable.then(|| {
-                    (
-                        roots.codex_home.as_path(),
-                        ForceGuard::SessionUnregistered(orphan.session_id.clone()),
-                    )
-                }),
+                deletable.then_some((
+                    roots.codex_home.as_path(),
+                    ForceGuard::SessionUnregistered(orphan.related_ids),
+                )),
             )],
             "个会话文件",
             cancel,

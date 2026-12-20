@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::session_sources::{
+    SESSION_DIRS, file_session_ids, is_uuid, rollout_thread_id_from_filename, visit_all_files,
+    visit_files,
+};
 use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result};
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
@@ -12,9 +16,6 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-// Rollout JSONL lives under date-sharded folders; archived threads move to the
-// sibling folder but keep the same rollout-<timestamp>-<thread-id>.jsonl name.
-const ROLLOUT_SEARCH_DIRS: [&str; 2] = ["sessions", "archived_sessions"];
 const TOMBSTONE_VERSION: u32 = 1;
 const TOMBSTONE_DIR: &str = ".codey-message-delete-tombstones-v1";
 const TOMBSTONE_LOCK_FILE: &str = ".codey-message-delete-tombstones-v1.lock";
@@ -62,152 +63,96 @@ pub fn delete_messages_persistently(
     session_id: &str,
     message_ids: &[String],
 ) -> Result<MessageDeleteResult> {
-    let session_id = crate::session_metadata::normalize_session_id(session_id)
-        .trim()
-        .to_string();
-    let message_ids = message_ids
-        .iter()
-        .map(|message_id| normalize_message_id(message_id))
-        .filter(|message_id| !message_id.is_empty())
-        .collect::<BTreeSet<_>>();
-    if session_id.is_empty() || message_ids.is_empty() {
-        anyhow::bail!("session_id 和 message_ids 不能为空");
-    }
+    let (session_id, message_ids) = deletion_targets(session_id, message_ids)?;
+    let message_ids = message_ids.into_iter().collect::<BTreeSet<_>>();
 
     // Persist the intent before touching the rollout. A loaded Codex thread
     // can flush stale history after this request returns; startup maintenance
     // replays the tombstone after that writer has been stopped.
     let _guard = lock_message_deletes(home)?;
     let (message_ids, resolved_tail_aliases) =
-        resolve_persistent_message_ids(home, &session_id, &message_ids)?;
-    record_delete_tombstones_unlocked(home, &session_id, &message_ids)?;
-    record_resolved_tail_aliases_unlocked(home, &session_id, &resolved_tail_aliases)?;
+        resolve_persistent_message_ids(home, session_id, &message_ids)?;
+    record_delete_tombstones_unlocked(home, session_id, &message_ids)?;
+    record_resolved_tail_aliases_unlocked(home, session_id, &resolved_tail_aliases)?;
     let message_ids = message_ids.into_iter().collect::<Vec<_>>();
     let mut completed_ids = HashSet::new();
-    let mut attempt = 0;
-    loop {
-        match delete_messages_once(home, &session_id, &message_ids) {
-            Ok(mut outcome) => {
-                completed_ids.extend(outcome.deleted_ids);
-                outcome.result.deleted = completed_ids.len();
-                return Ok(outcome.result);
-            }
-            Err(error)
-                if attempt < MESSAGE_DELETE_RETRY_DELAYS.len()
-                    && retryable_message_delete_error(&error.source) =>
-            {
-                completed_ids.extend(error.deleted_ids);
-                std::thread::sleep(MESSAGE_DELETE_RETRY_DELAYS[attempt]);
-                attempt += 1;
-            }
-            Err(error) => return Err(error.source),
+    for delay in MESSAGE_DELETE_RETRY_DELAYS {
+        match delete_messages_once(home, session_id, &message_ids, &mut completed_ids) {
+            Err(error) if retryable_message_delete_error(&error) => std::thread::sleep(delay),
+            result => return result,
         }
     }
+    delete_messages_once(home, session_id, &message_ids, &mut completed_ids)
 }
 
-struct DeleteMessagesAttemptOutcome {
-    result: MessageDeleteResult,
-    deleted_ids: HashSet<String>,
+fn deletion_targets<'a>(
+    session_id: &'a str,
+    message_ids: &[String],
+) -> Result<(&'a str, Vec<String>)> {
+    let session_id = crate::session_metadata::normalize_session_id(session_id);
+    anyhow::ensure!(!session_id.is_empty(), "删除消息需要非空的 sessionId");
+    anyhow::ensure!(!message_ids.is_empty(), "删除消息需要至少一个 messageId");
+    let mut ids = Vec::with_capacity(message_ids.len());
+    for (index, raw) in message_ids.iter().enumerate() {
+        let id = normalize_message_id(raw);
+        anyhow::ensure!(
+            !id.is_empty(),
+            "messageIds[{index}] 缺少有效轮次 ID，未执行删除"
+        );
+        ids.push(id);
+    }
+    Ok((session_id, ids))
 }
 
-struct DeleteMessagesAttemptError {
-    source: anyhow::Error,
-    deleted_ids: HashSet<String>,
-}
-
+// 重试沿用已删除的 ID，避免正文已写回、历史库随后遇锁时漏计或重复计数。
 fn delete_messages_once(
     home: &Path,
     session_id: &str,
     message_ids: &[String],
-) -> std::result::Result<DeleteMessagesAttemptOutcome, DeleteMessagesAttemptError> {
-    if session_id.trim().is_empty() || message_ids.is_empty() {
-        return Err(DeleteMessagesAttemptError {
-            source: anyhow::anyhow!("session_id 和 message_ids 不能为空"),
-            deleted_ids: HashSet::new(),
-        });
+    completed: &mut HashSet<String>,
+) -> Result<MessageDeleteResult> {
+    let rollout = find_rollout_path(home, session_id)?;
+    let thread_id = rollout
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .and_then(rollout_thread_id_from_filename);
+    if let Some(path) = &rollout {
+        let selected = message_ids.iter().cloned().collect();
+        completed.extend(delete_turns_from_rollout(home, path, &selected)?);
     }
-    let session_id = crate::session_metadata::normalize_session_id(session_id);
-    let message_ids = message_ids
-        .iter()
-        .map(|message_id| normalize_message_id(message_id))
-        .filter(|message_id| !message_id.is_empty())
-        .collect::<Vec<_>>();
-    if message_ids.is_empty() {
-        return Err(DeleteMessagesAttemptError {
-            source: anyhow::anyhow!("message_ids 不能为空"),
-            deleted_ids: HashSet::new(),
-        });
-    }
-    let mut result = MessageDeleteResult {
-        deleted: 0,
-        resolved_message_ids: message_ids.clone(),
-        unsupported_databases: Vec::new(),
-    };
-    let mut deleted_ids = HashSet::new();
-    let mut history_session_id = session_id.to_string();
-    let has_rollout = match find_rollout_path(home, session_id) {
-        Ok(Some(rollout_path)) => {
-            if let Some(thread_id) = rollout_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(rollout_thread_id_from_filename)
-            {
-                history_session_id = thread_id;
-            }
-            let selected = message_ids.iter().cloned().collect::<HashSet<_>>();
-            match delete_turns_from_rollout(home, &rollout_path, &selected) {
-                Ok(found) => {
-                    deleted_ids.extend(found);
-                    true
-                }
-                Err(source) => {
-                    return Err(DeleteMessagesAttemptError {
-                        source,
-                        deleted_ids,
-                    });
-                }
-            }
-        }
-        Ok(None) => false,
-        Err(source) => {
-            return Err(DeleteMessagesAttemptError {
-                source,
-                deleted_ids,
-            });
-        }
-    };
-
-    match delete_from_thread_history(
-        &home.join(THREAD_HISTORY_DB),
-        &history_session_id,
-        &message_ids,
-        has_rollout,
-    ) {
-        Ok(Some(found)) => deleted_ids.extend(found),
-        Ok(None) if home.join(THREAD_HISTORY_DB).exists() => result
-            .unsupported_databases
-            .push(home.join(THREAD_HISTORY_DB).to_string_lossy().to_string()),
-        Ok(None) => {}
-        Err(source) => {
-            return Err(DeleteMessagesAttemptError {
-                source,
-                deleted_ids,
-            });
+    let history = home.join(THREAD_HISTORY_DB);
+    let mut unsupported_databases = Vec::new();
+    if history.try_exists()? {
+        match delete_from_thread_history(
+            &history,
+            thread_id.unwrap_or(session_id),
+            message_ids,
+            rollout.is_some(),
+        )
+        .with_context(|| format!("更新会话历史失败，数据库 {}", history.display()))?
+        {
+            Some(found) => completed.extend(found),
+            None => unsupported_databases.push(history.to_string_lossy().into_owned()),
         }
     }
-    result.deleted = deleted_ids.len();
-    Ok(DeleteMessagesAttemptOutcome {
-        result,
-        deleted_ids,
+    Ok(MessageDeleteResult {
+        deleted: completed.len(),
+        resolved_message_ids: message_ids.to_vec(),
+        unsupported_databases,
     })
 }
 
 fn retryable_message_delete_error(error: &anyhow::Error) -> bool {
-    let message = format!("{error:#}").to_ascii_lowercase();
-    message.contains("会话记录已变化")
-        || message.contains("database is locked")
-        || message.contains("database table is locked")
-        || message.contains("sqlite_busy")
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(DatabaseBusy | DatabaseLocked)
+    ) || error
+        .chain()
+        .any(|cause| cause.to_string().contains("会话记录已变化"))
 }
 
 pub(crate) fn reapply_persisted_deletions(home: &Path) -> Result<MessageDeleteReplaySummary> {
@@ -505,9 +450,8 @@ pub fn delete_messages(
     session_id: &str,
     message_ids: &[String],
 ) -> Result<MessageDeleteResult> {
-    delete_messages_once(home, session_id, message_ids)
-        .map(|outcome| outcome.result)
-        .map_err(|error| error.source)
+    let (id, targets) = deletion_targets(session_id, message_ids)?;
+    delete_messages_once(home, id, &targets, &mut HashSet::new())
 }
 
 fn normalize_message_id(value: &str) -> String {
@@ -588,120 +532,68 @@ fn resolve_persistent_message_ids(
 
 fn find_rollout_path(home: &Path, session_id: &str) -> Result<Option<PathBuf>> {
     for db_path in codex_session_db_paths_from_home(home) {
-        if !db_path.exists() {
+        if !db_path.try_exists()? {
             continue;
         }
         let connection = open_message_delete_database(&db_path)?;
-        let has_rollout_path = connection
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('threads') WHERE name='rollout_path' LIMIT 1",
-                [],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
-        if !has_rollout_path {
+        if !crate::sqlite_util::table_columns(&connection, "threads")?.contains("rollout_path") {
             continue;
         }
         let path = connection
             .query_row(
                 "SELECT rollout_path FROM threads WHERE id=?1 LIMIT 1",
                 params![session_id],
-                |row| row.get::<_, String>(0),
+                |row| row.get::<_, Option<String>>(0),
             )
-            .optional()?;
-        if let Some(path) = path {
-            let path = PathBuf::from(path);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                home.join(path)
-            };
-            // The catalog can briefly retain the old location while Codex
-            // moves a thread between sessions/ and archived_sessions/. Fall
-            // through to the filename scan instead of failing on a stale
-            // catalog path.
-            if path.is_file() {
-                return Ok(Some(path));
+            .optional()?
+            .flatten();
+        if let Some(path) = path.filter(|path| !path.trim().is_empty()) {
+            let path = home.join(path);
+            // 归档期间索引可能仍指向旧位置，仅在原路径确实缺失时按文件名查找。
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => return Ok(Some(path)),
+                Ok(_) => anyhow::bail!("会话记录不是普通文件：{}", path.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("读取会话记录属性失败：{}", path.display()));
+                }
             }
         }
     }
-    // Some Codex builds only keep a catalog row (or none at all) and never map
-    // the thread to its rollout file. The filename itself embeds the thread id,
-    // so the rollout can still be located without any database cooperation.
-    Ok(find_rollout_file_by_session_id(home, session_id))
+    find_rollout_file_by_session_id(home, session_id)
 }
 
-pub(crate) fn find_rollout_file_by_session_id(home: &Path, session_id: &str) -> Option<PathBuf> {
-    find_rollout_files_by_session_id(home, session_id)
+pub(crate) fn find_rollout_file_by_session_id(
+    home: &Path,
+    session_id: &str,
+) -> Result<Option<PathBuf>> {
+    Ok(find_rollout_files_by_session_id(home, session_id)?
         .into_iter()
-        .next()
+        .next())
 }
 
-pub(crate) fn find_rollout_files_by_session_id(home: &Path, session_id: &str) -> Vec<PathBuf> {
+pub(crate) fn find_rollout_files_by_session_id(
+    home: &Path,
+    session_id: &str,
+) -> Result<Vec<PathBuf>> {
     let mut matches = Vec::new();
-    for dirname in ROLLOUT_SEARCH_DIRS {
-        let root = home.join(dirname);
-        if !root.exists() {
-            continue;
-        }
-        let mut files = Vec::new();
-        if let Err(error) = collect_rollout_files(&root, &mut files) {
-            // A broken fallback must not fail the whole delete; the SQLite path
-            // above is still authoritative whenever it can answer.
-            eprintln!("扫描会话目录失败：{error:#}");
-        }
-        // 目录顺序即优先级：活跃会话目录命中后才看归档目录，同一目录内按
-        // 路径排序保证确定性（日期分片下最早文件优先）。
-        files.sort();
-        matches.extend(files.into_iter().filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    rollout_thread_id_from_filename(name)
-                        .is_some_and(|thread_id| thread_id.eq_ignore_ascii_case(session_id))
-                })
-        }));
+    for dirname in SESSION_DIRS {
+        let start = matches.len();
+        // 查找可读正文时跳过链接。确认彻底删除前另行核对所有文件。
+        visit_files(&home.join(dirname), None, |entry| {
+            if let Some(name) = entry.file_name().to_str()
+                && rollout_thread_id_from_filename(name)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(session_id))
+            {
+                matches.push(entry.path());
+            }
+            Ok(())
+        })?;
+        // 活跃目录优先，同一目录内只排序命中的文件。
+        matches[start..].sort_unstable();
     }
-    matches
-}
-
-fn collect_rollout_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in
-        fs::read_dir(root).with_context(|| format!("扫描会话目录失败：{}", root.display()))?
-    {
-        let entry = entry?;
-        // 不跟随目录链接，避免跨目录扫描或循环。
-        if entry.file_type()?.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rollout_files(&path, files)?;
-        } else if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
-        {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn rollout_thread_id_from_filename(name: &str) -> Option<String> {
-    let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-    if stem.len() < 36 {
-        return None;
-    }
-    let candidate = stem.get(stem.len() - 36..)?;
-    let valid = candidate
-        .chars()
-        .enumerate()
-        .all(|(index, ch)| match index {
-            8 | 13 | 18 | 23 => ch == '-',
-            _ => ch.is_ascii_hexdigit(),
-        });
-    valid.then(|| candidate.to_string())
+    Ok(matches)
 }
 
 /// 逻辑扫描的库大小上限。超大库宁可保留墓碑保守失败，也不在启动路径上全表扫描。
@@ -717,12 +609,22 @@ fn deleted_turns_absent_from_every_store(
     session_id: &str,
     turn_ids: &[String],
 ) -> bool {
-    if rollout_thread_id_from_filename(&format!("rollout-anchor-{session_id}.jsonl"))
-        .is_none_or(|thread_id| thread_id != session_id)
-    {
+    if !is_uuid(session_id) {
         return false;
     }
-    if find_rollout_file_by_session_id(home, session_id).is_some() {
+    // 分段文件和压缩归档不能直接改写，但仍是不能清除删除记录的证据。
+    let mut found = false;
+    let scan = visit_all_files(home, |entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !found && name.starts_with("rollout-") {
+            found = file_session_ids(entry, &name)?
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(session_id));
+        }
+        Ok(())
+    });
+    if found || scan.is_err() {
         return false;
     }
     !databases_reference_deleted_turns(home, session_id, turn_ids)
@@ -1206,7 +1108,7 @@ fn recover_rollout_write(destination: &Path) -> Result<()> {
 }
 
 fn open_message_delete_database(path: &Path) -> Result<Connection> {
-    let connection = Connection::open(path)
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .with_context(|| format!("打开会话数据库失败：{}", path.display()))?;
     connection
         .busy_timeout(MESSAGE_DELETE_SQLITE_BUSY_TIMEOUT)
@@ -1220,9 +1122,6 @@ fn delete_from_thread_history(
     message_ids: &[String],
     has_rollout: bool,
 ) -> Result<Option<HashSet<String>>> {
-    if !path.exists() {
-        return Ok(None);
-    }
     let mut connection = open_message_delete_database(path)?;
     let mut tables = Vec::new();
     for table in ["thread_items", "thread_turns"] {
@@ -1540,7 +1439,7 @@ mod tests {
         let session = "019ff8aa-0b6e-7a01-a605-7a717a7795e3";
         assert_eq!(
             rollout_thread_id_from_filename(&format!("rollout-2026-{session}.jsonl")),
-            Some(session.into())
+            Some(session)
         );
     }
 
@@ -2444,6 +2343,51 @@ mod tests {
         let remaining = fs::read_to_string(&rollout).unwrap();
         assert!(!remaining.contains("t1"));
         assert!(remaining.contains("t2"));
+    }
+
+    #[test]
+    fn invalid_turn_rejects_the_entire_delete_before_persisting() {
+        let home = tempdir().unwrap();
+        let err = delete_messages_persistently(
+            home.path(),
+            "session",
+            &["t1".into(), "history-content:turn: ".into()],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("messageIds[1]"));
+        assert!(!tombstone_directory(home.path()).exists());
+    }
+
+    #[test]
+    fn unreadable_rollout_tree_preserves_pending_deletion_until_retry() {
+        let home = tempdir().unwrap();
+        let id = "019ff8aa-0b6e-7a01-a605-7a717a7795e3";
+        let sessions = home.path().join("sessions");
+        // 普通文件模拟无法列举的目录，在有管理员权限的测试环境中也能稳定复现。
+        fs::write(&sessions, "blocked").unwrap();
+        record_delete_tombstones_unlocked(home.path(), id, &BTreeSet::from(["t1".into()])).unwrap();
+        let pending = tombstone_path(&tombstone_directory(home.path()), id, "t1");
+        let replay = reapply_persisted_deletions(home.path()).unwrap();
+        assert_eq!(replay.cleared_sessions, 0);
+        assert!(pending.is_file());
+        assert_eq!(replay.failures.len(), 1);
+        assert!(replay.failures[0].1.contains("sessions"));
+
+        fs::remove_file(&sessions).unwrap();
+        fs::create_dir(&sessions).unwrap();
+        let path = sessions.join(format!("rollout-{id}.jsonl"));
+        fs::write(
+            &path,
+            r#"{"type":"turn_context","payload":{"turn_id":"t1"}}
+{"type":"turn_context","payload":{"turn_id":"t2"}}
+"#,
+        )
+        .unwrap();
+        let replay = reapply_persisted_deletions(home.path()).unwrap();
+        assert_eq!((replay.deleted, replay.cleared_sessions), (1, 1));
+        assert!(!pending.exists());
+        let remaining = fs::read_to_string(path).unwrap();
+        assert!(remaining.contains("t2") && !remaining.contains("t1"));
     }
 
     #[test]

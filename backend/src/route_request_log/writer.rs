@@ -486,6 +486,8 @@ impl SqliteSink {
              CREATE INDEX IF NOT EXISTS idx_route_request_logs_model_time
                 ON route_request_logs(COALESCE(model, requested_model) COLLATE NOCASE,
                     timestamp_unix_ms DESC, request_id DESC);
+             CREATE INDEX IF NOT EXISTS idx_route_request_logs_model_cursor
+                ON route_request_logs(COALESCE(model, requested_model), timestamp_unix_ms);
              CREATE INDEX IF NOT EXISTS idx_route_request_logs_session_time
                 ON route_request_logs(codex_session_id, timestamp_unix_ms DESC, request_id DESC);
              DROP INDEX IF EXISTS idx_route_request_logs_time;

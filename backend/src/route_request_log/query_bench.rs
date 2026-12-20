@@ -27,7 +27,7 @@ fn query_baseline(root: &Path, query: &RouteRequestLogQuery) -> BaselineStatisti
     let path = root.join(SQLITE_FILE_NAME);
     let mut connection = open_query_connection(&path).unwrap();
     let transaction = connection.transaction().unwrap();
-    let optional_columns = sqlite_optional_columns(&transaction, &path).unwrap();
+    let optional_columns = sqlite_optional_columns(&transaction).unwrap();
     let (where_clause, values) = sqlite_query_filters(query, optional_columns.official_account);
     let columns = summary_columns();
     let summary = transaction
@@ -109,9 +109,19 @@ fn query_baseline(root: &Path, query: &RouteRequestLogQuery) -> BaselineStatisti
 
 /// 写入覆盖 7 天、5 条线路、20 个模型和 3 个账号的记录，返回临时目录与时间范围。
 fn seed(rows: usize) -> (tempfile::TempDir, u64, u64) {
+    seed_with_model_index(rows, true)
+}
+
+fn seed_with_model_index(rows: usize, with_index: bool) -> (tempfile::TempDir, u64, u64) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(SQLITE_FILE_NAME);
     let mut sink = SqliteSink::open(&path, 365).unwrap();
+    if !with_index {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DROP INDEX idx_route_request_logs_model_cursor", [])
+            .unwrap();
+    }
     let from = 2_000 * DAY_MS;
     let to = from + 7 * DAY_MS;
     for chunk_start in (0..rows).step_by(1_000) {
@@ -247,4 +257,93 @@ fn statistics_performance() {
         percentile(&baseline_samples, 95),
         percentile(&current_samples, 95),
     );
+}
+
+#[test]
+#[ignore = "opt-in SQLite model pagination benchmark"]
+fn request_log_candidates_latency() {
+    use super::super::RouteRequestLogModelQuery;
+    let (dir, from, to) = seed(100_000);
+    let db = rusqlite::Connection::open(dir.path().join(SQLITE_FILE_NAME)).unwrap();
+    for count in [20, 2000] {
+        if count == 2000 {
+            db.execute_batch(
+                "UPDATE route_request_logs SET model=printf('model-%04d', rowid % 2000)",
+            )
+            .unwrap();
+        }
+        for (start, end) in [
+            (from, from + 100_000),
+            (to - 3_600_000, to),
+            (to - DAY_MS, to),
+            (from, to),
+        ] {
+            let expected: Vec<String> = db.prepare(
+                "SELECT DISTINCT COALESCE(model, requested_model) AS name FROM route_request_logs
+                 WHERE timestamp_unix_ms >= ? AND timestamp_unix_ms < ?
+                 ORDER BY name COLLATE BINARY"
+            ).unwrap().query_map([start, end], |row| row.get(0)).unwrap()
+                .collect::<Result<_, _>>().unwrap();
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                let started = Instant::now();
+                let mut models = Vec::new();
+                let mut after_model = None;
+                loop {
+                    let page = super::query_route_request_log_models(
+                        dir.path(),
+                        RouteRequestLogBackend::Sqlite,
+                        RouteRequestLogModelQuery {
+                            from_unix_ms: Some(start),
+                            to_unix_ms: Some(end),
+                            after_model,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    models.extend(page.models);
+                    after_model = page.next_cursor;
+                    if after_model.is_none() {
+                        break;
+                    }
+                }
+                samples.push(started.elapsed());
+                assert!(models.windows(2).all(|pair| pair[0] < pair[1]));
+                assert_eq!(models, expected);
+                if start == from && end == to {
+                    assert_eq!(models.len(), count);
+                } else {
+                    assert!(!models.is_empty());
+                }
+            }
+            samples.sort();
+            eprintln!(
+                "request_log_candidates rows=100000 models={count} span_ms={} median={:?}",
+                end - start,
+                samples[2]
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "opt-in SQLite write and file-size comparison"]
+fn request_log_index_cost() {
+    let mut samples = [Vec::new(), Vec::new()];
+    let mut bytes = [0; 2];
+    for run in 0..5 {
+        for index in [run % 2, 1 - run % 2] {
+            let start = Instant::now();
+            let (dir, _, _) = seed_with_model_index(100_000, index == 1);
+            samples[index].push(start.elapsed());
+            bytes[index] = dir.path().join(SQLITE_FILE_NAME).metadata().unwrap().len();
+        }
+    }
+    for (i, times) in samples.iter_mut().enumerate() {
+        times.sort();
+        eprintln!(
+            "request_log_write rows=100000 index={i} median={:?} bytes={}",
+            times[2], bytes[i]
+        );
+    }
 }

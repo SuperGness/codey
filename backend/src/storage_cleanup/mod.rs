@@ -7,6 +7,7 @@ mod executor;
 mod extra_scopes;
 mod overview;
 mod scanner;
+mod session_audit;
 #[cfg(all(test, feature = "unit-tests"))]
 mod tests;
 mod tree;
@@ -483,7 +484,7 @@ pub(crate) enum ForceGuard {
     /// 启动配置备份没有被恢复流程引用，删除期间持有运行时配置锁。
     StartupBackupUnreferenced,
     /// 会话仍未登记到 Codex 会话表或会话索引。
-    SessionUnregistered(String),
+    SessionUnregistered(Vec<String>),
 }
 
 #[derive(Clone, Debug)]

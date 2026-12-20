@@ -2212,6 +2212,68 @@ test("exports a session through ordered chunks and finalizes the transfer", asyn
   assert.equal(button.disabled, false);
 });
 
+test("session export rejects empty or inconsistent chunks before writing", async () => {
+  for (const data of ["", "eA=="]) {
+    const written = [];
+    let aborted = false;
+    let reads = 0;
+    const runtime = loadInjection({
+      bridgeHandler: async (path) => {
+        if (path === "/session/export/start") {
+          return { status: "ready", transferId: "export", filename: "session.json", size: 2 };
+        }
+        if (path === "/session/export/chunk" && ++reads === 1) {
+          return { status: "ok", offset: 0, nextOffset: 0, data, done: false };
+        }
+        return { status: "failed" };
+      },
+    });
+    runtime.window.showSaveFilePicker = async () => ({
+      createWritable: async () => ({
+        abort: async () => { aborted = true; },
+        write: async bytes => written.push(bytes),
+      }),
+    });
+    const row = new FakeElement({ "data-app-action-sidebar-thread-id": "019f8339-ddc1-7652-8922-13e2b52d0d00" });
+    await runtime.window.__codeyExportSession(row, new FakeElement());
+    assert.equal(reads, 1);
+    assert.deepEqual(written, []);
+    assert.equal(aborted, true);
+    assert.ok(runtime.bridgeCalls.some(call => call.path === "/session/export/abort"));
+  }
+});
+
+test("session import reads the exact byte ranges and aborts a truncated slice", async () => {
+  for (const truncate of [false, true]) {
+    const chunks = [];
+    const source = Buffer.from("abc中文");
+    const runtime = loadInjection({
+      bridgeHandler: async (path, payload) => {
+        if (path === "/session/import/start") return { status: "ready", transferId: "t", chunkSize: 4, maxBytes: 120 };
+        if (path === "/session/import/chunk") {
+          const bytes = Buffer.from(payload.data, "base64");
+          chunks.push(bytes);
+          if (!bytes.length) return { status: "failed" };
+          return { status: "ok", nextOffset: payload.offset + bytes.length };
+        }
+        return { status: "imported", sessionId: "saved" };
+      },
+      codexSignalDispatcher: async () => {},
+    });
+    await runtime.window.__codeyImportSessionFile("", {
+      size: source.length,
+      slice: (start, end) => ({
+        arrayBuffer: async () => Uint8Array.from(truncate && start ? [] : source.subarray(start, end)).buffer,
+      }),
+    }, new FakeElement());
+    const paths = runtime.bridgeCalls.map(call => call.path);
+    assert.equal(paths.includes("/session/import/abort"), truncate);
+    assert.equal(paths.includes("/session/import/finish"), !truncate);
+    assert.deepEqual(chunks.map(chunk => chunk.length), truncate ? [4] : [4, 4, 1]);
+    if (!truncate) assert.deepEqual(Buffer.concat(chunks), source);
+  }
+});
+
 test("refreshes Codex recent sessions after importing instead of reloading", async () => {
   let refreshCount = 0;
   const runtime = loadInjection({

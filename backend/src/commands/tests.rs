@@ -490,6 +490,29 @@ fn bridge_field_helpers_preserve_existing_payload_semantics() {
     assert!(bridge_string_array(&payload, "missing", 2).is_empty());
 }
 
+#[tokio::test]
+async fn delete_bridge_rejects_partial_or_mistyped_targets_before_starting_work() {
+    let state = Arc::new(AppState::default());
+    for (payload, field) in [
+        (json!({"threadId":"s", "messageIds":["t"]}), "sessionId"),
+        (json!({"sessionId":"s", "messageIds":[]}), "messageIds"),
+        (
+            json!({"sessionId":"s", "messageIds":["t", false]}),
+            "messageIds[1]",
+        ),
+        (
+            json!({"sessionId":"s", "messageIds":["t", "  "]}),
+            "messageIds[1]",
+        ),
+    ] {
+        let response = state
+            .bridge_request("/session/delete-messages".into(), payload)
+            .await;
+        assert_eq!(response["code"], "invalid_argument");
+        assert!(response["message"].as_str().unwrap().contains(field));
+    }
+}
+
 #[test]
 fn user_fastctx_prevents_enabling_the_embedded_tools() {
     let available = FastContextToolsStatus::default();
@@ -3040,4 +3063,91 @@ fn update_manifest_rejects_asset_path_traversal() {
             .unwrap_err()
             .contains("文件名无效")
     );
+}
+
+#[tokio::test]
+async fn malformed_bridge_batches_never_publish_partial_titles_or_consume_a_transfer() {
+    let state = Arc::new(AppState::default());
+    let id = "019eacb3-52e5-7b92-bf68-1108f0b4154c";
+    for (path, body, field) in [
+        (
+            "/session/titles",
+            json!({"titles":[{"sessionId":"a","title":"changed"},{"sessionId":"b","title":null}]}),
+            "titles[1].title",
+        ),
+        (
+            "/session/import/chunk",
+            json!({"transferId":id,"offset":0}),
+            "data",
+        ),
+        (
+            "/session/import/chunk",
+            json!({"transferId":id,"offset":0,"data":""}),
+            "data",
+        ),
+        (
+            "/session/import/chunk",
+            json!({"transferId":id,"offset":-1,"data":"eA=="}),
+            "offset",
+        ),
+        (
+            "/session/import/finish",
+            json!({"transferId":id,"projectPath":false}),
+            "projectPath",
+        ),
+        ("/session/model", json!({"threadId":42}), "threadId"),
+    ] {
+        let reply = state.bridge_request(path.to_owned(), body).await;
+        assert_eq!(reply["code"], "invalid_argument", "{reply}");
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains(field) && message.contains(path), "{reply}");
+    }
+    assert!(state.session_titles.read().await.is_empty());
+    let ok = state
+        .bridge_request(
+            "/session/titles".into(),
+            json!({"titles":[{"sessionId":"local:a","title":"new"}]}),
+        )
+        .await;
+    assert_eq!(ok["status"], "ok");
+    assert_eq!(state.session_titles.read().await["a"], "new");
+}
+
+#[tokio::test]
+async fn commands_reject_ignored_options_and_report_the_first_wrong_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState {
+        store: ConfigStore::new(dir.path().join("config.json")),
+        ..AppState::default()
+    });
+    for (command, args, field) in [
+        (
+            "save_official_route_models",
+            json!({"routeId":"r","models":["m"],"reasoningEfforts":{"m":[{"level":"high","value":"high"}]}}),
+            "reasoningEfforts",
+        ),
+        (
+            "set_route_enabled",
+            json!({"routeId":false,"enabled":"yes","expectedRevision":"0"}),
+            "routeId",
+        ),
+        (
+            "runtime_status",
+            json!({"refreshInjectionStatus":"no"}),
+            "refreshInjectionStatus",
+        ),
+        (
+            "store_official_account_usage",
+            json!({"authGeneration":"0","snapshot":null}),
+            "authGeneration",
+        ),
+    ] {
+        let result = invoke_api(&state, command, args).await;
+        assert_eq!(result["status"], "failed", "{command}");
+        assert!(
+            result["message"].as_str().unwrap().contains(field),
+            "{result}"
+        );
+    }
+    assert!(!state.store.path().exists());
 }

@@ -1343,6 +1343,12 @@ fn history_segments_of_registered_sessions_are_not_flagged_as_orphans() {
     )
     .unwrap();
     let lonely_file = dir.join(format!("rollout-2026-11-20T15-00-00-{lonely}.jsonl"));
+    // 恢复副本的文件名与正文 ID 不同，带完整指令的首行会超过 64 KiB。
+    fs::write(
+        dir.join(format!("rollout-{segment}_backup.jsonl")),
+        json!({"type":"session_meta","payload":{"id":parent,"base_instructions":{"text":"a".repeat(75_000)}}}).to_string(),
+    )
+    .unwrap();
     fs::write(
         &lonely_file,
         format!(
@@ -1367,6 +1373,30 @@ fn history_segments_of_registered_sessions_are_not_flagged_as_orphans() {
     assert_eq!(meta.session_id, lonely);
     assert_eq!(meta.preview.as_deref(), Some("帮我 整理 发布日志"));
     assert!(orphans[0].title.contains("帮我 整理 发布日志"));
+    // 超过读取上限时不能把截断的元数据当成没有登记。
+    fs::write(
+        dir.join(format!("rollout-{segment}_backup.jsonl")),
+        json!({"type":"session_meta","payload":{"id":parent,"base_instructions":{"text":"a".repeat(1_100_000)}}}).to_string(),
+    )
+    .unwrap();
+    let (report, _) =
+        scan_storage_cleanup("long-header".into(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+    assert!(
+        report
+            .unscanned_scopes
+            .iter()
+            .any(|scope| scope.path.contains(segment) && scope.reason.contains("1 MiB"))
+    );
+    assert_eq!(
+        report
+            .protected
+            .iter()
+            .filter(|item| item.category == CleanupCategory::OrphanSessionRollout)
+            .map(|item| item.session_meta.as_ref().unwrap().session_id.as_str())
+            .collect::<Vec<_>>(),
+        [lonely],
+        "跳过无法核对的文件，仍能识别其他未登记的会话"
+    );
 }
 
 // 僵尸会话、孤立子代理、废弃 sqlite/state_5.sqlite、auto_vacuum=0 数据库空闲页与孤立附件/空工作树清理
@@ -2324,4 +2354,233 @@ fn normalize_windows_explorer_path_strips_extended_prefix_and_normalizes_slashes
         )),
         PathBuf::from(r"C:\Users\John Doe\.codex\Default\Code Cache\entry.bin")
     );
+}
+
+#[test]
+#[ignore = "仅在临时 SQLite 数据库上测量无索引历史表"]
+fn orphan_history_latency() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thread_history_1.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE thread_items(thread_id TEXT, item_json TEXT);
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4000)
+         INSERT INTO thread_items SELECT printf('019ff8aa-0b6e-7a01-a605-%012x', i), 'hello' FROM n;"
+    ).unwrap();
+    let known = codex_threads::KnownThreads::load(dir.path()).unwrap();
+    let mut samples = Vec::new();
+    for _ in 0..6 {
+        let start = std::time::Instant::now();
+        let history = codex_threads::inspect_orphan_history(&path, &known).unwrap();
+        samples.push(start.elapsed());
+        assert_eq!(history.thread_ids.len(), 4000);
+        assert_eq!(history.estimated_bytes, 4000 * (96 + 5));
+    }
+    samples[1..].sort();
+    println!("orphan_history rows=4000 median={:?}", samples[3]);
+}
+
+#[test]
+fn registered_parent_after_preview_protects_the_entire_segment() {
+    let sb = TestSandbox::new("0.5.0");
+    let home = &sb.roots.codex_home;
+    let dir = home.join("sessions");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("rollout-{LIVE_ID}_{DELETED_ID}.jsonl"));
+    fs::write(
+        &file,
+        json!({"type":"session_meta","payload":{"id":LIVE_ID}}).to_string(),
+    )
+    .unwrap();
+    let (report, snapshot) =
+        scan_storage_cleanup("parent".into(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+    let item = report
+        .protected
+        .iter()
+        .find(|item| item.category == CleanupCategory::OrphanSessionRollout)
+        .unwrap();
+    assert!(item.overridable);
+    fs::write(
+        home.join("session_index.jsonl"),
+        json!({"id":LIVE_ID.to_ascii_uppercase()}).to_string(),
+    )
+    .unwrap();
+    let result = execute_storage_cleanup_with_options(
+        snapshot,
+        std::slice::from_ref(&item.id),
+        &PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused")),
+        true,
+    );
+    assert!(file.is_file());
+    assert!(result.cleaned.is_empty());
+    assert!(!result.skipped.is_empty());
+}
+
+#[test]
+fn orphan_scan_checks_relative_paths_and_counts_utf8_bytes_across_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(home.join("relative.jsonl"), "data").unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE threads(id TEXT, rollout_path TEXT);")
+        .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1,'relative.jsonl')",
+        [LIVE_ID],
+    )
+    .unwrap();
+    let path = home.join("thread_history_1.sqlite");
+    let history = rusqlite::Connection::open(&path).unwrap();
+    history
+        .execute_batch(
+            "CREATE TABLE thread_items(thread_id TEXT, item_json TEXT);
+                           CREATE TABLE thread_turns(thread_id TEXT);",
+        )
+        .unwrap();
+    let uppercase = DELETED_ID.to_ascii_uppercase();
+    history
+        .execute(
+            "INSERT INTO thread_items VALUES (?1, '会话'), (?1, NULL), (?2, 'active')",
+            [&uppercase, LIVE_ID],
+        )
+        .unwrap();
+    history
+        .execute("INSERT INTO thread_turns VALUES (?1)", [&uppercase])
+        .unwrap();
+    let known = codex_threads::KnownThreads::load(home).unwrap();
+    assert!(known.contains(LIVE_ID));
+    let orphans = codex_threads::inspect_orphan_history(&path, &known).unwrap();
+    assert_eq!(orphans.thread_ids, std::slice::from_ref(&uppercase));
+    assert_eq!(orphans.estimated_bytes, 96 * 2 + 6 + 128);
+    let identity = crate::fs_util::FileFingerprint::from_metadata(&fs::metadata(&path).unwrap());
+    codex_threads::delete_orphan_history(home, &path, &identity, &orphans.thread_ids).unwrap();
+    assert_eq!(history_rows(&path, &uppercase), 0);
+    assert_eq!(history_rows(&path, LIVE_ID), 1);
+}
+
+#[test]
+fn broken_index_or_database_directory_never_confirms_orphan_status() {
+    let home = tempfile::tempdir().unwrap();
+    let index = home.path().join("session_index.jsonl");
+    fs::write(&index, format!("{{\"id\":\"{LIVE_ID}\"}}\n{{\"id\":")).unwrap();
+    let err = codex_threads::KnownThreads::load(home.path())
+        .err()
+        .unwrap();
+    assert!(err.contains("第 2 行"));
+    fs::remove_file(index).unwrap();
+    fs::write(home.path().join("sqlite"), "not a directory").unwrap();
+    let err = codex_threads::KnownThreads::load(home.path())
+        .err()
+        .unwrap();
+    assert!(err.contains("sqlite"));
+}
+
+#[test]
+fn restored_references_after_preview_protect_attachments_and_session_files() {
+    let sb = TestSandbox::new("0.5.0");
+    let home = &sb.roots.codex_home;
+    let index = home.join("session_index.jsonl");
+    fs::write(&index, format!("{{\"id\":\"{LIVE_ID}\"}}\n")).unwrap();
+    let model = home.join(format!("codey-session-models/{DELETED_ID}.json"));
+    let restored_id = Uuid::new_v4().to_string();
+    let restored_model = home.join(format!("codey-session-models/{restored_id}.json"));
+    let file = home.join(format!("attachments/{INDEXED_ID}/pasted-text.txt"));
+    let db_file = home.join(format!("attachments/{ROLLOUT_ONLY_ID}/file.txt"));
+    let orphan = home.join(format!("attachments/{DELETED_ID}/orphan.txt"));
+    let unused = home.join(format!("attachments/{}/unused.txt", Uuid::new_v4()));
+    for path in [&model, &restored_model, &file, &db_file, &orphan, &unused] {
+        write_aged(path, b"keep until checked", Duration::from_secs(3 * 86400));
+    }
+    let (_, snapshot) =
+        scan_storage_cleanup("new-refs".to_string(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+    assert!(
+        snapshot
+            .actions
+            .contains_key("deleted-sessions:attachments")
+    );
+    assert!(
+        snapshot
+            .actions
+            .contains_key("deleted-sessions:session-models")
+    );
+    fs::write(
+        &index,
+        format!("{{\"id\":\"{LIVE_ID}\"}}\n{{\"id\":\"{DELETED_ID}\"}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        home.join("attachments/pasted-text-attachments.json"),
+        json!({"attachmentPaths":[file]}).to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("sessions")).unwrap();
+    fs::write(
+        home.join(format!("sessions/rollout-{}_backup.jsonl", Uuid::new_v4())),
+        json!({"type":"session_meta","payload":{"id":restored_id}}).to_string(),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute("CREATE TABLE thread_attachments(payload TEXT)", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO thread_attachments VALUES (?1)",
+        [format!("附件--{ROLLOUT_ONLY_ID}")],
+    )
+    .unwrap();
+    drop(db);
+    let results = execute_storage_cleanup(
+        snapshot,
+        &["deleted-sessions".into()],
+        &PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused")),
+    );
+    assert!(results.failed.is_empty());
+    assert!(!unused.exists(), "其他无引用的附件仍可清理");
+    for path in [&model, &restored_model, &file, &db_file, &orphan] {
+        assert!(path.exists(), "已恢复的引用不应被清理 {}", path.display());
+    }
+    assert!(
+        results
+            .skipped
+            .iter()
+            .any(|entry| entry.reason.as_deref().is_some_and(|s| s.contains("引用")))
+    );
+}
+
+#[test]
+fn malformed_pasted_attachment_index_cannot_authorize_deletion() {
+    let sb = TestSandbox::new("0.5.0");
+    let home = &sb.roots.codex_home;
+    fs::write(
+        home.join("session_index.jsonl"),
+        format!("{{\"id\":\"{LIVE_ID}\"}}\n"),
+    )
+    .unwrap();
+    let file = home.join(format!("attachments/{DELETED_ID}/pasted-text.txt"));
+    write_aged(&file, b"important", Duration::from_secs(3 * 86400));
+    for malformed in [
+        json!({"unknown":[]}),
+        json!({"attachmentPaths":"wrong"}),
+        json!({"attachmentPaths":[null]}),
+    ] {
+        fs::write(
+            home.join("attachments/pasted-text-attachments.json"),
+            malformed.to_string(),
+        )
+        .unwrap();
+        let (report, snapshot) =
+            scan_storage_cleanup("invalid-index".into(), sb.roots.clone(), &CancelFlag::new())
+                .unwrap();
+        assert!(
+            !snapshot
+                .actions
+                .contains_key("deleted-sessions:attachments"),
+            "{malformed}"
+        );
+        assert!(
+            report
+                .unscanned_scopes
+                .iter()
+                .any(|scope| scope.reason.contains("attachmentPaths"))
+        );
+    }
 }

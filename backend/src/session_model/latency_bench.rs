@@ -90,7 +90,7 @@ fn session_metadata_latency() {
         let model = measure(
             || read(home.path(), "saved").unwrap(),
             json!({"status":"ok","threadId":"saved","model":"route/latest",
-                "modelProvider":"latest","reasoningEffort":"xhigh"}),
+                "modelProvider":"latest","reasoningEffort":"xhigh","indexedModelProvider":"database"}),
         );
         let compaction = measure(
             || native_compaction_source(home.path(), "saved").unwrap(),

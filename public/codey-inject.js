@@ -1399,17 +1399,18 @@
           throw new Error("导出分块结果不完整");
         }
         const bytes = decodeBase64Bytes(chunk.data);
-        if (writable) await writable.write(bytes);
-        else fallbackChunks.push(bytes);
-        const nextOffset = Number(chunk.nextOffset);
+        const nextOffset = chunk.nextOffset;
         if (
           !Number.isSafeInteger(nextOffset)
           || nextOffset !== offset + bytes.length
           || nextOffset > exportSize
-          || Boolean(chunk.done) !== (nextOffset === exportSize)
+          || chunk.done !== (nextOffset === exportSize)
+          || (!bytes.length && !chunk.done)
         ) {
           throw new Error("导出分块偏移无效");
         }
+        if (writable) await writable.write(bytes);
+        else fallbackChunks.push(bytes);
         offset = nextOffset;
         if (chunk.done) break;
       }
@@ -3007,48 +3008,33 @@
         throw new Error(`导入文件超过 ${Math.floor(Number(start.maxBytes) / 1024 / 1024)} MB`);
       }
 
+      const sliced = typeof file?.slice === "function" && Number.isSafeInteger(fileSize) && fileSize >= 0;
+      const buffer = sliced ? null : typeof file?.arrayBuffer === "function"
+        ? new Uint8Array(await file.arrayBuffer())
+        : new TextEncoder().encode(await file.text());
+      const size = buffer ? buffer.byteLength : fileSize;
+      if (!size) throw new Error("导入文件为空");
       let offset = 0;
-      if (
-        typeof file?.slice === "function"
-        && Number.isSafeInteger(fileSize)
-        && fileSize >= 0
-      ) {
-        while (offset < fileSize) {
-          const bytes = new Uint8Array(
-            await file.slice(offset, Math.min(offset + chunkSize, fileSize)).arrayBuffer(),
-          );
-          const progress = await callBridge("/session/import/chunk", {
-            transferId,
-            offset,
-            data: encodeBase64Bytes(bytes),
-          });
-          if (progress?.status === "failed") {
-            throw new Error(progress.message || "写入导入分块失败");
-          }
-          if (progress?.status !== "ok" || progress.nextOffset !== offset + bytes.length) {
-            throw new Error("导入分块进度不一致");
-          }
-          offset = progress.nextOffset;
+      while (offset < size) {
+        const end = Math.min(offset + chunkSize, size);
+        const bytes = buffer
+          ? buffer.subarray(offset, end)
+          : new Uint8Array(await file.slice(offset, end).arrayBuffer());
+        if (bytes.length !== end - offset) {
+          throw new Error("导入文件读取不完整，请重新选择文件");
         }
-      } else {
-        const bytes = typeof file?.arrayBuffer === "function"
-          ? new Uint8Array(await file.arrayBuffer())
-          : new TextEncoder().encode(await file.text());
-        while (offset < bytes.length) {
-          const chunk = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
-          const progress = await callBridge("/session/import/chunk", {
-            transferId,
-            offset,
-            data: encodeBase64Bytes(chunk),
-          });
-          if (progress?.status === "failed") {
-            throw new Error(progress.message || "写入导入分块失败");
-          }
-          if (progress?.status !== "ok" || progress.nextOffset !== offset + chunk.length) {
-            throw new Error("导入分块进度不一致");
-          }
-          offset = progress.nextOffset;
+        const progress = await callBridge("/session/import/chunk", {
+          transferId,
+          offset,
+          data: encodeBase64Bytes(bytes),
+        });
+        if (progress?.status === "failed") {
+          throw new Error(progress.message || "写入导入分块失败");
         }
+        if (progress?.status !== "ok" || progress.nextOffset !== end) {
+          throw new Error("导入分块进度不一致");
+        }
+        offset = end;
       }
 
       const result = await callBridge("/session/import/finish", {
