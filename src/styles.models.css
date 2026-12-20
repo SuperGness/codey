@@ -1293,12 +1293,9 @@
   color: var(--codey-red);
 }
 
-/* 账号列表：身份 | 短时额度 | 长周期额度 | 操作。各行以 subgrid 共用列宽，操作区宽度不同也能上下对齐。 */
 .settings-page .official-account-list {
-  --official-account-gap: 24px;
-  display: grid;
-  grid-template-columns: minmax(220px, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) auto;
-  column-gap: var(--official-account-gap);
+  display: flex;
+  flex-direction: column;
   margin: 0;
   padding: 0;
   border-top: 1px solid var(--codey-border-subtle);
@@ -1306,57 +1303,65 @@
   list-style: none;
 }
 
+/* 账号行分两层：上层身份与操作，下层额度与重置次数横跨整行，不受身份信息挤压。 */
 .settings-page .official-account-item {
   display: grid;
-  grid-column: 1 / -1;
-  grid-template-columns: subgrid;
+  grid-template-areas:
+    "identity controls"
+    "usage usage";
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  row-gap: 12px;
-  padding: 14px 0;
+  gap: 14px 16px;
+  padding: 16px 0;
 }
 
 .settings-page .official-account-item + .official-account-item {
   border-top: 1px solid var(--codey-border-subtle);
 }
 
+.settings-page .official-account-item .official-account-identity {
+  grid-area: identity;
+}
+
+.settings-page .official-account-item .official-account-controls {
+  grid-area: controls;
+}
+
+/* 额度层与邮箱左对齐；两个窗口等分，只有一个窗口时横跨两栏，重置次数固定在最右栏。 */
 .settings-page .official-account-item .official-account-usage-container {
+  display: grid;
+  grid-area: usage;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 8px 32px;
+  min-width: 0;
+  padding-left: 48px;
+}
+
+.settings-page .official-account-list.has-reset-credits .official-account-usage-container {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) 116px;
+}
+
+.official-account-usage-container > .official-account-usage {
+  grid-column: 1 / -1;
+}
+
+.official-account-usage-container > .official-account-usage.is-span-windows,
+.official-account-meter.is-wide {
   grid-column: span 2;
 }
 
-@container settings-content (max-width: 720px) {
-  .settings-page .official-account-list {
-    --official-account-gap: 16px;
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-
-  .settings-page .official-account-item .official-account-identity {
-    grid-column: 1;
-    grid-row: 1;
-  }
-
-  .settings-page .official-account-item .official-account-controls {
-    grid-column: 2;
-    grid-row: 1;
-  }
-
-  .settings-page .official-account-item .official-account-usage-container {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    padding-left: 46px;
-  }
-}
-
-@container settings-content (max-width: 480px) {
-  .settings-page .official-account-item .official-account-usage-container {
+@container settings-content (max-width: 560px) {
+  .settings-page .official-account-item .official-account-usage-container,
+  .settings-page .official-account-list.has-reset-credits .official-account-usage-container {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
     padding-left: 0;
   }
 
-  .official-account-usage-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .official-account-meter.is-empty {
-    display: none;
+  .official-account-usage-container > .official-account-usage.is-span-windows,
+  .official-account-meter.is-wide {
+    grid-column: auto;
   }
 }
 
@@ -1385,8 +1390,8 @@
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
   background: var(--codey-surface-sunken);
   color: var(--mac-text-secondary);
@@ -1425,7 +1430,7 @@
 .official-account-line strong {
   min-width: 0;
   overflow: hidden;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   line-height: 1.3;
   color: var(--mac-text-primary);
@@ -1480,7 +1485,13 @@
   color: var(--mac-text-tertiary);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  line-height: 1.35;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.official-account-expiry::before {
+  margin: 0 5px 0 2px;
+  content: "·";
 }
 
 .official-account-plan-badge {
@@ -1664,14 +1675,8 @@
   opacity: 0.8;
 }
 
-.official-account-usage-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px var(--official-account-gap, 24px);
-  width: 100%;
-}
-
-.official-account-usage-grid.is-stale .official-account-meter {
+.official-account-usage-container.is-stale > .official-account-meter,
+.official-account-usage-container.is-stale > .official-account-credits {
   opacity: 0.6;
 }
 
@@ -1814,6 +1819,96 @@
   grid-column: 1 / -1;
   color: var(--mac-text-tertiary);
   font-size: 11px;
+}
+
+/* 重置次数：每个彩色格代表一次可用重置，灰色格占位。 */
+.official-account-credits .official-account-meter-head:focus-visible,
+.official-account-credit-pips > span:focus-visible {
+  outline: 2px solid var(--codey-blue);
+  outline-offset: 2px;
+}
+
+/* 扩大可用格子的悬停范围，保持色条高度不变。 */
+.official-account-credit-pips > span:not(.is-empty) {
+  position: relative;
+  cursor: help;
+}
+
+.official-account-credit-pips > span:not(.is-empty)::before {
+  content: "";
+  position: absolute;
+  inset: -5px -1px;
+}
+
+.official-account-meter-value small.is-suffix {
+  margin: 0 0 0 2px;
+}
+
+.official-account-credit-pips {
+  display: flex;
+  gap: 3px;
+  height: 6px;
+}
+
+.official-account-credit-pips > span {
+  width: 12px;
+  height: 100%;
+  border-radius: var(--codey-pill);
+  background: var(--codey-tint-blue);
+}
+
+.official-account-credit-pips > span.is-empty {
+  background: rgba(var(--codey-ink-rgb), 0.12);
+}
+
+.official-account-credit-pips > span.is-expiring {
+  background: var(--codey-tint-red);
+}
+
+.official-account-credits.is-empty .official-account-meter-value {
+  color: var(--mac-text-tertiary);
+}
+
+.official-account-credits.is-expiring .official-account-meter-foot .official-account-meter-time {
+  color: var(--codey-red);
+}
+
+.official-account-credits-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 180px;
+}
+
+.official-account-credits-tip strong {
+  font-weight: 600;
+}
+
+.official-account-credits-tip ul {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.official-account-credits-tip li {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.official-account-credits-tip li > span:last-child,
+.official-account-credits-tip small {
+  opacity: 0.7;
+}
+
+.official-account-credits-tip li.is-expiring > span:last-child {
+  color: var(--codey-red);
+  opacity: 1;
 }
 
 .official-account-controls {

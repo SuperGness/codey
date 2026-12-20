@@ -21,7 +21,11 @@ type AccountUsageSnapshot = {
   subscription?: Subscription | "loading";
   primary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
   secondary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
+  // 可手动重置额度的次数；expiresAt 为各次未过期的过期时间，明细不可用时为空。
+  resetCredits?: ResetCredits | null;
 };
+
+type ResetCredits = { availableCount: number; nextExpiresAt?: number; expiresAt?: number[] };
 
 type LoginStart = { loginId: string; authUrl: string; browserOpened?: boolean };
 type OfficialAccountCredentialExport = {
@@ -34,6 +38,8 @@ type OfficialAccountCredentialExport = {
 const USAGE_QUERY_STAGGER_MS = 200;
 const SUBSCRIPTION_CACHE_MS = 15 * 60_000;
 const SUBSCRIPTION_RETRY_MS = 60_000;
+// 与页头一致：最近一次重置在 18 小时内过期时提示。
+const RESET_CREDIT_EXPIRING_MS = 18 * 60 * 60_000;
 const MANUAL_CREDENTIAL_MAX_BYTES = 64 * 1024;
 
 function createUsageSession() {
@@ -157,16 +163,98 @@ function invalidUsageSnapshot(account: OfficialAccount): AccountUsageSnapshot {
 
 type UsageWindow = NonNullable<AccountUsageSnapshot["primary"]>;
 
-// 短时窗口固定在左栏、长周期窗口固定在右栏，多个账号的同类额度上下对齐。
-function usageSlots(snapshot: AccountUsageSnapshot): [UsageWindow | null, UsageWindow | null] {
-  const windows = [snapshot.primary, snapshot.secondary]
+// 两个窗口时短时窗口在左栏、长周期在右栏，多个账号上下对齐；只有一个窗口时
+// 横跨两栏，右对齐的剩余比例与重置时刻仍和其他账号的长周期栏对齐。
+function usageWindows(snapshot: AccountUsageSnapshot): UsageWindow[] {
+  return [snapshot.primary, snapshot.secondary]
     .filter((window): window is UsageWindow => Boolean(window))
     .sort((left, right) => left.windowMinutes - right.windowMinutes);
-  if (windows.length !== 1) return [windows[0] ?? null, windows[1] ?? null];
-  return windows[0].windowMinutes < 1440 ? [windows[0], null] : [null, windows[0]];
 }
 
-function UsageMeter({ window }: { window: UsageWindow }) {
+function hasResetCredits(snapshot: AccountUsageSnapshot | null | undefined): snapshot is AccountUsageSnapshot & { resetCredits: ResetCredits } {
+  return snapshot?.status === "ok" && Number.isFinite(snapshot.resetCredits?.availableCount);
+}
+
+// 官方只返回剩余次数，固定格数仅用于展示，不代表账号上限。
+const RESET_CREDIT_PIPS = 8;
+
+function ResetCreditsCell({ credits }: { credits: ResetCredits }) {
+  const count = Math.max(0, Math.round(credits.availableCount));
+  const head = (
+    <div className="official-account-meter-head" tabIndex={count > 0 ? 0 : undefined}>
+      <span className="official-account-meter-label">重置次数</span>
+      <span className="official-account-meter-value">{count}<small className="is-suffix">次</small></span>
+    </div>
+  );
+  const now = Date.now();
+  const expiries = (credits.expiresAt?.length ? credits.expiresAt : credits.nextExpiresAt ? [credits.nextExpiresAt] : [])
+    .filter((expiresAt) => expiresAt * 1000 > now)
+    .sort((left, right) => left - right);
+  const isExpiring = (expiresAt: number | undefined) =>
+    expiresAt !== undefined && expiresAt * 1000 - now <= RESET_CREDIT_EXPIRING_MS;
+  const pips = (
+    <div className="official-account-credit-pips">
+      {Array.from({ length: RESET_CREDIT_PIPS }, (_, index) => {
+        if (index >= count) return <span key={index} className="is-empty" aria-hidden="true" />;
+        const info = formatSpecificResetTime(expiries[index]);
+        const expiry = info ? `${info.exact} 过期（${info.relative}）` : "官方暂未提供过期时间";
+        return (
+          <Tooltip key={index} content={expiry} asChild delay={100}>
+            <span
+              tabIndex={0}
+              role="img"
+              aria-label={`第 ${index + 1} 次重置，${expiry}`}
+              className={isExpiring(expiries[index]) ? "is-expiring" : undefined}
+            />
+          </Tooltip>
+        );
+      })}
+    </div>
+  );
+  if (count === 0) {
+    return (
+      <div className="official-account-meter official-account-credits is-empty">
+        {head}
+        {pips}
+        <div className="official-account-meter-foot"><span className="official-account-meter-time">暂无可用</span></div>
+      </div>
+    );
+  }
+  const nextInfo = formatSpecificResetTime(expiries[0]);
+  const unknown = Math.max(0, count - expiries.length);
+  const tip = (
+    <div className="official-account-credits-tip">
+      <strong>可手动重置 {count} 次</strong>
+      {expiries.length > 0 && (
+        <ul>
+          {expiries.map((expiresAt, index) => {
+            const info = formatSpecificResetTime(expiresAt);
+            return (
+              <li key={`${expiresAt}-${index}`} className={isExpiring(expiresAt) ? "is-expiring" : undefined}>
+                <span>{info?.exact}</span>
+                <span>{info?.relative}过期</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {unknown > 0 && <small>{expiries.length > 0 ? `另有 ${unknown} 次` : "官方暂未提供"}过期时间</small>}
+    </div>
+  );
+  return (
+    <div className={`official-account-meter official-account-credits${isExpiring(expiries[0]) ? " is-expiring" : ""}`}>
+      <Tooltip content={tip} asChild delay={150}>
+        {head}
+      </Tooltip>
+      {pips}
+      <div className="official-account-meter-foot">
+        <span className="official-account-meter-time">{nextInfo ? `最近 ${nextInfo.relative}过期` : "过期时间未知"}</span>
+      </div>
+    </div>
+  );
+}
+
+function UsageMeter({ window, wide = false }: { window: UsageWindow; wide?: boolean }) {
   const usedPercent = Math.round(window.usedPercent);
   const remainingPercent = Math.max(0, Math.min(100, 100 - usedPercent));
   const resetInfo = formatSpecificResetTime(window.resetsAt);
@@ -181,7 +269,7 @@ function UsageMeter({ window }: { window: UsageWindow }) {
       : resetInfo.short
     : null;
   return (
-    <div className={`official-account-meter ${toneClass}`} title={title}>
+    <div className={`official-account-meter ${toneClass}${wide ? " is-wide" : ""}`} title={title}>
       <div className="official-account-meter-head">
         <span className="official-account-meter-label">{label}</span>
         <span className="official-account-meter-value">
@@ -225,8 +313,8 @@ function UsageLine({
 }) {
   if (!snapshot) {
     return (
-      <div className="official-account-usage-grid" role="status">
-        <span className="sr-only">正在读取额度…</span>
+      <>
+        <span className="sr-only" role="status">正在读取额度…</span>
         {[0, 1].map((index) => (
           <div key={index} className="official-account-meter is-skeleton" aria-hidden="true">
             <span className="official-account-skeleton-line" />
@@ -234,7 +322,7 @@ function UsageLine({
             <span className="official-account-skeleton-line is-short" />
           </div>
         ))}
-      </div>
+      </>
     );
   }
   if (snapshot.status !== "ok") {
@@ -257,17 +345,24 @@ function UsageLine({
       </small>
     );
   }
-  const slots = usageSlots(snapshot);
-  if (!slots[0] && !slots[1]) return <small className="official-account-usage is-muted">官方未返回额度窗口</small>;
+  const windows = usageWindows(snapshot);
+  const credits = hasResetCredits(snapshot) ? <ResetCreditsCell credits={snapshot.resetCredits} /> : null;
+  if (windows.length === 0) {
+    return (
+      <>
+        <small className="official-account-usage is-muted is-span-windows">官方未返回额度窗口</small>
+        {credits}
+      </>
+    );
+  }
   return (
-    <div className={`official-account-usage-grid${snapshot.stale ? " is-stale" : ""}`}>
-      {slots.map((window, index) =>
-        window
-          ? <UsageMeter key={`${window.windowMinutes}-${index}`} window={window} />
-          : <div key={`empty-${index}`} className="official-account-meter is-empty" aria-hidden="true" />,
-      )}
+    <>
+      {windows.map((window, index) => (
+        <UsageMeter key={`${window.windowMinutes}-${index}`} window={window} wide={windows.length === 1} />
+      ))}
+      {credits}
       {snapshot.stale ? <span className="official-account-usage-stale">额度刷新失败，显示上次成功数据</span> : null}
-    </div>
+    </>
   );
 }
 
@@ -819,7 +914,7 @@ function OfficialAccountsPanelComponent({
       )}
 
       {accounts && accounts.length > 0 && (
-        <ul className="official-account-list">
+        <ul className={`official-account-list${accounts.some((account) => hasResetCredits(usages[account.id])) ? " has-reset-credits" : ""}`}>
           {accounts.map((account) => {
             const label = accountLabel(account);
             // 账号记录里的套餐只反映添加账号时的登录信息。额度查询每次都带
@@ -924,48 +1019,13 @@ function OfficialAccountsPanelComponent({
                           </button>
                         </Tooltip>
                       )}
+                      {!usageInvalid && subscription && (
+                        <small className="official-account-expiry" title={subscription === "loading" ? undefined : subscription.error}>
+                          {formatSubscriptionExpiry(subscription)}
+                        </small>
+                      )}
                     </div>
-                    {!usageInvalid && subscription && (
-                      <small className="official-account-expiry" title={subscription === "loading" ? undefined : subscription.error}>
-                        {formatSubscriptionExpiry(subscription)}
-                      </small>
-                    )}
                   </div>
-                </div>
-                <div className="official-account-usage-container">
-                  {usageInvalid ? (
-                    <small className="official-account-usage is-error">
-                      <IconAlertCircle size={12} className="official-account-usage-error-icon" aria-hidden="true" />
-                      <span>{usageInvalidText}</span>
-                      <button
-                        type="button"
-                        className="official-account-usage-action"
-                        disabled={disabled}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void startLogin();
-                        }}
-                      >
-                        重新添加
-                      </button>
-                      <button
-                        type="button"
-                        className="official-account-usage-action"
-                        disabled={disabled}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void handleRemove(account);
-                        }}
-                      >
-                        移除账号
-                      </button>
-                    </small>
-                  ) : (
-                    <UsageLine
-                      snapshot={usageSnapshot}
-                      onRetry={usageLoading ? undefined : () => void refreshUsage(account.id, true)}
-                    />
-                  )}
                 </div>
                 <div className="official-account-controls">
                   {switchable && (
@@ -1031,6 +1091,41 @@ function OfficialAccountsPanelComponent({
                   >
                     <IconTrash size={14} aria-hidden="true" />
                   </Button>
+                </div>
+                <div className={`official-account-usage-container${usageSnapshot?.stale ? " is-stale" : ""}`}>
+                  {usageInvalid ? (
+                    <small className="official-account-usage is-error">
+                      <IconAlertCircle size={12} className="official-account-usage-error-icon" aria-hidden="true" />
+                      <span>{usageInvalidText}</span>
+                      <button
+                        type="button"
+                        className="official-account-usage-action"
+                        disabled={disabled}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void startLogin();
+                        }}
+                      >
+                        重新添加
+                      </button>
+                      <button
+                        type="button"
+                        className="official-account-usage-action"
+                        disabled={disabled}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void handleRemove(account);
+                        }}
+                      >
+                        移除账号
+                      </button>
+                    </small>
+                  ) : (
+                    <UsageLine
+                      snapshot={usageSnapshot}
+                      onRetry={usageLoading ? undefined : () => void refreshUsage(account.id, true)}
+                    />
+                  )}
                 </div>
               </li>
             );

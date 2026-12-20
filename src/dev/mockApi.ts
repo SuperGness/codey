@@ -424,6 +424,12 @@ if (import.meta.env.DEV) {
       { id: "acct_preview_3", email: "blocked@example.com", planType: "plus", accountId: "acct_preview_3", addedAt: 1_757_200_000, isDefault: false, invalid: true, invalidReason: "官方已撤销该账号的登录凭据，需要重新添加账号" },
     ];
     let previewOfficialLoginPolls = 0;
+    // 预览重置次数：每次各有过期时间，奇数种子的最近一次在 18 小时内过期。
+    const previewResetCredits = (fetchedAt: number, availableCount: number, expiringSoon: boolean) => {
+      const expiresAt = Array.from({ length: availableCount }, (_, index) =>
+        fetchedAt + (expiringSoon && index === 0 ? 6 * 3600 : (index + 1) * 5 * 86400));
+      return { availableCount, nextExpiresAt: expiresAt[0], expiresAt };
+    };
     const previewDefaultOfficialAccountId = () => previewOfficialAccounts.find((account) => account.isDefault)?.id ?? null;
     const previewOfficialProviderId = (account: { id: string }) =>
       `codey-official-account-${account.id.replace(/[^A-Za-z0-9_-]/g, "-")}`;
@@ -1137,7 +1143,7 @@ if (import.meta.env.DEV) {
           : undefined;
         return { status: "ok", fetchedAt, planType: account?.planType, primary, secondary: {
           usedPercent: 20 + seed, windowMinutes: 10080, resetsAt: fetchedAt + 3 * 86400,
-        }, resetCredits: { availableCount: 1 + (seed % 3), nextExpiresAt: fetchedAt + (seed % 2 ? 6 * 3600 : 5 * 86400) } };
+        }, resetCredits: previewResetCredits(fetchedAt, 1 + (seed % 3), seed % 2 === 1) };
       }
       if (command === "query_route_request_logs" || command === "query_route_request_log_stats" || command === "query_route_request_log_models") {
         const page = Math.max(1, Number(args.page) || 1);
