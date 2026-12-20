@@ -187,7 +187,7 @@ pub fn command_uses_path(command: &str, path: &Path) -> bool {
     CanonicalPathMatcher::new(path).matches_command(command)
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 pub fn command_has_argument(command: &str, argument: &str) -> bool {
     if argument.is_empty() {
         return false;

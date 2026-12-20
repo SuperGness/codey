@@ -634,7 +634,7 @@ fn repair_incomplete_tail(file: &mut fs::File) -> std::io::Result<()> {
     file.seek(SeekFrom::End(-1))?;
     let mut last = [0];
     file.read_exact(&mut last)?;
-    if last == [b'\n'] {
+    if last == *b"\n" {
         return Ok(());
     }
     let mut probe = TAIL_PROBE_BYTES;
