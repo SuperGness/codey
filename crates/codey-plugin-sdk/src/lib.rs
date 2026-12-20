@@ -194,52 +194,54 @@ pub fn timestamp_log() -> String {
 /// 有界事件日志；目录必须由宿主预先创建，不创建或重建目录。
 pub fn append_log(directory: &std::path::Path, name: &str, event: &str) -> Result<(), String> {
     static LOG_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOG_LOCK.lock().map_err(|_| "日志锁已损坏")?;
-    if !["plugin.log", "host.log"].contains(&name) || event.len() > 4096 {
-        return Err("日志名称无效或单条事件超过 4096 字节".into());
+    if !matches!(name, "plugin.log" | "host.log") {
+        return Err("日志文件名仅支持 plugin.log 或 host.log".into());
     }
-    let metadata = fs::symlink_metadata(directory).map_err(|e| e.to_string())?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if event.len() > 4096 {
+        return Err(format!(
+            "事件长度为 {} 字节，超过 4096 字节上限",
+            event.len()
+        ));
+    }
+    let _guard = LOG_LOCK.lock().map_err(|_| "日志锁已损坏")?;
+    if !fs::symlink_metadata(directory)
+        .map_err(|e| format!("读取日志目录失败，{e}"))?
+        .is_dir()
+    {
         return Err("日志目录必须是普通目录".into());
     }
     let path = directory.join(name);
     let backup = directory.join(format!("{name}.1"));
     let lock_path = directory.join(format!("{name}.lock"));
-    for file in [&path, &backup, &lock_path] {
-        match fs::symlink_metadata(file) {
-            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
-                return Err("日志文件必须是普通文件".into());
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    // Different plugin versions load separate SDK copies, so a Rust mutex alone
-    // cannot serialize their writes. Keep a stable lock file across rotations.
+    let file_size = |file: &std::path::Path| match fs::symlink_metadata(file) {
+        Ok(meta) if meta.is_file() => Ok(meta.len()),
+        Ok(_) => Err(format!("日志文件必须是普通文件，{}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(format!("读取日志文件属性失败，{}，{e}", file.display())),
+    };
+    // 宿主和不同版本的插件各有独立的互斥锁，跨实例轮转依靠同一把文件锁。
+    file_size(&lock_path)?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(lock_path)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("打开 {name} 的日志锁失败，{e}"))?;
     lock.try_lock()
-        .map_err(|e| format!("日志写入被占用或无法锁定: {e}"))?;
+        .map_err(|e| format!("{name} 正被占用或无法锁定，{e}"))?;
     let timestamp = timestamp_log();
     let line = format!("{timestamp} {}\n", event.replace(['\r', '\n'], " "));
-    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) + line.len() as u64 > 1024 * 1024 {
-        if backup.exists() {
-            fs::remove_file(&backup).map_err(|e| e.to_string())?;
-        }
-        fs::rename(&path, &backup).map_err(|e| e.to_string())?;
+    file_size(&backup)?;
+    if file_size(&path)? + line.len() as u64 > 1024 * 1024 {
+        fs::rename(&path, &backup).map_err(|e| format!("轮转 {name} 失败，{e}"))?;
     }
     fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .and_then(|mut file| file.write_all(line.as_bytes()))
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("追加 {name} 失败，{e}"))
 }
 
 #[repr(C)]

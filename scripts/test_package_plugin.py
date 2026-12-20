@@ -27,7 +27,7 @@ class PackageScopeTests(unittest.TestCase):
         output = self.root / f"fixture-{self.sequence}.codey-plugin"
         command = [sys.executable, str(SCRIPT), "--library", str(self.library),
                    "--output", str(output), "--id", "dev.codey.test",
-                   "--name", "Test", "--version", "0.1.0"]
+                   "--name", "Test", "--version", "0.1.0", "--platform", "macos"]
         for capability in capabilities:
             command.extend(["--capability", capability])
         for url in urls:
@@ -51,6 +51,37 @@ class PackageScopeTests(unittest.TestCase):
         result, manifest = self.package(capabilities=(), extra=("--id", "dev._demo-"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(manifest["id"], "dev._demo-")
+
+    def test_uninstallable_manifests_are_rejected_before_publication(self):
+        for field, value in [("--name", " "), ("--name", "名" * 54), ("--platform", "windows"), ("--arch", ""),
+                             ("--version", "1.2"), ("--version", "1.2.3-01"),
+                             ("--version", "18446744073709551616.0.0")]:
+            with self.subTest(field=field, value=value):
+                result, _ = self.package(capabilities=(), extra=(field, value))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(field, result.stderr)
+        result, manifest = self.package(capabilities=(), extra=("--version", "1.2.3-rc.2+001", "--arch", "ARM64"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(manifest["version"], "1.2.3-rc.2+001")
+        self.assertEqual(manifest["arch"], "aarch64")
+
+    def test_ambiguous_and_unreadable_config_does_not_create_an_archive(self):
+        path = self.root / "settings.json"
+        for content in [r'{"items":[{"x":0,"\u0078":"private-value"}]}', '{"x":1e309}',
+                        r'{"x":"\ud800"}', '{"x":' + '[' * 127 + '0' + ']' * 127 + '}']:
+            with self.subTest(content=content):
+                path.write_text(content, encoding="utf-8")
+                result, _ = self.package(capabilities=(), extra=("--config", str(path)))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("private-value", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_library_limit_applies_before_compression(self):
+        with self.library.open("wb") as file:
+            file.truncate(64 * 1024 * 1024 + 1)
+        result, _ = self.package(capabilities=())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("64 MiB", result.stderr)
 
     def test_sensitive_and_invalid_headers_fail_before_writing(self):
         for flag in ("--header", "--response-header"):

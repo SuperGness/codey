@@ -100,6 +100,19 @@ test("final serialized size is checked using UTF-8 bytes", () => {
   assert.throws(() => serialize(document, edits([["text"], "中".repeat(400000)])), /1 MiB/);
 });
 
+test("edits respect the host JSON nesting limit and reject lone UTF-16 surrogates", () => {
+  const document = parse('{"text":"🚀","list":[],"nullable":null}');
+  const nested = n => "[".repeat(n) + "0" + "]".repeat(n);
+  const valid = serialize(document, edits([["list"], nested(126)], [["text"], "中😀"]));
+  assert.equal(parse(valid).entries[0].valueText, "中😀");
+  assert.throws(() => serialize(document, edits([["list"], nested(127)])), /嵌套/);
+  assert.throws(() => parse('{"list":' + nested(127) + '}'), /嵌套/);
+  for (const [key, value] of [["text", "\ud800"], ["nullable", '"\\udfff"'], ["list", '["\\ud800"]']]) {
+    assert.throws(() => serialize(document, edits([[key], value])), /Unicode/);
+  }
+  assert.throws(() => parse('{"text":"\\ud800"}'), /Unicode/);
+});
+
 test("whole value arrays can add, remove and clear items without changing other source tokens", () => {
   const content = '{\r\n "_comments":{"lengths":"长度说明"}, "lengths" : [292, 300], "empty": [], "n":1e2\r\n}\r\n';
   const document = parse(content);

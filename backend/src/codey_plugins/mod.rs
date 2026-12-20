@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
@@ -184,6 +184,18 @@ struct PreparedLoad {
     library_path: PathBuf,
     context: codey_plugin_sdk::PluginContext,
     create_route_if_missing: bool,
+}
+
+impl PreparedLoad {
+    fn instantiate(&self) -> Result<(Native, Option<provider::PluginRouteSpec>), String> {
+        let mut native = Native::load(
+            &self.library_path,
+            self.config.clone(),
+            self.context.clone(),
+        )?;
+        let route = provider::describe_if_declared(&self.manifest, &mut native)?;
+        Ok((native, route))
+    }
 }
 
 static MANAGER: OnceLock<Mutex<Manager>> = OnceLock::new();
@@ -446,134 +458,54 @@ fn disable_plugin(id: &str) -> Result<PluginList, String> {
 }
 
 fn enable_plugin(id: &str) -> Result<PluginList, String> {
-    match reserve_enable(id)? {
-        // 已加载实例只更新同意状态，不重复执行原生初始化。
-        EnableStart::AlreadyLive(guard) => commit_enabled(guard, id, false),
-        EnableStart::Reserved(reservation) => finish_enable(id, reservation),
-    }
-}
-
-enum EnableStart {
-    AlreadyLive(std::sync::MutexGuard<'static, Manager>),
-    Reserved(LoadingReservation),
-}
-
-fn reserve_enable(id: &str) -> Result<EnableStart, String> {
-    let mut guard = manager()?;
-    if guard.stopping {
-        return Err("插件管理器正在关闭".into());
-    }
-    if !guard.state.plugins.contains_key(id) {
-        return Err("插件未安装".into());
-    }
-    guard.reject_if_loading(id)?;
-    if guard.live.contains_key(id) {
-        return Ok(EnableStart::AlreadyLive(guard));
-    }
-    let reserved_id = id.to_owned();
-    guard.loading.insert(reserved_id.clone());
-    // 这次尝试取代上一次失败留下的错误，避免启用过程中仍显示旧故障。
-    guard.errors.remove(&reserved_id);
-    drop(guard);
-    Ok(EnableStart::Reserved(LoadingReservation {
-        id: reserved_id,
-        armed: true,
-    }))
-}
-
-fn finish_enable(id: &str, mut reservation: LoadingReservation) -> Result<PluginList, String> {
-    let prepared = {
+    let (prepared, mut reservation) = {
         let mut guard = manager()?;
-        match guard.prepare_load(id) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                guard.note_enable_failure(id, &error);
-                reservation.release(&mut guard);
-                return Err(error);
-            }
+        if guard.stopping {
+            return Err("插件管理器正在关闭".into());
         }
-    };
-    // 原生 create 与 destroy 一样不能占着管理锁：慢初始化会挡住其他插件的启停和列表。
-    let mut native = match Native::load(
-        &prepared.library_path,
-        prepared.config.clone(),
-        prepared.context.clone(),
-    ) {
-        Ok(native) => native,
-        Err(error) => {
-            if let Ok(mut guard) = manager() {
-                guard.note_enable_failure(id, &error);
-                reservation.release(&mut guard);
-            }
-            return Err(error);
+        guard.reject_if_loading(id)?;
+        if guard.live.contains_key(id) {
+            guard.commit_enabled(id)?;
+            return Ok(guard.list());
         }
+        let prepared = guard.prepare_load(id).inspect_err(|error| {
+            guard.note_enable_failure(id, error);
+        })?;
+        guard.errors.remove(id);
+        guard.loading.insert(id.to_owned());
+        (
+            prepared,
+            LoadingReservation {
+                id: id.to_owned(),
+                armed: true,
+            },
+        )
     };
-    let route = match provider::describe_if_declared(&prepared.manifest, &mut native) {
-        Ok(route) => route,
-        Err(error) => {
-            if let Ok(mut guard) = manager() {
-                guard.note_enable_failure(id, &error);
-                reservation.release(&mut guard);
-            }
-            return Err(error);
-        }
-    };
-    let mut guard = match manager() {
-        Ok(guard) => guard,
-        Err(error) => {
-            drop(native);
-            return Err(error);
-        }
-    };
-    if guard.stopping || !guard.state.plugins.contains_key(id) {
-        let error = if guard.stopping {
-            "插件管理器正在关闭"
-        } else {
-            "插件未安装"
-        };
-        if !guard.stopping {
+    // 原生初始化与析构在管理锁外执行。先持久化启用状态，再让请求看到新实例。
+    let (native, route) = prepared.instantiate().inspect_err(|error| {
+        if let Ok(mut guard) = manager() {
             guard.note_enable_failure(id, error);
         }
-        reservation.release(&mut guard);
-        drop(guard);
-        drop(native);
-        return Err(error.into());
+    })?;
+    {
+        let mut guard = manager()?;
+        if guard.stopping {
+            return Err("插件管理器正在关闭".into());
+        }
+        guard.activation_matches(&prepared).inspect_err(|error| {
+            guard.note_enable_failure(id, error);
+        })?;
+        guard.commit_enabled(id)?;
+        guard.publish_prepared(&prepared, native);
+        guard.update_fast_path();
     }
-    if let Err(error) = guard.activation_matches(&prepared) {
-        guard.note_enable_failure(id, &error);
-        reservation.release(&mut guard);
-        drop(guard);
-        drop(native);
-        return Err(error);
-    }
-    if guard.live.contains_key(id) {
-        reservation.release(&mut guard);
-        drop(guard);
-        drop(native);
-        return Err("插件正在启用，请稍后重试".into());
-    }
-    if let Err((native, error)) = guard.publish_prepared(&prepared, native) {
-        guard.note_enable_failure(id, &error);
-        reservation.release(&mut guard);
-        drop(guard);
-        drop(native);
-        return Err(error);
-    }
-    // 保留占位直到线路登记结束，避免旧配置被发布到新一代实例。
-    commit_enabled(guard, id, true)?;
     if let Some(spec) = route
         && let Err(error) = publish_enabled_route(id, spec, true, false)
     {
-        if let Ok(mut guard) = manager() {
-            reservation.release(&mut guard);
-        }
-        let _ = disable_plugin(id);
-        if let Ok(mut guard) = manager() {
-            guard.note_enable_failure(id, &error);
-        }
-        return Err(error);
+        return Err(disable_after_route_failure(id, error));
     }
     let mut guard = manager()?;
+    guard.log_event(id, "enabled");
     reservation.release(&mut guard);
     Ok(guard.list())
 }
@@ -598,49 +530,7 @@ fn publish_enabled_route(
         provider::release_route(id)?;
         return Err("插件已停用".into());
     }
-    if route_id.is_none() {
-        return Ok(());
-    }
-    let mut state = guard.state.clone();
-    if let Some(record) = state.plugins.get_mut(id) {
-        record.route_profile_id = route_id;
-    }
-    guard.commit(state)
-}
-
-fn commit_enabled(
-    mut manager: std::sync::MutexGuard<'static, Manager>,
-    id: &str,
-    rollback_live: bool,
-) -> Result<PluginList, String> {
-    let mut state = manager.state.clone();
-    let Some(record) = state.plugins.get_mut(id) else {
-        let rolled_back = if rollback_live {
-            manager.live.remove(id)
-        } else {
-            None
-        };
-        drop(manager);
-        drop(rolled_back);
-        return Err("插件未安装".into());
-    };
-    record.enabled = true;
-    record.load_error = None;
-    if let Err(error) = manager.commit(state) {
-        let rolled_back = if rollback_live {
-            manager.live.remove(id)
-        } else {
-            None
-        };
-        // 插件原生 destroy 不能在全局管理锁内执行：慢插件会卡住全部插件管理。
-        drop(manager);
-        drop(rolled_back);
-        return Err(error);
-    }
-    manager.errors.remove(id);
-    manager.log_event(id, "enabled");
-    manager.update_fast_path();
-    Ok(manager.list())
+    guard.remember_route(id, route_id)
 }
 
 pub fn save_config_file(
@@ -648,214 +538,138 @@ pub fn save_config_file(
     content: &str,
     expected_sha256: &str,
 ) -> Result<PluginList, String> {
-    let (prepared, mut reservation) = {
+    let (mut prepared, previous_content, mut reservation) = {
         let mut guard = manager()?;
-        let Some(prepared) = guard.prepare_config_reload(id, content, expected_sha256)? else {
+        let Some((prepared, previous)) =
+            guard.prepare_config_reload(id, content, expected_sha256)?
+        else {
             return Ok(guard.list());
         };
         (
             prepared,
+            previous,
             LoadingReservation {
                 id: id.to_owned(),
                 armed: true,
             },
         )
     };
-    // 锁外完成原生初始化与线路描述校验：新配置被插件拒绝时不改动原配置文件，也不打断运行中实例。
-    let mut native = match Native::load(
-        &prepared.library_path,
-        prepared.config.clone(),
-        prepared.context.clone(),
-    ) {
-        Ok(native) => native,
-        Err(error) => {
-            if let Ok(mut guard) = manager() {
-                reservation.release(&mut guard);
-            }
-            return Err(error);
-        }
-    };
-    let route = match provider::describe_if_declared(&prepared.manifest, &mut native) {
-        Ok(route) => route,
-        Err(error) => {
-            drop(native);
-            if let Ok(mut guard) = manager() {
-                reservation.release(&mut guard);
-            }
-            return Err(error);
-        }
-    };
-    if let Some(spec) = &route
-        && let Err(error) =
-            provider::validate_route(id, spec.clone(), prepared.create_route_if_missing)
-    {
-        drop(native);
-        if let Ok(mut guard) = manager() {
-            reservation.release(&mut guard);
-        }
-        return Err(error);
+    // 先在锁外完成原生初始化和线路校验，不打断运行中的实例。
+    let (native, route) = prepared.instantiate()?;
+    if let Some(spec) = &route {
+        provider::validate_route(id, spec.clone(), prepared.create_route_if_missing)?;
     }
-    let has_transport = prepared
-        .manifest
-        .capabilities
-        .iter()
-        .any(|cap| cap == codey_plugin_sdk::transport::CAPABILITY);
-    let (previous_active, previous_content, previous_config, create_if_missing) = {
-        let mut guard = match manager() {
-            Ok(guard) => guard,
-            Err(error) => {
-                drop(native);
-                return Err(error);
-            }
-        };
-        if guard.stopping
-            || !guard
-                .state
-                .plugins
-                .get(id)
-                .is_some_and(|record| record.enabled)
-        {
-            let error = if guard.stopping {
-                "插件管理器正在关闭"
-            } else {
-                "插件已停用"
-            };
-            reservation.release(&mut guard);
-            drop(guard);
-            drop(native);
-            return Err(error.into());
+    let previous = {
+        let mut guard = manager()?;
+        if guard.stopping {
+            return Err("插件管理器正在关闭".into());
         }
-        if let Err(error) = guard.manifest_and_directory_match(&prepared) {
-            reservation.release(&mut guard);
-            drop(guard);
-            drop(native);
-            return Err(error);
-        }
-        let previous_file = match guard.get_config_file(id) {
-            Ok(file) => file,
-            Err(error) => {
-                reservation.release(&mut guard);
-                drop(guard);
-                drop(native);
-                return Err(error);
-            }
-        };
-        if previous_file.sha256 != expected_sha256 {
-            reservation.release(&mut guard);
-            drop(guard);
-            drop(native);
-            return Err("配置文件已被外部修改，请重新读取后再保存".into());
-        }
-        let previous_config = parse_config(&previous_file.content).unwrap_or_else(|_| {
-            guard
-                .live
-                .get(id)
-                .map(|active| active.config.clone())
-                .unwrap_or(Value::Null)
-        });
-        if let Err(error) = guard.save_config_file_loaded(id, content, expected_sha256) {
-            reservation.release(&mut guard);
-            drop(guard);
-            drop(native);
-            return Err(error);
-        }
-        let previous_active = guard.live.remove(id);
-        if let Err((native, error)) = guard.publish_prepared(&prepared, native) {
-            if let Some(previous) = previous_active {
-                guard.live.insert(id.to_owned(), previous);
-            }
-            let _ = guard.restore_config_file_content(id, &previous_file.content);
-            reservation.release(&mut guard);
-            drop(guard);
-            drop(native);
-            return Err(error);
-        }
-        guard.errors.remove(id);
-        guard.log_event(id, "reloaded");
+        guard.manifest_and_directory_match(&prepared)?;
+        guard.replace_config(id, &previous_content, content)?;
+        let previous = guard.publish_prepared(&prepared, native);
         guard.update_fast_path();
-        let create_if_missing = guard
-            .state
-            .plugins
-            .get(id)
-            .is_none_or(|record| record.route_profile_id.is_none());
-        (
-            previous_active,
-            previous_file.content,
-            previous_config,
-            create_if_missing,
-        )
+        previous
     };
-    // 在全局管理锁外释放旧实例，避免慢插件 destroy 阻塞其他插件管理操作。
-    drop(previous_active);
-    if let Some(spec) = route
-        && let Err(error) = publish_enabled_route(id, spec, create_if_missing, has_transport)
-    {
-        // 线路发布失败时恢复原配置文件并尽可能重新拉起旧配置实例，避免半提交状态。
-        let stopping = manager().is_ok_and(|guard| guard.stopping);
-        let mut rollback_native = if stopping {
-            None
-        } else {
-            Native::load(
-                &prepared.library_path,
-                previous_config.clone(),
-                prepared.context.clone(),
-            )
-            .ok()
-        };
-        let rollback_route = rollback_native.as_mut().and_then(|native| {
-            provider::describe_if_declared(&prepared.manifest, native)
-                .ok()
-                .flatten()
-        });
-        let (failed_active, unpublished_native, restored_ok, was_stopping) =
-            if let Ok(mut guard) = manager() {
-                let _ = guard.restore_config_file_content(id, &previous_content);
-                let removed = guard.live.remove(id);
-                let mut unpublished = None;
-                let mut restored_ok = false;
-                let was_stopping = guard.stopping;
-                if was_stopping {
-                    unpublished = rollback_native;
-                } else if let Some(restored_native) = rollback_native {
-                    let mut rollback_prepared = prepared;
-                    rollback_prepared.config = previous_config;
-                    match guard.publish_prepared(&rollback_prepared, restored_native) {
-                        Ok(()) => restored_ok = true,
-                        Err((rejected, _)) => unpublished = Some(rejected),
-                    }
-                }
-                if !restored_ok && !was_stopping {
-                    let mut state = guard.state.clone();
-                    if let Some(record) = state.plugins.get_mut(id) {
-                        record.enabled = false;
-                        record.route_profile_id = None;
-                        record.load_error = Some(error.clone());
-                    }
-                    let _ = guard.commit(state);
-                    guard.note_enable_failure(id, &error);
-                }
-                guard.update_fast_path();
-                (removed, unpublished, restored_ok, was_stopping)
-            } else {
-                (None, rollback_native, false, stopping)
-            };
-        drop(failed_active);
-        drop(unpublished_native);
-        if restored_ok {
-            if let Some(prev_spec) = rollback_route {
-                let _ = provider::publish_route_with_rebind(id, prev_spec, false, has_transport);
+    // 同一插件在重载期间不能被停用或卸载。旧实例在锁外释放，保留其实际运行配置。
+    prepared.config = previous.expect("热重载只替换已启用的同版本实例").config;
+    if let Some(spec) = route {
+        let transport = prepared
+            .manifest
+            .capabilities
+            .iter()
+            .any(|cap| cap == codey_plugin_sdk::transport::CAPABILITY);
+        if let Err(error) =
+            publish_enabled_route(id, spec, prepared.create_route_if_missing, transport)
+        {
+            if let Err(rollback) = restore_reload(&prepared, content, &previous_content, transport)
+            {
+                return Err(disable_after_route_failure(
+                    id,
+                    format!("发布线路失败，{error}。{rollback}"),
+                ));
             }
-        } else if !was_stopping {
-            let _ = provider::release_route(id);
+            return Err(error);
         }
-        if let Ok(mut guard) = manager() {
-            reservation.release(&mut guard);
-        }
-        return Err(error);
     }
     let mut guard = manager()?;
+    guard.log_event(id, "reloaded");
     reservation.release(&mut guard);
     Ok(guard.list())
+}
+
+fn restore_reload(
+    previous: &PreparedLoad,
+    written: &str,
+    original: &str,
+    transport: bool,
+) -> Result<(), String> {
+    let id = &previous.id;
+    {
+        let guard = manager()?;
+        guard.log_event(id, "reload_rollback_started");
+        guard
+            .replace_config(id, written, original)
+            .map_err(|error| format!("恢复配置失败，{error}"))?;
+        if guard.stopping {
+            return Ok(());
+        }
+        guard.manifest_and_directory_match(previous)?;
+    }
+    let (native, route) = previous
+        .instantiate()
+        .map_err(|error| format!("恢复旧实例失败，{error}"))?;
+    let failed = {
+        let mut guard = manager()?;
+        if guard.stopping {
+            return Ok(());
+        }
+        let failed = guard.publish_prepared(previous, native);
+        guard.update_fast_path();
+        failed
+    };
+    drop(failed);
+    if let Some(spec) = route {
+        publish_enabled_route(id, spec, false, transport)
+            .map_err(|error| format!("恢复原线路失败，{error}"))?;
+    }
+    manager()?.log_event(id, "reload_rolled_back");
+    Ok(())
+}
+
+// 保留同一插件的操作占位直到释放线路结束，避免旧操作清除新实例的线路。
+fn disable_after_route_failure(id: &str, mut error: String) -> String {
+    let removed = match manager() {
+        Ok(mut guard) => {
+            if guard.stopping {
+                return error;
+            }
+            let removed = guard.live.remove(id);
+            guard.update_fast_path();
+            let mut state = guard.state.clone();
+            let record = state
+                .plugins
+                .get_mut(id)
+                .expect("加载占位期间插件仍在安装列表中");
+            record.enabled = false;
+            record.route_profile_id = None;
+            // 原生错误可能带配置值，落盘只记录故障阶段。
+            record.load_error = Some("插件线路发布失败，已停用，请检查配置后重新启用".into());
+            if let Err(cause) = guard.commit(state) {
+                error.push_str(&format!("。保存停用状态失败，{cause}"));
+            }
+            guard.note_enable_failure(id, &error);
+            removed
+        }
+        Err(cause) => {
+            error.push_str(&format!("。停用插件失败，{cause}"));
+            None
+        }
+    };
+    drop(removed);
+    if let Err(cause) = provider::release_route(id) {
+        error.push_str(&format!("。释放线路失败，{cause}"));
+    }
+    error
 }
 
 pub fn uninstall(id: &str, remove_data: bool) -> Result<PluginList, String> {
@@ -892,18 +706,8 @@ pub fn invoke(id: &str, method: &str, params: Value) -> Result<Value, String> {
         .lock()
         .map_err(|_| "插件实例锁已损坏")?
         .invoke(method, params);
-    if let Ok(mut m) = manager() {
-        match &result {
-            // 一次成功说明插件已经恢复正常，不能继续把瞬时失败当作当前故障，
-            // 否则界面会一直显示运行异常。
-            Ok(_) => {
-                m.errors.remove(id);
-            }
-            Err(e) => {
-                m.errors.insert(id.to_owned(), e.clone());
-                m.log_event(id, "invoke_failed");
-            }
-        }
+    if let Ok(mut guard) = manager() {
+        guard.record_invocation(id, &instance, &result);
     }
     result
 }
@@ -1062,6 +866,25 @@ impl Manager {
             }
         }
         Ok(())
+    }
+
+    fn commit_enabled(&mut self, id: &str) -> Result<(), String> {
+        let mut state = self.state.clone();
+        let record = state.plugins.get_mut(id).ok_or("插件未安装")?;
+        record.enabled = true;
+        record.load_error = None;
+        self.commit(state)?;
+        self.errors.remove(id);
+        Ok(())
+    }
+
+    fn remember_route(&mut self, id: &str, route_id: Option<String>) -> Result<(), String> {
+        if route_id.is_none() || self.state.plugins[id].route_profile_id == route_id {
+            return Ok(());
+        }
+        let mut state = self.state.clone();
+        state.plugins.get_mut(id).unwrap().route_profile_id = route_id;
+        self.commit(state)
     }
 
     fn commit(&mut self, state: State) -> Result<(), String> {
@@ -1330,42 +1153,37 @@ impl Manager {
         content: &str,
         expected_sha256: &str,
     ) -> Result<(), String> {
+        let (_, previous) = self.validate_save(id, content, expected_sha256)?;
+        self.replace_config(id, &previous, content)
+    }
+
+    fn validate_save(
+        &self,
+        id: &str,
+        content: &str,
+        expected_sha256: &str,
+    ) -> Result<(Value, String), String> {
         if self.stopping {
             return Err("插件管理器正在关闭".into());
         }
         self.reject_if_loading(id)?;
-        self.save_config_file_loaded(id, content, expected_sha256)
-    }
-
-    fn save_config_file_loaded(
-        &mut self,
-        id: &str,
-        content: &str,
-        expected_sha256: &str,
-    ) -> Result<(), String> {
-        if self.stopping {
-            return Err("插件管理器正在关闭".into());
-        }
-        parse_config(content)?;
+        let config = parse_config(content)?;
         let current = self.get_config_file(id)?;
         if current.sha256 != expected_sha256 {
             return Err("配置文件已被外部修改，请重新读取后再保存".into());
         }
-        let temp = config_temp_file(&current.path, content)?;
-        // Recheck after staging so edits made while preparing the write are not overwritten.
-        if package::digest(read_config_text(&self.config_path(id)?)?.as_bytes()) != expected_sha256
-        {
-            return Err("配置文件已被外部修改，请重新读取后再保存".into());
-        }
-        temp.persist(&current.path).map_err(|e| e.to_string())?;
-        self.log_event(id, "configuration_saved");
-        Ok(())
+        Ok((config, current.content))
     }
 
-    fn restore_config_file_content(&mut self, id: &str, content: &str) -> Result<(), String> {
+    fn replace_config(&self, id: &str, expected: &str, content: &str) -> Result<(), String> {
         let path = self.config_path(id)?;
         let temp = config_temp_file(&path, content)?;
-        temp.persist(&path).map_err(|e| e.to_string())?;
+        // 临时文件写完后再核对原文，正常提交和回滚都不能覆盖外部编辑。
+        if read_config_text(&self.config_path(id)?)? != expected {
+            return Err("配置文件已被外部修改，请重新读取后再保存".into());
+        }
+        temp.persist(&path).map_err(|error| error.to_string())?;
+        self.log_event(id, "configuration_saved");
         Ok(())
     }
 
@@ -1376,31 +1194,20 @@ impl Manager {
         id: &str,
         content: &str,
         expected_sha256: &str,
-    ) -> Result<Option<PreparedLoad>, String> {
-        if self.stopping {
-            return Err("插件管理器正在关闭".into());
-        }
-        self.reject_if_loading(id)?;
-        let new_config = parse_config(content)?;
-        let current = self.get_config_file(id)?;
-        if current.sha256 != expected_sha256 {
-            return Err("配置文件已被外部修改，请重新读取后再保存".into());
-        }
-        let should_reload = self.state.plugins.get(id).is_some_and(|record| {
-            record.enabled
-                && self.live.get(id).is_some_and(|active| {
-                    active.config != new_config
-                        && serde_json::to_value(&active.manifest).ok()
-                            == serde_json::to_value(&record.manifest).ok()
-                })
-        });
+    ) -> Result<Option<(PreparedLoad, String)>, String> {
+        let (new_config, previous) = self.validate_save(id, content, expected_sha256)?;
+        let record = &self.state.plugins[id];
+        let should_reload = record.enabled
+            && self.live.get(id).is_some_and(|active| {
+                active.config != new_config && active.manifest == record.manifest
+            });
         if !should_reload {
-            self.save_config_file_loaded(id, content, expected_sha256)?;
+            self.replace_config(id, &previous, content)?;
             return Ok(None);
         }
         let prepared = self.prepare_load_with_config(id, new_config)?;
         self.loading.insert(id.to_owned());
-        Ok(Some(prepared))
+        Ok(Some((prepared, previous)))
     }
 
     fn reject_if_loading(&self, id: &str) -> Result<(), String> {
@@ -1408,6 +1215,28 @@ impl Manager {
             Err("插件正在启用，请稍后重试".into())
         } else {
             Ok(())
+        }
+    }
+
+    fn record_invocation(
+        &mut self,
+        id: &str,
+        instance: &Arc<Mutex<Native>>,
+        result: &Result<Value, String>,
+    ) {
+        // 旧实例可以在热重载或停用后返回，只能由当前实例更新故障状态。
+        if !self
+            .live
+            .get(id)
+            .is_some_and(|active| Arc::ptr_eq(&active.instance, instance))
+        {
+            return;
+        }
+        if let Err(error) = result {
+            self.errors.insert(id.to_owned(), error.clone());
+            self.log_event(id, "invoke_failed");
+        } else {
+            self.errors.remove(id);
         }
     }
 
@@ -1421,23 +1250,13 @@ impl Manager {
 
     fn load(&mut self, id: &str) -> Result<(), String> {
         let prepared = self.prepare_load(id)?;
-        let mut native = Native::load(
-            &prepared.library_path,
-            prepared.config.clone(),
-            prepared.context.clone(),
-        )?;
-        let route = provider::describe_if_declared(&prepared.manifest, &mut native)?;
-        let create_if_missing = self
-            .state
-            .plugins
-            .get(id)
-            .is_none_or(|record| record.route_profile_id.is_none());
-        self.publish_prepared(&prepared, native)
-            .map_err(|(_, error)| error)?;
+        let (native, route) = prepared.instantiate()?;
+        self.publish_prepared(&prepared, native);
         // 启动恢复也必须先发布实例，再让线路热更新捕获这一代实例。
         self.update_fast_path();
         if let Some(spec) = route {
-            let route_id = match provider::publish_route(id, spec, create_if_missing) {
+            let route_id = match provider::publish_route(id, spec, prepared.create_route_if_missing)
+            {
                 Ok(route_id) => route_id,
                 Err(error) => {
                     let removed = self.live.remove(id);
@@ -1446,18 +1265,14 @@ impl Manager {
                     return Err(error);
                 }
             };
-            if let Some(route_id) = route_id {
-                let mut state = self.state.clone();
-                if let Some(record) = state.plugins.get_mut(id) {
-                    record.route_profile_id = Some(route_id);
-                }
-                if let Err(error) = self.commit(state) {
-                    let removed = self.live.remove(id);
-                    self.update_fast_path();
-                    let _ = provider::release_route(id);
-                    drop(removed);
-                    return Err(error);
-                }
+            if let Err(error) = self.remember_route(id, route_id) {
+                let removed = self.live.remove(id);
+                self.update_fast_path();
+                drop(removed);
+                return Err(match provider::release_route(id) {
+                    Ok(()) => error,
+                    Err(cause) => format!("{error}。释放线路失败，{cause}"),
+                });
             }
         }
         Ok(())
@@ -1499,10 +1314,7 @@ impl Manager {
 
     fn manifest_and_directory_match(&self, prepared: &PreparedLoad) -> Result<(), String> {
         let record = self.state.plugins.get(&prepared.id).ok_or("插件未安装")?;
-        if record.directory != prepared.directory
-            || serde_json::to_value(&record.manifest).map_err(|error| error.to_string())?
-                != serde_json::to_value(&prepared.manifest).map_err(|error| error.to_string())?
-        {
+        if record.directory != prepared.directory || record.manifest != prepared.manifest {
             return Err("插件在启用过程中发生变化，请重试".into());
         }
         verify_library(&prepared.library_path, &prepared.manifest.library_sha256)?;
@@ -1518,15 +1330,8 @@ impl Manager {
         Ok(())
     }
 
-    fn publish_prepared(
-        &mut self,
-        prepared: &PreparedLoad,
-        native: Native,
-    ) -> Result<(), (Native, String)> {
-        let Some(record) = self.state.plugins.get(&prepared.id) else {
-            return Err((native, "插件未安装".into()));
-        };
-        let manifest = record.manifest.clone();
+    fn publish_prepared(&mut self, prepared: &PreparedLoad, native: Native) -> Option<Active> {
+        let manifest = prepared.manifest.clone();
         let generations = self.generations.entry(prepared.id.clone()).or_default();
         generations.retain(|generation| generation.strong_count() > 0);
         generations.push(native.lifetime());
@@ -1536,7 +1341,7 @@ impl Manager {
             instance.clone(),
             prepared.context.log_dir.clone(),
         );
-        self.live.insert(
+        let previous = self.live.insert(
             prepared.id.clone(),
             Active {
                 instance,
@@ -1545,8 +1350,9 @@ impl Manager {
                 lifecycle,
             },
         );
+        self.errors.remove(&prepared.id);
         self.log_event(&prepared.id, "loaded");
-        Ok(())
+        previous
     }
 
     fn list(&self) -> PluginList {
@@ -1630,12 +1436,19 @@ impl Manager {
 }
 
 fn verify_library(path: &Path, expected_sha256: &str) -> Result<(), String> {
+    use crate::sha2::{Digest, Sha256};
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err("插件动态库必须是普通文件，不能是符号链接".into());
     }
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > MAX_PACKAGE || package::digest(&bytes) != expected_sha256 {
+    if metadata.len() > MAX_PACKAGE {
+        return Err("已安装动态库超过 64 MiB".into());
+    }
+    let mut hash = Sha256::new();
+    let size = fs::File::open(path)
+        .and_then(|file| std::io::copy(&mut file.take(MAX_PACKAGE + 1), &mut hash))
+        .map_err(|error| format!("读取已安装动态库失败，{error}"))?;
+    if size != metadata.len() || format!("{:x}", hash.finalize()) != expected_sha256 {
         return Err("已安装动态库校验失败".into());
     }
     Ok(())
@@ -2665,6 +2478,27 @@ mod tests {
     }
 
     #[test]
+    fn installed_library_is_verified_across_chunks_and_rejects_an_oversized_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("plugin");
+        let bytes = vec![b'x'; 65_537];
+        let digest = package::digest(&bytes);
+        fs::write(&file, &bytes).unwrap();
+        verify_library(&file, &digest).unwrap();
+        fs::write(&file, &bytes[1..]).unwrap();
+        assert!(verify_library(&file, &digest).is_err());
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(MAX_PACKAGE + 1)
+            .unwrap();
+        assert!(
+            verify_library(&file, &digest)
+                .unwrap_err()
+                .contains("64 MiB")
+        );
+    }
+
+    #[test]
     fn config_save_prepares_atomic_reload_only_for_enabled_same_version_plugins() {
         let root = tempfile::tempdir().unwrap();
         let mut manager = Manager::open(root.path().into()).unwrap();
@@ -2702,10 +2536,11 @@ mod tests {
 
         // 模拟插件已显式启用并运行 1.0.0 实例。
         let prepared_v1 = manager.prepare_load(id).unwrap();
-        manager
-            .publish_prepared(&prepared_v1, Native::stub_for_test())
-            .map_err(|(_, e)| e)
-            .unwrap();
+        assert!(
+            manager
+                .publish_prepared(&prepared_v1, Native::stub_for_test())
+                .is_none()
+        );
         let mut enabled_state = manager.state.clone();
         enabled_state.plugins.get_mut(id).unwrap().enabled = true;
         manager.commit(enabled_state).unwrap();
@@ -2730,7 +2565,7 @@ mod tests {
         // 3) 已启用同版本插件修改有效配置值：返回 PreparedLoad 并登记 loading，且原配置文件尚未被改写。
         let before_reload = manager.get_config_file(id).unwrap();
         let value_changed = "{\n  \"_comments\": {\"value\": \"热重载\"},\n  \"value\": 2\n}\n";
-        let prepared = manager
+        let (prepared, original) = manager
             .prepare_config_reload(id, value_changed, &before_reload.sha256)
             .unwrap()
             .expect("enabled same-version config change should trigger atomic reload");
@@ -2746,14 +2581,21 @@ mod tests {
             before_reload.sha256
         );
         // 模拟锁外初始化成功后的原子落盘与实例替换。
+        assert_eq!(original, before_reload.content);
         manager
-            .save_config_file_loaded(id, value_changed, &before_reload.sha256)
+            .replace_config(id, &original, value_changed)
             .unwrap();
-        let previous = manager.live.remove(id);
-        manager
+        let previous = manager
             .publish_prepared(&prepared, Native::stub_for_test())
-            .map_err(|(_, e)| e)
             .unwrap();
+        assert_eq!(previous.config, json!({"value": 1}));
+        let current = manager.live[id].instance.clone();
+        manager.record_invocation(id, &current, &Err("current error".into()));
+        manager.record_invocation(id, &previous.instance, &Ok(Value::Null));
+        assert_eq!(manager.errors[id], "current error");
+        manager.record_invocation(id, &current, &Ok(Value::Null));
+        manager.record_invocation(id, &previous.instance, &Err("late error".into()));
+        assert!(!manager.errors.contains_key(id));
         drop(previous);
         manager.loading.remove(id);
         assert_eq!(

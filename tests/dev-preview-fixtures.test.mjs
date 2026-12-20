@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import ts from "typescript";
+import { createModuleGraph } from "./helpers/jsx-tree.mjs";
 import test from "node:test";
 import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
 
-const source = fs.readFileSync(
-  new URL("../src/dev/mockApi.ts", import.meta.url),
-  "utf8",
-);
+const sourceUrl = new URL("../src/dev/mockApi.ts", import.meta.url);
+const source = fs.readFileSync(sourceUrl, "utf8");
 
 test("GPT-6 preview matches the bundled model reasoning metadata", async () => {
   const { previewOfficialModels, previewUpstreamModels } = await loadTypeScriptModule(
@@ -72,4 +72,111 @@ test("development preview exercises cross-route subagent model selection", () =>
     /backup: \["claude-sonnet-4-5", "claude-opus-4-1"\]/,
   );
   assert.match(source, /model: "backup\/claude-sonnet-4-5"/);
+});
+
+function previewApi(context, search = "", log = () => {}) {
+  const compiled = ts.transpileModule(source.replace("import.meta.env.DEV", "true"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const previewWindow = { location: { search } };
+  const previous = globalThis.window;
+  globalThis.window = previewWindow;
+  context.after(() => { globalThis.window = previous; });
+  new Function("require", "exports", "window", "console", "setTimeout", compiled)(
+    (specifier) => createModuleGraph(new URL(specifier + ".ts", sourceUrl)).exports,
+    {}, previewWindow, { log }, (callback) => callback(),
+  );
+  return previewWindow.__codeyInvokeApi;
+}
+
+test("preview plugin saves reject a second writer using the same revision", async context => {
+  const logs = [];
+  const invoke = previewApi(context, "?plugins=installed", (...args) => logs.push(args));
+  const pluginId = (await invoke("list_codey_plugins", {})).plugins[0].id;
+  const read = () => invoke("get_codey_plugin_config_file", { pluginId });
+  const enable = (enabled) => invoke("set_codey_plugin_enabled", { pluginId, enabled });
+  await enable(true);
+  const { sha256 } = await read();
+  const save = (content) => invoke("save_codey_plugin_config_file", { pluginId, content, expectedSha256: sha256 });
+  const drafts = ['{"apiKey":"private-a"}', '{"apiKey":"private-b"}'];
+  const results = await Promise.allSettled(drafts.map(save));
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(results.find(r => r.status === "fulfilled").value.plugins[0].restartRequired, false);
+  assert.match(results.find(r => r.status === "rejected").reason.message, /修改/);
+  assert.equal((await read()).content, drafts[results.findIndex(r => r.status === "fulfilled")]);
+  assert.doesNotMatch(JSON.stringify(logs), /private-[ab]/);
+  await assert.rejects(save('{"key":1,"key":2}'), /重复/);
+  const pkg = await invoke("select_codey_plugin_package", {});
+  const upgrade = await invoke("install_codey_plugin", { sha256: pkg.sha256 });
+  assert.equal(upgrade.plugins[0].restartRequired, true);
+  assert.notEqual(upgrade.plugins[0].activeVersion, upgrade.plugins[0].version);
+  await enable(false);
+  const reloaded = (await enable(true)).plugins[0];
+  assert.equal(reloaded.activeVersion, reloaded.version);
+  assert.equal(reloaded.restartRequired, false);
+});
+
+test("preview saving blank official long names survives derivation and missing short names fail without mutations", async context => {
+  const invoke = previewApi(context);
+  const loaded = await invoke("load_codey_config", {});
+  const route = loaded.config.profiles.find((profile) => profile.officialAccountId === "acct_preview_1");
+  const model = loaded.modelState.officialModelIds[0];
+  const request = { routeId: route.id, accountId: route.officialAccountId, models: [model], routeShortName: "主官" };
+  const settings = { routeName: "已有线路", baseUrl: "https://gateway.example.com/v1", upstreamProxy: "http://localhost:9000" };
+  const configured = await invoke("save_official_route_models", { ...request, ...settings, enabled: false });
+  assert.equal(configured.status, "ok");
+  const patch = await invoke("save_official_route_models", { ...request, maxConcurrency: 2 });
+  const current = patch.accounts.find((account) => account.id === route.officialAccountId);
+  for (const [field, expected] of Object.entries(settings)) assert.equal(current[field], expected, field);
+  assert.equal(patch.config.profiles.find((profile) => profile.id === route.id).enabled, false);
+  assert.deepEqual(patch.config.selectedModelsByProvider[route.id], [model]);
+  for (const invalid of [
+    { ...request, accountId: "acct_preview_2" },
+    { routeId: route.id, models: [model], routeName: "不能忽略" },
+    { ...request, models: ["no-such-official-model"] },
+  ]) {
+    assert.equal((await invoke("save_official_route_models", invalid)).status, "failed");
+  }
+  assert.equal((await invoke("load_codey_config", {})).config.settingsRevision, patch.config.settingsRevision);
+  const saved = await invoke("save_official_route_models", {
+    routeId: route.id, models: [model], accountId: "acct_preview_1",
+    routeName: " ", routeShortName: "主官", baseUrl: "", upstreamProxy: "", maxConcurrency: 3, enabled: true,
+  });
+  assert.equal(saved.status, "ok");
+  assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").upstreamProxy, undefined);
+  assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").baseUrl, undefined);
+  assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").routeName, "");
+  assert.equal(saved.config.profiles.find((profile) => profile.officialAccountId === "acct_preview_1").name, "");
+  assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").maxConcurrency, 3);
+  assert.equal(saved.config.profiles.find((profile) => profile.id === route.id).maxConcurrency, 3);
+  const ignored = await invoke("save_official_route_models", {
+    routeId: route.id, models: [model], reasoningEfforts: { [model]: [{ level: "high", value: "high" }] },
+  });
+  assert.equal(ignored.status, "failed");
+  assert.match(ignored.message, /reasoningEfforts/);
+  const modelSynced = await invoke("save_official_route_models", { routeId: route.id, models: [model] });
+  assert.equal(modelSynced.config.profiles.find((profile) => profile.id === route.id).maxConcurrency, 3);
+  for (const maxConcurrency of [-1, 1.5, 4294967296]) {
+    const invalid = await invoke("save_official_route_models", {
+      routeId: route.id, models: [model], accountId: "acct_preview_1",
+      routeName: "不应保存", routeShortName: "主官", maxConcurrency,
+    });
+    assert.equal(invalid.status, "failed");
+    assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").maxConcurrency, 3);
+    assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").routeName, "");
+  }
+  const rejected = await invoke("save_official_route_models", {
+    routeId: route.id, models: [model], accountId: "acct_preview_1",
+    routeName: "不应保存", routeShortName: " ", baseUrl: "", upstreamProxy: "",
+  });
+  assert.equal(rejected.status, "failed");
+  assert.equal(rejected.message, "请输入短名称");
+  assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").routeName, "");
+  const profiles = saved.config.profiles.map((profile) => profile.authMode === "apiKey" && profile.id === saved.config.profiles.find((candidate) => candidate.authMode === "apiKey").id
+    ? { ...profile, name: "", shortName: "自" }
+    : profile);
+  const configSaved = await invoke("save_codey_config", { config: { ...saved.config, profiles } });
+  assert.equal(configSaved.config.profiles.find((profile) => profile.shortName === "自").name, "");
+  const invalidProfiles = profiles.map((profile) => profile.shortName === "自" ? { ...profile, shortName: "" } : profile);
+  assert.equal((await invoke("save_codey_config", { config: { ...saved.config, profiles: invalidProfiles } })).message, "请输入短名称");
 });

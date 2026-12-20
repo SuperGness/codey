@@ -1,7 +1,7 @@
 use super::Manifest;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Cursor, Read},
     path::Path,
@@ -312,7 +312,7 @@ pub fn read(path: &Path) -> Result<Package, String> {
         return Err("插件包条目超过 256 个".into());
     }
     let mut files = BTreeMap::new();
-    let mut seen = HashSet::new();
+    let mut entry_is_dir = HashMap::with_capacity(zip.len());
     let mut total = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -322,7 +322,11 @@ pub fn read(path: &Path) -> Result<Package, String> {
             .strip_suffix('/')
             .unwrap_or(entry.name())
             .to_owned();
-        if !safe_relative(&name) || !seen.insert(name.to_ascii_lowercase()) {
+        if !safe_relative(&name)
+            || entry_is_dir
+                .insert(name.to_ascii_lowercase(), is_dir)
+                .is_some()
+        {
             return Err("插件包存在非法路径或重复条目".into());
         }
         if let Some(mode) = entry.unix_mode() {
@@ -348,13 +352,10 @@ pub fn read(path: &Path) -> Result<Package, String> {
         }
         files.insert(name, content);
     }
-    for name in files.keys() {
-        let parts: Vec<_> = name.split('/').collect();
-        for i in 1..parts.len() {
-            if files
-                .keys()
-                .any(|p| p.eq_ignore_ascii_case(&parts[..i].join("/")))
-            {
+    // ZIP 条目顺序没有保证。文件和显式目录的每个父路径都不能是普通文件。
+    for name in entry_is_dir.keys() {
+        for (end, _) in name.match_indices('/') {
+            if entry_is_dir.get(&name[..end]) == Some(&false) {
                 return Err("插件包文件与目录冲突".into());
             }
         }
@@ -583,6 +584,26 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(error.contains("_comments"), "{error}");
+        }
+    }
+
+    #[test]
+    fn file_cannot_also_be_a_directory_prefix_in_either_zip_order() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("conflict.codey-plugin");
+        for entries in [["Lib", "lib/nested/"], ["lib/nested/", "Lib"]] {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            for name in entries {
+                let options = zip::write::SimpleFileOptions::default();
+                if name.ends_with('/') {
+                    archive.add_directory(name, options).unwrap();
+                } else {
+                    archive.start_file(name, options).unwrap();
+                }
+            }
+            archive.finish().unwrap();
+            let error = read(&path).err().unwrap();
+            assert!(error.contains("文件与目录冲突"), "{error}");
         }
     }
 

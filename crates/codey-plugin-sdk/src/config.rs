@@ -111,7 +111,26 @@ pub fn parse(content: &str) -> Result<Value, ConfigError> {
     if !value.is_object() {
         return Err(ConfigError::InvalidRoot);
     }
-    remove_comments(&mut value, "$")?;
+    // JSON 语法已经验证。每个引号外的冒号对应一个字段，包括随后会移除的注释。
+    // 如果解析结果的字段更少，说明至少一个同名键覆盖了前面的值。
+    let mut bytes = content.bytes();
+    let mut quoted = false;
+    let mut fields = 0;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b':' if !quoted => fields += 1,
+            _ => {}
+        }
+    }
+    if fields != remove_comments(&mut value, "$")? {
+        return Err(ConfigError::InvalidJson(serde::de::Error::custom(
+            "配置字段重复",
+        )));
+    }
     Ok(value)
 }
 
@@ -135,9 +154,11 @@ pub fn validate(content: &str) -> ValidationResult {
     }
 }
 
-fn remove_comments(value: &mut Value, path: &str) -> Result<(), ConfigError> {
+fn remove_comments(value: &mut Value, path: &str) -> Result<usize, ConfigError> {
+    let mut fields = 0;
     match value {
         Value::Object(object) => {
+            fields = object.len();
             if let Some(comments) = object.remove("_comments") {
                 let comments_path = format!("{path}[\"_comments\"]");
                 let entries =
@@ -146,6 +167,7 @@ fn remove_comments(value: &mut Value, path: &str) -> Result<(), ConfigError> {
                         .ok_or_else(|| ConfigError::InvalidCommentsObject {
                             path: comments_path.clone(),
                         })?;
+                fields += entries.len();
                 for (key, description) in entries {
                     if !description.is_string() {
                         return Err(ConfigError::InvalidCommentValue {
@@ -158,20 +180,24 @@ fn remove_comments(value: &mut Value, path: &str) -> Result<(), ConfigError> {
                 }
             }
             for (key, child) in object {
-                remove_comments(
-                    child,
-                    &format!("{path}[{}]", serde_json::to_string(key).unwrap()),
-                )?;
+                if child.is_object() || child.is_array() {
+                    fields += remove_comments(
+                        child,
+                        &format!("{path}[{}]", serde_json::to_string(key).unwrap()),
+                    )?;
+                }
             }
         }
         Value::Array(array) => {
             for (index, child) in array.iter_mut().enumerate() {
-                remove_comments(child, &format!("{path}[{index}]"))?;
+                if child.is_object() || child.is_array() {
+                    fields += remove_comments(child, &format!("{path}[{index}]"))?;
+                }
             }
         }
         _ => {}
     }
-    Ok(())
+    Ok(fields)
 }
 
 #[cfg(test)]
@@ -232,11 +258,32 @@ mod tests {
     }
 
     #[test]
+    fn package_config_cannot_silently_replace_a_business_setting() {
+        for content in [
+            r#"{"limit":1,"limit":2}"#,
+            r#"{"routes":[{"key":"private","k\u0065y":"other"}]}"#,
+            r#"{"_comments":{"url":"a","url":"b"}}"#,
+        ] {
+            let error = parse(content).unwrap_err().to_string();
+            assert!(
+                error.contains("重复") && !error.contains("private"),
+                "{error}"
+            );
+            assert!(!validate(content).valid);
+        }
+        let valid = r#"{"k:1":"\\\":","_comments":{"k:1":"https://example.com:9000"},"empty":{}}"#;
+        assert_eq!(parse(valid).unwrap()["k:1"], "\\\":");
+    }
+
+    #[test]
     fn invalid_json_reports_position_and_rejects_comments_and_deep_nesting() {
         let result = validate("{\n  \"value\":\n}");
         let issue = result.error.unwrap();
         assert_eq!(issue.code, ValidationErrorCode::InvalidJson);
         assert_eq!((issue.line, issue.column), (Some(3), Some(1)));
+        let nested = |n| format!("{{\"value\":{}0{}}}", "[".repeat(n), "]".repeat(n));
+        assert!(validate(&nested(126)).valid);
+        assert!(!validate(&nested(127)).valid);
         for input in [
             "{\"value\":true // note\n}".to_string(),
             format!("{{\"value\":{}0{}}}", "[".repeat(130), "]".repeat(130)),

@@ -27,13 +27,16 @@ export type CodeyPluginPreview = {
 };
 const pluginConfigEncoder = new TextEncoder();
 const PLUGIN_CONFIG_BYTE_LIMIT = 1024 * 1024;
-function exceedsPluginConfigByteLimit(content: string): boolean {
-  if (content.length > PLUGIN_CONFIG_BYTE_LIMIT) return true;
-  if (content.length * 3 <= PLUGIN_CONFIG_BYTE_LIMIT) return false;
-  return /[^\x00-\x7F]/.test(content) && pluginConfigEncoder.encode(content).length > PLUGIN_CONFIG_BYTE_LIMIT;
+export function pluginConfigSizeError(content: string): string | undefined {
+  if (content.length * 3 <= PLUGIN_CONFIG_BYTE_LIMIT) return;
+  if (content.length > PLUGIN_CONFIG_BYTE_LIMIT ||
+    (/[^\x00-\x7F]/.test(content) && pluginConfigEncoder.encode(content).length > PLUGIN_CONFIG_BYTE_LIMIT)) {
+    return "配置文件不能超过 1 MiB。";
+  }
 }
 export function validatePluginConfigText(content: string): string | undefined {
-  if (exceedsPluginConfigByteLimit(content)) return "配置文件不能超过 1 MiB。";
+  const sizeError = pluginConfigSizeError(content);
+  if (sizeError) return sizeError;
   try {
     const value: unknown = JSON.parse(content);
     if (!value || typeof value !== "object" || Array.isArray(value)) return "配置文件的根节点必须是 JSON 对象。";

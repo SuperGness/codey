@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use codey_runtime_core::plugin_marketplace::{self as runtime, CuratedMarketplaces};
 use serde_json::{Value, json};
 
 /// Repairs the official/local marketplace registration without touching the
@@ -8,59 +9,39 @@ use serde_json::{Value, json};
 /// config format and embedded marketplace snapshot; Codey only exposes a small,
 /// console-friendly status/repair API around it.
 pub fn ensure_marketplaces(home: &Path) -> Result<Value> {
-    let retired_legacy =
-        codey_runtime_core::plugin_marketplace::retire_managed_legacy_computer_use(home)
-            .context("清理已退役的旧桌面插件配置失败")?;
-    let remote =
-        codey_runtime_core::plugin_marketplace::ensure_openai_curated_remote_marketplace_available(
-            home,
-        )
+    let retired_legacy = retire_legacy_computer_use(home)?;
+    let remote = runtime::ensure_openai_curated_remote_marketplace_available(home)
         .context("初始化 Codey 内置插件市场失败")?;
-    let curated_changed =
-        codey_runtime_core::plugin_marketplace::ensure_openai_curated_marketplace_config(home)
-            .context("迁移插件市场兼容配置失败")?;
-    let official = codey_runtime_core::plugin_marketplace::openai_curated_marketplace_status(home);
-    let remote_status =
-        codey_runtime_core::plugin_marketplace::openai_curated_remote_marketplace_status(home);
-    Ok(json!({
-        "officialMarketplace": official.marketplace_root.is_some(),
-        "officialPath": official.marketplace_root,
-        "remoteMarketplace": remote_status.marketplace_root.is_some(),
-        "remoteRegistered": remote_status.config_registered,
-        "remotePath": remote_status.marketplace_root,
-        "managedConfigCompatible": official.config_registered,
-        "initializedRemote": remote.initialized,
-        "configuredRemote": remote.configured,
-        "configChanged": retired_legacy || remote.configured || curated_changed,
-    }))
+    let curated_changed = runtime::ensure_openai_curated_marketplace_config(home)
+        .context("迁移插件市场兼容配置失败")?;
+    let mut status = marketplaces_status(home)?;
+    status["initializedRemote"] = remote.initialized.into();
+    status["configuredRemote"] = remote.configured.into();
+    status["configChanged"] = (retired_legacy || remote.configured || curated_changed).into();
+    Ok(status)
 }
 
 pub fn retire_legacy_computer_use(home: &Path) -> Result<bool> {
-    codey_runtime_core::plugin_marketplace::retire_managed_legacy_computer_use(home)
-        .context("清理已退役的旧桌面插件配置失败")
+    runtime::retire_managed_legacy_computer_use(home).context("清理已退役的旧桌面插件配置失败")
 }
 
 /// Reads marketplace availability and registration without creating files or
 /// changing Codex configuration. Repairs are deliberately kept in
 /// `ensure_marketplaces` so opening Codey settings remains side-effect free.
-pub fn marketplaces_status(home: &Path) -> Value {
-    let official = codey_runtime_core::plugin_marketplace::openai_curated_marketplace_status(home);
-    let remote =
-        codey_runtime_core::plugin_marketplace::openai_curated_remote_marketplace_status(home);
-    let official_marketplace = official.marketplace_root.is_some();
-    let remote_marketplace = remote.marketplace_root.is_some();
-    let managed_config_compatible = official.config_registered;
-    let needs_repair =
-        !remote_marketplace || !remote.config_registered || !managed_config_compatible;
-    json!({
-        "officialMarketplace": official_marketplace,
+pub fn marketplaces_status(home: &Path) -> Result<Value> {
+    let CuratedMarketplaces { official, remote } = runtime::curated_marketplaces_status(home)?;
+    let needs_repair = remote.needs_repair() || !official.config_registered;
+    Ok(json!({
+        "officialMarketplace": official.marketplace_root.is_some(),
         "officialPath": official.marketplace_root,
-        "remoteMarketplace": remote_marketplace,
+        "remoteMarketplace": remote.marketplace_root.is_some(),
         "remoteRegistered": remote.config_registered,
         "remotePath": remote.marketplace_root,
-        "managedConfigCompatible": managed_config_compatible,
+        "managedConfigCompatible": official.config_registered,
         "needsRepair": needs_repair,
-    })
+        "status": if needs_repair { "needs_repair" } else { "ready" },
+        "localMarketplacePath": home.join(".tmp/plugins-remote").to_string_lossy(),
+    }))
 }
 
 #[cfg(test)]
@@ -93,6 +74,31 @@ mod tests {
     }
 
     #[test]
+    fn marketplace_read_failures_are_not_repair_suggestions() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config = home.join("config.toml");
+        fs::write(&config, "private_key = [broken").unwrap();
+        let error = marketplaces_status(home).unwrap_err().to_string();
+        assert!(error.contains("config.toml"), "{error}");
+        assert!(!error.contains("private_key"));
+        assert!(!home.join(".tmp").exists());
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        assert!(marketplaces_status(home).is_err());
+        fs::remove_dir(&config).unwrap();
+        let index = home.join(".tmp/plugins-remote/.agents/plugins/marketplace.json");
+        fs::create_dir_all(&index).unwrap();
+        assert!(
+            marketplaces_status(home)
+                .unwrap_err()
+                .to_string()
+                .contains("marketplace.json")
+        );
+        assert!(index.is_dir());
+    }
+
+    #[test]
     fn marketplace_status_is_read_only_when_repair_is_needed() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
@@ -100,9 +106,14 @@ mod tests {
         let original = b"model_provider = \"openai\"\n";
         fs::write(&config_path, original).unwrap();
 
-        let status = marketplaces_status(home);
+        let status = marketplaces_status(home).unwrap();
 
         assert_eq!(status["needsRepair"], true);
+        assert_eq!(status["status"], "needs_repair");
+        assert_eq!(
+            status["localMarketplacePath"],
+            home.join(".tmp/plugins-remote").to_string_lossy().as_ref()
+        );
         assert_eq!(status["officialMarketplace"], false);
         assert_eq!(status["remoteMarketplace"], false);
         assert!(status.get("computerUse").is_none());
@@ -130,12 +141,12 @@ mod tests {
         )
         .unwrap();
 
-        let before = marketplaces_status(home);
+        let before = marketplaces_status(home).unwrap();
         assert_eq!(before["managedConfigCompatible"], false);
         assert_eq!(before["needsRepair"], true);
 
         let repair = ensure_marketplaces(home).unwrap();
-        let status = marketplaces_status(home);
+        let status = marketplaces_status(home).unwrap();
 
         assert_eq!(repair["initializedRemote"], true);
         assert_eq!(repair["configuredRemote"], true);
@@ -145,6 +156,12 @@ mod tests {
         assert_eq!(status["remoteRegistered"], true);
         assert_eq!(status["managedConfigCompatible"], true);
         assert_eq!(status["needsRepair"], false);
+        assert_eq!(status["status"], "ready");
+        assert_eq!(repair["status"], status["status"]);
+        assert_eq!(
+            repair["localMarketplacePath"],
+            home.join(".tmp/plugins-remote").to_string_lossy().as_ref()
+        );
         assert!(!legacy_root.exists());
         assert!(
             !fs::read_to_string(home.join("config.toml"))
@@ -171,7 +188,7 @@ mod tests {
             config.document()["marketplaces"]["codey-local"]["source"].as_str(),
             Some("/custom")
         );
-        assert_eq!(marketplaces_status(home)["needsRepair"], false);
+        assert_eq!(marketplaces_status(home).unwrap()["needsRepair"], false);
     }
 
     #[test]
@@ -205,7 +222,7 @@ source = {}
         .unwrap();
 
         let repair = ensure_marketplaces(home).unwrap();
-        let status = marketplaces_status(home);
+        let status = marketplaces_status(home).unwrap();
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
         let parsed = config.parse::<toml_edit::DocumentMut>().unwrap();
         let marketplaces = parsed["marketplaces"].as_table().unwrap();
@@ -240,9 +257,9 @@ source = {}
             "product-design",
         );
 
-        let before = marketplaces_status(home);
+        let before = marketplaces_status(home).unwrap();
         let repair = ensure_marketplaces(home).unwrap();
-        let after = marketplaces_status(home);
+        let after = marketplaces_status(home).unwrap();
 
         assert_eq!(before["remoteMarketplace"], true);
         assert_eq!(before["remoteRegistered"], false);

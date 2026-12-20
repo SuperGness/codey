@@ -2,7 +2,8 @@
 // main.tsx via a dynamic import that only exists in Vite dev builds, so this
 // module never ships in the production overlay.
 import type { ProviderStatus, Config, ModelState, OfficialAccount, Profile } from "../App.types";
-import { pluginConfigBusinessValuesEqual, validatePluginConfigText, type CodeyPlugin } from "../codeyPlugins";
+import { pluginConfigBusinessValuesEqual, type CodeyPlugin } from "../codeyPlugins";
+import { parsePluginConfigDocument } from "../pluginConfigDocument";
 import { createCodexExtensionsPreview } from "./codexExtensionsMock";
 import {
   AUTO_REVIEW_MODEL,
@@ -752,12 +753,12 @@ if (import.meta.env.DEV) {
     let pluginConfigContent = pluginPreviewMode === "config-invalid" ? '{ "value": ' : pluginPreviewMode === "config-values" ? JSON.stringify({
       _comments: {
         value: "请求头使用的文本。这里只能修改值，字段名和说明保留在配置文件中。",
-        maxAttempts: "每轮最多尝试次数。达到次数或总时限时停止；修改数字后保存，再重新启用插件即可应用。",
+        maxAttempts: "每轮最多尝试次数。达到次数或总时限时停止。",
         enabled: "是否启用此项功能。",
         rules: "按账号类型和模型分别设置参数。每项的说明显示在对应字段上方。",
         "rules.accountType": "账号类型，例如 pro、plus、go、team。",
         "rules.model": "本项对应的模型。",
-        "rules.allowedStateLengths": "允许的 state 字节长度；数组中的每个值可单独修改。",
+        "rules.allowedStateLengths": "允许的 state 字节长度，可直接编辑整个数组。",
         notes: "多行文本会保留换行。",
       },
       value: "demo",
@@ -772,11 +773,19 @@ if (import.meta.env.DEV) {
       empty: [],
     }, null, 2) + "\n" : '{\n  "_comments": { "value": "请求头的值。" },\n  "value": "demo"\n}\n';
     let activePluginConfigContent: string | null = null;
+    const pluginList = () => ({
+      plugins: structuredClone(previewPlugins).map(plugin => ({
+        ...plugin,
+        restartRequired: plugin.enabled && (plugin.activeVersion !== plugin.version ||
+          activePluginConfigContent === null || !pluginConfigBusinessValuesEqual(activePluginConfigContent, pluginConfigContent)),
+      })),
+      platform: previewClientPlatform,
+      arch: "aarch64",
+    });
     const configHash = async (text: string) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))), byte => byte.toString(16).padStart(2, "0")).join("");
     const extensionsPreview = createCodexExtensionsPreview(previewClientPlatform);
     const previewPackageUploads = new Map<string, { name: string; size: number; signature: string }>();
     window.__codeyInvokeApi = async (command, args) => {
-      console.log(`[Mock API Call] ${command}`, args);
       // Wait a tiny bit to simulate network delay
       await new Promise((resolve) => setTimeout(resolve, 300));
 
@@ -796,35 +805,38 @@ if (import.meta.env.DEV) {
       if (command === "list_codey_plugins") {
         const pluginPreview = new URLSearchParams(window.location.search).get("plugins");
         if (pluginPreview === "error") throw new Error("预览：插件列表暂时不可用，请稍后刷新。");
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "set_codey_plugin_enabled" || command === "save_codey_plugin_config_file") {
         const plugin = previewPlugins.find(item => item.id === args?.pluginId);
         if (!plugin) throw new Error("预览：插件不存在");
         if (command === "set_codey_plugin_enabled") {
-          if (args?.enabled) {
-            const invalid = validatePluginConfigText(pluginConfigContent);
-            if (invalid) throw new Error(invalid);
-          }
-          plugin.enabled = Boolean(args?.enabled); plugin.status = plugin.enabled ? "enabled" : "disabled"; plugin.restartRequired = false;
+          if (typeof args.enabled !== "boolean") throw new Error("enabled 必须是布尔值");
+          if (plugin.enabled === args.enabled) return pluginList();
+          if (args.enabled) parsePluginConfigDocument(pluginConfigContent);
+          plugin.enabled = args.enabled;
+          plugin.status = plugin.enabled ? "enabled" : "disabled";
+          plugin.activeVersion = plugin.enabled ? plugin.version : null;
           activePluginConfigContent = plugin.enabled ? pluginConfigContent : null;
         }
         else {
           const content = args?.content;
           if (typeof content !== "string") throw new Error("配置内容无效");
-          const invalid = validatePluginConfigText(content);
-          if (invalid) throw new Error(invalid);
+          parsePluginConfigDocument(content);
           if (pluginPreviewMode === "config-conflict") pluginConfigContent = '{"value":"external"}\n';
-          if (args?.expectedSha256 !== await configHash(pluginConfigContent)) throw new Error("配置文件已被其他程序修改，请重新加载后再保存。");
+          const previous = pluginConfigContent;
+          if (args.expectedSha256 !== await configHash(previous) || previous !== pluginConfigContent) {
+            throw new Error("配置文件已被其他程序修改，请重新加载后再保存。");
+          }
           pluginConfigContent = content;
-          plugin.restartRequired = plugin.enabled && (activePluginConfigContent === null || !pluginConfigBusinessValuesEqual(activePluginConfigContent, content));
+          if (plugin.activeVersion === plugin.version) activePluginConfigContent = content;
         }
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "uninstall_codey_plugin") {
         const index = previewPlugins.findIndex(item => item.id === args?.pluginId);
         if (index >= 0) previewPlugins.splice(index, 1);
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "open_codey_plugin_directory") {
         const plugin = previewPlugins.find(item => item.id === args?.pluginId);
@@ -843,7 +855,7 @@ if (import.meta.env.DEV) {
         if (!plugin) throw new Error("预览：插件不存在");
         if (args?.confirmed !== true) throw new Error("清除插件日志需要确认");
         plugin.logSizeBytes = 0;
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "select_codey_plugin_package") return structuredClone(previewPluginPackage);
       if (command === "inspect_codey_plugin") {
@@ -896,7 +908,7 @@ if (import.meta.env.DEV) {
             logDir: `/preview/codey-plugins/installed/${previewPluginPackage.manifest.id}/logs`,
           });
         }
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "get_codey_plugin_config_file") {
         if (pluginPreviewMode === "config-error") throw new Error("预览：配置文件暂时无法读取");

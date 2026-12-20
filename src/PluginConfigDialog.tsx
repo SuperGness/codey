@@ -94,8 +94,6 @@ function ConfigFileEditor({ plugin, onClose, onChanged, container }: Props) {
       const collect = (entries: PluginConfigEntry[]) => entries.forEach(entry => {
         if (draft.current.has(entry.id)) {
           const token = draft.current.get(entry.id)!;
-          const validation = tokenError(entry, token);
-          if (validation) throw new Error(`${JSON.stringify(entry.path)}：${validation}`);
           values.set(entry.id, decodedValue(entry, token));
         } else collect(entry.children);
       });
@@ -150,7 +148,7 @@ function ConfigFileEditor({ plugin, onClose, onChanged, container }: Props) {
           <DrawerHeader>
             <DrawerTitle>{plugin.name} · 配置</DrawerTitle>
             <DrawerDescription>
-              按 JSON 格式修改值：字符串带双引号，数字和 true / false 不加引号。数值、文本等值数组可直接增删项；含对象的数组逐项修改字段值。字段名和说明只读。保存后已启用插件会自动重载生效。
+              字符串需加双引号，数字和 true / false 不加引号。纯值数组可直接增删项，含对象的数组按字段编辑。字段名和说明只读。保存后，同版本运行中的插件自动重载。
             </DrawerDescription>
           </DrawerHeader>
 

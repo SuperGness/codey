@@ -542,6 +542,74 @@ async fn complete_native_plugin_lifecycle() {
         ]
     );
 
+    // 发布回调在管理锁外执行。此时外部编辑的内容不能被恢复旧配置的操作覆盖。
+    let remote_file = before_route_fail.path.clone();
+    let external_edit = r#"{"value":"external-writer"}"#;
+    let first = std::sync::atomic::AtomicBool::new(true);
+    host::set_route_handler(std::sync::Arc::new(move |id, change| match change {
+        host::RouteChange::ValidateUpsert { .. } => Ok(None),
+        host::RouteChange::Upsert { .. } => {
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                fs::write(&remote_file, external_edit).unwrap();
+            }
+            Err("publish during edit".into())
+        }
+        host::RouteChange::Release => {
+            assert!(host::set_enabled(id, true).is_err());
+            Err("release interrupted".into())
+        }
+    }));
+    let conflict = host::save_config_file(
+        PLUGIN_ID,
+        r#"{"value":"replacement"}"#,
+        &before_route_fail.sha256,
+    )
+    .err()
+    .unwrap();
+    let external = host::get_config_file(PLUGIN_ID).unwrap();
+    assert_eq!(external.content, external_edit);
+    for reason in [
+        "publish during edit",
+        "恢复配置",
+        "外部修改",
+        "release interrupted",
+    ] {
+        assert!(conflict.contains(reason), "{conflict}");
+    }
+    assert!(!host::list().unwrap().plugins[0].enabled);
+    assert!(host::invoke(PLUGIN_ID, "ping", json!(null)).is_err());
+    host::save_config_file(PLUGIN_ID, &before_route_fail.content, &external.sha256).unwrap();
+    host::set_route_handler(std::sync::Arc::new(|_, _| Ok(Some("fixture-route".into()))));
+    host::set_enabled(PLUGIN_ID, true).unwrap();
+
+    // 恢复旧线路仍失败，且磁盘无法记录停用状态时，停止接受请求并报告两项故障。
+    let upserts = std::sync::atomic::AtomicUsize::new(0);
+    host::set_route_handler(std::sync::Arc::new(move |_, change| match change {
+        host::RouteChange::Upsert { .. } => {
+            let n = upserts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(format!("upsert-{n}"))
+        }
+        _ => Ok(None),
+    }));
+    fs::rename(&state_path, &saved_state).unwrap();
+    fs::create_dir(&state_path).unwrap();
+    let failure =
+        host::save_config_file(PLUGIN_ID, r#"{"value":"retry"}"#, &before_route_fail.sha256)
+            .err()
+            .unwrap();
+    for reason in ["upsert-0", "恢复原线路", "upsert-1", "保存停用状态失败"] {
+        assert!(failure.contains(reason), "{failure}");
+    }
+    assert!(host::invoke(PLUGIN_ID, "ping", json!(null)).is_err());
+    assert_eq!(
+        host::get_config_file(PLUGIN_ID).unwrap().content,
+        before_route_fail.content
+    );
+    fs::remove_dir(&state_path).unwrap();
+    fs::rename(&saved_state, &state_path).unwrap();
+    host::set_route_handler(std::sync::Arc::new(|_, _| Ok(Some("fixture-route".into()))));
+    host::set_enabled(PLUGIN_ID, true).unwrap();
+
     // 2) 路由发布失败且旧实例回滚加载也失败：停用插件、记录错误并释放旧路由。
     let plugin_log_path = plugin_dir.join("logs/plugin.log");
     let parked_log_path = plugin_dir.join("logs/plugin.log.parked");
@@ -574,6 +642,7 @@ async fn complete_native_plugin_lifecycle() {
     .err()
     .unwrap();
     assert!(double_err.contains("route failed and rollback broken"));
+    assert!(double_err.contains("恢复旧实例"), "{double_err}");
     let list_after_double_fail = host::list().unwrap();
     assert!(!list_after_double_fail.plugins[0].enabled);
     assert_eq!(list_after_double_fail.plugins[0].status, "error");

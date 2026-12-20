@@ -51,7 +51,6 @@ use models::{
     sync_current_third_party_provider_state, sync_provider_models_for_launch,
     websocket_transport_requires_restart,
 };
-use plugins::{plugin_marketplace_status, repair_plugin_marketplace};
 use prompt_optimization::{
     fetch_prompt_optimization_models_command, optimize_prompt_command,
     test_prompt_optimization_command,
@@ -1315,9 +1314,8 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "download_update"
         | "update_install_report"
         | "install_downloaded_update" => updates::invoke(state, command, &args).await,
-        "plugin_marketplace_status" => plugin_marketplace_status().await,
+        "plugin_marketplace_status" | "repair_plugin_marketplace" => plugins::invoke(command).await,
         "codex_extensions" => extensions::invoke(state, &args).await,
-        "repair_plugin_marketplace" => repair_plugin_marketplace().await,
         "get_codey_plugin_host_info"
         | "validate_codey_plugin_config"
         | "list_codey_plugins"
