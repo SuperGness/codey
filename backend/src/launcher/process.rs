@@ -259,7 +259,7 @@ pub(super) struct SpawnedCodex {
     #[cfg(windows)]
     pub(super) startup_process: Option<WindowsStartupProcess>,
     #[cfg(unix)]
-    pub(super) process_group_id: Option<u32>,
+    pub(super) unix_processes: UnixCodexProcesses,
     pub(super) performance_status: String,
     pub(super) performance_detail: String,
     /// 已确认的主进程注入路径；目前只有 `cli`（CLI 包装器），未确认时为空。
@@ -600,12 +600,29 @@ pub(super) async fn spawn_codex(
                 spawned_environment.extend(environment.iter().cloned());
             }
         }
+        let app_executable =
+            is_app_bundle.then(|| codey_runtime_core::app_paths::build_codex_executable(app_dir));
+        let launch_marker = format!("--remote-debugging-port={debug_port}");
         let mut spawned = spawn_command(command, &spawned_environment)?;
-        let startup_result = confirm_cli_wrapper_startup(
-            wrapper.into_handshake(),
-            tokio::time::Instant::now() + crate::codex_startup_patch::STARTUP_CLI_READY_TIMEOUT,
-            Some(&mut spawned),
-        )
+        let startup_result = async {
+            confirm_cli_wrapper_startup(
+                wrapper.into_handshake(),
+                tokio::time::Instant::now() + crate::codex_startup_patch::STARTUP_CLI_READY_TIMEOUT,
+                Some(&mut spawned),
+            )
+            .await?;
+            if let Some(executable) = &app_executable {
+                let processes = crate::process_tree::unix_process_snapshot().await?;
+                anyhow::ensure!(
+                    spawned
+                        .unix_processes
+                        .capture_app(&processes, executable, &launch_marker),
+                    "未找到本次启动的 Codex 主进程：{}（调试端口 {debug_port}）",
+                    executable.display()
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        }
         .await;
 
         match startup_result {
@@ -623,20 +640,20 @@ pub(super) async fn spawn_codex(
                     serde_json::json!({
                         "platform": "macos",
                         "processId": spawned.process_id,
-                        "processGroupId": spawned.process_group_id,
+                        "processGroupId": spawned.unix_processes.process_group_id,
                     }),
                 );
-                // `.app` 经 `open` 启动时跟踪到的 PID 属于 open 进程，借助
-                // remote-debugging 端口参数定位真正的 Electron 进程树。
-                let launch_marker = format!("--remote-debugging-port={debug_port}");
-                let stop_result = terminate_unix_codex_processes(
-                    app_dir,
-                    spawned.process_id,
-                    spawned.process_group_id,
-                    Some(launch_marker.as_str()),
-                )
-                .await
-                .map(|_| ());
+                let stop_result = async {
+                    // 握手失败时应用可能已启动，此时还没有保存它的进程身份。
+                    let processes = crate::process_tree::unix_process_snapshot().await?;
+                    if let Some(executable) = &app_executable {
+                        spawned
+                            .unix_processes
+                            .capture_app(&processes, executable, &launch_marker);
+                    }
+                    spawned.unix_processes.stop_from_snapshot(processes).await
+                }
+                .await;
                 if let Err(stop_error) = &stop_result {
                     error_log::record_failure(
                         "cleanup_failed",
@@ -645,7 +662,7 @@ pub(super) async fn spawn_codex(
                         serde_json::json!({
                             "appPath": app_dir,
                             "processId": spawned.process_id,
-                            "processGroupId": spawned.process_group_id,
+                            "processGroupId": spawned.unix_processes.process_group_id,
                         }),
                     );
                     eprintln!("Codex 启动补丁失败后的进程清理失败：{stop_error:#}");
@@ -1960,11 +1977,9 @@ pub(super) async fn prepare_codex_for_launch(app_dir: &std::path::Path) -> Resul
     #[cfg(not(windows))]
     let _ = app_dir;
     #[cfg(target_os = "macos")]
-    if macos_codex_is_running(app_dir).await? {
-        terminate_unix_codex_processes(app_dir, None, None, None)
-            .await
-            .context("停止正在运行的 Codex 失败")?;
-    }
+    stop_running_macos_codex(app_dir)
+        .await
+        .context("停止正在运行的 Codex 失败")?;
     Ok(())
 }
 
@@ -1986,7 +2001,7 @@ fn spawn_command(command: Vec<String>, environment: &[(String, String)]) -> Resu
         child: Some(child),
         process_id,
         #[cfg(unix)]
-        process_group_id: process_id,
+        unix_processes: UnixCodexProcesses::for_child(process_id),
         performance_status: String::new(),
         performance_detail: String::new(),
         startup_injection_mode: String::new(),
@@ -2389,7 +2404,7 @@ mod cli_wrapper_tests {
             #[cfg(windows)]
             startup_process: None,
             #[cfg(unix)]
-            process_group_id: process_id,
+            unix_processes: UnixCodexProcesses::for_child(process_id),
             performance_status: String::new(),
             performance_detail: String::new(),
             startup_injection_mode: String::new(),

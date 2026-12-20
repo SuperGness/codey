@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 const workflow = fs.readFileSync(
@@ -15,7 +19,7 @@ const macBuildScript = fs.readFileSync(
   "utf8",
 );
 const updateSource = fs.readFileSync(
-  new URL("../backend/src/commands/updates.rs", import.meta.url),
+  new URL("../backend/resources/install-codey-update.sh", import.meta.url),
   "utf8",
 );
 const windowsInstallerScript = fs.readFileSync(
@@ -135,17 +139,75 @@ test("desktop builds generate embedded overlay assets before Cargo compiles", ()
 });
 
 test("macOS updates retain a rollback bundle until the replacement launches", () => {
+  const installer = fs.readFileSync(new URL("../backend/src/commands/updates.rs", import.meta.url), "utf8");
+  assert.match(installer, /include_str!\("\.\.\/\.\.\/resources\/install-codey-update\.sh"\)/);
+  const validated = updateSource.indexOf('test -x "$new_bundle/Contents/MacOS/codey"');
   const backup = updateSource.indexOf('/bin/mv "$app_bundle" "$backup_bundle"');
-  const install = updateSource.indexOf('/bin/mv "$tmp_dir/$app_name" "$app_bundle"');
-  const launch = updateSource.indexOf('/usr/bin/open "$app_bundle"');
+  const install = updateSource.indexOf('/bin/mv "$new_bundle" "$app_bundle"');
+  const launch = updateSource.indexOf('/usr/bin/open -n "$app_bundle"');
+  const confirmed = updateSource.indexOf("if codey_running; then", launch);
   const commit = updateSource.indexOf("replacement_committed=1");
-  assert.ok(backup >= 0 && backup < install);
-  assert.ok(install < launch && launch < commit);
+  assert.ok(validated >= 0 && validated < backup && backup < install);
+  assert.ok(install < launch && launch < confirmed && confirmed < commit);
   assert.match(
     updateSource,
-    /if \[ "\$replacement_committed" -ne 1 \][\s\S]*?\/bin\/mv "\$backup_bundle" "\$app_bundle" \|\| true/,
+    /if \[ "\$replacement_committed" -ne 1 \][\s\S]*?\/bin\/mv "\$backup_bundle" "\$app_bundle" \|\| exit 1/,
   );
-  assert.doesNotMatch(updateSource, /rm -rf "\$app_bundle"\s*\nmv "\$tmp_dir/);
+  assert.doesNotMatch(updateSource, /rm -rf "\$app_bundle"\s*\n(?:\/bin\/)?mv "\$new_bundle"/);
+});
+
+test("macOS updater confirms the installed desktop and restores the original on failure", {
+  skip: process.platform !== "darwin",
+}, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codey install "));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = path.join(root, "Codey 2.app");
+  const payload = path.join(root, "Codey.app");
+  const executable = "Contents/MacOS/codey";
+  for (const [bundle, version] of [[app, "old"], [payload, "new"]]) {
+    fs.mkdirSync(path.join(bundle, "Contents/MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(bundle, executable), version, { mode: 0o755 });
+  }
+  // 用可控的进程列表模拟系统复用了其他副本。解压、替换和回滚都运行实际脚本。
+  const mocks = `
+sleep() { :; }
+mock_open() {
+  test "$1" = -n && test "$2" = "$app_bundle" || exit 2
+  echo request >> "$requests"
+}
+mock_ps() {
+  echo "/other/Codey.app/Contents/MacOS/codey"
+  echo "$app_bundle/Contents/MacOS/codey --codey-stdio-relay"
+  if [ "$scenario" = retry ] && [ "$(wc -l < "$requests")" -ge 2 ]; then
+    echo "$app_bundle/Contents/MacOS/codey"
+  fi
+}
+`;
+  const script = mocks + updateSource.replaceAll("/usr/bin/open", "mock_open").replaceAll("/bin/ps", "mock_ps");
+  const requests = path.join(root, "requests");
+  for (const scenario of ["unconfirmed", "retry"]) {
+    const archive = path.join(root, "update.zip");
+    execFileSync("/usr/bin/ditto", ["-c", "-k", "--keepParent", payload, archive]);
+    const bytes = fs.readFileSync(archive);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    fs.writeFileSync(requests, "");
+    const result = spawnSync("/bin/sh", ["-c", script, "install-codey-update", "99999999", archive, app, String(bytes.length), digest], {
+      env: { ...process.env, scenario, requests }, encoding: "utf8", timeout: 10000,
+    });
+    assert.ifError(result.error);
+    const count = fs.readFileSync(requests, "utf8").trim().split("\n").length;
+    if (scenario === "unconfirmed") {
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /未检测到新版 Codey 桌面进程/);
+      assert.ok(count > 1);
+      assert.equal(fs.readFileSync(path.join(app, executable), "utf8"), "old");
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(count, 2);
+      assert.equal(fs.readFileSync(path.join(app, executable), "utf8"), "new");
+    }
+    assert.deepEqual(fs.readdirSync(root).filter(name => name.startsWith(".codey-update")), []);
+  }
 });
 
 test("desktop packages include FastCtx license and notice files", () => {

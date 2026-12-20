@@ -349,7 +349,7 @@ pub struct CodeyRuntime {
     #[cfg(windows)]
     tracked_process_id: Option<Arc<std::sync::atomic::AtomicU32>>,
     #[cfg(unix)]
-    process_group_id: Option<u32>,
+    unix_processes: UnixCodexProcesses,
     watchdog_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     exit_watchdog_shutdown: Mutex<Option<oneshot::Sender<()>>>,
@@ -1205,39 +1205,6 @@ async fn stop_runtime_watcher(
     }
 }
 
-async fn stop_codex_processes(
-    app_dir: &std::path::Path,
-    process_id: Option<u32>,
-    #[cfg(windows)] renderer_websocket_url: Option<&str>,
-    #[cfg(unix)] process_group_id: Option<u32>,
-) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        terminate_unix_codex_processes(app_dir, process_id, process_group_id, None)
-            .await
-            .map(|_| ())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        terminate_unix_codex_processes(app_dir, process_id, process_group_id, None)
-            .await
-            .map(|_| ())
-    }
-    #[cfg(windows)]
-    {
-        if let Some(websocket_url) = renderer_websocket_url {
-            stop_windows_codex_processes(app_dir, process_id, websocket_url).await
-        } else {
-            terminate_windows_codex_processes(app_dir, process_id).await
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (app_dir, process_id);
-        Ok(())
-    }
-}
-
 fn injection_failure_cleanup_operation() -> &'static str {
     #[cfg(windows)]
     {
@@ -1268,7 +1235,7 @@ pub(crate) struct PendingRuntimeCleanup {
     app_dir: PathBuf,
     process_id: Option<u32>,
     #[cfg(unix)]
-    process_group_id: Option<u32>,
+    unix_processes: UnixCodexProcesses,
     child: Arc<Mutex<Option<Child>>>,
     local_router_enabled: bool,
     local_router: Mutex<Option<LocalRouter>>,
@@ -1305,17 +1272,19 @@ impl PendingRuntimeCleanup {
             .map(|failure| Arc::clone(&failure.cleanup))
     }
 
+    async fn stop_processes(&self) -> Result<()> {
+        #[cfg(unix)]
+        return self.unix_processes.stop().await;
+        #[cfg(windows)]
+        return terminate_windows_codex_processes(&self.app_dir, self.process_id).await;
+        #[cfg(not(any(unix, windows)))]
+        Ok(())
+    }
+
     pub(crate) async fn stop(&self) -> Result<()> {
         let result = self
             .stop_with_cleanup(
-                stop_codex_processes(
-                    &self.app_dir,
-                    self.process_id,
-                    #[cfg(windows)]
-                    None,
-                    #[cfg(unix)]
-                    self.process_group_id,
-                ),
+                self.stop_processes(),
                 restore_runtime_config_for_router_mode(&self.home, self.local_router_enabled),
             )
             .await;
@@ -1436,22 +1405,15 @@ async fn inject_initial_renderer(
         app_dir: app_dir.to_path_buf(),
         process_id: spawned.process_id,
         #[cfg(unix)]
-        process_group_id: spawned.process_group_id,
+        unix_processes: std::mem::take(&mut spawned.unix_processes),
         child: Arc::clone(child),
         local_router_enabled: restore_context.local_router_enabled,
         local_router: Mutex::new(None),
     });
     Err(cleanup_initial_renderer_failure(
-        cleanup,
+        Arc::clone(&cleanup),
         error,
-        stop_codex_processes(
-            app_dir,
-            spawned.process_id,
-            #[cfg(windows)]
-            None,
-            #[cfg(unix)]
-            spawned.process_group_id,
-        ),
+        cleanup.stop_processes(),
         restore_runtime_config_for_router_mode(
             restore_context.home,
             restore_context.local_router_enabled,
@@ -2878,7 +2840,7 @@ impl CodeyRuntime {
                 #[cfg(windows)]
                 tracked_process_id,
                 #[cfg(unix)]
-                process_group_id: spawned.process_group_id,
+                unix_processes: spawned.unix_processes,
                 watchdog_shutdown: Mutex::new(Some(watchdog_shutdown)),
                 watchdog_task: Mutex::new(Some(watchdog_task)),
                 exit_watchdog_shutdown: Mutex::new(Some(exit_watchdog_shutdown)),
@@ -2902,14 +2864,18 @@ impl CodeyRuntime {
         #[cfg(windows)]
         let renderer_websocket_url = self.injection_websocket_url.read().await.clone();
         self.stop_with_cleanup(
-            stop_codex_processes(
+            #[cfg(unix)]
+            self.unix_processes.stop(),
+            #[cfg(windows)]
+            stop_windows_codex_processes(
                 &self.codex_app_path,
                 self.current_process_id(),
-                #[cfg(windows)]
-                Some(&renderer_websocket_url),
-                #[cfg(unix)]
-                self.process_group_id,
+                &renderer_websocket_url,
             ),
+            #[cfg(not(any(unix, windows)))]
+            async {
+                Ok(())
+            },
             restore_runtime_config_for_router_mode(
                 codex_home(),
                 self.applied_config.local_router_enabled,

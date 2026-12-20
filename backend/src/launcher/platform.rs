@@ -17,6 +17,8 @@ use super::recovery;
 use super::{SpawnedCodex, reap_child_after_cleanup};
 #[cfg(windows)]
 use crate::error_log;
+#[cfg(unix)]
+use crate::process_tree::{self, UnixProcessIdentity, UnixProcessInfo};
 
 #[cfg(windows)]
 const WINDOWS_CODEX_STOP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -830,83 +832,104 @@ pub(super) fn build_fresh_macos_open_command(
 }
 
 #[cfg(unix)]
-pub(super) fn owned_unix_codex_process_ids(
-    processes: &[crate::process_tree::UnixProcessInfo],
+#[derive(Default)]
+pub(super) struct UnixCodexProcesses {
+    // spawn_command 用 process_group(0) 为直属子进程创建独立进程组。
+    pub(super) process_group_id: Option<u32>,
+    // macOS 的 open -W 与实际应用分属两个进程组。
+    app_group_id: Option<u32>,
+    app_processes: HashMap<u32, UnixProcessIdentity>,
+}
+
+#[cfg(unix)]
+impl UnixCodexProcesses {
+    pub(super) fn for_child(process_group_id: Option<u32>) -> Self {
+        Self {
+            process_group_id,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn capture_app(
+        &mut self,
+        processes: &[UnixProcessInfo],
+        executable: &Path,
+        launch_marker: &str,
+    ) -> bool {
+        let matcher = process_tree::CanonicalPathMatcher::new(executable);
+        let Some(main) = processes.iter().find(|process| {
+            matcher.matches_command(&process.command)
+                && process_tree::command_has_argument(&process.command, launch_marker)
+        }) else {
+            return false;
+        };
+        // 主进程先退出时，稍后启动的助手可能已经由系统接管，但仍在原进程组。
+        self.app_group_id = (main.process_group_id == main.process_id).then_some(main.process_id);
+        let ids = process_tree::process_ids_with_descendants(
+            processes,
+            [main.process_id],
+            std::process::id(),
+        );
+        self.app_processes = process_tree::identities_for_process_ids(processes, &ids);
+        true
+    }
+
+    pub(super) fn owned_ids(&self, processes: &[UnixProcessInfo]) -> HashSet<u32> {
+        let mut roots = process_tree::matching_process_ids(processes, &self.app_processes);
+        // 组长仍在时必须核对身份，防止清理重试时组号已被其他应用复用。
+        let child_group = self.process_group_id.filter(|group| {
+            !processes
+                .iter()
+                .any(|p| p.process_id == *group && p.parent_process_id != std::process::id())
+        });
+        let app_group = self.app_group_id.filter(|group| {
+            roots.contains(group) || !processes.iter().any(|p| p.process_id == *group)
+        });
+        roots.extend(processes.iter().filter_map(|process| {
+            let group = Some(process.process_group_id);
+            (group == child_group || group == app_group).then_some(process.process_id)
+        }));
+        process_tree::process_ids_with_descendants(processes, roots, std::process::id())
+    }
+
+    pub(super) async fn stop(&self) -> Result<()> {
+        self.stop_from_snapshot(process_tree::unix_process_snapshot().await?)
+            .await
+    }
+
+    pub(super) async fn stop_from_snapshot(&self, processes: Vec<UnixProcessInfo>) -> Result<()> {
+        let owned = self.owned_ids(&processes);
+        terminate_unix_codex_processes(processes, owned, self.process_group_id).await
+    }
+}
+
+// 仅在启动前接管所选安装目录。运行中的实例退出时，更新器可能已经从同一路径启动新版。
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn installed_codex_process_ids(
+    processes: &[UnixProcessInfo],
     app_dir: &Path,
-    process_id: Option<u32>,
-    process_group_id: Option<u32>,
-    launch_marker: Option<&str>,
 ) -> HashSet<u32> {
-    let current_process_id = std::process::id();
-    let path_matcher = crate::process_tree::CanonicalPathMatcher::new(app_dir);
+    let matcher = process_tree::CanonicalPathMatcher::new(app_dir);
     let roots = processes.iter().filter_map(|process| {
-        let matches_root = Some(process.process_id) == process_id
-            || Some(process.process_group_id) == process_group_id
-            || path_matcher.matches_command(&process.command)
-            || launch_marker.is_some_and(|marker| {
-                crate::process_tree::command_has_argument(&process.command, marker)
-            });
-        matches_root.then_some(process.process_id)
+        matcher
+            .matches_command(&process.command)
+            .then_some(process.process_id)
     });
-    crate::process_tree::process_ids_with_descendants(processes, roots, current_process_id)
+    process_tree::process_ids_with_descendants(processes, roots, std::process::id())
 }
 
 #[cfg(unix)]
-fn owned_unix_process_group(
-    processes: &[crate::process_tree::UnixProcessInfo],
-    app_dir: &Path,
-    process_id: Option<u32>,
+async fn terminate_unix_codex_processes(
+    mut processes: Vec<UnixProcessInfo>,
+    initially_owned: HashSet<u32>,
     process_group_id: Option<u32>,
-    launch_marker: Option<&str>,
-) -> Option<u32> {
-    let process_group_id = process_group_id?;
-    let path_matcher = crate::process_tree::CanonicalPathMatcher::new(app_dir);
-    processes
-        .iter()
-        .any(|process| {
-            process.process_group_id == process_group_id
-                && (Some(process.process_id) == process_id
-                    || path_matcher.matches_command(&process.command)
-                    || launch_marker.is_some_and(|marker| {
-                        crate::process_tree::command_has_argument(&process.command, marker)
-                    }))
-        })
-        .then_some(process_group_id)
-}
-
-#[cfg(unix)]
-pub(super) async fn terminate_unix_codex_processes(
-    app_dir: &Path,
-    process_id: Option<u32>,
-    process_group_id: Option<u32>,
-    launch_marker: Option<&str>,
-) -> Result<usize> {
-    let mut known_processes = HashMap::new();
-    let mut processes = crate::process_tree::unix_process_snapshot().await?;
-    let initially_owned = owned_unix_codex_process_ids(
-        &processes,
-        app_dir,
-        process_id,
-        process_group_id,
-        launch_marker,
-    );
-    known_processes.extend(crate::process_tree::identities_for_process_ids(
-        &processes,
-        &initially_owned,
-    ));
-
-    let owned_process_group = owned_unix_process_group(
-        &processes,
-        app_dir,
-        process_id,
-        process_group_id,
-        launch_marker,
-    );
-    crate::process_tree::signal_process_group(owned_process_group, libc::SIGTERM)?;
-    crate::process_tree::signal_processes(
-        &known_processes.keys().copied().collect(),
-        libc::SIGTERM,
-    )?;
+) -> Result<()> {
+    let mut known_processes =
+        process_tree::identities_for_process_ids(&processes, &initially_owned);
+    let owned_process_group = process_group_id.filter(|group| initially_owned.contains(group));
+    process_tree::signal_process_group(owned_process_group, libc::SIGTERM)?;
+    process_tree::signal_processes(&initially_owned, libc::SIGTERM)?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let poll_delays = [
@@ -916,40 +939,33 @@ pub(super) async fn terminate_unix_codex_processes(
         Duration::from_millis(550),
         Duration::from_millis(800),
     ];
-    let mut poll_index = 0usize;
-    let remaining = loop {
-        let currently_owned = owned_unix_codex_process_ids(
+    let mut remaining = initially_owned;
+    for delay in poll_delays {
+        if remaining.is_empty() || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
+        processes = process_tree::unix_process_snapshot().await?;
+        // 后续只追踪仍能确认身份的旧进程及其新派生的子进程。
+        remaining = process_tree::matching_process_ids(&processes, &known_processes);
+        let currently_owned = process_tree::process_ids_with_descendants(
             &processes,
-            app_dir,
-            process_id,
-            process_group_id,
-            launch_marker,
+            remaining.iter().copied(),
+            std::process::id(),
         );
         let newly_discovered = currently_owned
             .into_iter()
             .filter(|process_id| !known_processes.contains_key(process_id))
             .collect::<HashSet<_>>();
         if !newly_discovered.is_empty() {
-            crate::process_tree::signal_processes(&newly_discovered, libc::SIGTERM)?;
-            known_processes.extend(crate::process_tree::identities_for_process_ids(
+            process_tree::signal_processes(&newly_discovered, libc::SIGTERM)?;
+            known_processes.extend(process_tree::identities_for_process_ids(
                 &processes,
                 &newly_discovered,
             ));
+            remaining.extend(newly_discovered);
         }
-        let remaining = crate::process_tree::matching_process_ids(&processes, &known_processes);
-        if remaining.is_empty() || tokio::time::Instant::now() >= deadline {
-            break remaining;
-        }
-        let remaining_time = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let delay = poll_delays
-            .get(poll_index)
-            .copied()
-            .unwrap_or(Duration::from_millis(800))
-            .min(remaining_time);
-        poll_index = poll_index.saturating_add(1);
-        tokio::time::sleep(delay).await;
-        processes = crate::process_tree::unix_process_snapshot().await?;
-    };
+    }
 
     if !remaining.is_empty() {
         let owned_process_group = process_group_id.filter(|process_group_id| {
@@ -958,12 +974,12 @@ pub(super) async fn terminate_unix_codex_processes(
                     && remaining.contains(&process.process_id)
             })
         });
-        crate::process_tree::signal_process_group(owned_process_group, libc::SIGKILL)?;
-        crate::process_tree::signal_processes(&remaining, libc::SIGKILL)?;
+        process_tree::signal_process_group(owned_process_group, libc::SIGKILL)?;
+        process_tree::signal_processes(&remaining, libc::SIGKILL)?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let final_snapshot = crate::process_tree::unix_process_snapshot().await?;
+        let final_snapshot = process_tree::unix_process_snapshot().await?;
         let live_process_ids =
-            crate::process_tree::matching_process_ids(&final_snapshot, &known_processes);
+            process_tree::matching_process_ids(&final_snapshot, &known_processes);
         let stubborn_processes = remaining
             .intersection(&live_process_ids)
             .copied()
@@ -972,7 +988,7 @@ pub(super) async fn terminate_unix_codex_processes(
             anyhow::bail!("强制停止 Codex 进程超时：{stubborn_processes:?}");
         }
     }
-    Ok(known_processes.len())
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -987,11 +1003,16 @@ pub(super) fn macos_main_executable_is_running(
 }
 
 #[cfg(target_os = "macos")]
-pub(super) async fn macos_codex_is_running(app_dir: &std::path::Path) -> Result<bool> {
+pub(super) async fn stop_running_macos_codex(app_dir: &Path) -> Result<bool> {
     // 启动前只检查 App 的主可执行文件，忽略 app-server 和 Chromium helper。
     let executable = codey_runtime_core::app_paths::build_codex_executable(app_dir);
-    let processes = crate::process_tree::unix_process_snapshot().await?;
-    Ok(macos_main_executable_is_running(&processes, &executable))
+    let processes = process_tree::unix_process_snapshot().await?;
+    if !macos_main_executable_is_running(&processes, &executable) {
+        return Ok(false);
+    }
+    let owned = installed_codex_process_ids(&processes, app_dir);
+    terminate_unix_codex_processes(processes, owned, None).await?;
+    Ok(true)
 }
 
 #[cfg(any(windows, test))]

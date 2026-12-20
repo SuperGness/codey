@@ -666,7 +666,7 @@ async fn subagent_catalog_fallback_keeps_live_routes_and_roles_until_restart() {
         #[cfg(windows)]
         tracked_process_id: None,
         #[cfg(unix)]
-        process_group_id: None,
+        unix_processes: UnixCodexProcesses::default(),
         watchdog_shutdown: Mutex::new(None),
         watchdog_task: Mutex::new(None),
         exit_watchdog_shutdown: Mutex::new(None),
