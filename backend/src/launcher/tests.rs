@@ -1124,9 +1124,10 @@ async fn unix_shutdown_spares_a_relaunched_app_at_the_same_path() {
     let app = temp.path().join("ChatGPT.app");
     let executable = app.join("Contents/MacOS/ChatGPT");
     std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink("/bin/sleep", &executable).unwrap();
+    // 部分 Linux 发行版的 sleep 会拒绝以 ChatGPT 为程序名启动。
+    std::os::unix::fs::symlink("/bin/sh", &executable).unwrap();
     let mut previous = Command::new(&executable)
-        .arg("0")
+        .args(["-c", "exit 0"])
         .process_group(0)
         .spawn()
         .unwrap();
@@ -1134,7 +1135,8 @@ async fn unix_shutdown_spares_a_relaunched_app_at_the_same_path() {
     assert!(previous.wait().await.unwrap().success());
 
     let mut updated = Command::new(&executable)
-        .arg("30")
+        .args(["-c", "read -r line"])
+        .stdin(std::process::Stdio::piped())
         .process_group(0)
         .kill_on_drop(true)
         .spawn()
