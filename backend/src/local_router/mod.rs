@@ -47,7 +47,7 @@ use crate::route_request_log::{
     FirstByteSource, RequestBodySummary, RequestProtocol, RouteRequestLogClearResult,
     RouteRequestLogController, RouteRequestLogGuard, RouteRequestLogProbe, RouteRequestLogQuery,
     RouteRequestLogReconfigure, RouteRequestLogStart, UpstreamTransport,
-    observe_upstream_response_model,
+    observe_upstream_response_model, usage_fields, valid_usage,
 };
 use crate::system_proxy_client::SystemProxyClient;
 

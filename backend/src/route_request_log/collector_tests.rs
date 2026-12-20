@@ -524,6 +524,43 @@ fn raw_upstream_model_outranks_the_relayed_downstream_model() {
 }
 
 #[test]
+fn invalid_final_usage_cannot_reuse_previous_counts_or_saturate_in_sqlite() {
+    for usage in [
+        serde_json::json!({"input_tokens":4,"output_tokens":-1}),
+        serde_json::json!({"input_tokens":1.5}),
+        serde_json::json!({"total_tokens":"12"}),
+        serde_json::json!({"total_tokens":u64::MAX}),
+        serde_json::json!({"input_tokens":i64::MAX,"output_tokens":1}),
+    ] {
+        let probe = RouteRequestLogProbe::detached_test_probe();
+        probe.observe_event(&serde_json::json!({"usage":{"input_tokens":1,"output_tokens":0}}));
+        probe.observe_event(
+            &serde_json::json!({"type":"response.completed","response":{"usage":usage}}),
+        );
+        assert!(!probe.token_usage_for_test().reported());
+        let (status, _, reason) = probe.projected_metadata_for_test();
+        assert_eq!(status.as_deref(), Some("succeeded"));
+        assert_eq!(reason.as_deref(), Some("invalid_token_usage"));
+    }
+}
+
+#[test]
+fn metadata_only_usage_does_not_replace_an_explicit_total() {
+    let probe = RouteRequestLogProbe::detached_test_probe();
+    probe.observe_event(
+        &serde_json::json!({"usage":{"input_tokens":8,"output_tokens":2,"total_tokens":13}}),
+    );
+    probe.observe_event(
+        &serde_json::json!({"usage":{"output_tokens_details":{"reasoning_tokens":2}}}),
+    );
+    let usage = probe.token_usage_for_test();
+    assert_eq!(usage.total_tokens, Some(13));
+    assert_eq!(usage.reasoning_output_tokens, Some(2));
+    probe.observe_event(&serde_json::json!({"usage":{"output_tokens":7}}));
+    assert_eq!(probe.token_usage_for_test().total_tokens, Some(15));
+}
+
+#[test]
 fn extracts_responses_usage_and_terminal_status() {
     let value = serde_json::json!({
         "type":"response.completed",
@@ -539,7 +576,7 @@ fn extracts_responses_usage_and_terminal_status() {
         }
     });
     let mut usage = RequestTokenUsage::default();
-    merge_usage(&mut usage, &value);
+    merge_usage(&mut usage, &value).unwrap();
     assert_eq!(usage.input_tokens, Some(10));
     assert_eq!(usage.output_tokens, Some(5));
     assert_eq!(usage.cached_input_tokens, Some(2));

@@ -42,7 +42,6 @@ pub(crate) fn anthropic_message_to_route_responses_body(
 ) -> Result<Value> {
     let input_tokens = message
         .get("usage")
-        .filter(|usage| anthropic_usage_has_token_counts(usage))
         .map(|usage| observe_anthropic_input_tokens(route, usage))
         .unwrap_or(AnthropicInputTokens::Uncached);
     convert_anthropic_message(message, fallback_model, tool_bridge, input_tokens)
@@ -167,10 +166,7 @@ fn convert_anthropic_message(
         .get("usage")
         .and_then(|usage| anthropic_usage_to_responses_usage(usage, input_tokens))
     {
-        responses
-            .as_object_mut()
-            .expect("Responses wrapper must be an object")
-            .insert("usage".to_string(), usage);
+        responses["usage"] = usage;
     }
     Ok(responses)
 }
@@ -202,8 +198,17 @@ static ANTHROPIC_INPUT_TOKENS_EVIDENCE: std::sync::LazyLock<
     Mutex<HashMap<String, AnthropicInputTokensEvidence>>,
 > = std::sync::LazyLock::new(Default::default);
 
-fn anthropic_usage_count(usage: &Value, field: &str) -> u64 {
-    usage.get(field).and_then(Value::as_u64).unwrap_or(0)
+#[derive(serde::Deserialize)]
+struct AnthropicUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+}
+
+fn anthropic_counts(usage: &Value) -> Option<AnthropicUsage> {
+    usage.as_object()?;
+    serde::Deserialize::deserialize(usage).ok()
 }
 
 fn is_official_anthropic_upstream(url: Option<&str>) -> bool {
@@ -224,6 +229,15 @@ pub(crate) fn observe_anthropic_input_tokens(
     if is_official_anthropic_upstream(route.upstream_url.as_deref().ok()) {
         return AnthropicInputTokens::Uncached;
     }
+    let Some(counts) = anthropic_counts(usage) else {
+        return AnthropicInputTokens::Uncached;
+    };
+    let input = counts.input_tokens;
+    let cache_read = counts.cache_read_input_tokens.unwrap_or(0);
+    let Some(cache_total) = cache_read.checked_add(counts.cache_creation_input_tokens.unwrap_or(0))
+    else {
+        return AnthropicInputTokens::Uncached;
+    };
     let key = format!(
         "{}\0{}",
         route.provider_id,
@@ -238,11 +252,8 @@ pub(crate) fn observe_anthropic_input_tokens(
     {
         evidence.remove(&evict_key);
     }
-    let input = anthropic_usage_count(usage, "input_tokens");
-    let cache_read = anthropic_usage_count(usage, "cache_read_input_tokens");
-    let cache_creation = anthropic_usage_count(usage, "cache_creation_input_tokens");
     let state = evidence.entry(key).or_default();
-    if cache_read.saturating_add(cache_creation) > input {
+    if cache_total > input {
         *state = AnthropicInputTokensEvidence::Uncached;
     } else {
         *state = next_anthropic_input_tokens_evidence(*state, input, cache_read);
@@ -270,60 +281,34 @@ fn next_anthropic_input_tokens_evidence(
         Uncached | IncludesCache => state,
         // 读取量达到 input_tokens 的 80% 以上：标准口径下这相当于命中率
         // 44%–50%，在持续续写的对话里很少连续出现。
-        _ if cache_read.saturating_mul(5) < input.saturating_mul(4) => state,
+        _ if u128::from(cache_read) * 5 < u128::from(input) * 4 => state,
         Unknown => Suspected(1),
         Suspected(count) if count + 1 >= ANTHROPIC_INCLUSIVE_USAGE_SAMPLES => IncludesCache,
         Suspected(count) => Suspected(count + 1),
     }
 }
 
-fn anthropic_usage_has_token_counts(usage: &Value) -> bool {
-    let Some(object) = usage.as_object() else {
-        return false;
-    };
-    [
-        "input_tokens",
-        "output_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-    ]
-    .iter()
-    .any(|field| object.get(*field).and_then(Value::as_u64).is_some())
-}
-
 pub(crate) fn anthropic_usage_to_responses_usage(
     usage: &Value,
     semantics: AnthropicInputTokens,
 ) -> Option<Value> {
-    if !anthropic_usage_has_token_counts(usage) {
-        return None;
-    }
-    let reported_input_tokens = anthropic_usage_count(usage, "input_tokens");
-    let cache_creation_tokens = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64);
-    let cached_tokens = anthropic_usage_count(usage, "cache_read_input_tokens");
-    let input_tokens = match semantics {
-        AnthropicInputTokens::Uncached => reported_input_tokens
-            .saturating_add(cache_creation_tokens.unwrap_or(0))
-            .saturating_add(cached_tokens),
-        AnthropicInputTokens::IncludesCache => reported_input_tokens,
+    let counts = anthropic_counts(usage)?;
+    let input = match semantics {
+        AnthropicInputTokens::Uncached => counts
+            .input_tokens
+            .checked_add(counts.cache_creation_input_tokens.unwrap_or(0))?
+            .checked_add(counts.cache_read_input_tokens.unwrap_or(0))?,
+        AnthropicInputTokens::IncludesCache => counts.input_tokens,
     };
-    let output_tokens = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mut input_details = json!({"cached_tokens": cached_tokens});
-    if let Some(writes) = cache_creation_tokens {
-        input_details["cache_write_tokens"] = json!(writes);
-    }
-    Some(json!({
-        "input_tokens":input_tokens,
-        "input_tokens_details":input_details,
-        "output_tokens":output_tokens,
-        "output_tokens_details":{"reasoning_tokens":0},
-        "total_tokens":input_tokens.saturating_add(output_tokens),
-    }))
+    // Anthropic 的推理用量已并入输出，沿用 Responses 桥接格式中的独立计数 0。
+    responses_usage(
+        input,
+        counts.output_tokens,
+        None,
+        counts.cache_read_input_tokens,
+        counts.cache_creation_input_tokens,
+        Some(0),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -343,7 +328,7 @@ pub(crate) struct AnthropicSseAccumulator {
     pub(crate) model: String,
     pub(crate) blocks: BTreeMap<usize, AnthropicSseBlock>,
     pub(crate) stop_reason: Option<String>,
-    pub(crate) usage: serde_json::Map<String, Value>,
+    pub(super) usage: StreamUsage,
     pub(crate) stopped: bool,
 }
 
@@ -355,7 +340,7 @@ impl AnthropicSseAccumulator {
             model: model.to_string(),
             blocks: BTreeMap::new(),
             stop_reason: None,
-            usage: serde_json::Map::new(),
+            usage: StreamUsage::default(),
             stopped: false,
         }
     }
@@ -404,13 +389,7 @@ impl AnthropicSseAccumulator {
                 {
                     self.model = model.to_string();
                 }
-                if let Some(usage) = message.get("usage").and_then(Value::as_object) {
-                    for (key, value) in usage {
-                        if !value.is_null() {
-                            self.usage.insert(key.clone(), value.clone());
-                        }
-                    }
-                }
+                self.usage.merge(message.get("usage"));
                 if let Some(content) = message.get("content").and_then(Value::as_array) {
                     for (index, block) in content.iter().enumerate() {
                         self.start_block(index, block)?;
@@ -474,13 +453,7 @@ impl AnthropicSseAccumulator {
                 {
                     self.stop_reason = Some(stop_reason.to_string());
                 }
-                if let Some(usage) = event.get("usage").and_then(Value::as_object) {
-                    for (key, value) in usage {
-                        if !value.is_null() {
-                            self.usage.insert(key.clone(), value.clone());
-                        }
-                    }
-                }
+                self.usage.merge(event.get("usage"));
             }
             "message_stop" => self.stopped = true,
             _ => anyhow::bail!("Anthropic SSE 事件 type 不受支持"),
@@ -527,12 +500,9 @@ impl AnthropicSseAccumulator {
             }
         }
         let incomplete_reason = anthropic_incomplete_reason(self.stop_reason.as_deref());
-        let raw_usage = Value::Object(self.usage);
-        let usage = anthropic_usage_has_token_counts(&raw_usage).then(|| {
-            let input_tokens = observe_anthropic_input_tokens(route, &raw_usage);
-            anthropic_usage_to_responses_usage(&raw_usage, input_tokens)
-                .expect("token count presence already checked")
-        });
+        let raw_usage = self.usage.counts;
+        let semantics = observe_anthropic_input_tokens(route, &raw_usage);
+        let usage = anthropic_usage_to_responses_usage(&raw_usage, semantics);
         Ok((self.model, usage, incomplete_reason))
     }
 
@@ -557,7 +527,7 @@ impl AnthropicSseAccumulator {
             "model":self.model,
             "content":content,
             "stop_reason":self.stop_reason,
-            "usage":Value::Object(self.usage),
+            "usage":self.usage.counts,
         }))
     }
 }
@@ -651,6 +621,7 @@ pub(crate) async fn collect_anthropic_message_sse(
 ) -> Result<Value> {
     let mut accumulator = AnthropicSseAccumulator::new(model);
     collect_sse_frames(prepared, &mut accumulator, probe).await?;
+    accumulator.usage.report_invalid(probe);
     accumulator.into_message()
 }
 
@@ -658,91 +629,6 @@ pub(crate) fn parse_anthropic_message_sse_bytes(bytes: &[u8], model: &str) -> Re
     let mut accumulator = AnthropicSseAccumulator::new(model);
     parse_sse_frames(bytes, &mut accumulator)?;
     accumulator.into_message()
-}
-
-pub(crate) async fn stream_anthropic_messages_as_responses<D>(
-    downstream: &mut D,
-    mut prepared: PreparedUpstreamResponse,
-    model: &str,
-    route: &RouteTarget,
-    tool_bridge: &ResponsesToolBridge,
-) -> Result<()>
-where
-    D: ResponsesDownstream + ?Sized,
-{
-    let mut output = ResponsesSseState::new(model, tool_bridge);
-    let retry_advice = prepared.retry_advice.clone();
-    prepared.retained.get_or_insert_with(Default::default);
-    output.start(downstream).await?;
-    let mut accumulator = AnthropicSseAccumulator::for_streaming(model);
-    let request_log_probe = downstream.request_log_probe().cloned();
-    let result: Result<()> = async {
-        let mut frames = SseFrameBuffer::new(
-            AnthropicSseAccumulator::PROTOCOL_LABEL,
-            AnthropicSseAccumulator::MAX_BUFFER_BYTES,
-        );
-        while let Some(chunk) = await_upstream(
-            downstream,
-            read_prepared_upstream_chunk(
-                &mut prepared,
-                AnthropicSseAccumulator::READ_OPERATION,
-                request_log_probe.as_ref(),
-            ),
-        )
-        .await??
-        {
-            let mut input = chunk.as_ref();
-            while let Some(frame) = frames.next_frame(&mut input)? {
-                let Some(data) = sse_frame_data(frame)? else {
-                    continue;
-                };
-                let event = sse_json_frame(&data, AnthropicSseAccumulator::PROTOCOL_LABEL, false)?;
-                accumulator.ingest(&event)?;
-                emit_anthropic_stream_event(&mut output, downstream, &event).await?;
-                if accumulator.stopped {
-                    break;
-                }
-            }
-            if accumulator.stopped {
-                break;
-            }
-        }
-        if !accumulator.stopped
-            && let Some(data) = frames.tail_data()?
-        {
-            let event = sse_json_frame(&data, AnthropicSseAccumulator::PROTOCOL_LABEL, true)?;
-            accumulator.ingest(&event)?;
-            emit_anthropic_stream_event(&mut output, downstream, &event).await?;
-        }
-        let (upstream_model, usage, incomplete_reason) =
-            accumulator.finish_streaming(route, tool_bridge)?;
-        if let Some(probe) = request_log_probe.as_ref()
-            && !upstream_model.is_empty()
-        {
-            probe.observe_upstream_response_model(&upstream_model);
-        }
-        if output.output_order.is_empty() && output.tools.is_empty() {
-            let events = output.ensure_message()?;
-            output.write_events(downstream, events).await?;
-        }
-        output.finish(downstream, usage, incomplete_reason).await
-    }
-    .await;
-    if let Err(error) = result {
-        if error.is::<DownstreamClosed>() {
-            return Err(error);
-        }
-        observe_upstream_stream_error(request_log_probe.as_ref(), &error, route);
-        let failure = streaming_response_failure(&error, route, retry_advice);
-        let _ = output
-            .fail_with_error(
-                downstream,
-                failure.normalized_event()["response"]["error"].clone(),
-            )
-            .await;
-        return Err(error);
-    }
-    Ok(())
 }
 
 pub(crate) async fn emit_anthropic_stream_event<D>(

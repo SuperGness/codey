@@ -9550,6 +9550,92 @@ async fn streaming_finish_preserves_buffered_function_call_and_continuation_hist
 }
 
 #[test]
+fn usage_adapters_never_invent_totals_for_invalid_or_partial_counts() {
+    for usage in [
+        json!({"input_tokens":"12","output_tokens":3}),
+        json!({"input_tokens":12,"output_tokens":-1}),
+        json!({"input_tokens":12}),
+        json!({"input_tokens":u64::MAX,"output_tokens":1}),
+    ] {
+        assert!(sse_chat::chat_usage_to_responses_usage(&usage).is_none());
+        assert!(
+            anthropic_usage_to_responses_usage(&usage, AnthropicInputTokens::Uncached).is_none()
+        );
+    }
+    let too_large = json!({"input_tokens":1,"cache_read_input_tokens":u64::MAX,"output_tokens":0});
+    assert!(
+        anthropic_usage_to_responses_usage(&too_large, AnthropicInputTokens::Uncached).is_none()
+    );
+    let chat = sse_chat::chat_usage_to_responses_usage(&json!({
+        "prompt_tokens":null,"input_tokens":12,"completion_tokens":3,
+        "prompt_tokens_details":{},"input_tokens_details":{"cached_tokens":0}
+    }))
+    .unwrap();
+    assert_eq!(chat["total_tokens"], 15);
+    assert_eq!(chat["input_tokens_details"]["cached_tokens"], 0);
+    assert!(
+        chat.pointer("/output_tokens_details/reasoning_tokens")
+            .is_none()
+    );
+}
+
+#[test]
+fn invalid_reported_chat_detail_cannot_turn_into_an_estimated_bill() {
+    for field in [
+        json!({"total_tokens":-1}),
+        json!({"prompt_tokens_details":{"cached_tokens":-1}}),
+        json!({"completion_tokens_details":{"reasoning_tokens":"3"}}),
+        json!({"input_tokens_details":[]}),
+    ] {
+        let mut usage = json!({"prompt_tokens":100, "completion_tokens":20});
+        usage
+            .as_object_mut()
+            .unwrap()
+            .extend(field.as_object().unwrap().clone());
+        assert!(chat_usage_to_responses_usage(&usage).is_none());
+        let mut stream = ChatSseAccumulator::new("test");
+        stream
+            .ingest(&json!({"choices":[{"delta":{"content":"ok"}}], "usage":{"prompt_tokens":1}}))
+            .unwrap();
+        stream.ingest(&json!({"choices":[],"usage":usage})).unwrap();
+        let probe = RouteRequestLogProbe::detached_test_probe();
+        stream.usage.report_invalid(Some(&probe));
+        assert_eq!(
+            probe.projected_metadata_for_test().2.as_deref(),
+            Some("invalid_token_usage")
+        );
+        let response =
+            chat_completion_to_responses_body(stream.into_chat_completion(true).unwrap(), "test")
+                .unwrap();
+        assert_eq!(response["output_text"], "ok");
+        assert!(response.get("usage").is_none());
+    }
+}
+
+#[test]
+fn fragmented_chat_usage_merges_only_reported_counts_before_conversion() {
+    let body = concat!(
+        r#"data: {"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":12,"completion_tokens":0,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":5}}}"#,
+        "\n\n",
+        r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":null,"completion_tokens":3,"prompt_tokens_details":{"cache_write_tokens":2}}}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    );
+    let chat = parse_chat_completion_sse_bytes(body.as_bytes(), "demo").unwrap();
+    let response = chat_completion_to_responses_body(chat, "demo").unwrap();
+    assert_eq!(response["usage"]["total_tokens"], 15);
+    assert_eq!(response["usage"]["input_tokens"], 12);
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cached_tokens"],
+        5
+    );
+    assert_eq!(
+        response["usage"]["input_tokens_details"]["cache_write_tokens"],
+        2
+    );
+}
+
+#[test]
 fn request_log_adapters_preserve_cache_write_usage_and_missing_values() {
     for writes in [None, Some(0_u64), Some(7)] {
         for protocol in ["chat", "anthropic"] {
@@ -10081,10 +10167,16 @@ async fn anthropic_sse_rejects_malformed_and_misdirected_tool_deltas() {
             .await
             .unwrap();
         let mut sink = BufferedTestDownstream::default();
-        let error =
-            stream_anthropic_messages_as_responses(&mut sink, prepared, "model", route, &bridge)
-                .await
-                .unwrap_err();
+        let error = stream_adapted_as_responses(
+            &mut sink,
+            prepared,
+            ProtocolBridge::ResponsesToAnthropicMessages,
+            "model",
+            route,
+            &bridge,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains(field), "{error:#}");
         assert_eq!(sink.events.last().unwrap()["type"], "response.failed");
         assert!(

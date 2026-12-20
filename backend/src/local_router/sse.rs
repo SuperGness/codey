@@ -1,5 +1,94 @@
 use super::*;
 
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct StreamUsage {
+    pub(super) counts: Value,
+    invalid: bool,
+}
+
+impl StreamUsage {
+    pub(super) fn supplied(&self) -> bool {
+        self.invalid || !self.counts.is_null()
+    }
+
+    pub(super) fn report_invalid(&self, probe: Option<&RouteRequestLogProbe>) {
+        if self.invalid
+            && let Some(probe) = probe
+        {
+            probe.mark_usage_unavailable("invalid_token_usage");
+        }
+    }
+
+    // 只合并计费字段，防止长流中每个分块的自定义属性不断累积。
+    pub(super) fn merge(&mut self, usage: Option<&Value>) {
+        let Some(part) = usage.filter(|value| !value.is_null()) else {
+            return;
+        };
+        if self.invalid {
+            return;
+        }
+        if !valid_usage(part) {
+            self.invalid = true;
+            self.counts = Value::Null;
+            return;
+        }
+        let target = &mut self.counts;
+        let changed = [
+            "input_tokens",
+            "prompt_tokens",
+            "output_tokens",
+            "completion_tokens",
+        ]
+        .iter()
+        .any(|&key| {
+            part.get(key)
+                .is_some_and(|v| !v.is_null() && target.get(key) != Some(v))
+        });
+        if changed && let Some(previous) = target.as_object_mut() {
+            previous.remove("total_tokens");
+            previous.remove("totalTokens");
+        }
+        for &key in usage_fields("usage") {
+            let Some(value) = part.get(key).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let details = usage_fields(key);
+            if details.is_empty() {
+                target[key] = value.clone();
+            }
+            for &field in details {
+                if let Some(count) = value.get(field).filter(|v| !v.is_null()) {
+                    target[key][field] = count.clone();
+                }
+            }
+        }
+    }
+}
+
+// Responses 的输入、输出和总量是一组必需字段，缺少可靠计数时不构造虚假的 0。
+pub(super) fn responses_usage(
+    input: u64,
+    output: u64,
+    total: Option<u64>,
+    cached: Option<u64>,
+    writes: Option<u64>,
+    reasoning: Option<u64>,
+) -> Option<Value> {
+    let mut usage = json!({"input_tokens": input});
+    if let Some(count) = cached {
+        usage["input_tokens_details"]["cached_tokens"] = count.into();
+    }
+    if let Some(count) = writes {
+        usage["input_tokens_details"]["cache_write_tokens"] = count.into();
+    }
+    usage["output_tokens"] = output.into();
+    if let Some(count) = reasoning {
+        usage["output_tokens_details"]["reasoning_tokens"] = count.into();
+    }
+    usage["total_tokens"] = total.or_else(|| input.checked_add(output))?.into();
+    Some(usage)
+}
+
 /// Protocol-specific accumulation of one SSE `data:` payload. The frame
 /// splitting, buffering and tail handling are shared by [`collect_sse_frames`]
 /// and [`parse_sse_frames`]; only the payload interpretation differs between
@@ -203,67 +292,49 @@ impl<'a> ResponsesSseRewriter<'a> {
         Ok(())
     }
 
-    /// Single-pass SSE framing, terminal tracking and optional rewriting.
-    /// When no buffered partial frame prefix exists and no frame in `chunk`
-    /// requires rewriting, forwards `chunk` (or its complete prefix) zero-copy.
-    pub(crate) fn push_bytes(&mut self, chunk: Bytes) -> Result<Option<Bytes>> {
-        if self.buffer.is_empty() {
-            if chunk.len() > MAX_UPSTREAM_RESPONSE_BYTES {
-                anyhow::bail!("Responses SSE 单帧超过上限");
+    // 完整帧和跨分块帧共用同一个扫描游标。首次遇到要改写的事件才复制前缀。
+    fn rewrite_frames<'b>(&mut self, input: &'b [u8]) -> Result<Cow<'b, [u8]>> {
+        let start = self.forwarded;
+        let mut copied = start;
+        let mut output = Vec::new();
+        while let Some(frame) = take_next_sse_frame(input, &mut self.cursor) {
+            let original = &input[self.forwarded..self.cursor.consumed];
+            if let Cow::Owned(bytes) = self.process_frame(frame, original)? {
+                output.extend_from_slice(&input[copied..self.forwarded]);
+                output.extend_from_slice(&bytes);
+                copied = self.cursor.consumed;
             }
-            let mut cursor = SseCursor {
-                consumed: 0,
-                scanned: 0,
-                started: self.cursor.started,
-            };
-            let mut forwarded = 0_usize;
-            let mut rewritten: Option<Vec<u8>> = None;
-            while let Some(frame) = take_next_sse_frame(&chunk, &mut cursor) {
-                let original = &chunk[forwarded..cursor.consumed];
-                let processed = self.process_frame(frame, original)?;
-                match (&mut rewritten, processed) {
-                    (None, Cow::Borrowed(_)) => {}
-                    (None, Cow::Owned(bytes)) => {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        out.extend_from_slice(&chunk[..forwarded]);
-                        out.extend_from_slice(&bytes);
-                        rewritten = Some(out);
-                    }
-                    (Some(out), Cow::Borrowed(bytes)) => out.extend_from_slice(bytes),
-                    (Some(out), Cow::Owned(bytes)) => out.extend_from_slice(&bytes),
-                }
-                forwarded = cursor.consumed;
-            }
-            self.cursor.started = cursor.started;
-            if forwarded == 0 {
-                let size = chunk.len();
-                self.budget.resize(size.max(self.buffer.capacity()))?;
-                self.buffer.extend_from_slice(&chunk);
-                self.cursor = cursor;
-                self.forwarded = 0;
-                return Ok(None);
-            }
-            if forwarded < chunk.len() {
-                let tail = &chunk[forwarded..];
-                self.budget.resize(tail.len().max(self.buffer.capacity()))?;
-                self.buffer.extend_from_slice(tail);
-                self.cursor.consumed = 0;
-                self.cursor.scanned = cursor.scanned - forwarded;
-                self.forwarded = 0;
-            } else {
-                self.cursor.consumed = 0;
-                self.cursor.scanned = 0;
-                self.forwarded = 0;
-            }
-            return Ok(Some(match rewritten {
-                Some(out) => Bytes::from(out),
-                None if forwarded == chunk.len() => chunk,
-                None => chunk.slice(..forwarded),
-            }));
+            self.forwarded = self.cursor.consumed;
         }
+        if copied == start {
+            return Ok(Cow::Borrowed(&input[start..self.forwarded]));
+        }
+        output.extend_from_slice(&input[copied..self.forwarded]);
+        Ok(Cow::Owned(output))
+    }
 
-        let output = self.push(&chunk)?;
-        Ok((!output.is_empty()).then(|| Bytes::from(output)))
+    pub(crate) fn push_bytes(&mut self, chunk: Bytes) -> Result<Option<Bytes>> {
+        if !self.buffer.is_empty() {
+            let output = self.push(&chunk)?;
+            return Ok((!output.is_empty()).then(|| Bytes::from(output)));
+        }
+        if chunk.len() > MAX_UPSTREAM_RESPONSE_BYTES {
+            anyhow::bail!("Responses SSE 单帧超过上限");
+        }
+        let output = self.rewrite_frames(&chunk)?;
+        let end = std::mem::take(&mut self.forwarded);
+        let tail = &chunk[end..];
+        if !tail.is_empty() {
+            self.budget.resize(tail.len().max(self.buffer.capacity()))?;
+            self.buffer.extend_from_slice(tail);
+        }
+        self.cursor.consumed -= end;
+        self.cursor.scanned -= end;
+        Ok(match output {
+            Cow::Owned(bytes) => Some(Bytes::from(bytes)),
+            Cow::Borrowed([]) => None,
+            Cow::Borrowed(_) => Some(chunk.slice(..end)),
+        })
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>> {
@@ -272,26 +343,15 @@ impl<'a> ResponsesSseRewriter<'a> {
             anyhow::bail!("Responses SSE 单帧超过上限");
         }
         self.budget.resize(size.max(self.buffer.capacity()))?;
-        self.buffer.extend_from_slice(chunk);
-        let mut output = Vec::new();
-        let buffer = std::mem::take(&mut self.buffer);
-        let result: Result<()> = (|| {
-            while let Some(frame) = take_next_sse_frame(&buffer, &mut self.cursor) {
-                let processed =
-                    self.process_frame(frame, &buffer[self.forwarded..self.cursor.consumed])?;
-                output.extend_from_slice(&processed);
-                self.forwarded = self.cursor.consumed;
-            }
-            Ok(())
-        })();
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.extend_from_slice(chunk);
+        let output = self.rewrite_frames(&buffer).map(Cow::into_owned);
         self.buffer = buffer;
-        result?;
         if self.forwarded > 0 {
-            let consumed = self.cursor.consumed;
             compact_sse_buffer(&mut self.buffer, &mut self.cursor);
-            self.forwarded -= consumed - self.cursor.consumed;
+            self.forwarded = self.cursor.consumed;
         }
-        Ok(output)
+        output
     }
 
     pub(crate) fn finish_tail(&mut self) -> Result<Vec<u8>> {
@@ -306,11 +366,6 @@ impl<'a> ResponsesSseRewriter<'a> {
             return Ok(original.to_vec());
         }
         Ok(self.process_frame(frame, original)?.into_owned())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn finish(&mut self) -> Vec<u8> {
-        self.finish_tail().unwrap_or_default()
     }
 
     fn process_frame<'b>(&mut self, frame: &[u8], original: &'b [u8]) -> Result<Cow<'b, [u8]>> {
@@ -388,34 +443,30 @@ impl<'a> ResponsesSseRewriter<'a> {
         if let Some(fix) = self.response_fix {
             changed |= fix.apply(&mut event);
         }
-        let Ok(text) = std::str::from_utf8(frame) else {
-            return passthrough();
-        };
+        let text = std::str::from_utf8(frame)?;
         let failure = self.normalize_failures
             && event.get("type").and_then(Value::as_str) == Some("response.failed");
         changed |= failure
-            && text.lines().any(|line| {
+            && text.split(['\r', '\n']).any(|line| {
                 line.strip_prefix("event:")
                     .is_some_and(|kind| kind.trim() != "response.failed")
             });
         if !changed {
             return passthrough();
         }
-        let Ok(json) = serde_json::to_string(&event) else {
-            return passthrough();
-        };
-        let newline: &[u8] = if original.windows(2).any(|bytes| bytes == b"\r\n") {
-            b"\r\n"
-        } else {
-            b"\n"
-        };
+        let json = serde_json::to_string(&event)?;
+        let newline: &[u8] =
+            match memchr::memchr2(b'\r', b'\n', original).map(|pos| &original[pos..]) {
+                Some([b'\r', b'\n', ..]) => b"\r\n",
+                Some([b'\r', ..]) => b"\r",
+                _ => b"\n",
+            };
         let mut output = Vec::new();
         if original.starts_with(b"\xef\xbb\xbf") {
             output.extend_from_slice(b"\xef\xbb\xbf");
         }
         let mut wrote_data = false;
-        for line in text.split_inclusive('\n') {
-            let field = line.trim_end_matches(['\r', '\n']);
+        for field in text.split(['\r', '\n']).filter(|line| !line.is_empty()) {
             if field.starts_with("data:") {
                 if !wrote_data {
                     output.extend_from_slice(b"data: ");
@@ -427,10 +478,8 @@ impl<'a> ResponsesSseRewriter<'a> {
                 output.extend_from_slice(b"event: response.failed");
                 output.extend_from_slice(newline);
             } else {
-                output.extend_from_slice(line.as_bytes());
-                if !line.ends_with('\n') {
-                    output.extend_from_slice(newline);
-                }
+                output.extend_from_slice(field.as_bytes());
+                output.extend_from_slice(newline);
             }
         }
         output.extend_from_slice(newline);
@@ -466,27 +515,33 @@ fn next_sse_frame_range(buffer: &[u8], cursor: &mut SseCursor) -> Option<std::op
             cursor.scanned = BOM.len();
         }
     }
-    // 字段行和空行可以分别使用 LF 或 CRLF。
+    // CRLF 是一个换行。分块可能落在任意一个字节上，未决后缀留给下一块。
     let mut index = cursor.scanned;
-    while index < buffer.len() {
-        let Some(relative) = memchr::memchr(b'\n', &buffer[index..]) else {
-            break;
+    while let Some(offset) = memchr::memchr2(b'\r', b'\n', &buffer[index..]) {
+        let end = index + offset;
+        let first = if buffer[end..].starts_with(b"\r\n") {
+            2
+        } else {
+            1
         };
-        let newline = index + relative;
-        let next = match &buffer[newline + 1..] {
-            [b'\n', ..] => newline + 2,
-            [b'\r', b'\n', ..] => newline + 3,
-            // 只有末尾的 LF 或 LF CR 可能和下一块组成分隔符。
-            [] | [b'\r'] => {
-                cursor.scanned = newline;
+        let empty = end + first;
+        let next = match &buffer[empty..] {
+            [b'\n', ..] => empty + 1,
+            [b'\r', b'\n', ..] => empty + 2,
+            [b'\r'] if first == 2 || buffer[end] == b'\n' => {
+                cursor.scanned = end;
+                return None;
+            }
+            [b'\r', ..] => empty + 1,
+            [] => {
+                cursor.scanned = end;
                 return None;
             }
             _ => {
-                index = newline + 1;
+                index = empty;
                 continue;
             }
         };
-        let end = newline - usize::from(newline > cursor.consumed && buffer[newline - 1] == b'\r');
         let frame = cursor.consumed..end;
         cursor.consumed = next;
         cursor.scanned = next;
@@ -593,15 +648,13 @@ pub(crate) fn compact_sse_buffer(buffer: &mut Vec<u8>, cursor: &mut SseCursor) {
 pub(crate) fn sse_frame_data(frame: &[u8]) -> Result<Option<Cow<'_, str>>> {
     let frame = std::str::from_utf8(frame).context("上游 SSE 不是 UTF-8")?;
     if let Some(data) = frame.strip_prefix("data:")
-        && memchr::memchr(b'\n', data.as_bytes()).is_none()
+        && memchr::memchr2(b'\r', b'\n', data.as_bytes()).is_none()
     {
-        return Ok(Some(Cow::Borrowed(
-            data.trim_end_matches('\r').trim_start(),
-        )));
+        return Ok(Some(Cow::Borrowed(data.trim_start())));
     }
     let mut data = frame
-        .lines()
-        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("data:"))
+        .split(['\r', '\n'])
+        .filter_map(|line| line.strip_prefix("data:"))
         .map(str::trim_start);
     let Some(first) = data.next() else {
         return Ok(None);
@@ -706,7 +759,7 @@ mod tests {
         for chunk in input.chunks(chunk_size) {
             output.extend(rewriter.push(chunk).unwrap());
         }
-        output.extend(rewriter.finish());
+        output.extend(rewriter.finish_tail().unwrap());
         output
     }
 
@@ -870,7 +923,9 @@ mod tests {
 
     #[test]
     fn sse_mixed_line_endings_preserve_tool_arguments_and_terminal_across_splits() {
-        for sep in ["\n\r\n", "\r\n\n", "\n\n", "\r\n\r\n"] {
+        for sep in [
+            "\n\r\n", "\r\n\n", "\n\n", "\r\n\r\n", "\r\r", "\r\r\n", "\n\r", "\r\n\r",
+        ] {
             let input = format!(
                 "data: {{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"中文\"}}{sep}data: {{\"type\":\"response.completed\"}}{sep}"
             );
@@ -882,6 +937,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cr_delimited_events_survive_byte_splits_and_failure_rewrites() {
+        let chat =
+            "data: {\rdata: \"choices\":[{\"delta\":{\"content\":\"中文\"}}]}\r\rdata: [DONE]\r\r";
+        let result = parse_chat_completion_sse_bytes(chat.as_bytes(), "demo").unwrap();
+        assert_eq!(result["choices"][0]["message"]["content"], "中文");
+        let body = b"event: error\rid: 4\rdata: {\"type\":\"error\",\"status\":429,\"error\":{\"code\":\"rate_limit_exceeded\"}}\r\r";
+        let bytes = rewrite_validated_chunks(body, 1, true).unwrap();
+        assert!(bytes.starts_with(b"event: response.failed\rid: 4\rdata: "));
+        assert_eq!(rewritten_event(&bytes)["type"], "response.failed");
     }
 
     #[test]

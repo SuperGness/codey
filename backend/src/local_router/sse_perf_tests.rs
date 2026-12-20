@@ -24,7 +24,7 @@ fn sse_rewrite_microbenchmark() {
             }
             elapsed_us.push(start.elapsed().as_secs_f64() * 1_000_000.0);
             assert_eq!(bytes, input.len() * iterations);
-            assert!(rewriter.finish().is_empty());
+            assert!(rewriter.finish_tail().unwrap().is_empty());
         }
         elapsed_us.sort_by(f64::total_cmp);
         println!(

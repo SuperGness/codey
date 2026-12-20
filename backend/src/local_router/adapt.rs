@@ -57,33 +57,24 @@ where
         }
     };
     if stream_requested && prepared.is_sse {
-        return if anthropic {
-            stream_anthropic_messages_as_responses(downstream, prepared, model, route, tool_bridge)
-                .await
-        } else {
-            stream_chat_completions_as_responses(downstream, prepared, model, route, tool_bridge)
-                .await
-        };
+        return stream_adapted_as_responses(
+            downstream,
+            prepared,
+            bridge,
+            model,
+            route,
+            tool_bridge,
+        )
+        .await;
     }
-    let collected = if anthropic {
-        await_upstream(
-            downstream,
-            read_anthropic_messages_as_responses(
-                &mut prepared,
-                model,
-                route,
-                tool_bridge,
-                probe.as_ref(),
-            ),
-        )
-        .await?
-    } else {
-        await_upstream(
-            downstream,
-            read_chat_completions_as_responses(&mut prepared, model, tool_bridge, probe.as_ref()),
-        )
-        .await?
-    };
+    let collected = await_upstream(
+        downstream,
+        read_adapted_message(&mut prepared, bridge, model, probe.as_ref()),
+    )
+    .await?
+    .and_then(|raw| {
+        convert_adapted_message(raw, bridge, model, route, tool_bridge, probe.as_ref())
+    });
     let mut responses = match collected {
         Ok(responses) => responses,
         Err(error) => {
@@ -135,36 +126,6 @@ where
     Ok(())
 }
 
-pub(crate) async fn read_chat_completions_as_responses(
-    prepared: &mut PreparedUpstreamResponse,
-    model: &str,
-    tool_bridge: &ResponsesToolBridge,
-    probe: Option<&RouteRequestLogProbe>,
-) -> Result<Value> {
-    let chat = if prepared.is_sse {
-        collect_chat_completion_sse(prepared, model, probe).await?
-    } else {
-        let body = read_bounded_prepared_upstream_body(
-            prepared,
-            MAX_UPSTREAM_RESPONSE_BYTES,
-            "读取 Chat Completions 上游响应失败",
-            probe,
-        )
-        .await?;
-        match serde_json::from_slice::<Value>(&body) {
-            Ok(chat) => chat,
-            Err(json_error) if body.starts_with(b"data:") || body.windows(6).any(|w| w == b"\ndata:") => {
-                parse_chat_completion_sse_bytes(&body, model).with_context(|| {
-                    format!("Chat Completions 上游响应既不是有效 JSON，也无法作为 SSE 解析：{json_error}")
-                })?
-            }
-            Err(error) => return Err(error).context("Chat Completions 上游响应不是有效 JSON"),
-        }
-    };
-    observe_upstream_response_model(probe, &chat);
-    chat_completion_to_responses_body_with_tool_bridge(chat, model, tool_bridge)
-}
-
 /// Reads a bounded error body inside one fixed deadline. Success bodies use the
 /// same total budget, so an error stream that dribbles a few bytes before every
 /// idle timeout must not hold the connection, the request log and any session
@@ -196,42 +157,195 @@ pub(crate) async fn read_bounded_upstream_error_body(
         .map_err(|_| anyhow::Error::new(UpstreamResponseDeadline))?
 }
 
-pub(crate) async fn read_anthropic_messages_as_responses(
+/// 非流式下游与摘要请求共用上游解码。少数中继把 SSE 标成普通 JSON。
+pub(crate) async fn read_adapted_message(
     prepared: &mut PreparedUpstreamResponse,
+    bridge: ProtocolBridge,
+    model: &str,
+    probe: Option<&RouteRequestLogProbe>,
+) -> Result<Value> {
+    let anthropic = bridge == ProtocolBridge::ResponsesToAnthropicMessages;
+    if prepared.is_sse {
+        return if anthropic {
+            collect_anthropic_message_sse(prepared, model, probe).await
+        } else {
+            collect_chat_completion_sse(prepared, model, probe).await
+        };
+    }
+    let bytes = read_bounded_prepared_upstream_body(
+        prepared,
+        MAX_UPSTREAM_RESPONSE_BYTES,
+        "读取上游响应失败",
+        probe,
+    )
+    .await?;
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(value),
+        Err(error)
+            if bytes
+                .split(|b| matches!(b, b'\r' | b'\n'))
+                .any(|line| line.starts_with(b"data:") || line.starts_with(b"event:")) =>
+        {
+            if anthropic {
+                parse_anthropic_message_sse_bytes(&bytes, model)
+            } else {
+                parse_chat_completion_sse_bytes(&bytes, model)
+            }
+            .with_context(|| format!("{} 响应解析失败，JSON 错误为 {error}", bridge.label()))
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("{} 上游响应不是有效 JSON", bridge.label()))
+        }
+    }
+}
+
+pub(crate) fn convert_adapted_message(
+    raw: Value,
+    bridge: ProtocolBridge,
     model: &str,
     route: &RouteTarget,
     tool_bridge: &ResponsesToolBridge,
     probe: Option<&RouteRequestLogProbe>,
 ) -> Result<Value> {
-    let message = if prepared.is_sse {
-        collect_anthropic_message_sse(prepared, model, probe).await?
-    } else {
-        let body = read_bounded_prepared_upstream_body(
-            prepared,
-            MAX_UPSTREAM_RESPONSE_BYTES,
-            "读取 Anthropic Messages 上游响应失败",
-            probe,
-        )
-        .await?;
-        match serde_json::from_slice::<Value>(&body) {
-            Ok(message) => message,
-            Err(json_error)
-                if body.starts_with(b"event:")
-                    || body.starts_with(b"data:")
-                    || body.windows(7).any(|window| window == b"\nevent:")
-                    || body.windows(6).any(|window| window == b"\ndata:") =>
-            {
-                parse_anthropic_message_sse_bytes(&body, model).with_context(|| {
-                    format!(
-                        "Anthropic Messages 上游响应既不是有效 JSON，也无法作为 SSE 解析：{json_error}"
-                    )
-                })?
-            }
-            Err(error) => {
-                return Err(error).context("Anthropic Messages 上游响应不是有效 JSON");
+    observe_upstream_response_model(probe, &raw);
+    let supplied = has_usage(&raw["usage"]);
+    let response = match bridge {
+        ProtocolBridge::ResponsesToChatCompletions => {
+            chat_completion_to_responses_body_with_tool_bridge(raw, model, tool_bridge)?
+        }
+        ProtocolBridge::ResponsesToAnthropicMessages => {
+            anthropic_message_to_route_responses_body(&raw, model, tool_bridge, route)?
+        }
+        ProtocolBridge::NativeResponses => unreachable!("原生响应无需协议转换"),
+    };
+    if supplied
+        && response.get("usage").is_none()
+        && let Some(probe) = probe
+    {
+        probe.mark_usage_unavailable("invalid_token_usage");
+    }
+    Ok(response)
+}
+
+fn has_usage(value: &Value) -> bool {
+    !value.is_null() && !value.as_object().is_some_and(|obj| obj.is_empty())
+}
+
+enum AdaptedStream {
+    Chat(ChatSseAccumulator),
+    Anthropic(AnthropicSseAccumulator),
+}
+
+/// 两种协议共用分帧、断流处理、结束事件和日志提交，各自处理增量事件。
+pub(crate) async fn stream_adapted_as_responses<D: ResponsesDownstream + ?Sized>(
+    downstream: &mut D,
+    mut prepared: PreparedUpstreamResponse,
+    bridge: ProtocolBridge,
+    model: &str,
+    route: &RouteTarget,
+    tool_bridge: &ResponsesToolBridge,
+) -> Result<()> {
+    use AdaptedStream::*;
+    let (mut source, protocol, operation) = match bridge {
+        ProtocolBridge::ResponsesToChatCompletions => (
+            Chat(ChatSseAccumulator::for_streaming(model)),
+            ChatSseAccumulator::PROTOCOL_LABEL,
+            ChatSseAccumulator::READ_OPERATION,
+        ),
+        ProtocolBridge::ResponsesToAnthropicMessages => (
+            Anthropic(AnthropicSseAccumulator::for_streaming(model)),
+            AnthropicSseAccumulator::PROTOCOL_LABEL,
+            AnthropicSseAccumulator::READ_OPERATION,
+        ),
+        ProtocolBridge::NativeResponses => unreachable!("原生响应无需协议转换"),
+    };
+    let mut output = ResponsesSseState::new(model, tool_bridge);
+    let retry_advice = prepared.retry_advice.take();
+    prepared.retained.get_or_insert_with(Default::default);
+    output.start(downstream).await?;
+    let probe = downstream.request_log_probe().cloned();
+    let result: Result<()> = async {
+        let mut frames = SseFrameBuffer::new(protocol, MAX_UPSTREAM_SSE_BUFFER_BYTES);
+        'reading: loop {
+            let chunk = await_upstream(
+                downstream,
+                read_prepared_upstream_chunk(&mut prepared, operation, probe.as_ref()),
+            )
+            .await??;
+            let mut input = chunk.as_deref().unwrap_or_default();
+            let trailing = chunk.is_none();
+            loop {
+                let data = if trailing {
+                    frames.tail_data()?
+                } else {
+                    let Some(frame) = frames.next_frame(&mut input)? else {
+                        break;
+                    };
+                    sse_frame_data(frame)?
+                };
+                if let Some(data) = data {
+                    match &mut source {
+                        Chat(acc) => {
+                            if data.trim() == "[DONE]" {
+                                acc.done = true;
+                                break 'reading;
+                            }
+                            let event = sse_json_frame(&data, protocol, trailing)?;
+                            emit_chat_stream_event(acc, &mut output, downstream, &event).await?;
+                        }
+                        Anthropic(acc) => {
+                            let event = sse_json_frame(&data, protocol, trailing)?;
+                            acc.ingest(&event)?;
+                            emit_anthropic_stream_event(&mut output, downstream, &event).await?;
+                            if acc.stopped {
+                                break 'reading;
+                            }
+                        }
+                    }
+                }
+                if trailing {
+                    break 'reading;
+                }
             }
         }
-    };
-    observe_upstream_response_model(probe, &message);
-    anthropic_message_to_route_responses_body(&message, model, tool_bridge, route)
+        let supplied = match &source {
+            Chat(acc) => acc.usage.supplied(),
+            Anthropic(acc) => acc.usage.supplied(),
+        };
+        let (upstream_model, usage, incomplete_reason) = match source {
+            Chat(acc) => {
+                let done = acc.done;
+                acc.finish_streaming(done, tool_bridge)?
+            }
+            Anthropic(acc) => acc.finish_streaming(route, tool_bridge)?,
+        };
+        if let Some(probe) = &probe {
+            if !upstream_model.is_empty() {
+                probe.observe_upstream_response_model(&upstream_model);
+            }
+            if supplied && usage.is_none() {
+                probe.mark_usage_unavailable("invalid_token_usage");
+            }
+        }
+        if output.output_order.is_empty() && output.tools.is_empty() {
+            let events = output.ensure_message()?;
+            output.write_events(downstream, events).await?;
+        }
+        output.finish(downstream, usage, incomplete_reason).await
+    }
+    .await;
+    if let Err(error) = &result
+        && !error.is::<DownstreamClosed>()
+    {
+        observe_upstream_stream_error(probe.as_ref(), error, route);
+        let failure = streaming_response_failure(error, route, retry_advice);
+        // 已有上游错误时，发送失败事件本身也可能遇到下游断开，保留最初的错误。
+        let _ = output
+            .fail_with_error(
+                downstream,
+                failure.normalized_event()["response"]["error"].clone(),
+            )
+            .await;
+    }
+    result
 }

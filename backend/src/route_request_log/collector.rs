@@ -485,12 +485,6 @@ impl RouteRequestLogProbe {
         });
     }
 
-    pub(crate) fn observe_service_tier(&self, tier: &str) {
-        self.shield(|| {
-            lock_unpoisoned(&self.shared.entry).service_tier = Some(bounded_string(tier));
-        });
-    }
-
     /// 记录原始上游响应里返回的实际使用模型。上游通常在每个事件里重复
     /// 返回同一个值，只保留最先出现的非空值。
     pub(crate) fn observe_upstream_response_model(&self, model: &str) {
@@ -849,10 +843,6 @@ impl RouteRequestLogProbe {
         self.shield(|| {
             let mut entry = lock_unpoisoned(&self.shared.entry);
             entry.status_code = Some(status_code);
-            merge_usage(&mut entry.token_usage, value);
-            if entry.token_usage.reported() {
-                entry.usage_unavailable_reason = None;
-            }
             observe_terminal_value(&mut entry, value);
             if entry.status.is_none() {
                 entry.status = Some(if status_code < 400 {
@@ -906,6 +896,10 @@ impl RouteRequestLogProbe {
                 self.observe_live_output(quarters, reported_output, observed_at);
             }
             if usage.is_none()
+                && event.get("status").is_none()
+                && event.get("error").is_none()
+                && event.pointer("/response/status").is_none()
+                && event.pointer("/response/error").is_none()
                 && response_service_tier(event).is_none()
                 && upstream_response_model(event).is_none()
                 && !matches!(
@@ -918,10 +912,6 @@ impl RouteRequestLogProbe {
                 return;
             }
             let mut entry = lock_unpoisoned(&self.shared.entry);
-            merge_usage(&mut entry.token_usage, event);
-            if entry.token_usage.reported() {
-                entry.usage_unavailable_reason = None;
-            }
             observe_terminal_value(&mut entry, event);
         });
     }
@@ -975,22 +965,11 @@ impl RouteRequestLogProbe {
         );
     }
 
-    /// Applies the small terminal metadata projection produced by the raw
-    /// HTTP/SSE observer without materializing the full upstream response.
-    pub(crate) fn observe_terminal_projection(
-        &self,
-        event_type: Option<&str>,
-        response_status: Option<&str>,
-        error_code: Option<&str>,
-    ) {
+    pub(crate) fn discard_projected_usage(&self, reason: &str) {
         self.shield(|| {
             let mut entry = lock_unpoisoned(&self.shared.entry);
-            apply_terminal_status(&mut entry, event_type.or(response_status));
-            if entry.error_code.is_none() {
-                entry.error_code = error_code
-                    .map(bounded_string)
-                    .filter(|error_code| !error_code.is_empty());
-            }
+            entry.token_usage = RequestTokenUsage::default();
+            entry.usage_unavailable_reason = Some(bounded_string(reason));
         });
     }
 
@@ -1565,6 +1544,12 @@ pub(crate) fn observe_upstream_response_model(probe: Option<&RouteRequestLogProb
 }
 
 fn observe_terminal_value(entry: &mut PendingEntry, value: &Value) {
+    if let Err(reason) = merge_usage(&mut entry.token_usage, value) {
+        entry.token_usage = RequestTokenUsage::default();
+        entry.usage_unavailable_reason = Some(reason.to_owned());
+    } else if entry.token_usage.reported() {
+        entry.usage_unavailable_reason = None;
+    }
     if let Some(tier) = response_service_tier(value) {
         entry.service_tier = Some(bounded_string(tier));
     }
@@ -1581,7 +1566,15 @@ fn observe_terminal_value(entry: &mut PendingEntry, value: &Value) {
         .pointer("/response/status")
         .or_else(|| value.get("status"))
         .and_then(Value::as_str);
-    apply_terminal_status(entry, event_type.or(response_status));
+    apply_terminal_status(
+        entry,
+        match event_type {
+            Some("response.completed" | "response.failed" | "response.incomplete" | "error") => {
+                event_type
+            }
+            _ => response_status.or(event_type),
+        },
+    );
     if entry.error_code.is_none() {
         entry.error_code = first_string(
             value,
@@ -1664,54 +1657,69 @@ fn apply_terminal_status(entry: &mut PendingEntry, terminal: Option<&str>) {
     }
 }
 
-fn merge_usage(target: &mut RequestTokenUsage, value: &Value) {
-    let Some(usage) = usage_value(value) else {
-        return;
+fn merge_usage(target: &mut RequestTokenUsage, value: &Value) -> Result<(), &'static str> {
+    let Some(usage) = usage_value(value).filter(|v| !v.is_null()) else {
+        return Ok(());
     };
-    target.input_tokens = first_u64(usage, &["/input_tokens", "/prompt_tokens", "/inputTokens"])
-        .or(target.input_tokens);
-    target.output_tokens = first_u64(
-        usage,
-        &["/output_tokens", "/completion_tokens", "/outputTokens"],
-    )
-    .or(target.output_tokens);
-    target.cached_input_tokens = first_u64(
-        usage,
-        &[
-            "/input_tokens_details/cached_tokens",
-            "/prompt_tokens_details/cached_tokens",
-            "/cache_read_input_tokens",
-            "/cache_read_tokens",
-            "/cached_input_tokens",
-        ],
-    )
+    if !super::valid_usage(usage) {
+        return Err("invalid_token_usage");
+    }
+    // 写入 SQLite 前校验外部计数，避免截断成 i64::MAX 或沿用旧帧的数值。
+    let count = |pointers: &[&str]| {
+        pointers
+            .iter()
+            .filter_map(|path| usage.pointer(path))
+            .find(|v| !v.is_null())
+            .map(|v| {
+                v.as_i64()
+                    .filter(|n| *n >= 0)
+                    .map(|n| n as u64)
+                    .ok_or("invalid_token_usage")
+            })
+            .transpose()
+    };
+    let previous = (target.input_tokens, target.output_tokens);
+    target.input_tokens =
+        count(&["/input_tokens", "/prompt_tokens", "/inputTokens"])?.or(target.input_tokens);
+    target.output_tokens =
+        count(&["/output_tokens", "/completion_tokens", "/outputTokens"])?.or(target.output_tokens);
+    target.cached_input_tokens = count(&[
+        "/input_tokens_details/cached_tokens",
+        "/prompt_tokens_details/cached_tokens",
+        "/cache_read_input_tokens",
+        "/cache_read_tokens",
+        "/cached_input_tokens",
+    ])?
     .or(target.cached_input_tokens);
-    target.cache_creation_input_tokens = first_u64(
-        usage,
-        &[
-            "/input_tokens_details/cache_write_tokens",
-            "/prompt_tokens_details/cache_write_tokens",
-            "/cache_creation_input_tokens",
-            "/cache_creation_tokens",
-            "/cache_write_input_tokens",
-        ],
-    )
+    target.cache_creation_input_tokens = count(&[
+        "/input_tokens_details/cache_write_tokens",
+        "/prompt_tokens_details/cache_write_tokens",
+        "/cache_creation_input_tokens",
+        "/cache_creation_tokens",
+        "/cache_write_input_tokens",
+    ])?
     .or(target.cache_creation_input_tokens);
-    target.reasoning_output_tokens = first_u64(
-        usage,
-        &[
-            "/output_tokens_details/reasoning_tokens",
-            "/completion_tokens_details/reasoning_tokens",
-            "/reasoning_tokens",
-        ],
-    )
+    target.reasoning_output_tokens = count(&[
+        "/output_tokens_details/reasoning_tokens",
+        "/completion_tokens_details/reasoning_tokens",
+        "/reasoning_tokens",
+    ])?
     .or(target.reasoning_output_tokens);
-    target.total_tokens = first_u64(usage, &["/total_tokens", "/totalTokens"])
-        .or_else(|| match (target.input_tokens, target.output_tokens) {
-            (Some(input), Some(output)) => Some(input.saturating_add(output)),
+    if let Some(total) = count(&["/total_tokens", "/totalTokens"])? {
+        target.total_tokens = Some(total);
+    } else if previous != (target.input_tokens, target.output_tokens) {
+        target.total_tokens = match (target.input_tokens, target.output_tokens) {
+            (Some(input), Some(output)) => {
+                let total = input + output;
+                if total > i64::MAX as u64 {
+                    return Err("invalid_token_usage");
+                }
+                Some(total)
+            }
             _ => None,
-        })
-        .or(target.total_tokens);
+        };
+    }
+    Ok(())
 }
 
 fn usage_value(value: &Value) -> Option<&Value> {
@@ -1724,12 +1732,6 @@ fn usage_value(value: &Value) -> Option<&Value> {
                 .get("message")
                 .and_then(|message| message.get("usage"))
         })
-}
-
-fn first_u64(value: &Value, pointers: &[&str]) -> Option<u64> {
-    pointers
-        .iter()
-        .find_map(|pointer| value.pointer(pointer).and_then(Value::as_u64))
 }
 
 fn first_string<'a>(value: &'a Value, pointers: &[&str]) -> Option<&'a str> {

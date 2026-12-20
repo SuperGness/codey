@@ -219,84 +219,44 @@ pub(crate) fn append_legacy_chat_function_call_to_responses_output(
     Ok(())
 }
 
-fn chat_usage_has_token_counts(usage: &Value) -> bool {
-    let Some(object) = usage.as_object() else {
-        return false;
-    };
-    [
-        "prompt_tokens",
-        "input_tokens",
-        "completion_tokens",
-        "output_tokens",
-        "total_tokens",
-        "cache_creation_input_tokens",
-        "cache_creation_tokens",
-        "cache_write_input_tokens",
-    ]
-    .iter()
-    .any(|field| object.get(*field).and_then(Value::as_u64).is_some())
-        || [
-            "/prompt_tokens_details/cached_tokens",
-            "/input_tokens_details/cached_tokens",
-            "/completion_tokens_details/reasoning_tokens",
-            "/output_tokens_details/reasoning_tokens",
-            "/input_tokens_details/cache_write_tokens",
-            "/prompt_tokens_details/cache_write_tokens",
-        ]
-        .iter()
-        .any(|path| usage.pointer(path).and_then(Value::as_u64).is_some())
-}
-
 pub(crate) fn chat_usage_to_responses_usage(usage: &Value) -> Option<Value> {
-    if !chat_usage_has_token_counts(usage) {
+    if !valid_usage(usage) {
         return None;
     }
-    let input_tokens = usage
-        .get("prompt_tokens")
-        .or_else(|| usage.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage
-        .get("completion_tokens")
-        .or_else(|| usage.get("output_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total_tokens = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(input_tokens.saturating_add(output_tokens));
-    let cached_tokens = usage
-        .get("prompt_tokens_details")
-        .or_else(|| usage.get("input_tokens_details"))
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let reasoning_tokens = usage
-        .get("completion_tokens_details")
-        .or_else(|| usage.get("output_tokens_details"))
-        .and_then(|details| details.get("reasoning_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mut input_details = json!({"cached_tokens": cached_tokens});
-    if let Some(writes) = [
+    let count = |pointers: &[&str]| {
+        pointers
+            .iter()
+            .find_map(|path| usage.pointer(path).and_then(Value::as_u64))
+    };
+    let input = count(&["/prompt_tokens", "/input_tokens"])?;
+    let output = count(&["/completion_tokens", "/output_tokens"])?;
+    let cached = count(&[
+        "/prompt_tokens_details/cached_tokens",
+        "/input_tokens_details/cached_tokens",
+        "/cache_read_input_tokens",
+        "/cache_read_tokens",
+        "/cached_input_tokens",
+    ]);
+    let reasoning = count(&[
+        "/completion_tokens_details/reasoning_tokens",
+        "/output_tokens_details/reasoning_tokens",
+        "/reasoning_tokens",
+    ]);
+    let writes = count(&[
         "/input_tokens_details/cache_write_tokens",
         "/prompt_tokens_details/cache_write_tokens",
         "/cache_creation_input_tokens",
         "/cache_creation_tokens",
         "/cache_write_input_tokens",
-    ]
-    .iter()
-    .find_map(|path| usage.pointer(path).and_then(Value::as_u64))
-    {
-        input_details["cache_write_tokens"] = json!(writes);
-    }
-    Some(json!({
-        "input_tokens": input_tokens,
-        "input_tokens_details": input_details,
-        "output_tokens": output_tokens,
-        "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
-        "total_tokens": total_tokens,
-    }))
+    ]);
+    responses_usage(
+        input,
+        output,
+        count(&["/total_tokens"]),
+        cached,
+        writes,
+        reasoning,
+    )
 }
 
 #[derive(Debug, Default)]
@@ -319,7 +279,7 @@ pub(crate) struct ChatSseAccumulator {
     pub(crate) saw_output: bool,
     pub(crate) tool_calls: BTreeMap<usize, ChatSseToolCall>,
     pub(crate) finish_reason: Option<String>,
-    pub(crate) usage: Option<Value>,
+    pub(super) usage: StreamUsage,
     /// Set once the upstream emitted the `[DONE]` sentinel.
     pub(crate) done: bool,
 }
@@ -338,7 +298,7 @@ impl ChatSseAccumulator {
             saw_output: false,
             tool_calls: BTreeMap::new(),
             finish_reason: None,
-            usage: None,
+            usage: StreamUsage::default(),
             done: false,
         }
     }
@@ -369,12 +329,7 @@ impl ChatSseAccumulator {
         {
             self.model = model.to_string();
         }
-        if let Some(usage) = chunk
-            .get("usage")
-            .filter(|usage| chat_usage_has_token_counts(usage))
-        {
-            self.usage = Some(usage.clone());
-        }
+        self.usage.merge(chunk.get("usage"));
         let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
             return Ok(());
         };
@@ -556,7 +511,7 @@ impl ChatSseAccumulator {
             Some("content_filter") => Some("content_filter"),
             _ => None,
         };
-        let usage = self.usage.as_ref().and_then(chat_usage_to_responses_usage);
+        let usage = chat_usage_to_responses_usage(&self.usage.counts);
         Ok((self.model, usage, incomplete_reason))
     }
 
@@ -609,10 +564,8 @@ impl ChatSseAccumulator {
                 "finish_reason": self.finish_reason,
             }],
         });
-        if let Some(usage) = self.usage {
-            chat.as_object_mut()
-                .expect("Chat completion wrapper must be an object")
-                .insert("usage".to_string(), usage);
+        if !self.usage.counts.is_null() {
+            chat["usage"] = self.usage.counts;
         }
         Ok(chat)
     }
@@ -625,94 +578,9 @@ pub(crate) async fn collect_chat_completion_sse(
 ) -> Result<Value> {
     let mut accumulator = ChatSseAccumulator::new(model);
     collect_sse_frames(prepared, &mut accumulator, probe).await?;
+    accumulator.usage.report_invalid(probe);
     let done = accumulator.done;
     accumulator.into_chat_completion(done)
-}
-
-pub(crate) async fn stream_chat_completions_as_responses<D>(
-    downstream: &mut D,
-    mut prepared: PreparedUpstreamResponse,
-    model: &str,
-    route: &RouteTarget,
-    tool_bridge: &ResponsesToolBridge,
-) -> Result<()>
-where
-    D: ResponsesDownstream + ?Sized,
-{
-    let mut output = ResponsesSseState::new(model, tool_bridge);
-    let retry_advice = prepared.retry_advice.clone();
-    prepared.retained.get_or_insert_with(Default::default);
-    output.start(downstream).await?;
-    let mut accumulator = ChatSseAccumulator::for_streaming(model);
-    let request_log_probe = downstream.request_log_probe().cloned();
-    let result: Result<()> = async {
-        let mut frames = SseFrameBuffer::new(
-            ChatSseAccumulator::PROTOCOL_LABEL,
-            ChatSseAccumulator::MAX_BUFFER_BYTES,
-        );
-        let mut done = false;
-        while let Some(chunk) = await_upstream(
-            downstream,
-            read_prepared_upstream_chunk(
-                &mut prepared,
-                ChatSseAccumulator::READ_OPERATION,
-                request_log_probe.as_ref(),
-            ),
-        )
-        .await??
-        {
-            let mut input = chunk.as_ref();
-            while let Some(frame) = frames.next_frame(&mut input)? {
-                let Some(data) = sse_frame_data(frame)? else {
-                    continue;
-                };
-                if data.trim() == "[DONE]" {
-                    done = true;
-                    break;
-                }
-                let event = sse_json_frame(&data, ChatSseAccumulator::PROTOCOL_LABEL, false)?;
-                emit_chat_stream_event(&mut accumulator, &mut output, downstream, &event).await?;
-            }
-            if done {
-                break;
-            }
-        }
-        if !done && let Some(data) = frames.tail_data()? {
-            done = data.trim() == "[DONE]";
-            if !done {
-                let event = sse_json_frame(&data, ChatSseAccumulator::PROTOCOL_LABEL, true)?;
-                emit_chat_stream_event(&mut accumulator, &mut output, downstream, &event).await?;
-            }
-        }
-        let (upstream_model, usage, incomplete_reason) =
-            accumulator.finish_streaming(done, tool_bridge)?;
-        if let Some(probe) = request_log_probe.as_ref()
-            && !upstream_model.is_empty()
-        {
-            probe.observe_upstream_response_model(&upstream_model);
-        }
-        if output.output_order.is_empty() && output.tools.is_empty() {
-            let events = output.ensure_message()?;
-            output.write_events(downstream, events).await?;
-        }
-        output.finish(downstream, usage, incomplete_reason).await
-    }
-    .await;
-    if let Err(error) = result {
-        if error.is::<DownstreamClosed>() {
-            return Err(error);
-        }
-        observe_upstream_stream_error(request_log_probe.as_ref(), &error, route);
-        let failure = streaming_response_failure(&error, route, retry_advice);
-        let _ = output
-            .fail_with_error(
-                downstream,
-                failure.normalized_event()["response"]["error"].clone(),
-            )
-            .await;
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn chat_stream_index(value: Option<&Value>, field: &str) -> Result<u64> {

@@ -1,9 +1,9 @@
 use super::*;
 
-pub(crate) struct RequestLogObservedChunk {
-    pub(crate) bytes: Bytes,
-    pub(crate) written_at: Instant,
-    pub(crate) _queue_budget: OwnedSemaphorePermit,
+pub(crate) enum RequestLogObservedChunk {
+    Bytes(Bytes, Instant, OwnedSemaphorePermit),
+    Terminal(Value, Instant),
+    Dropped(&'static str),
 }
 
 pub(crate) struct RequestLogResponseTap {
@@ -14,29 +14,43 @@ pub(crate) struct RequestLogResponseTap {
 
 impl RequestLogResponseTap {
     pub(crate) fn new(probe: RouteRequestLogProbe) -> Self {
+        // 原始分块仍受字节预算限制。多出的一个位置只放终态元数据或丢弃原因。
         let (sender, mut receiver) =
-            mpsc::channel::<RequestLogObservedChunk>(REQUEST_LOG_TAP_QUEUE_CHUNKS);
-        let queue_budget = Arc::new(Semaphore::new(REQUEST_LOG_TAP_QUEUE_CHUNKS));
-        let worker_probe = probe.clone();
+            mpsc::channel::<RequestLogObservedChunk>(REQUEST_LOG_TAP_QUEUE_CHUNKS + 1);
+        let worker = probe.clone();
         let finish_guard = probe.defer_finish();
         tokio::spawn(async move {
             let _finish_guard = finish_guard;
-            let mut projector = RequestLogMetadataProjector::default();
+            let mut reader = RequestLogMetadataProjector::default();
             while let Some(chunk) = receiver.recv().await {
-                if let Err(reason) =
-                    projector.observe(&chunk.bytes, &worker_probe, chunk.written_at)
-                {
-                    worker_probe.mark_usage_unavailable(reason);
-                    break;
+                match chunk {
+                    RequestLogObservedChunk::Bytes(bytes, at, _permit) => {
+                        if let Err(reason) = reader.observe(&bytes, &worker, at) {
+                            worker.discard_projected_usage(reason);
+                            return;
+                        }
+                    }
+                    RequestLogObservedChunk::Terminal(event, at) => {
+                        crate::route_request_log::observe_upstream_response_model(
+                            Some(&worker),
+                            &event,
+                        );
+                        worker.observe_event_at(&event, at);
+                        return;
+                    }
+                    RequestLogObservedChunk::Dropped(reason) => {
+                        worker.discard_projected_usage(reason);
+                        return;
+                    }
                 }
             }
-            if projector.usage.is_some() {
-                worker_probe.mark_usage_unavailable("usage_projection_failed");
+            if !reader.stack.is_empty() {
+                worker.discard_projected_usage("usage_projection_failed");
             }
         });
         Self {
             sender: Some(sender),
-            queue_budget,
+            queue_budget: Arc::new(Semaphore::new(REQUEST_LOG_TAP_QUEUE_CHUNKS)),
             probe,
         }
     }
@@ -45,64 +59,63 @@ impl RequestLogResponseTap {
         let Some(sender) = self.sender.as_ref() else {
             return;
         };
+        let at = Instant::now();
         let permits = chunk
             .len()
             .div_ceil(REQUEST_LOG_TAP_CHUNK_BYTES)
             .clamp(1, REQUEST_LOG_TAP_QUEUE_CHUNKS) as u32;
-        let Ok(queue_budget) = Arc::clone(&self.queue_budget).try_acquire_many_owned(permits)
-        else {
-            // 流结束瞬间的超大 response.completed 帧若遇缓冲满，直接就地同步投影该帧中的 usage，
-            // 避免单次突发撑爆队列导致整轮 Token 用量被静默丢弃。
-            if memchr::memmem::find(chunk, b"\"usage\"").is_some() {
-                let mut fallback = RequestLogMetadataProjector::default();
-                let _ = fallback.observe(chunk, &self.probe, Instant::now());
-            } else {
-                self.probe.mark_usage_unavailable("observer_queue_full");
+        let observed = match Arc::clone(&self.queue_budget).try_acquire_many_owned(permits) {
+            Ok(permit) => RequestLogObservedChunk::Bytes(chunk.clone(), at, permit),
+            Err(_) => {
+                // 不等待消费者。完整的终态只提取一次小字段，仍按到达顺序提交，
+                // 避免尚未出队的 response.created 反过来覆盖最终用量。
+                let mut terminal = None;
+                let mut reader = RequestLogMetadataProjector::default();
+                let mut reason = "observer_queue_full";
+                if (memchr::memmem::find(chunk, b"\"usage\"").is_some()
+                    || memchr::memmem::find(chunk, b"\\u").is_some())
+                    && let Err(error) = reader.feed(chunk, |event, _| {
+                        if (responses_event_is_terminal(&event) || event.get("type").is_none())
+                            && (event.pointer("/response/usage").is_some()
+                                || event.get("usage").is_some())
+                        {
+                            terminal = Some(event);
+                        }
+                    })
+                {
+                    terminal = None;
+                    reason = error;
+                }
+                if !reader.stack.is_empty() {
+                    terminal = None;
+                    reason = INVALID_METADATA;
+                }
+                match terminal {
+                    Some(event) => RequestLogObservedChunk::Terminal(event, at),
+                    None => {
+                        self.probe.mark_usage_unavailable(reason);
+                        RequestLogObservedChunk::Dropped(reason)
+                    }
+                }
             }
-            self.sender = None;
-            return;
         };
-        let observed = RequestLogObservedChunk {
-            bytes: chunk.clone(),
-            written_at: Instant::now(),
-            _queue_budget: queue_budget,
-        };
+        let last = !matches!(observed, RequestLogObservedChunk::Bytes(..));
         match sender.try_send(observed) {
-            Ok(()) => {}
+            Ok(()) if !last => return,
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.probe.mark_usage_unavailable("observer_queue_full");
-                self.sender = None;
+                self.probe.mark_usage_unavailable("observer_queue_full")
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => self.sender = None,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.probe.mark_usage_unavailable("usage_projection_failed")
+            }
+            Ok(()) => {}
         }
+        self.finish();
     }
 
     pub(crate) fn finish(&mut self) {
         self.sender = None;
     }
-}
-
-#[derive(Default)]
-pub(crate) struct RequestLogMetadataProjector {
-    response_depth: Option<usize>,
-    message_depth: Option<usize>,
-    awaiting_response: bool,
-    awaiting_message: bool,
-    pub(crate) depth: usize,
-    pub(crate) in_string: bool,
-    pub(crate) escaped: bool,
-    pub(crate) string: Vec<u8>,
-    pub(crate) string_overflow: bool,
-    pub(crate) last_key: Option<ProjectedMetadataKey>,
-    pub(crate) awaiting_usage: bool,
-    pub(crate) awaiting_scalar: Option<ProjectedMetadataScalar>,
-    pub(crate) capturing_scalar: Option<ProjectedMetadataScalar>,
-    pub(crate) event_type_has_user_content: bool,
-    pub(crate) event_delta_has_content: bool,
-    event_type_has_output_delta: bool,
-    event_delta_quarters: u64,
-    delta_counter: ProjectedDeltaCounter,
-    pub(crate) usage: Option<UsageCapture>,
 }
 
 /// 增量计数字符，跳过 JSON 编码和 UTF-8 延续字节；不缓冲输出正文。
@@ -167,690 +180,440 @@ impl ProjectedDeltaCounter {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ProjectedMetadataKey {
-    Response,
-    Message,
-    ServiceTier,
-    Usage,
-    Type,
-    Delta,
-    Model,
-    Status,
-    Code,
+// 只保留已知协议路径的元数据，字段的别名和优先级统一由日志采集器解释。
+// 响应正文、工具参数、大数组不进入投影，delta 只累计估算用量。
+fn projected_key(scope: &str, key: &str) -> &'static str {
+    let keys: &[&str] = match scope {
+        "root" => &[
+            "response",
+            "message",
+            "usage",
+            "type",
+            "model",
+            "service_tier",
+            "status",
+            "error",
+            "code",
+            "delta",
+        ],
+        "response" => &["usage", "model", "service_tier", "status", "error"],
+        "message" => &["usage", "model"],
+        "error" => &["code", "type"],
+        _ => usage_fields(scope),
+    };
+    keys.iter()
+        .copied()
+        .find(|candidate| *candidate == key)
+        .unwrap_or("")
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ProjectedMetadataScalar {
-    ServiceTier,
-    EventType,
-    Delta,
-    ResponseModel,
-    ResponseStatus,
-    ErrorCode,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    FirstKey,
+    Key,
+    Colon,
+    FirstItem,
+    Value,
+    Comma,
 }
 
-pub(crate) struct UsageCapture {
-    pub(crate) containers: Vec<UsageContainer>,
-    pub(crate) values: [Option<(u8, u64)>; 6],
-    pub(crate) in_string: bool,
-    pub(crate) escaped: bool,
-    pub(crate) unicode_escape_digits: u8,
-    pub(crate) string_is_key: bool,
-    pub(crate) string: Vec<u8>,
-    pub(crate) string_overflow: bool,
-    pub(crate) scalar: Vec<u8>,
-    pub(crate) scalar_overflow: bool,
-    pub(crate) scalar_field: Option<(ProjectedUsageField, u8)>,
+struct Container {
+    scope: &'static str,
+    key: &'static str,
+    array: bool,
+    phase: Phase,
+    value: Value,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum UsageObjectContext {
-    Root,
-    CachedDetails(u8),
-    ReasoningDetails(u8),
-    Other,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ProjectedUsageKey {
-    Field(ProjectedUsageField, u8),
-    Object(UsageObjectContext),
-    Other,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ProjectedUsageField {
-    Input,
-    Output,
-    CachedInput,
-    CacheCreationInput,
-    ReasoningOutput,
-    Total,
-}
-
-impl ProjectedUsageField {
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Self::Input => 0,
-            Self::Output => 1,
-            Self::CachedInput => 2,
-            Self::CacheCreationInput => 3,
-            Self::ReasoningOutput => 4,
-            Self::Total => 5,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum UsageJsonState {
-    ObjectKeyOrEnd,
-    ObjectKey,
-    ObjectColon,
-    ObjectValue,
-    ObjectCommaOrEnd,
-    ArrayValueOrEnd,
-    ArrayValue,
-    ArrayCommaOrEnd,
-}
-
-pub(crate) struct UsageContainer {
-    pub(crate) context: Option<UsageObjectContext>,
-    pub(crate) state: UsageJsonState,
-    pub(crate) key: ProjectedUsageKey,
-}
-
-impl UsageCapture {
-    pub(crate) fn new() -> Self {
+impl Container {
+    fn new(scope: &'static str, array: bool) -> Self {
         Self {
-            containers: vec![UsageContainer {
-                context: Some(UsageObjectContext::Root),
-                state: UsageJsonState::ObjectKeyOrEnd,
-                key: ProjectedUsageKey::Other,
-            }],
-            values: [None; 6],
-            in_string: false,
-            escaped: false,
-            unicode_escape_digits: 0,
-            string_is_key: false,
-            string: Vec::new(),
-            string_overflow: false,
-            scalar: Vec::new(),
-            scalar_overflow: false,
-            scalar_field: None,
-        }
-    }
-
-    pub(crate) fn observe_byte(&mut self, byte: u8) -> std::result::Result<bool, &'static str> {
-        if self.in_string {
-            if self.unicode_escape_digits > 0 {
-                if !byte.is_ascii_hexdigit() {
-                    return Err("usage_projection_failed");
-                }
-                self.unicode_escape_digits -= 1;
-            } else if self.escaped {
-                if !matches!(
-                    byte,
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u'
-                ) {
-                    return Err("usage_projection_failed");
-                }
-                self.escaped = false;
-                if byte == b'u' {
-                    self.unicode_escape_digits = 4;
-                }
-            } else if byte == b'\\' {
-                self.escaped = true;
-            } else if byte == b'"' {
-                self.in_string = false;
-                if self.string_is_key {
-                    self.finish_key()?;
-                }
-                return Ok(false);
-            } else if byte < b' ' {
-                return Err("usage_projection_failed");
-            }
-            if self.string_is_key && !self.string_overflow {
-                if self.string.len() < REQUEST_LOG_USAGE_KEY_BYTES {
-                    self.string.push(byte);
-                } else {
-                    self.string_overflow = true;
-                }
-            }
-            return Ok(false);
-        }
-
-        if !self.scalar.is_empty() || self.scalar_overflow {
-            if byte.is_ascii_whitespace() || matches!(byte, b',' | b'}' | b']') {
-                self.finish_scalar()?;
+            scope: if array { "" } else { scope },
+            key: "",
+            array,
+            phase: if array {
+                Phase::FirstItem
             } else {
-                if self.scalar.len() < REQUEST_LOG_USAGE_SCALAR_BYTES {
-                    self.scalar.push(byte);
-                } else {
-                    self.scalar_overflow = true;
-                }
-                return Ok(false);
-            }
-        }
-
-        if byte.is_ascii_whitespace() {
-            return Ok(false);
-        }
-
-        match byte {
-            b'"' => {
-                let state = self
-                    .containers
-                    .last()
-                    .map(|container| container.state)
-                    .ok_or("usage_projection_failed")?;
-                self.string_is_key = matches!(
-                    state,
-                    UsageJsonState::ObjectKeyOrEnd | UsageJsonState::ObjectKey
-                );
-                if !self.string_is_key {
-                    self.begin_value()?;
-                }
-                self.string.clear();
-                self.string_overflow = false;
-                self.in_string = true;
-                self.escaped = false;
-                self.unicode_escape_digits = 0;
-            }
-            b'{' | b'[' => {
-                let key = self.begin_value()?;
-                if self.containers.len() >= REQUEST_LOG_USAGE_NESTING_DEPTH {
-                    return Err("usage_projection_limit_exceeded");
-                }
-                self.containers.push(if byte == b'{' {
-                    UsageContainer {
-                        context: Some(match key {
-                            ProjectedUsageKey::Object(context) => context,
-                            _ => UsageObjectContext::Other,
-                        }),
-                        state: UsageJsonState::ObjectKeyOrEnd,
-                        key: ProjectedUsageKey::Other,
-                    }
-                } else {
-                    UsageContainer {
-                        context: None,
-                        state: UsageJsonState::ArrayValueOrEnd,
-                        key: ProjectedUsageKey::Other,
-                    }
-                });
-            }
-            b'}' => {
-                let Some(container) = self.containers.last() else {
-                    return Err("usage_projection_failed");
-                };
-                if container.context.is_none()
-                    || !matches!(
-                        container.state,
-                        UsageJsonState::ObjectKeyOrEnd | UsageJsonState::ObjectCommaOrEnd
-                    )
-                {
-                    return Err("usage_projection_failed");
-                }
-                self.containers.pop();
-                if self.containers.is_empty() {
-                    return Ok(true);
-                }
-            }
-            b']' => {
-                let Some(container) = self.containers.last() else {
-                    return Err("usage_projection_failed");
-                };
-                if container.context.is_some()
-                    || !matches!(
-                        container.state,
-                        UsageJsonState::ArrayValueOrEnd | UsageJsonState::ArrayCommaOrEnd
-                    )
-                {
-                    return Err("usage_projection_failed");
-                }
-                self.containers.pop();
-            }
-            b':' => {
-                let container = self
-                    .containers
-                    .last_mut()
-                    .ok_or("usage_projection_failed")?;
-                if !matches!(container.state, UsageJsonState::ObjectColon) {
-                    return Err("usage_projection_failed");
-                }
-                container.state = UsageJsonState::ObjectValue;
-            }
-            b',' => {
-                let container = self
-                    .containers
-                    .last_mut()
-                    .ok_or("usage_projection_failed")?;
-                container.state = match container.state {
-                    UsageJsonState::ObjectCommaOrEnd => UsageJsonState::ObjectKey,
-                    UsageJsonState::ArrayCommaOrEnd => UsageJsonState::ArrayValue,
-                    _ => return Err("usage_projection_failed"),
-                };
-            }
-            b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => {
-                let key = self.begin_value()?;
-                self.scalar.clear();
-                self.scalar.push(byte);
-                self.scalar_overflow = false;
-                self.scalar_field = match key {
-                    ProjectedUsageKey::Field(field, priority) => Some((field, priority)),
-                    _ => None,
-                };
-            }
-            _ => return Err("usage_projection_failed"),
-        }
-        Ok(false)
-    }
-
-    pub(crate) fn begin_value(&mut self) -> std::result::Result<ProjectedUsageKey, &'static str> {
-        let container = self
-            .containers
-            .last_mut()
-            .ok_or("usage_projection_failed")?;
-        match container.state {
-            UsageJsonState::ObjectValue => {
-                container.state = UsageJsonState::ObjectCommaOrEnd;
-                Ok(std::mem::replace(
-                    &mut container.key,
-                    ProjectedUsageKey::Other,
-                ))
-            }
-            UsageJsonState::ArrayValueOrEnd | UsageJsonState::ArrayValue => {
-                container.state = UsageJsonState::ArrayCommaOrEnd;
-                Ok(ProjectedUsageKey::Other)
-            }
-            _ => Err("usage_projection_failed"),
-        }
-    }
-
-    pub(crate) fn finish_key(&mut self) -> std::result::Result<(), &'static str> {
-        let container = self
-            .containers
-            .last_mut()
-            .ok_or("usage_projection_failed")?;
-        let context = container.context.ok_or("usage_projection_failed")?;
-        if !matches!(
-            container.state,
-            UsageJsonState::ObjectKeyOrEnd | UsageJsonState::ObjectKey
-        ) {
-            return Err("usage_projection_failed");
-        }
-        container.key = if self.string_overflow {
-            ProjectedUsageKey::Other
-        } else if !self.string.contains(&b'\\') {
-            std::str::from_utf8(&self.string).map_err(|_| "usage_projection_failed")?;
-            projected_usage_key(context, &self.string)
-        } else {
-            let mut encoded = Vec::with_capacity(self.string.len() + 2);
-            encoded.push(b'"');
-            encoded.extend_from_slice(&self.string);
-            encoded.push(b'"');
-            let key = serde_json::from_slice::<String>(&encoded)
-                .map_err(|_| "usage_projection_failed")?;
-            projected_usage_key(context, key.as_bytes())
-        };
-        container.state = UsageJsonState::ObjectColon;
-        Ok(())
-    }
-
-    pub(crate) fn finish_scalar(&mut self) -> std::result::Result<(), &'static str> {
-        if self.scalar_overflow {
-            if self.scalar_field.is_some() {
-                return Err("usage_projection_failed");
-            }
-        } else {
-            let parsed_u64 = match self.scalar.as_slice() {
-                b"null" | b"true" | b"false" => None,
-                b"0" => Some(0_u64),
-                [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => {
-                    if let Some(value) = std::str::from_utf8(&self.scalar)
-                        .ok()
-                        .and_then(|digits| digits.parse::<u64>().ok())
-                    {
-                        Some(value)
-                    } else {
-                        serde_json::from_slice::<Value>(&self.scalar)
-                            .map_err(|_| "usage_projection_failed")?
-                            .as_u64()
-                    }
-                }
-                _ => serde_json::from_slice::<Value>(&self.scalar)
-                    .map_err(|_| "usage_projection_failed")?
-                    .as_u64(),
-            };
-            if let (Some((field, priority)), Some(value)) = (self.scalar_field, parsed_u64) {
-                let slot = &mut self.values[field.index()];
-                if slot.is_none_or(|(current_priority, _)| priority <= current_priority) {
-                    *slot = Some((priority, value));
-                }
-            }
-        }
-        self.scalar.clear();
-        self.scalar_overflow = false;
-        self.scalar_field = None;
-        Ok(())
-    }
-
-    pub(crate) fn into_value(self) -> Value {
-        let value = |field: ProjectedUsageField| self.values[field.index()].map(|(_, value)| value);
-        json!({
-            "input_tokens": value(ProjectedUsageField::Input),
-            "output_tokens": value(ProjectedUsageField::Output),
-            "input_tokens_details": {
-                "cached_tokens": value(ProjectedUsageField::CachedInput),
+                Phase::FirstKey
             },
-            "cache_creation_input_tokens": value(ProjectedUsageField::CacheCreationInput),
-            "output_tokens_details": {
-                "reasoning_tokens": value(ProjectedUsageField::ReasoningOutput),
+            // 保留容器类型。计数位置出现空对象或数组时也要让用量校验报告错误。
+            value: if array {
+                Value::Array(Vec::new())
+            } else {
+                Value::Object(Default::default())
             },
-            "total_tokens": value(ProjectedUsageField::Total),
-        })
+        }
+    }
+
+    fn set(&mut self, value: Value) {
+        if !self.key.is_empty() && !value.is_null() {
+            self.value[self.key] = value;
+        }
+        self.key = "";
+        self.phase = Phase::Comma;
     }
 }
 
-pub(crate) fn projected_usage_key(context: UsageObjectContext, value: &[u8]) -> ProjectedUsageKey {
-    use ProjectedUsageField as Field;
-    use ProjectedUsageKey::{Field as KeyField, Object, Other};
-    match (context, value) {
-        (UsageObjectContext::Root, b"input_tokens") => KeyField(Field::Input, 0),
-        (UsageObjectContext::Root, b"prompt_tokens") => KeyField(Field::Input, 1),
-        (UsageObjectContext::Root, b"inputTokens") => KeyField(Field::Input, 2),
-        (UsageObjectContext::Root, b"output_tokens") => KeyField(Field::Output, 0),
-        (UsageObjectContext::Root, b"completion_tokens") => KeyField(Field::Output, 1),
-        (UsageObjectContext::Root, b"outputTokens") => KeyField(Field::Output, 2),
-        (UsageObjectContext::Root, b"input_tokens_details") => {
-            Object(UsageObjectContext::CachedDetails(0))
-        }
-        (UsageObjectContext::Root, b"prompt_tokens_details") => {
-            Object(UsageObjectContext::CachedDetails(1))
-        }
-        (UsageObjectContext::Root, b"cache_read_input_tokens") => KeyField(Field::CachedInput, 2),
-        (UsageObjectContext::Root, b"cache_read_tokens") => KeyField(Field::CachedInput, 3),
-        (UsageObjectContext::Root, b"cached_input_tokens") => KeyField(Field::CachedInput, 4),
-        (UsageObjectContext::Root, b"cache_creation_input_tokens") => {
-            KeyField(Field::CacheCreationInput, 2)
-        }
-        (UsageObjectContext::Root, b"cache_creation_tokens") => {
-            KeyField(Field::CacheCreationInput, 3)
-        }
-        (UsageObjectContext::Root, b"cache_write_input_tokens") => {
-            KeyField(Field::CacheCreationInput, 4)
-        }
-        (UsageObjectContext::Root, b"output_tokens_details") => {
-            Object(UsageObjectContext::ReasoningDetails(0))
-        }
-        (UsageObjectContext::Root, b"completion_tokens_details") => {
-            Object(UsageObjectContext::ReasoningDetails(1))
-        }
-        (UsageObjectContext::Root, b"reasoning_tokens") => KeyField(Field::ReasoningOutput, 2),
-        (UsageObjectContext::Root, b"total_tokens") => KeyField(Field::Total, 0),
-        (UsageObjectContext::Root, b"totalTokens") => KeyField(Field::Total, 1),
-        (UsageObjectContext::CachedDetails(priority), b"cached_tokens") => {
-            KeyField(Field::CachedInput, priority)
-        }
-        (UsageObjectContext::CachedDetails(priority), b"cache_write_tokens") => {
-            KeyField(Field::CacheCreationInput, priority)
-        }
-        (UsageObjectContext::ReasoningDetails(priority), b"reasoning_tokens") => {
-            KeyField(Field::ReasoningOutput, priority)
-        }
-        _ => Other,
+// 上游既可能返回普通 JSON，也可能按 SSE 的 data 行分片。跳过注释和其他字段。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireLine {
+    Prefix(usize),
+    Skip,
+    Data,
+    Raw,
+}
+
+impl Default for WireLine {
+    fn default() -> Self {
+        Self::Prefix(0)
     }
 }
+
+#[derive(Default)]
+pub(crate) struct RequestLogMetadataProjector {
+    stack: Vec<Container>,
+    line: WireLine,
+    in_string: bool,
+    escaped: bool,
+    string: Vec<u8>,
+    overflow: bool,
+    scalar: bool,
+    event_type_has_output_delta: bool,
+    event_delta_quarters: u64,
+    delta_counter: ProjectedDeltaCounter,
+}
+
+const INVALID_METADATA: &str = "usage_projection_failed";
+const METADATA_LIMIT: &str = "usage_projection_limit_exceeded";
 
 impl RequestLogMetadataProjector {
     pub(crate) fn observe(
         &mut self,
         bytes: &[u8],
         probe: &RouteRequestLogProbe,
-        written_at: Instant,
+        at: Instant,
     ) -> std::result::Result<(), &'static str> {
-        let mut idx = 0;
-        while idx < bytes.len() {
-            if let Some(capture) = self.usage.as_mut() {
-                let complete = capture.observe_byte(bytes[idx])?;
-                idx += 1;
-                if complete {
-                    let capture = self.usage.take().expect("usage capture exists");
-                    probe.observe_event_at(&json!({"usage": capture.into_value()}), written_at);
+        self.feed(bytes, |event, quarters| {
+            let kind = event.get("type").and_then(Value::as_str);
+            if quarters > 0 && kind.is_some_and(responses_event_type_has_user_content) {
+                probe.mark_first_downstream_content_at(at);
+            }
+            if quarters > 0 && kind.is_some_and(crate::route_request_log::is_output_delta_event) {
+                probe.observe_output_delta_estimate(quarters, at);
+            }
+            crate::route_request_log::observe_upstream_response_model(Some(probe), &event);
+            probe.observe_event_at(&event, at);
+        })
+    }
+
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(Value, u64),
+    ) -> std::result::Result<(), &'static str> {
+        let mut i = 0;
+        while i < bytes.len() {
+            let start = i;
+            let byte = bytes[i];
+            i += 1;
+            if self.line != WireLine::Raw {
+                if matches!(byte, b'\r' | b'\n') {
+                    if self.in_string {
+                        return Err(INVALID_METADATA);
+                    }
+                    self.line = WireLine::Prefix(0);
+                } else {
+                    match self.line {
+                        WireLine::Prefix(0) if byte == b'{' => self.line = WireLine::Raw,
+                        WireLine::Prefix(0)
+                            if byte.is_ascii_whitespace() || matches!(byte, 0xef | 0xbb | 0xbf) =>
+                        {
+                            continue;
+                        }
+                        WireLine::Prefix(n) => {
+                            self.line = if byte != b"data:"[n] {
+                                WireLine::Skip
+                            } else if n == 4 {
+                                WireLine::Data
+                            } else {
+                                WireLine::Prefix(n + 1)
+                            };
+                            continue;
+                        }
+                        WireLine::Skip => {
+                            i += memchr::memchr2(b'\r', b'\n', &bytes[i..])
+                                .unwrap_or(bytes.len() - i);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let depth = self.stack.len();
+            let Some(frame) = self.stack.last_mut() else {
+                if byte == b'{' {
+                    self.event_delta_quarters = 0;
+                    self.stack.push(Container::new("root", false));
                 }
                 continue;
-            }
-
+            };
             if self.in_string {
-                let is_delta =
-                    matches!(self.capturing_scalar, Some(ProjectedMetadataScalar::Delta));
-                if self.escaped {
-                    let byte = bytes[idx];
-                    idx += 1;
-                    if is_delta {
-                        self.delta_counter.observe(byte);
+                let delta = frame.key == "delta";
+                if !self.escaped && byte == b'"' {
+                    self.in_string = false;
+                    if delta {
+                        self.event_delta_quarters = self.delta_counter.quarters;
+                        frame.set(Value::Null);
+                    } else if matches!(frame.phase, Phase::Key | Phase::FirstKey) {
+                        frame.key = if self.overflow || frame.scope.is_empty() {
+                            ""
+                        } else {
+                            projected_key(frame.scope, &decoded_field(&self.string)?)
+                        };
+                        frame.phase = Phase::Colon;
+                    } else if !self.overflow && !frame.key.is_empty() {
+                        frame.set(Value::String(decoded_field(&self.string)?.into_owned()));
+                    } else if !frame.key.is_empty()
+                        && (frame.scope == "usage" || frame.scope.ends_with("_details"))
+                    {
+                        return Err(METADATA_LIMIT);
+                    } else {
+                        frame.set(Value::Null);
                     }
-                    self.escaped = false;
                     continue;
                 }
-                let rest = &bytes[idx..];
-                let special = memchr::memchr2(b'"', b'\\', rest);
-                let span = match special {
-                    Some(rel) => &rest[..rel],
-                    None => rest,
-                };
-                if !span.is_empty() {
-                    if is_delta {
-                        self.delta_counter.observe_plain_bytes(span);
-                        self.string_overflow = true;
-                    } else if !self.string_overflow {
-                        let remaining = REQUEST_LOG_METADATA_STRING_BYTES - self.string.len();
-                        if span.len() <= remaining {
-                            self.string.extend_from_slice(span);
-                        } else {
-                            self.string.extend_from_slice(&span[..remaining]);
-                            self.string_overflow = true;
-                        }
+                if byte < b' ' {
+                    return Err(INVALID_METADATA);
+                }
+                if self.escaped || byte == b'\\' {
+                    self.escaped = !self.escaped;
+                    if delta {
+                        self.delta_counter.observe(byte);
                     }
-                    idx += span.len();
-                }
-                let Some(rel) = special else {
-                    break;
-                };
-                let byte = rest[rel];
-                idx += 1;
-                if is_delta {
-                    self.delta_counter.observe(byte);
-                }
-                if byte == b'\\' {
-                    self.escaped = true;
                 } else {
-                    self.in_string = false;
-                    if let Some(field) = self.capturing_scalar.take() {
-                        match field {
-                            ProjectedMetadataScalar::ServiceTier if !self.string_overflow => {
-                                probe.observe_service_tier(&String::from_utf8_lossy(&self.string));
-                            }
-                            ProjectedMetadataScalar::ResponseModel if !self.string_overflow => {
-                                probe.observe_upstream_response_model(&String::from_utf8_lossy(
-                                    &self.string,
-                                ));
-                            }
-                            ProjectedMetadataScalar::Delta => {
-                                self.event_delta_quarters = self.delta_counter.quarters;
-                                self.event_delta_has_content =
-                                    self.string_overflow || !self.string.is_empty();
-                                if self.event_type_has_user_content && self.event_delta_has_content
-                                {
-                                    probe.mark_first_downstream_content_at(written_at);
-                                }
-                            }
-                            ProjectedMetadataScalar::EventType if !self.string_overflow => {
-                                let value = String::from_utf8_lossy(&self.string);
-                                self.event_type_has_user_content =
-                                    responses_event_type_has_user_content(&value);
-                                self.event_type_has_output_delta =
-                                    crate::route_request_log::is_output_delta_event(&value);
-                                if self.event_type_has_user_content && self.event_delta_has_content
-                                {
-                                    probe.mark_first_downstream_content_at(written_at);
-                                }
-                                probe.observe_terminal_projection(Some(&value), None, None)
-                            }
-                            ProjectedMetadataScalar::ResponseStatus if !self.string_overflow => {
-                                let value = String::from_utf8_lossy(&self.string);
-                                probe.observe_terminal_projection(None, Some(&value), None)
-                            }
-                            ProjectedMetadataScalar::ErrorCode if !self.string_overflow => {
-                                let value = String::from_utf8_lossy(&self.string);
-                                probe.observe_terminal_projection(None, None, Some(&value))
-                            }
-                            ProjectedMetadataScalar::EventType
-                            | ProjectedMetadataScalar::ServiceTier
-                            | ProjectedMetadataScalar::ResponseModel
-                            | ProjectedMetadataScalar::ResponseStatus
-                            | ProjectedMetadataScalar::ErrorCode => {}
-                        }
-                        self.last_key = None;
+                    let end =
+                        memchr::memchr2(b'"', b'\\', &bytes[i..]).map_or(bytes.len(), |n| i + n);
+                    if delta {
+                        self.delta_counter.observe_plain_bytes(&bytes[i - 1..end]);
+                    }
+                    i = end;
+                }
+                if !delta && !self.overflow && !frame.scope.is_empty() {
+                    let span = &bytes[start..i];
+                    if self.string.len() + span.len() <= REQUEST_LOG_METADATA_STRING_BYTES {
+                        self.string.extend_from_slice(span);
                     } else {
-                        self.last_key = (!self.string_overflow)
-                            .then(|| projected_metadata_key(&self.string))
-                            .flatten();
+                        self.overflow = true;
                     }
                 }
                 continue;
             }
-
-            let byte = bytes[idx];
-            idx += 1;
-            match byte {
-                b'"' => {
+            if self.scalar {
+                if !byte.is_ascii_whitespace() && !matches!(byte, b',' | b'}' | b']') {
+                    if !frame.key.is_empty() {
+                        if self.string.len() >= REQUEST_LOG_USAGE_SCALAR_BYTES {
+                            return Err(INVALID_METADATA);
+                        }
+                        self.string.push(byte);
+                    }
+                    continue;
+                }
+                let value = if frame.key.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice::<Value>(&self.string).map_err(|_| INVALID_METADATA)?
+                };
+                frame.set(value);
+                self.scalar = false;
+            }
+            if byte.is_ascii_whitespace() {
+                continue;
+            }
+            match (frame.phase, byte) {
+                (Phase::Key | Phase::FirstKey | Phase::FirstItem | Phase::Value, b'"') => {
                     self.in_string = true;
-                    self.escaped = false;
                     self.string.clear();
-                    self.string_overflow = false;
-                    self.capturing_scalar = self.awaiting_scalar.take();
+                    self.overflow = false;
                     self.delta_counter = ProjectedDeltaCounter::default();
-                    self.awaiting_message = false;
-                    self.awaiting_usage = false;
                 }
-                b':' => {
-                    let key = self.last_key.take();
-                    self.awaiting_response =
-                        self.depth == 1 && matches!(key, Some(ProjectedMetadataKey::Response));
-                    self.awaiting_message =
-                        self.depth == 1 && matches!(key, Some(ProjectedMetadataKey::Message));
-                    self.awaiting_usage =
-                        self.depth <= 2 && matches!(key, Some(ProjectedMetadataKey::Usage));
-                    self.awaiting_scalar = match (self.depth, key) {
-                        (depth, Some(ProjectedMetadataKey::ServiceTier))
-                            if depth == 1 || self.response_depth == Some(depth) =>
-                        {
-                            Some(ProjectedMetadataScalar::ServiceTier)
-                        }
-                        (depth, Some(ProjectedMetadataKey::Model))
-                            if depth == 1
-                                || self.response_depth == Some(depth)
-                                || self.message_depth == Some(depth) =>
-                        {
-                            Some(ProjectedMetadataScalar::ResponseModel)
-                        }
-                        (1, Some(ProjectedMetadataKey::Type)) => {
-                            Some(ProjectedMetadataScalar::EventType)
-                        }
-                        (1, Some(ProjectedMetadataKey::Delta)) => {
-                            Some(ProjectedMetadataScalar::Delta)
-                        }
-                        (1 | 2, Some(ProjectedMetadataKey::Status)) => {
-                            Some(ProjectedMetadataScalar::ResponseStatus)
-                        }
-                        (2 | 3, Some(ProjectedMetadataKey::Code)) => {
-                            Some(ProjectedMetadataScalar::ErrorCode)
-                        }
-                        _ => None,
-                    };
-                }
-                b'{' if self.awaiting_usage => {
-                    self.awaiting_usage = false;
-                    self.awaiting_message = false;
-                    self.awaiting_scalar = None;
-                    self.usage = Some(UsageCapture::new());
-                }
-                b'{' => {
-                    if self.depth == 0 {
-                        self.event_type_has_user_content = false;
-                        self.event_delta_has_content = false;
-                        self.event_type_has_output_delta = false;
-                        self.event_delta_quarters = 0;
+                (Phase::Colon, b':') => frame.phase = Phase::Value,
+                (Phase::Comma, b',') => {
+                    frame.phase = if frame.array {
+                        Phase::Value
+                    } else {
+                        Phase::Key
                     }
-                    self.depth += 1;
-                    if self.awaiting_response {
-                        self.response_depth = Some(self.depth);
-                    }
-                    if self.awaiting_message {
-                        self.message_depth = Some(self.depth);
-                    }
-                    self.awaiting_response = false;
-                    self.awaiting_message = false;
-                    self.awaiting_usage = false;
-                    self.awaiting_scalar = None;
-                    self.last_key = None;
                 }
-                b'[' => {
-                    self.awaiting_response = false;
-                    self.awaiting_message = false;
-                    self.depth += 1;
-                    self.awaiting_usage = false;
-                    self.awaiting_scalar = None;
-                    self.last_key = None;
-                }
-                b'}' | b']' => {
-                    if self.depth == 1 && byte == b'}' && self.event_type_has_output_delta {
-                        probe.observe_output_delta_estimate(self.event_delta_quarters, written_at);
+                (Phase::FirstItem | Phase::Value, b'{' | b'[') => {
+                    if depth >= REQUEST_LOG_USAGE_NESTING_DEPTH {
+                        return Err(METADATA_LIMIT);
                     }
-                    if self.response_depth == Some(self.depth) {
-                        self.response_depth = None;
-                    }
-                    if self.message_depth == Some(self.depth) {
-                        self.message_depth = None;
-                    }
-                    self.depth = self.depth.saturating_sub(1);
-                    self.awaiting_usage = false;
-                    self.awaiting_scalar = None;
-                    self.last_key = None;
+                    let scope = frame.key;
+                    self.stack.push(Container::new(scope, byte == b'['));
                 }
-                byte if byte.is_ascii_whitespace() => {}
-                _ => {
-                    self.awaiting_response = false;
-                    self.awaiting_message = false;
-                    self.awaiting_usage = false;
-                    self.awaiting_scalar = None;
-                    self.last_key = None;
+                (Phase::Comma | Phase::FirstKey | Phase::FirstItem, b'}' | b']') => {
+                    if frame.array != (byte == b']') {
+                        return Err(INVALID_METADATA);
+                    }
+                    let value = self.stack.pop().unwrap().value;
+                    if let Some(parent) = self.stack.last_mut() {
+                        parent.set(value);
+                    } else {
+                        self.event_type_has_output_delta = value
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(crate::route_request_log::is_output_delta_event);
+                        emit(value, self.event_delta_quarters);
+                    }
                 }
+                (Phase::FirstItem | Phase::Value, b'-' | b'0'..=b'9' | b'n' | b'f' | b't') => {
+                    self.scalar = true;
+                    self.string.clear();
+                    self.string.push(byte);
+                }
+                _ => return Err(INVALID_METADATA),
             }
         }
         Ok(())
     }
 }
 
-pub(crate) fn projected_metadata_key(value: &[u8]) -> Option<ProjectedMetadataKey> {
-    match value {
-        b"response" => Some(ProjectedMetadataKey::Response),
-        b"message" => Some(ProjectedMetadataKey::Message),
-        b"service_tier" => Some(ProjectedMetadataKey::ServiceTier),
-        b"usage" => Some(ProjectedMetadataKey::Usage),
-        b"type" => Some(ProjectedMetadataKey::Type),
-        b"delta" => Some(ProjectedMetadataKey::Delta),
-        b"model" => Some(ProjectedMetadataKey::Model),
-        b"status" => Some(ProjectedMetadataKey::Status),
-        b"code" => Some(ProjectedMetadataKey::Code),
-        _ => None,
+fn decoded_field(bytes: &[u8]) -> std::result::Result<Cow<'_, str>, &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| INVALID_METADATA)?;
+    if !bytes.contains(&b'\\') {
+        return Ok(Cow::Borrowed(text));
     }
+    serde_json::from_str::<String>(&format!("\"{text}\""))
+        .map(Cow::Owned)
+        .map_err(|_| INVALID_METADATA)
 }
 
 #[cfg(test)]
 mod billing_tests {
     use super::*;
+
+    #[test]
+    fn malformed_counts_must_not_disappear_when_projected() {
+        for invalid in [
+            json!({"output_tokens":[]}),
+            json!({"total_tokens":{}}),
+            json!({"input_tokens_details":[]}),
+            json!({"output_tokens_details":{"reasoning_tokens":{"value":3}}}),
+            json!({"prompt_tokens":-1}),
+        ] {
+            let mut usage = json!({"input_tokens":11,"output_tokens":5});
+            usage
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            let event = json!({"type":"response.completed","response":{"usage":usage}});
+            let bytes = serde_json::to_vec(&event).unwrap();
+            let probe = RouteRequestLogProbe::detached_test_probe();
+            let mut reader = RequestLogMetadataProjector::default();
+            for byte in bytes.chunks(1) {
+                reader.observe(byte, &probe, Instant::now()).unwrap();
+            }
+            assert_eq!(
+                probe.projected_metadata_for_test().2.as_deref(),
+                Some("invalid_token_usage"),
+                "{invalid}"
+            );
+            assert_eq!(probe.token_usage_for_test().total_tokens, None);
+        }
+    }
+
+    #[test]
+    fn unrelated_metadata_cannot_change_status_usage_or_error_code() {
+        let bytes = br#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":11,"output_tokens":5}},"metadata":{"status":"failed","code":"private","usage":{"total_tokens":999}}}"#;
+        for split in [1, 7, bytes.len()] {
+            let probe = RouteRequestLogProbe::detached_test_probe();
+            let mut reader = RequestLogMetadataProjector::default();
+            for chunk in bytes.chunks(split) {
+                reader.observe(chunk, &probe, Instant::now()).unwrap();
+            }
+            assert_eq!(probe.token_usage_for_test().total_tokens, Some(16));
+            let (status, error, _) = probe.projected_metadata_for_test();
+            assert_eq!(status.as_deref(), Some("succeeded"));
+            assert_eq!(error, None);
+        }
+    }
+
+    #[test]
+    fn escaped_metadata_matches_the_decoded_upstream_object() {
+        let bytes = br#"data: {"t\u0079pe":"response.failed","response":{"model":"vendor\/m\u00e9","error":{"code":"rate\u005flimit"},"us\u0061ge":{"input_tokens":4,"output_tokens":2}}}"#;
+        let probe = RouteRequestLogProbe::detached_test_probe();
+        let mut reader = RequestLogMetadataProjector::default();
+        for chunk in bytes.chunks(1) {
+            reader.observe(chunk, &probe, Instant::now()).unwrap();
+        }
+        assert_eq!(
+            probe.upstream_response_model_for_test().as_deref(),
+            Some("vendor/mé")
+        );
+        assert_eq!(probe.token_usage_for_test().total_tokens, Some(6));
+        let (status, error, _) = probe.projected_metadata_for_test();
+        assert_eq!(status.as_deref(), Some("failed"));
+        assert_eq!(error.as_deref(), Some("rate_limit"));
+    }
+
+    #[tokio::test]
+    async fn full_observer_queue_preserves_final_usage_after_earlier_chunks_drain() {
+        let probe = RouteRequestLogProbe::detached_test_probe();
+        let mut tap = RequestLogResponseTap::new(probe.clone());
+        let worker = tap.sender.clone().unwrap();
+        let early = Bytes::from_static(b"data: {\"type\":\"response.created\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n");
+        // 单线程运行时在第一次 await 前不会调度消费者。
+        for _ in 0..REQUEST_LOG_TAP_QUEUE_CHUNKS {
+            tap.observe(&early);
+        }
+        assert_eq!(tap.queue_budget.available_permits(), 0);
+        tap.observe(&Bytes::from_static(b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":7}}}\n\n"));
+        tap.finish();
+        tokio::time::timeout(Duration::from_secs(2), worker.closed())
+            .await
+            .unwrap();
+        assert_eq!(probe.token_usage_for_test().total_tokens, Some(17));
+    }
+
+    #[test]
+    fn only_sse_data_lines_contribute_metadata() {
+        let wire = b"\xef\xbb\xbf: {\"model\":\"heartbeat\"}\r\nid: {\"usage\":{\"total_tokens\":100}}\r\ndata: {\"status\":\"failed\",\r\n: ping\r\ndata: \"error\":{\"code\":\"quota\"}}\r\n\r\n";
+        for size in 1..=wire.len() {
+            let probe = RouteRequestLogProbe::detached_test_probe();
+            let mut reader = RequestLogMetadataProjector::default();
+            for chunk in wire.chunks(size) {
+                reader.observe(chunk, &probe, Instant::now()).unwrap();
+            }
+            assert_eq!(probe.upstream_response_model_for_test(), None);
+            assert_eq!(probe.token_usage_for_test().total_tokens, None);
+            let (status, error, _) = probe.projected_metadata_for_test();
+            assert_eq!(status.as_deref(), Some("failed"));
+            assert_eq!(error.as_deref(), Some("quota"));
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_terminal_cannot_leave_preliminary_usage_in_a_full_queue() {
+        let probe = RouteRequestLogProbe::detached_test_probe();
+        let mut tap = RequestLogResponseTap::new(probe.clone());
+        let worker = tap.sender.clone().unwrap();
+        let early =
+            Bytes::from_static(b"data: {\"response\":{\"usage\":{\"total_tokens\":1}}}\n\n");
+        for _ in 0..REQUEST_LOG_TAP_QUEUE_CHUNKS {
+            tap.observe(&early);
+        }
+        tap.observe(&Bytes::from_static(
+            br#"data: {"type":"response.completed","response":{"usage":{"input_tokens":11"#,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), worker.closed())
+            .await
+            .unwrap();
+        assert_eq!(probe.token_usage_for_test().total_tokens, None);
+        assert_eq!(
+            probe.projected_metadata_for_test().2.as_deref(),
+            Some("usage_projection_failed")
+        );
+    }
 
     #[test]
     fn live_speed_projects_chunked_unicode_without_counting_json_encoding() {
@@ -870,7 +633,7 @@ mod billing_tests {
                 }
                 assert_eq!(projector.event_delta_quarters, 15);
                 assert!(projector.event_type_has_output_delta);
-                assert_eq!(projector.depth, 0);
+                assert!(projector.stack.is_empty());
             }
         }
     }
