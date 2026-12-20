@@ -711,6 +711,32 @@ fn runtime_catalog_and_router_share_route_membership_and_capabilities() {
 }
 
 #[test]
+fn disabled_official_route_keeps_codex_login_without_enabling_that_route() {
+    let mut relay = ProviderProfile::new("Relay");
+    relay.id = "relay".into();
+    relay.base_url = "https://relay.example/v1".into();
+    relay.normalize();
+
+    let mut official = ProviderProfile::new("Official");
+    official.id = "official".into();
+    official.auth_mode = AUTH_MODE_OFFICIAL_ACCOUNT.into();
+    official.enabled = false;
+    official.normalize();
+
+    let config = CodeyConfig {
+        profiles: vec![relay, official],
+        official_account_available_this_launch: true,
+        ..CodeyConfig::default()
+    };
+
+    assert!(config.router_requires_openai_auth());
+    let snapshot = local_router::RouterSnapshot::from_config(&config);
+    assert!(snapshot.routes.contains_key("relay"));
+    assert!(!snapshot.routes.contains_key("official"));
+    assert_eq!(snapshot.routes.len(), 1);
+}
+
+#[test]
 fn loading_legacy_protocol_keeps_read_compatibility_without_rewriting_file() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
