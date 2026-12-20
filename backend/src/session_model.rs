@@ -607,7 +607,7 @@ fn metadata_record(line: &str, wanted_type: &str) -> Option<Value> {
 }
 
 #[derive(Default)]
-struct RolloutIdentity {
+pub(crate) struct RolloutIdentity {
     seen: bool,
     ancestors: HashSet<String>,
     current_session: bool,
@@ -621,7 +621,7 @@ fn own_settings(record: &Value, thread_id: &str) -> bool {
 
 impl RolloutIdentity {
     // 首条元数据确定文件归属；分叉历史随后可以包含已声明的父会话和祖先。
-    fn observe(&mut self, record: &Value, thread_id: &str) -> Result<bool> {
+    pub(crate) fn observe(&mut self, record: &Value, thread_id: &str) -> Result<bool> {
         if record["type"] != "session_meta" {
             self.require_owner()?;
             if own_settings(record, thread_id) {

@@ -838,23 +838,64 @@ fn read_rollout_record(reader: &mut impl BufRead, line: &mut String) -> Result<b
     Ok(read != 0)
 }
 
-fn validate_session_meta(value: &Value, id: &str, found: &mut bool) -> Result<()> {
-    anyhow::ensure!(!*found, "会话数据包含重复的 session_meta 记录");
-    let payload = value
-        .get("payload")
-        .and_then(Value::as_object)
-        .context("会话 session_meta 缺少有效 payload")?;
-    anyhow::ensure!(
-        payload.get("id").and_then(Value::as_str) == Some(id),
-        "会话元数据 ID 与索引不一致"
-    );
-    for key in ["session_id", "thread_id"] {
-        if let Some(identity) = payload.get(key) {
-            anyhow::ensure!(identity.as_str() == Some(id), "会话元数据身份字段不一致");
+#[derive(Default)]
+struct RolloutSummary {
+    identity: crate::session_model::RolloutIdentity,
+    last_metadata_id: Option<String>,
+    records: usize,
+}
+
+impl RolloutSummary {
+    // 分支历史可能含已声明的祖先。导入时只改写当前线程的项目和线路。
+    fn observe(&mut self, value: &Value, owner: &str) -> Result<bool> {
+        self.records += 1;
+        if value.get("type").and_then(Value::as_str) != Some("session_meta") {
+            return Ok(false);
         }
+        let payload = value
+            .get("payload")
+            .and_then(Value::as_object)
+            .context("会话 session_meta 缺少有效 payload")?;
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .context("会话元数据缺少 ID")?;
+        self.identity
+            .observe(value, owner)
+            .context("会话元数据 ID 与索引不一致")?;
+        anyhow::ensure!(
+            self.last_metadata_id.as_deref() != Some(id),
+            "会话数据包含重复的 session_meta 记录"
+        );
+        if let Some(thread) = payload.get("thread_id") {
+            anyhow::ensure!(thread.as_str() == Some(id), "会话元数据身份字段不一致");
+        }
+        // Codex 的子代理线程有独立的 id，但 session_id 可以指向父会话。
+        if let Some(session) = payload.get("session_id")
+            && session.as_str() != Some(id)
+        {
+            let parent = payload.get("parent_thread_id");
+            let spawn_parent =
+                value.pointer("/payload/source/subagent/thread_spawn/parent_thread_id");
+            anyhow::ensure!(
+                session.as_str().is_some_and(|s| !s.trim().is_empty())
+                    && parent.or(spawn_parent) == Some(session)
+                    && spawn_parent.is_none_or(|p| p == session),
+                "会话元数据身份字段不一致"
+            );
+        }
+        self.last_metadata_id = Some(id.to_owned());
+        Ok(id == owner)
     }
-    *found = true;
-    Ok(())
+
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(self.records > 0, "会话数据为空");
+        anyhow::ensure!(
+            self.last_metadata_id.is_some(),
+            "会话数据缺少 session_meta 记录"
+        );
+        Ok(())
+    }
 }
 
 fn write_session_bundle(
@@ -886,20 +927,16 @@ fn write_session_bundle(
     };
     let mut reader = BufReader::new(input);
     let mut line = String::new();
-    let mut found_session_meta = false;
-    let mut records = 0usize;
+    let mut summary = RolloutSummary::default();
     while read_rollout_record(&mut reader, &mut line)? {
         if !line.trim().is_empty() {
             let value: Value =
                 serde_json::from_str(&line).context("会话 rollout 包含无效的 JSONL 记录")?;
-            if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-                validate_session_meta(&value, &source.session_id, &mut found_session_meta)?;
-            }
-            records += 1;
+            summary.observe(&value, &source.session_id)?;
         }
         write_json_string_content(writer, &line)?;
     }
-    validate_rollout_summary(records, found_session_meta)?;
+    summary.validate()?;
     writer.write_all(b"\"}")?;
     Ok(())
 }
@@ -981,8 +1018,7 @@ fn rewrite_rollout_reader_to(
     project_path: &str,
     provider_id: &str,
 ) -> Result<()> {
-    let mut found_session_meta = false;
-    let mut records = 0usize;
+    let mut summary = RolloutSummary::default();
     let mut line = String::new();
     while read_rollout_record(reader, &mut line)? {
         if line.trim().is_empty() {
@@ -990,17 +1026,15 @@ fn rewrite_rollout_reader_to(
         }
         let mut value: Value =
             serde_json::from_str(&line).context("会话 rollout 包含无效的 JSONL 记录")?;
-        if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-            validate_session_meta(&value, original_id, &mut found_session_meta)?;
+        if summary.observe(&value, original_id)? {
             value["payload"]["cwd"] = Value::String(project_path.to_string());
             value["payload"]["model_provider"] = Value::String(provider_id.to_string());
         }
         replace_exact_string(&mut value, original_id, session_id);
-        records += 1;
         serde_json::to_writer(&mut *writer, &value)?;
         writer.write_all(b"\n")?;
     }
-    validate_rollout_summary(records, found_session_meta)
+    summary.validate()
 }
 
 fn read_session_bundle_metadata<R: BufRead>(reader: &mut R) -> Result<SessionBundleMetadata> {
@@ -1235,16 +1269,6 @@ fn replace_exact_string(value: &mut Value, old: &str, new: &str) {
         }
         _ => {}
     }
-}
-
-fn validate_rollout_summary(records: usize, found_session_meta: bool) -> Result<()> {
-    if records == 0 {
-        anyhow::bail!("会话数据为空");
-    }
-    if !found_session_meta {
-        anyhow::bail!("会话数据缺少 session_meta 记录");
-    }
-    Ok(())
 }
 
 fn import_transfer_lock(transfer_id: &str) -> Result<Arc<Mutex<()>>> {
@@ -1780,6 +1804,11 @@ mod tests {
             r#"{"type":"session_meta","payload":false}"#,
             r#"{"type":"session_meta","payload":{"id":"other"}}"#,
             r#"{"type":"session_meta","payload":{"id":"source","thread_id":"other"}}"#,
+            r#"{"type":"session_meta","payload":{"id":"source","session_id":"other"}}"#,
+            r#"{"type":"session_meta","payload":{"id":"source","parent_thread_id":"parent","session_id":"other"}}"#,
+            r#"{"type":"session_meta","payload":{"id":"source","parent_thread_id":"p","session_id":"p","source":{"subagent":{"thread_spawn":{"parent_thread_id":"other"}}}}}"#,
+            r#"{"type":"session_meta","payload":{"id":"source","forked_from_id":"parent"}}
+{"type":"session_meta","payload":{"id":"other"}}"#,
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"source\"}}\n{\"type\":\"session_meta\",\"payload\":{\"id\":\"source\"}}",
         ] {
             assert!(
@@ -1808,6 +1837,40 @@ mod tests {
         let metadata: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(metadata["payload"]["id"], "copy");
         assert_eq!(metadata["payload"]["session_id"], "copy");
+    }
+
+    #[test]
+    fn import_preserves_parent_session_and_declared_ancestor_metadata() {
+        let owner = json!({"type":"session_meta","payload":{
+            "id":"child", "thread_id":"child", "session_id":"parent", "parent_thread_id":"parent",
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}
+        }});
+        let parent = json!({"type":"session_meta","payload":{
+            "id":"parent", "session_id":"parent", "model_provider":"original", "cwd":"/parent"
+        }});
+        let mut output = Vec::new();
+        rewrite_rollout_to(
+            &mut output,
+            &format!("{owner}\n{parent}\n{owner}\n"),
+            "child",
+            "copy",
+            "/project",
+            "relay",
+        )
+        .unwrap();
+        let records = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records[1], parent);
+        for meta in [&records[0], &records[2]] {
+            assert_eq!(meta["payload"]["id"], "copy");
+            assert_eq!(meta["payload"]["thread_id"], "copy");
+            assert_eq!(meta["payload"]["session_id"], "parent");
+            assert_eq!(meta["payload"]["model_provider"], "relay");
+            assert_eq!(meta["payload"]["cwd"], "/project");
+        }
     }
 
     #[test]
