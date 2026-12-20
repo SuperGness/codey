@@ -46,3 +46,25 @@ test("build outputs replace symlinks without writing outside the output director
   assert.equal(readFileSync(join(directory, "codey-overlay.js"), "utf8"), "overlay");
   assert.equal(readFileSync(join(directory, "inject/outside.js"), "utf8"), "inject");
 });
+
+test("failed asset writes leave the previous build complete", (t) => {
+  const parent = mkdtempSync(join(tmpdir(), "codey-build-failure-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const directory = join(parent, "dist");
+  writeBuildOutputs(directory, new Map([["ui.js", "old"], ["inject/old.js", "used by old UI"]]));
+  assert.throws(() => writeBuildOutputs(directory, new Map([
+    ["ui.js", "new"],
+    ["x".repeat(300), "exceeds the filesystem name limit"],
+  ])), { code: "ENAMETOOLONG" });
+  assert.equal(readFileSync(join(directory, "ui.js"), "utf8"), "old");
+  assert.equal(readFileSync(join(directory, "inject/old.js"), "utf8"), "used by old UI");
+  assert.deepEqual(readdirSync(parent), ["dist"]);
+});
+
+test("output paths must stay inside the generated directory", (t) => {
+  const parent = mkdtempSync(join(tmpdir(), "codey-build-path-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const directory = join(parent, "dist");
+  assert.throws(() => writeBuildOutputs(directory, new Map([["../unrelated.js", "wrong"]])), /unrelated\.js/);
+  assert.deepEqual(readdirSync(parent).filter((entry) => entry !== "dist"), []);
+});
