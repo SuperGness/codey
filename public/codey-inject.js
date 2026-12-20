@@ -20,6 +20,7 @@
   const selectedClass = "codey-message-selected";
   const sessionExportAttribute = "data-codey-session-export";
   const tasksImportAttribute = "data-codey-tasks-import";
+  const batchExportAttribute = "data-codey-batch-export";
   const projectImportAttribute = "data-codey-project-import";
   const sessionDeleteAttribute = "data-codey-session-delete";
   const sidebarActionTooltipId = "codey-sidebar-action-tooltip";
@@ -1031,7 +1032,7 @@
       [data-app-action-sidebar-thread-row]:has(:focus-visible) [${threadUpdatedAtAttribute}] { opacity: 0; }
       [role="list"] > [${threadRunningAttribute}="true"],
       [data-app-action-sidebar-project-list-id] > [${threadRunningAttribute}="true"] { order: -1 !important; }
-      [${sessionExportAttribute}], [${tasksImportAttribute}], [${sessionDeleteAttribute}] { -webkit-app-region: no-drag !important; flex: 0 0 auto; pointer-events: auto !important; }
+      [${sessionExportAttribute}], [${tasksImportAttribute}], [${batchExportAttribute}], [${sessionDeleteAttribute}] { -webkit-app-region: no-drag !important; flex: 0 0 auto; pointer-events: auto !important; }
       [${projectImportAttribute}] { -webkit-app-region: no-drag !important; position: absolute; top: 50%; right: 62px; z-index: 35; flex: 0 0 auto; transform: translateY(-50%); opacity: 0; pointer-events: auto !important; transition: opacity .15s ease; }
       [data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]:hover > [${projectImportAttribute}],
       [${projectImportAttribute}]:focus-visible,
@@ -1046,10 +1047,12 @@
       #codey-batch-export input[type=search] { flex: 1; min-width: 0; border: 1px solid #8886; border-radius: 9px; padding: 7px 10px; color: inherit; background: color-mix(in srgb, CanvasText 5%, Canvas); }
       #codey-batch-export input[type=checkbox] { width: 16px; height: 16px; accent-color: #5968de; }
       #codey-batch-export section { overflow: auto; max-height: 42vh; margin: 12px 0; }
+      #codey-batch-export [hidden] { display: none !important; }
       #codey-batch-export label { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 6px; cursor: pointer; }
       #codey-batch-export label:hover { background: #8882; }
       #codey-batch-export label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      #codey-batch-export small { margin-left: auto; max-width: 52%; color: #b45309; overflow-wrap: anywhere; }
+      #codey-batch-export small { margin-left: auto; max-width: 52%; flex-shrink: 0; overflow-wrap: anywhere; }
+      #codey-batch-export small[data-warning] { color: light-dark(#a04100, #ffb377); }
       #codey-batch-export footer { padding-top: 12px; border-top: 1px solid #8884; }
       #codey-batch-export footer span { margin-right: auto; font-size: 13px; overflow-wrap: anywhere; }
       #codey-batch-export button { padding: 6px 12px; cursor: pointer; border: 1px solid #8885; border-radius: 9px; white-space: nowrap; color: inherit; background: #8882; }
@@ -1369,26 +1372,33 @@
     return handle.createWritable();
   };
 
+  const releaseSessionExport = async (transferId, action) => {
+    const result = await callBridge(`/session/export/${action}`, { transferId });
+    if (result?.status !== "ok") throw new Error(result?.message || "清理导出临时文件失败");
+  };
+
   const transferSession = async (sessionId, openWriter) => {
     if (!sessionId || sessionId.startsWith("client-new-thread:")) {
       throw new Error("无法识别会话 ID");
     }
     let transferId = "";
     let writable = null;
+    let filename;
     try {
       const start = await callBridge("/session/export/start", { sessionId });
       if (start?.status === "failed") {
         throw new Error(start.message || "未知错误");
       }
-      if (start?.status !== "ready" || !start.transferId || !start.filename) {
-        throw new Error("导出准备结果不完整");
-      }
+      if (start?.status !== "ready" || !start.transferId) throw new Error("导出准备结果不完整");
       transferId = start.transferId;
-      writable = await openWriter(start.filename);
+      filename = start.filename;
+      if (!filename) throw new Error("导出文件名缺失");
       const exportSize = Number(start.size);
       if (!Number.isSafeInteger(exportSize) || exportSize < 0) {
         throw new Error("导出文件大小无效");
       }
+      if (disposed) throw new Error("已停止导出");
+      writable = await openWriter(filename);
       if (!writable && exportSize > fallbackSessionExportMaxBytes) {
         throw new Error("当前环境不支持大文件流式保存，请升级 Codex 后重试");
       }
@@ -1396,10 +1406,12 @@
       const fallbackChunks = [];
       let offset = 0;
       while (true) {
+        if (disposed) throw new Error("已停止导出");
         const chunk = await callBridge("/session/export/chunk", {
           transferId,
           offset,
         });
+        if (disposed) throw new Error("已停止导出");
         if (chunk?.status === "failed") {
           throw new Error(chunk.message || "读取导出分块失败");
         }
@@ -1422,41 +1434,43 @@
         offset = nextOffset;
         if (chunk.done) break;
       }
-      if (writable) {
-        await writable.close();
-        writable = null;
-      } else {
-        downloadSessionFallback(start.filename, fallbackChunks);
-      }
-      const finish = await callBridge("/session/export/finish", { transferId });
-      if (finish?.status !== "ok") {
-        throw new Error(finish?.message || "清理导出临时文件失败");
-      }
-      transferId = "";
-      return start.filename;
+      if (disposed) throw new Error("已停止导出");
+      if (writable) await writable.close();
+      else downloadSessionFallback(filename, fallbackChunks);
     } catch (error) {
-      try {
-        await writable?.abort?.();
-      } catch {}
+      const cleanup = await Promise.allSettled([
+        writable?.abort(),
+        transferId && releaseSessionExport(transferId, "abort"),
+      ]);
+      const failed = cleanup.filter((result) => result.status === "rejected");
+      if (failed.length) {
+        const details = failed.map(({ reason }) => reason.message || String(reason)).join("、");
+        throw new Error(`${error.message || error}，清理失败：${details}`);
+      }
       throw error;
-    } finally {
-      if (transferId) {
-        await callBridge("/session/export/abort", { transferId }).catch(() => {});
+    }
+
+    // 文件已写完。后端清理失败时保留成品，避免重试时重复导出。
+    try {
+      await releaseSessionExport(transferId, "finish");
+    } catch {
+      try {
+        await releaseSessionExport(transferId, "abort");
+      } catch (error) {
+        return { filename, warning: `临时文件清理失败：${error.message}` };
       }
     }
+    return { filename };
   };
 
   const exportSession = async (thread, button) => {
     const sessionId = threadSessionIdFromRow(thread);
-    if (!sessionId || sessionId.startsWith("client-new-thread:")) {
-      showRuntimeToast("导出失败：无法识别会话 ID", "error");
-      return;
-    }
     button.disabled = true;
     button.dataset.busy = "true";
     try {
-      const filename = await transferSession(sessionId, openSessionExportWriter);
-      showRuntimeToast(`已导出会话：${filename}`);
+      const { filename, warning } = await transferSession(sessionId, openSessionExportWriter);
+      if (warning) showRuntimeToast(`已导出会话：${filename}，${warning}`, "error");
+      else showRuntimeToast(`已导出会话：${filename}`);
     } catch (error) {
       if (error?.name !== "AbortError") {
         showRuntimeToast(`导出失败：${error instanceof Error ? error.message : String(error)}`, "error");
@@ -1469,7 +1483,7 @@
 
   let batchExportStop = null;
   const openBatchExport = (origin = null) => {
-    if (document.getElementById("codey-batch-export")) return;
+    if (disposed || document.getElementById("codey-batch-export")) return;
     if (typeof window.showDirectoryPicker !== "function") {
       showRuntimeToast("当前客户端不支持选择文件夹，请单击会话旁的导出按钮逐份保存", "error");
       return;
@@ -1479,7 +1493,7 @@
       "[data-app-action-sidebar-thread-id][data-app-action-sidebar-thread-title]",
     )) {
       const id = threadSessionIdFromRow(row);
-      if (!id || id.startsWith("client-new-thread:") || threadHostIdFromRow(row) !== "local") continue;
+      if (!id || /^(client-new-thread|remote):/.test(id) || threadHostIdFromRow(row) !== "local") continue;
       if (!sessions.has(id)) {
         sessions.set(id, String(row.getAttribute("data-app-action-sidebar-thread-title") || id));
       }
@@ -1543,7 +1557,7 @@
         item.checkbox.disabled = busy || item.saved;
       }
       const visible = items.filter((item) => !item.label.hidden && !item.saved);
-      empty.hidden = visible.length > 0;
+      empty.hidden = items.some((item) => !item.label.hidden);
       selectVisible.disabled = busy || visible.length === 0;
       selectVisible.textContent = visible.length && visible.every((item) => item.checkbox.checked)
         ? "取消全选"
@@ -1559,7 +1573,7 @@
       }
     };
     const close = () => {
-      if (busy) {
+      if (busy && !disposed) {
         stopping = true;
         status.textContent = "当前文件完成后停止";
         stop.disabled = true;
@@ -1606,10 +1620,11 @@
         for (const [index, item] of queue.entries()) {
           if (disposed || stopping) break;
           status.textContent = `正在保存 ${index + 1} / ${queue.length}`;
+          item.result.removeAttribute("data-warning");
           item.result.textContent = "保存中";
           let createdName = "";
           try {
-            await transferSession(item.id, async (filename) => {
+            const { warning } = await transferSession(item.id, async (filename) => {
               const file = await folder.getFileHandle(`${index + 1}-${filename}`, { create: true });
               createdName = file.name;
               return file.createWritable();
@@ -1617,9 +1632,11 @@
             item.saved = true;
             savedCount += 1;
             item.checkbox.checked = false;
-            item.result.textContent = "已保存";
+            item.result.textContent = warning ? `已保存，${warning}` : "已保存";
+            if (warning) item.result.setAttribute("data-warning", "");
           } catch (error) {
             failureCount += 1;
+            item.result.setAttribute("data-warning", "");
             item.result.textContent = error instanceof Error ? error.message : String(error);
             if (createdName) {
               try {
@@ -1631,12 +1648,11 @@
           }
         }
       } catch (error) {
-        if (error?.name !== "AbortError") {
+        if (parent || error?.name !== "AbortError") {
           fatalErrorMessage = error instanceof Error ? error.message : String(error);
         }
       } finally {
-        const shouldClose = stopping || disposed;
-        if (parent && folderName && folder && savedCount === 0) {
+        if (folder && savedCount === 0) {
           try {
             await parent.removeEntry(folderName);
           } catch {
@@ -1645,14 +1661,14 @@
         }
         busy = false;
         update();
-        if (!shouldClose && folderCleanupFailed) {
+        if (folderCleanupFailed) {
           status.textContent = "导出全部失败，导出文件夹未能自动清理";
-        } else if (!shouldClose && fatalErrorMessage) {
+        } else if (fatalErrorMessage) {
           status.textContent = fatalErrorMessage;
-        } else if (failureCount && !shouldClose) {
+        } else if (failureCount) {
           status.textContent = `${failureCount} 份失败，可重新选择后重试`;
         }
-        if (shouldClose) close();
+        if (stopping && !disposed) close();
       }
     });
     update();
@@ -1698,9 +1714,9 @@
       button.addEventListener("click", (event) => {
         stopSidebarActionEvent(event);
         if (event.shiftKey && typeof window.showDirectoryPicker === "function") {
-          openBatchExport(thread);
+          window.__codeySessionToolsInstall?.openBatchExport(thread);
         } else {
-          void exportSession(thread, button);
+          void window.__codeySessionToolsInstall?.exportSession(thread, button);
         }
       }, true);
       archiveControl.insertAdjacentElement("beforebegin", button);
@@ -1792,7 +1808,7 @@
       if (typeof window.showDirectoryPicker === "function") {
         const batch = document.createElement("button");
         batch.type = "button";
-        batch.setAttribute("data-codey-batch-export", "true");
+        batch.setAttribute(batchExportAttribute, "true");
         batch.setAttribute("aria-label", "批量导出会话");
         inheritNativeButtonClass(batch, newTaskControl || optionsControl);
         batch.innerHTML = sessionExportIcon;
@@ -1803,7 +1819,7 @@
         });
         batch.addEventListener("click", (event) => {
           stopSidebarActionEvent(event);
-          openBatchExport();
+          window.__codeySessionToolsInstall?.openBatchExport();
         }, true);
         button.insertAdjacentElement("beforebegin", batch);
       }
@@ -4566,6 +4582,8 @@
     `#${sidebarActionTooltipId}`,
     `[${sessionExportAttribute}]`,
     `[${tasksImportAttribute}]`,
+    `[${batchExportAttribute}]`,
+    "#codey-batch-export",
     `[${projectImportAttribute}]`,
     `[${sessionDeleteAttribute}]`,
     `[${threadUpdatedAtAttribute}]`,
@@ -5718,8 +5736,6 @@
     if (disposed) return;
     disposed = true;
     batchExportStop?.();
-    document.getElementById("codey-batch-export")?.remove();
-    batchExportStop = null;
     try { sessionToolObserver?.disconnect?.(); } catch {}
     try { sidebarClassObserver?.disconnect?.(); } catch {}
     sidebarClassObserver = null;

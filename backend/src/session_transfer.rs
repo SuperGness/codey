@@ -224,7 +224,7 @@ pub fn start_export_transfer(home: &Path, session_id: &str) -> Result<SessionExp
                 SESSION_TRANSFER_MAX_BYTES
                     .min(SESSION_TRANSFER_TOTAL_MAX_BYTES.saturating_sub(usage.bytes)),
             );
-            write_session_bundle(&mut writer, &source.thread, &source.rollout_path)?;
+            write_session_bundle(&mut writer, &source)?;
             writer
                 .flush()
                 .with_context(|| format!("刷新会话导出临时文件失败：{}", path.display()))?;
@@ -424,14 +424,14 @@ fn session_export_source(home: &Path, session_id: &str) -> Result<SessionExportS
     } else {
         home.join(rollout_path)
     };
-    // Codex may compress a rollout before updating its SQLite path.
+    // 压缩或恢复明文时，文件可能先于 SQLite 路径更新。只在原文件缺失时换后缀。
     let rollout_path = if rollout_path.try_exists()? {
         rollout_path
     } else if rollout_path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
     {
-        rollout_path.with_extension("jsonl.zst")
+        rollout_path.with_added_extension("zst")
     } else if is_compressed_rollout(&rollout_path) {
         rollout_path.with_extension("")
     } else {
@@ -814,13 +814,16 @@ fn insert_thread(
 }
 
 fn is_compressed_rollout(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| {
-        let bytes = name.as_encoded_bytes();
-        bytes.len() >= 10 && bytes[bytes.len() - 10..].eq_ignore_ascii_case(b".jsonl.zst")
-    })
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"))
+        && path
+            .file_stem()
+            .and_then(|stem| Path::new(stem).extension())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
 }
 
-fn read_rollout_record(reader: &mut impl BufRead, line: &mut String, limit: u64) -> Result<bool> {
+fn read_rollout_record(reader: &mut impl BufRead, line: &mut String) -> Result<bool> {
+    let limit = SESSION_ROLLOUT_RECORD_MAX_BYTES;
     line.clear();
     let read = reader
         .take(limit + 1)
@@ -835,11 +838,30 @@ fn read_rollout_record(reader: &mut impl BufRead, line: &mut String, limit: u64)
     Ok(read != 0)
 }
 
+fn validate_session_meta(value: &Value, id: &str, found: &mut bool) -> Result<()> {
+    anyhow::ensure!(!*found, "会话数据包含重复的 session_meta 记录");
+    let payload = value
+        .get("payload")
+        .and_then(Value::as_object)
+        .context("会话 session_meta 缺少有效 payload")?;
+    anyhow::ensure!(
+        payload.get("id").and_then(Value::as_str) == Some(id),
+        "会话元数据 ID 与索引不一致"
+    );
+    for key in ["session_id", "thread_id"] {
+        if let Some(identity) = payload.get(key) {
+            anyhow::ensure!(identity.as_str() == Some(id), "会话元数据身份字段不一致");
+        }
+    }
+    *found = true;
+    Ok(())
+}
+
 fn write_session_bundle(
-    writer: &mut impl Write,
-    thread: &Map<String, Value>,
-    rollout_path: &Path,
+    writer: &mut LimitedWriter<impl Write>,
+    source: &SessionExportSource,
 ) -> Result<()> {
+    let rollout_path = &source.rollout_path;
     writer.write_all(b"{\"format\":")?;
     serde_json::to_writer(&mut *writer, SESSION_BUNDLE_FORMAT)?;
     write!(
@@ -847,26 +869,32 @@ fn write_session_bundle(
         ",\"version\":{SESSION_BUNDLE_VERSION},\"exportedAtMs\":{},\"thread\":",
         timestamp_millis()
     )?;
-    serde_json::to_writer(&mut *writer, thread)?;
+    serde_json::to_writer(&mut *writer, &source.thread)?;
     writer.write_all(b",\"rollout\":\"")?;
+    anyhow::ensure!(
+        writer.written() <= SESSION_BUNDLE_METADATA_MAX_BYTES as u64,
+        "会话元数据超过安全上限（{} MB）",
+        SESSION_BUNDLE_METADATA_MAX_BYTES / 1024 / 1024
+    );
 
     let file = File::open(rollout_path)
         .with_context(|| format!("读取会话数据失败：{}", rollout_path.display()))?;
-    let (input, record_limit): (Box<dyn Read>, _) = if is_compressed_rollout(rollout_path) {
-        let decoder = zstd::Decoder::new(file).context("打开压缩会话数据失败")?;
-        (Box::new(decoder), SESSION_ROLLOUT_RECORD_MAX_BYTES)
+    let input: Box<dyn Read> = if is_compressed_rollout(rollout_path) {
+        Box::new(zstd::Decoder::new(file).context("打开压缩会话数据失败")?)
     } else {
-        (Box::new(file), SESSION_TRANSFER_MAX_BYTES)
+        Box::new(file)
     };
     let mut reader = BufReader::new(input);
     let mut line = String::new();
     let mut found_session_meta = false;
     let mut records = 0usize;
-    while read_rollout_record(&mut reader, &mut line, record_limit)? {
+    while read_rollout_record(&mut reader, &mut line)? {
         if !line.trim().is_empty() {
             let value: Value =
                 serde_json::from_str(&line).context("会话 rollout 包含无效的 JSONL 记录")?;
-            found_session_meta |= value.get("type").and_then(Value::as_str) == Some("session_meta");
+            if value.get("type").and_then(Value::as_str) == Some("session_meta") {
+                validate_session_meta(&value, &source.session_id, &mut found_session_meta)?;
+            }
             records += 1;
         }
         write_json_string_content(writer, &line)?;
@@ -956,52 +984,16 @@ fn rewrite_rollout_reader_to(
     let mut found_session_meta = false;
     let mut records = 0usize;
     let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .take(SESSION_ROLLOUT_RECORD_MAX_BYTES + 1)
-            .read_line(&mut line)
-            .context("读取会话 rollout 记录失败")?;
-        if read == 0 {
-            break;
-        }
-        if read as u64 > SESSION_ROLLOUT_RECORD_MAX_BYTES {
-            anyhow::bail!(
-                "会话 rollout 单条记录超过安全上限（{} MB）",
-                SESSION_ROLLOUT_RECORD_MAX_BYTES / 1024 / 1024
-            );
-        }
+    while read_rollout_record(reader, &mut line)? {
         if line.trim().is_empty() {
             continue;
         }
         let mut value: Value =
             serde_json::from_str(&line).context("会话 rollout 包含无效的 JSONL 记录")?;
         if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-            anyhow::ensure!(!found_session_meta, "会话数据包含重复的 session_meta 记录");
-            let payload = value
-                .get("payload")
-                .and_then(Value::as_object)
-                .context("会话 session_meta 缺少有效 payload")?;
-            anyhow::ensure!(
-                payload.get("id").and_then(Value::as_str) == Some(original_id),
-                "会话元数据 ID 与索引不一致"
-            );
-            for key in ["session_id", "thread_id"] {
-                if let Some(identity) = payload.get(key) {
-                    anyhow::ensure!(
-                        identity.as_str() == Some(original_id),
-                        "会话元数据身份字段不一致"
-                    );
-                }
-            }
-            found_session_meta = true;
-            if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
-                payload.insert("cwd".to_string(), Value::String(project_path.to_string()));
-                payload.insert(
-                    "model_provider".to_string(),
-                    Value::String(provider_id.to_string()),
-                );
-            }
+            validate_session_meta(&value, original_id, &mut found_session_meta)?;
+            value["payload"]["cwd"] = Value::String(project_path.to_string());
+            value["payload"]["model_provider"] = Value::String(provider_id.to_string());
         }
         replace_exact_string(&mut value, original_id, session_id);
         records += 1;
@@ -1766,7 +1758,11 @@ fn safe_filename(value: &str) -> String {
     if sanitized.is_empty() {
         "未命名会话".to_string()
     } else {
-        sanitized.chars().take(80).collect()
+        // 为文件前后缀、批量序号和保存时的临时扩展名留出空间。
+        sanitized[..sanitized.floor_char_boundary(192)]
+            .chars()
+            .take(80)
+            .collect()
     }
 }
 
@@ -2023,6 +2019,75 @@ mod tests {
         assert_eq!(export(), body);
         fs::remove_file(compressed).unwrap();
         assert_eq!(export(), original);
+    }
+
+    #[test]
+    fn export_checks_identity_in_both_formats_and_limits_decompressed_records() {
+        let source = tempdir().unwrap();
+        let home = source.path();
+        let db =
+            Connection::open(create_thread_db(home, "test", home, &"长标题".repeat(40))).unwrap();
+        let plain = home.join("sessions/rollout-test.jsonl");
+        let compressed = plain.with_extension("JSONL.ZST");
+        let original = fs::read(&plain).unwrap();
+        let wrong_id = br#"{"type":"session_meta","payload":{"id":"other"}}"#;
+        fs::write(&plain, wrong_id).unwrap();
+        assert!(
+            start_export_transfer(home, "test")
+                .unwrap_err()
+                .to_string()
+                .contains("ID 与索引不一致")
+        );
+        db.execute(
+            "UPDATE threads SET rollout_path=?1",
+            params![compressed.to_str().unwrap()],
+        )
+        .unwrap();
+        fs::write(&plain, &original).unwrap();
+        fs::write(&compressed, zstd::encode_all(&wrong_id[..], 1).unwrap()).unwrap();
+        assert!(
+            start_export_transfer(home, "test")
+                .unwrap_err()
+                .to_string()
+                .contains("ID 与索引不一致")
+        );
+        let huge = std::io::repeat(b' ').take(SESSION_ROLLOUT_RECORD_MAX_BYTES + 1);
+        fs::write(&compressed, zstd::encode_all(huge, 1).unwrap()).unwrap();
+        assert!(
+            start_export_transfer(home, "test")
+                .unwrap_err()
+                .to_string()
+                .contains("单条记录超过安全上限")
+        );
+        assert_eq!(
+            fs::read_dir(home.join(SESSION_TRANSFER_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+        fs::write(&compressed, zstd::encode_all(&original[..], 1).unwrap()).unwrap();
+        let (export, _) = export_via_chunks(home, "test");
+        assert!(format!("123-{}.crswap", export.filename).len() <= 255);
+    }
+
+    #[test]
+    fn export_rejects_metadata_that_cannot_be_imported() {
+        let source = tempdir().unwrap();
+        let home = source.path();
+        let db = Connection::open(create_thread_db(home, "test", home, "会话")).unwrap();
+        db.execute(
+            "UPDATE threads SET preview=?1",
+            params!["x".repeat(SESSION_BUNDLE_METADATA_MAX_BYTES)],
+        )
+        .unwrap();
+        let error = start_export_transfer(home, "test").unwrap_err();
+        assert!(error.to_string().contains("元数据超过安全上限"));
+        assert_eq!(
+            fs::read_dir(home.join(SESSION_TRANSFER_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]

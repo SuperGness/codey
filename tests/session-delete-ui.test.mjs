@@ -474,6 +474,43 @@ test("native multi-selection deletes through one Codex confirmation and cleans e
   assert.deepEqual(runtime.disposedConversations, ["thread-1", "thread-2"]);
 });
 
+test("batch export uses the current installation and selects only matching local rows", async () => {
+  const runtime = loadInjection({
+    beforeRun({ window, body }) {
+      window.showDirectoryPicker = async () => {};
+      for (const [id, host, title] of [
+        ["thread-1", "local", "重复会话"],
+        ["local:thread-2", "local", "另一个项目"],
+        ["thread-3", "ssh:other", "远程主机"],
+        ["remote:thread-4", "", "远端任务"],
+        ["client-new-thread:draft", "local", "草稿"],
+      ]) {
+        body.appendChild(new FakeElement("div", {
+          "data-app-action-sidebar-thread-id": id,
+          "data-app-action-sidebar-thread-title": title,
+          "data-app-action-sidebar-thread-host-id": host,
+        }));
+      }
+    },
+  });
+  const button = runtime.tasksSection.querySelector("[data-codey-batch-export]");
+  assert.ok(button);
+  runtime.window.__codeySessionToolsInstall.dispose();
+  vm.runInContext(source, runtime.context);
+  await button.click();
+  const dialog = runtime.document.body.querySelector("#codey-batch-export");
+  const rows = dialog.querySelectorAll("label");
+  assert.equal(rows.length, 2);
+  const search = dialog.querySelector("input");
+  search.value = "项目";
+  search.dispatchEvent({ type: "input" });
+  assert.deepEqual(rows.map((row) => row.hidden), [true, false]);
+  await dialog.querySelector("button").click();
+  assert.deepEqual(rows.map((row) => row.querySelector("input").checked), [false, true]);
+  runtime.window.__codeySessionToolsInstall.dispose();
+  assert.equal(runtime.document.body.querySelector("#codey-batch-export"), null);
+});
+
 test("batch export lists loaded local sessions and streams selected files sequentially", async () => {
   const bridgePaths = [];
   const written = [];
@@ -539,6 +576,12 @@ test("batch export lists loaded local sessions and streams selected files sequen
     [116, 101, 115, 116],
   ]);
   assert.equal(bridgePaths.filter((path) => path === "/session/export/finish").length, 2);
+  assert.deepEqual(bridgePaths.filter((path) => path.startsWith("/session/export/")), [
+    "/session/export/start", "/session/export/chunk", "/session/export/finish",
+    "/session/export/start", "/session/export/chunk", "/session/export/finish",
+  ]);
+  assert.equal(dialog.querySelector("section").querySelector("p").hidden, true);
+  assert.equal(save.disabled, true);
 });
 
 test("batch export cleans partial files, aborts transfer on failure, and allows retrying failed items", async () => {
@@ -613,6 +656,48 @@ test("batch export cleans partial files, aborts transfer on failure, and allows 
 
   await save.click();
   assert.equal(bridgeCalls.filter((c) => c.path === "/session/export/finish").length, 2);
+});
+
+test("batch export keeps a committed file when temporary transfer cleanup fails", async () => {
+  const actions = [];
+  const runtime = loadInjection({
+    bridge: async (path) => {
+      if (path === "/session/export/start") {
+        return { status: "ready", transferId: "tx", filename: "done.json", size: 4 };
+      }
+      if (path === "/session/export/chunk") {
+        return { status: "ok", offset: 0, nextOffset: 4, data: "dGVzdA==", done: true };
+      }
+      if (!path.startsWith("/session/export/")) return { status: "ok" };
+      actions.push(path);
+      if (path === "/session/export/finish") throw new Error("lost response");
+      return { status: "failed", message: "permission denied" };
+    },
+  });
+  runtime.window.showDirectoryPicker = async () => ({
+    async getDirectoryHandle() {
+      return {
+        async getFileHandle(name) {
+          return {
+            name,
+            async createWritable() {
+              return { async write() {}, async close() { actions.push("close"); } };
+            },
+          };
+        },
+        async removeEntry() { actions.push("remove file"); },
+      };
+    },
+    async removeEntry() { actions.push("remove folder"); },
+  });
+  runtime.window.__codeySessionToolsInstall.openBatchExport(runtime.thread);
+  const dialog = runtime.document.body.querySelector("#codey-batch-export");
+  const save = dialog.querySelectorAll("button").at(-1);
+  await save.click();
+  assert.deepEqual(actions, ["close", "/session/export/finish", "/session/export/abort"]);
+  assert.match(dialog.querySelector("small").textContent, /已保存.*清理失败.*permission denied/);
+  assert.equal(dialog.querySelector("label").querySelector("input").checked, false);
+  assert.equal(save.disabled, true);
 });
 
 test("batch export removes the destination folder when every item fails", async () => {
@@ -717,6 +802,9 @@ test("batch export preserves a directory picker error in the dialog status", asy
 
 test("batch export opens via Shift+click and stops active work and removes dialog on dispose", async () => {
   const startedIds = [];
+  const actions = [];
+  let signalRead;
+  const reading = new Promise((resolve) => { signalRead = resolve; });
   let releaseChunk;
   const chunkGate = new Promise((resolve) => { releaseChunk = resolve; });
   const runtime = loadInjection({
@@ -726,6 +814,7 @@ test("batch export opens via Shift+click and stops active work and removes dialo
         return { status: "ready", transferId: `tx-${payload.sessionId}`, filename: `${payload.sessionId}.json`, size: 4 };
       }
       if (path === "/session/export/chunk") {
+        signalRead();
         await chunkGate;
         return { status: "ok", offset: 0, nextOffset: 4, data: "dGVzdA==", done: true };
       }
@@ -745,13 +834,18 @@ test("batch export opens via Shift+click and stops active work and removes dialo
           return {
             name,
             async createWritable() {
-              return { async write() {}, async close() {}, async abort() {} };
+              return {
+                async write() { actions.push("write"); },
+                async close() { actions.push("close"); },
+                async abort() { actions.push("abort"); },
+              };
             },
           };
         },
-        async removeEntry() {},
+        async removeEntry() { actions.push("remove file"); },
       };
     },
+    async removeEntry() { actions.push("remove folder"); },
   });
 
   const exportBtn = runtime.thread.querySelector("[data-codey-session-export]");
@@ -762,13 +856,15 @@ test("batch export opens via Shift+click and stops active work and removes dialo
   await selectAll.click();
   const save = dialog.querySelectorAll("button").at(-1);
   const savePromise = save.click();
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await reading;
 
   runtime.window.__codeySessionToolsInstall.dispose();
   assert.equal(runtime.document.body.querySelector("#codey-batch-export"), null, "dispose removes dialog");
   releaseChunk();
   await savePromise;
   assert.deepEqual(startedIds, ["thread-1"], "dispose stops queue before starting second item");
+  assert.deepEqual(actions, ["abort", "remove file", "remove folder"]);
+  assert.ok(runtime.bridgeCalls.some(({ path }) => path === "/session/export/abort"));
 });
 
 test("reads the delete entry from the nearest row menu, including submenus", async () => {
