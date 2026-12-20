@@ -615,6 +615,106 @@ test("batch export cleans partial files, aborts transfer on failure, and allows 
   assert.equal(bridgeCalls.filter((c) => c.path === "/session/export/finish").length, 2);
 });
 
+test("batch export removes the destination folder when every item fails", async () => {
+  const removedFolders = [];
+  const runtime = loadInjection({
+    bridge: async (path) => {
+      if (path === "/session/export/start") {
+        return { status: "ready", transferId: "tx-failed", filename: "failed.json", size: 4 };
+      }
+      if (path === "/session/export/chunk") throw new Error("simulated export failure");
+      return { status: "ok" };
+    },
+  });
+  runtime.window.showDirectoryPicker = async () => ({
+    async getDirectoryHandle() {
+      return {
+        async getFileHandle(name) {
+          return {
+            name,
+            async createWritable() {
+              return {
+                async write() {},
+                async close() {},
+                async abort() {},
+              };
+            },
+          };
+        },
+        async removeEntry() {},
+      };
+    },
+    async removeEntry(name) {
+      removedFolders.push(name);
+    },
+  });
+
+  runtime.window.__codeySessionToolsInstall.openBatchExport();
+  const dialog = runtime.document.body.querySelector("#codey-batch-export");
+  await dialog.querySelectorAll("button")[0].click();
+  await dialog.querySelectorAll("button").at(-1).click();
+
+  assert.equal(removedFolders.length, 1);
+  assert.match(removedFolders[0], /^Codey-\d{4}-\d{2}-\d{2}-batch-test-id$/);
+});
+
+test("batch export reports when an all-failed destination folder cannot be removed", async () => {
+  const runtime = loadInjection({
+    bridge: async (path) => {
+      if (path === "/session/export/start") {
+        return { status: "ready", transferId: "tx-failed", filename: "failed.json", size: 4 };
+      }
+      if (path === "/session/export/chunk") throw new Error("simulated export failure");
+      return { status: "ok" };
+    },
+  });
+  runtime.window.showDirectoryPicker = async () => ({
+    async getDirectoryHandle() {
+      return {
+        async getFileHandle(name) {
+          return {
+            name,
+            async createWritable() {
+              return { async write() {}, async close() {}, async abort() {} };
+            },
+          };
+        },
+        async removeEntry() {},
+      };
+    },
+    async removeEntry() {
+      throw new Error("simulated folder cleanup failure");
+    },
+  });
+
+  runtime.window.__codeySessionToolsInstall.openBatchExport();
+  const dialog = runtime.document.body.querySelector("#codey-batch-export");
+  await dialog.querySelectorAll("button")[0].click();
+  await dialog.querySelectorAll("button").at(-1).click();
+
+  assert.equal(
+    dialog.querySelector('[role="status"]').textContent,
+    "导出全部失败，导出文件夹未能自动清理",
+  );
+});
+
+test("batch export preserves a directory picker error in the dialog status", async () => {
+  const runtime = loadInjection();
+  runtime.window.showDirectoryPicker = async () => {
+    throw new Error("simulated directory permission failure");
+  };
+
+  runtime.window.__codeySessionToolsInstall.openBatchExport();
+  const dialog = runtime.document.body.querySelector("#codey-batch-export");
+  await dialog.querySelectorAll("button")[0].click();
+  await dialog.querySelectorAll("button").at(-1).click();
+
+  assert.equal(
+    dialog.querySelector('[role="status"]').textContent,
+    "simulated directory permission failure",
+  );
+});
+
 test("batch export opens via Shift+click and stops active work and removes dialog on dispose", async () => {
   const startedIds = [];
   let releaseChunk;

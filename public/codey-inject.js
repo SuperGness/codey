@@ -1592,13 +1592,17 @@
       status.textContent = "请选择保存文件夹";
       update();
       let failureCount = 0;
+      let parent = null;
+      let folder = null;
+      let folderName = "";
+      let savedCount = 0;
+      let folderCleanupFailed = false;
+      let fatalErrorMessage = "";
       try {
-        const parent = await window.showDirectoryPicker({ mode: "readwrite" });
+        parent = await window.showDirectoryPicker({ mode: "readwrite" });
         if (disposed || stopping) return;
-        const folder = await parent.getDirectoryHandle(
-          `Codey-${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID()}`,
-          { create: true },
-        );
+        folderName = `Codey-${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID()}`;
+        folder = await parent.getDirectoryHandle(folderName, { create: true });
         for (const [index, item] of queue.entries()) {
           if (disposed || stopping) break;
           status.textContent = `正在保存 ${index + 1} / ${queue.length}`;
@@ -1611,6 +1615,7 @@
               return file.createWritable();
             });
             item.saved = true;
+            savedCount += 1;
             item.checkbox.checked = false;
             item.result.textContent = "已保存";
           } catch (error) {
@@ -1627,13 +1632,26 @@
         }
       } catch (error) {
         if (error?.name !== "AbortError") {
-          status.textContent = error instanceof Error ? error.message : String(error);
+          fatalErrorMessage = error instanceof Error ? error.message : String(error);
         }
       } finally {
         const shouldClose = stopping || disposed;
+        if (parent && folderName && folder && savedCount === 0) {
+          try {
+            await parent.removeEntry(folderName);
+          } catch {
+            folderCleanupFailed = true;
+          }
+        }
         busy = false;
         update();
-        if (failureCount && !shouldClose) status.textContent = `${failureCount} 份失败，可重新选择后重试`;
+        if (!shouldClose && folderCleanupFailed) {
+          status.textContent = "导出全部失败，导出文件夹未能自动清理";
+        } else if (!shouldClose && fatalErrorMessage) {
+          status.textContent = fatalErrorMessage;
+        } else if (failureCount && !shouldClose) {
+          status.textContent = `${failureCount} 份失败，可重新选择后重试`;
+        }
         if (shouldClose) close();
       }
     });
