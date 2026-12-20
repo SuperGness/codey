@@ -29,7 +29,6 @@ const TRUNCATED_VALUE: &str = "[TRUNCATED]";
 const BEIJING_OFFSET_SECONDS: i32 = 8 * 60 * 60;
 const FAILURE_DEDUP_WINDOW: Duration = Duration::from_secs(600);
 const FAILURE_DEDUP_MAX_KEYS: usize = 64;
-static ERROR_LOG_WRITER: OnceLock<Mutex<ErrorLogWriter>> = OnceLock::new();
 static PANIC_LOG_HOOK: OnceLock<()> = OnceLock::new();
 static FAILURE_DEDUP: OnceLock<Mutex<FailureDedupCache>> = OnceLock::new();
 static CODEX_APP_VERSION: OnceLock<RwLock<Option<String>>> = OnceLock::new();
@@ -251,10 +250,12 @@ fn normalize_record(record: &mut ErrorRecord) {
         .node
         .take()
         .or_else(|| take_context_version(&mut record.context, "nodeVersion"));
-    sanitize_record(record);
+    sanitize_record_fields(record);
+    sanitize_context(&mut record.context);
 }
 
-fn sanitize_record(record: &mut ErrorRecord) {
+fn sanitize_record_fields(record: &mut ErrorRecord) {
+    sanitize_log_text(&mut record.platform, 256);
     sanitize_log_text(&mut record.event, MAX_LOG_FIELD_BYTES);
     sanitize_log_text(&mut record.operation, MAX_LOG_FIELD_BYTES);
     sanitize_log_text(&mut record.error, MAX_LOG_ERROR_BYTES);
@@ -273,7 +274,6 @@ fn sanitize_record(record: &mut ErrorRecord) {
     {
         sanitize_log_text(version, 256);
     }
-    sanitize_context(&mut record.context);
 }
 
 fn sanitize_context(context: &mut Value) {
@@ -330,14 +330,24 @@ fn sanitize_json_value(value: &mut Value, depth: usize) {
     }
 }
 
+fn normalized_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    {
+        return key.into();
+    }
+    key.bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| byte.to_ascii_lowercase() as char)
+        .collect::<String>()
+        .into()
+}
+
 fn is_sensitive_key(key: &str) -> bool {
-    let normalized = key
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
+    let normalized = normalized_key(key);
     matches!(
-        normalized.as_str(),
+        normalized.as_ref(),
         "key" | "passwd" | "credentials" | "webhook"
     ) || normalized.contains("authorization")
         || normalized.ends_with("apikey")
@@ -360,185 +370,160 @@ fn sanitize_log_text(value: &mut String, max_bytes: usize) {
 }
 
 fn redact_labeled_secrets(input: &str) -> Option<String> {
-    let mut owned: Option<String> = None;
-    for label in [
-        "authorization:",
-        "proxy-authorization:",
-        "x-api-key:",
-        "api-key:",
-        "cookie:",
-        "set-cookie:",
-    ] {
-        let current = owned.as_deref().unwrap_or(input);
-        if let Some(redacted) = redact_after_label(current, label, true) {
-            owned = Some(redacted);
-        }
-    }
-    for label in ["bearer ", "basic "] {
-        let current = owned.as_deref().unwrap_or(input);
-        if let Some(redacted) = redact_after_label(current, label, false) {
-            owned = Some(redacted);
-        }
-    }
-    owned
-}
-
-fn redact_after_label(input: &str, label: &str, until_line_end: bool) -> Option<String> {
-    let first = find_ascii_case_insensitive(input, label)?;
-    let mut output = String::with_capacity(input.len());
+    let mut output = String::new();
     let mut cursor = 0;
-    let mut next_match = Some(first);
-    while let Some(relative) = next_match {
-        let start = cursor + relative;
-        let value_start = start + label.len();
-        output.push_str(&input[cursor..value_start]);
-        output.push_str(REDACTED_VALUE);
-        let mut end = value_start;
-        for (offset, character) in input[value_start..].char_indices() {
-            let stop = if until_line_end {
-                matches!(character, '\n' | '\r')
-            } else {
-                character.is_whitespace()
-                    || matches!(
-                        character,
-                        ',' | ';' | '"' | '\'' | '<' | '>' | ')' | ']' | '}'
-                    )
-            };
-            if stop {
-                end = value_start + offset;
-                break;
+    // Proxy-Authorization、X-Api-Key 与 Set-Cookie 也包含以下字段名。
+    for (start, _) in input.match_indices(['a', 'A', 'c', 'C', 'b', 'B']) {
+        if start < cursor {
+            continue;
+        }
+        let rest = &input[start..];
+        let Some(label) = ["authorization", "api-key", "cookie", "bearer", "basic"]
+            .into_iter()
+            .find(|label| {
+                rest.as_bytes()
+                    .get(..label.len())
+                    .is_some_and(|word| word.eq_ignore_ascii_case(label.as_bytes()))
+            })
+        else {
+            continue;
+        };
+        let suffix = &rest[label.len()..];
+        let value = suffix.trim_start_matches([' ', '\t']);
+        let (value, end) = if matches!(label, "bearer" | "basic") {
+            if suffix.len() == value.len() || value.starts_with(REDACTED_VALUE) {
+                continue;
             }
-            end = value_start + offset + character.len_utf8();
-        }
-        cursor = end;
-        if cursor == value_start && value_start == input.len() {
-            break;
-        }
-        next_match = find_ascii_case_insensitive(&input[cursor..], label);
+            let end = value.find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ',' | ';' | '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            });
+            (value, end)
+        } else {
+            let Some(value) = value.strip_prefix(':') else {
+                continue;
+            };
+            (value, value.find(['\n', '\r']))
+        };
+        let begin = input.len() - value.len();
+        output.push_str(&input[cursor..begin]);
+        output.push_str(REDACTED_VALUE);
+        cursor = begin + end.unwrap_or(value.len());
+    }
+    if cursor == 0 {
+        return None;
     }
     output.push_str(&input[cursor..]);
     Some(output)
 }
 
-fn find_ascii_case_insensitive(input: &str, needle: &str) -> Option<usize> {
-    let input = input.as_bytes();
-    let needle = needle.as_bytes();
-    input
-        .windows(needle.len())
-        .position(|candidate| candidate.eq_ignore_ascii_case(needle))
-}
-
 fn redact_embedded_urls(input: &str) -> Option<String> {
-    let http = find_ascii_case_insensitive(input, "http://");
-    let https = find_ascii_case_insensitive(input, "https://");
-    let mut next_match = [http, https].into_iter().flatten().min();
-    next_match?;
-    let mut output = String::with_capacity(input.len());
+    let mut output = String::new();
     let mut cursor = 0;
-    while let Some(relative) = next_match {
-        let start = cursor + relative;
+    // 统一查找协议分隔符，避免一种协议缺席时反复搜索整段余文。
+    for (colon, _) in input.match_indices("://") {
+        if colon < cursor {
+            continue;
+        }
+        let Some(start) = ["https", "http"].into_iter().find_map(|scheme| {
+            let start = colon.checked_sub(scheme.len())?;
+            input.as_bytes()[start..colon]
+                .eq_ignore_ascii_case(scheme.as_bytes())
+                .then_some(start)
+        }) else {
+            continue;
+        };
+        let rest = &input[start..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+            .unwrap_or(rest.len());
+        let candidate = rest[..end].trim_end_matches([',', ';', '.', ')', ']', '}']);
+        if cursor == 0 {
+            output.reserve(input.len());
+        }
         output.push_str(&input[cursor..start]);
-        let mut end = input.len();
-        for (offset, character) in input[start..].char_indices() {
-            if character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | '`') {
-                end = start + offset;
-                break;
-            }
-        }
-        let mut candidate_end = end;
-        while candidate_end > start {
-            let Some(character) = input[start..candidate_end].chars().next_back() else {
-                break;
-            };
-            if !matches!(character, ',' | ';' | '.' | ')' | ']' | '}') {
-                break;
-            }
-            candidate_end -= character.len_utf8();
-        }
-        let candidate = &input[start..candidate_end];
         output.push_str(sanitize_url(candidate).as_deref().unwrap_or(candidate));
-        output.push_str(&input[candidate_end..end]);
-        cursor = end;
-        let http = find_ascii_case_insensitive(&input[cursor..], "http://");
-        let https = find_ascii_case_insensitive(&input[cursor..], "https://");
-        next_match = [http, https].into_iter().flatten().min();
+        cursor = start + candidate.len();
+    }
+    if cursor == 0 {
+        return None;
     }
     output.push_str(&input[cursor..]);
     Some(output)
 }
 
 fn sanitize_url(value: &str) -> Option<String> {
-    let mut url = reqwest::Url::parse(value).ok()?;
+    // 解析失败时无法排除凭据，不能把损坏的原始地址写入日志。
+    let Ok(mut url) = reqwest::Url::parse(value) else {
+        return Some(REDACTED_VALUE.into());
+    };
     let mut changed = false;
     if !url.username().is_empty() || url.password().is_some() {
         let _ = url.set_password(None);
         let _ = url.set_username("");
         changed = true;
     }
-    let query = url.query_pairs().into_owned().collect::<Vec<_>>();
-    if query.iter().any(|(key, _)| is_sensitive_query_key(key)) {
-        let sanitized = query
-            .into_iter()
-            .map(|(key, value)| {
-                if is_sensitive_query_key(&key) {
-                    (key, "REDACTED".to_string())
+    if url.query().is_some() {
+        // 沿用 URL 解析器的百分号解码，避免把每个键值对另存为 String。
+        let mut clean = url.clone();
+        let mut redact = false;
+        clean
+            .query_pairs_mut()
+            .clear()
+            .extend_pairs(url.query_pairs().map(|(key, value)| {
+                if is_sensitive_query_key(&key) || value.contains("://") {
+                    redact = true;
+                    (key, std::borrow::Cow::Borrowed("REDACTED"))
                 } else {
                     (key, value)
                 }
-            })
-            .collect::<Vec<_>>();
-        url.query_pairs_mut().clear().extend_pairs(sanitized);
-        changed = true;
+            }));
+        if redact {
+            url = clean;
+            changed = true;
+        }
     }
     if url.fragment().is_some() {
         url.set_fragment(Some("REDACTED"));
         changed = true;
     }
-    let lower_path = url.path().to_ascii_lowercase();
-    if let Some((index, marker_len)) = lower_path
-        .find("/hook/")
-        .map(|index| (index, "/hook/".len()))
-        .or_else(|| {
-            lower_path
-                .find("/webhook/")
-                .map(|index| (index, "/webhook/".len()))
-        })
-    {
-        let marker_end = index + marker_len;
-        let mut prefix = url.path()[..marker_end].to_string();
-        prefix.push_str("REDACTED");
-        url.set_path(&prefix);
+    let path = url.path();
+    if path.contains("://") {
+        url.set_path("/REDACTED");
         changed = true;
-    } else if lower_path.starts_with("/bot") && lower_path.len() > 4 {
+    } else if path.len() > 4 && path.as_bytes()[..4].eq_ignore_ascii_case(b"/bot") {
         url.set_path("/botREDACTED");
         changed = true;
+    } else if path.len() >= "/hook/".len() {
+        let mut end = 0;
+        for segment in path.split_inclusive('/') {
+            end += segment.len();
+            if segment.eq_ignore_ascii_case("hook/") || segment.eq_ignore_ascii_case("webhook/") {
+                url.set_path(&format!("{}REDACTED", &path[..end]));
+                changed = true;
+                break;
+            }
+        }
     }
-    changed.then(|| url.to_string())
+    changed.then(|| url.into())
 }
 
 fn is_sensitive_query_key(key: &str) -> bool {
-    let normalized = key
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
+    let normalized = normalized_key(key);
     matches!(
-        normalized.as_str(),
-        "key"
-            | "token"
-            | "accesstoken"
-            | "refreshtoken"
-            | "apikey"
-            | "secret"
-            | "password"
-            | "passwd"
-            | "auth"
-            | "authorization"
-            | "signature"
-            | "sig"
-            | "credential"
-            | "code"
-    )
+        normalized.as_ref(),
+        "key" | "passwd" | "auth" | "sig" | "code"
+    ) || [
+        "token",
+        "apikey",
+        "secret",
+        "password",
+        "authorization",
+        "signature",
+        "credential",
+    ]
+    .iter()
+    .any(|suffix| normalized.ends_with(suffix))
 }
 
 fn truncate_utf8(value: &mut String, max_bytes: usize) {
@@ -554,54 +539,62 @@ fn truncate_utf8(value: &mut String, max_bytes: usize) {
     value.push_str(SUFFIX);
 }
 
-#[derive(Default)]
-struct ErrorLogWriter;
-
-impl ErrorLogWriter {
-    fn clear_if_stale(&mut self, path: &Path, today: NaiveDate) -> std::io::Result<()> {
-        if !path.exists() {
-            return Ok(());
+fn log_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !crate::fs_util::is_symlink_or_reparse_point(&meta) => {
+            Ok(Some(meta))
         }
-        with_log_file_lock(path, || {
-            if !path.exists() || !file_is_from_different_day(path, today)? {
-                return Ok(());
-            }
-            OpenOptions::new().write(true).truncate(true).open(path)?;
-            Ok(())
-        })
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("错误日志路径不是普通文件，{}", path.display()),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
+}
 
-    fn append(&mut self, path: &Path, today: NaiveDate, line: &str) -> std::io::Result<()> {
-        with_log_file_lock(path, || {
-            let incoming_bytes = u64::try_from(line.len())
-                .unwrap_or(u64::MAX)
-                .saturating_add(1);
-            let size_limit_reached = fs::metadata(path)
-                .map(|metadata| metadata.len().saturating_add(incoming_bytes) > MAX_LOG_FILE_BYTES)
-                .unwrap_or(false);
-            let truncate = file_is_from_different_day(path, today)? || size_limit_reached;
-            if !truncate {
-                repair_incomplete_tail(path)?;
-            }
-            let mut options = OpenOptions::new();
-            options.create(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            if truncate {
-                options.write(true).truncate(true);
-            } else {
-                options.append(true);
-            }
-            let mut file = options.open(path)?;
-            #[cfg(unix)]
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            let mut complete_line = String::with_capacity(line.len().saturating_add(1));
-            complete_line.push_str(line);
-            complete_line.push('\n');
-            file.write_all(complete_line.as_bytes())?;
-            file.flush()
-        })
+fn clear_if_stale(path: &Path, today: NaiveDate) -> std::io::Result<()> {
+    if log_metadata(path)?.is_none() {
+        return Ok(());
     }
+    with_log_file_lock(path, || {
+        if let Some(meta) = log_metadata(path)?
+            && log_date(&meta)? != today
+        {
+            OpenOptions::new().write(true).truncate(true).open(path)?;
+        }
+        Ok(())
+    })
+}
+
+fn append_log(path: &Path, today: NaiveDate, line: &str) -> std::io::Result<()> {
+    with_log_file_lock(path, || {
+        let metadata = log_metadata(path)?;
+        let truncate = match metadata.as_ref() {
+            Some(meta) => {
+                log_date(meta)? != today
+                    || meta.len().saturating_add(line.len() as u64 + 1) > MAX_LOG_FILE_BYTES
+            }
+            None => false,
+        };
+        let mut options = OpenOptions::new();
+        options
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(truncate);
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let mut file = options.open(path)?;
+        #[cfg(unix)]
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        if !truncate && metadata.is_some() {
+            repair_incomplete_tail(&mut file)?;
+        }
+        file.write_all(line.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.flush()
+    })
 }
 
 fn with_log_file_lock<T>(
@@ -616,6 +609,9 @@ fn with_log_file_lock<T>(
     options.create(true).read(true).write(true);
     #[cfg(unix)]
     options.mode(0o600);
+    log_metadata(&lock_path)?;
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
     let lock_file = options.open(lock_path)?;
     lock_file.lock()?;
     let result = action();
@@ -627,19 +623,18 @@ fn with_log_file_lock<T>(
     }
 }
 
-fn repair_incomplete_tail(path: &Path) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    // 只探测文件尾部：修复目标只有最后一行，整文件读取会让持续失败的记录
-    // 路径退化为 O(日志大小)。窗口内没有换行时按倍扩大，语义与全量读一致。
+/// 返回时游标位于最后一条完整记录之后。正常日志只读取末尾的换行。
+fn repair_incomplete_tail(file: &mut fs::File) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
     const TAIL_PROBE_BYTES: u64 = 64 * 1024;
-    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
     let len = file.metadata()?.len();
     if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last == [b'\n'] {
         return Ok(());
     }
     let mut probe = TAIL_PROBE_BYTES;
@@ -648,9 +643,6 @@ fn repair_incomplete_tail(path: &Path) -> std::io::Result<()> {
         file.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::with_capacity(usize::try_from(len - start).unwrap_or_default());
         file.read_to_end(&mut bytes)?;
-        if bytes.last() == Some(&b'\n') {
-            return Ok(());
-        }
         if let Some(index) = bytes.iter().rposition(|byte| *byte == b'\n') {
             let line_start = start.saturating_add(index as u64).saturating_add(1);
             break (line_start, bytes.split_off(index.saturating_add(1)));
@@ -665,19 +657,15 @@ fn repair_incomplete_tail(path: &Path) -> std::io::Result<()> {
         file.write_all(b"\n")?;
     } else {
         file.set_len(line_start)?;
+        file.seek(SeekFrom::Start(line_start))?;
     }
-    file.flush()
+    Ok(())
 }
 
 pub fn initialize() {
     let path = error_log_path();
     let today = beijing_now().date_naive();
-    let writer = ERROR_LOG_WRITER.get_or_init(|| Mutex::new(ErrorLogWriter));
-    let result = writer
-        .lock()
-        .map_err(|_| std::io::Error::other("Codey error log lock is poisoned"))
-        .and_then(|mut writer| writer.clear_if_stale(&path, today));
-    if let Err(error) = result {
+    if let Err(error) = clear_if_stale(&path, today) {
         eprintln!("清理过期 Codey 错误日志失败：{error}");
     }
 }
@@ -699,45 +687,35 @@ pub fn record_failure_with_metadata(
     context: impl Serialize,
 ) {
     let now = beijing_now();
-    let mut event = event.into();
-    let mut operation = operation.into();
-    let mut error = error.into();
-    let mut context = serde_json::to_value(context).unwrap_or_else(|serialization_error| {
-        serde_json::json!({
-            "contextSerializationError": serialization_error.to_string(),
-        })
-    });
-    sanitize_log_text(&mut event, MAX_LOG_FIELD_BYTES);
-    sanitize_log_text(&mut operation, MAX_LOG_FIELD_BYTES);
-    sanitize_log_text(&mut error, MAX_LOG_ERROR_BYTES);
-    sanitize_context(&mut context);
-    match failure_dedup_decide(FailureDedupKey {
-        event: event.clone(),
-        operation: operation.clone(),
-        error: error.clone(),
-    }) {
-        FailureDedupDecision::Suppress => return,
-        FailureDedupDecision::Emit { suppressed } => {
-            if suppressed > 0
-                && let Some(values) = context.as_object_mut()
-            {
-                values.insert("suppressedRepeats".to_string(), Value::from(suppressed));
-            }
-        }
-    }
-    let record = ErrorRecord {
+    let mut record = ErrorRecord {
         timestamp: format_beijing_timestamp(now),
         platform: std::env::consts::OS.to_string(),
         versions: ErrorVersions::current(),
-        event,
-        operation,
-        error,
+        event: event.into(),
+        operation: operation.into(),
+        error: error.into(),
         stage: metadata.stage,
         recoverable: metadata.recoverable,
-        context,
+        context: serde_json::to_value(context).unwrap_or_else(
+            |error| serde_json::json!({"contextSerializationError": error.to_string()}),
+        ),
     };
-    if let Err(error) = append_record(&record, now.date_naive()) {
-        eprintln!("写入 Codey 错误日志失败：{error}");
+    sanitize_record_fields(&mut record);
+    let FailureDedupDecision::Emit { suppressed } = failure_dedup_decide(FailureDedupKey {
+        event: record.event.clone(),
+        operation: record.operation.clone(),
+        error: record.error.clone(),
+    }) else {
+        return;
+    };
+    if suppressed > 0
+        && let Some(context) = record.context.as_object_mut()
+    {
+        context.insert("suppressedRepeats".into(), Value::from(suppressed));
+    }
+    sanitize_context(&mut record.context);
+    if let Err(error) = append_records(&[record], now.date_naive()) {
+        eprintln!("写入 Codey 错误日志失败：{error:#}");
     }
 }
 
@@ -900,29 +878,16 @@ fn parse_helper_records(input: &str) -> anyhow::Result<Vec<ErrorRecord>> {
     Ok(records)
 }
 
-fn append_record(record: &ErrorRecord, today: NaiveDate) -> anyhow::Result<()> {
-    append_records(std::slice::from_ref(record), today)
-}
-
 fn append_records(records: &[ErrorRecord], today: NaiveDate) -> anyhow::Result<()> {
-    anyhow::ensure!(!records.is_empty(), "Codey 错误日志批次为空");
     let lines = records
         .iter()
-        .cloned()
-        .map(|mut record| {
-            sanitize_record(&mut record);
-            serde_json::to_string(&record)
-        })
+        .map(serde_json::to_string)
         .collect::<Result<Vec<_>, _>>()
         .context("序列化 Codey 错误日志失败")?
         .join("\n");
     let path = error_log_path();
-    let writer = ERROR_LOG_WRITER.get_or_init(|| Mutex::new(ErrorLogWriter));
-    writer
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Codey error log lock is poisoned"))?
-        .append(&path, today, &lines)
-        .map_err(anyhow::Error::from)
+    append_log(&path, today, &lines)
+        .with_context(|| format!("追加错误日志失败，{}", path.display()))
 }
 
 pub fn error_log_path() -> PathBuf {
@@ -930,29 +895,13 @@ pub fn error_log_path() -> PathBuf {
 }
 
 pub(crate) fn clear_error_log_at(path: &Path) -> std::io::Result<u64> {
-    let initial = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    if crate::fs_util::is_symlink_or_reparse_point(&initial) || !initial.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("错误日志路径不是普通文件：{}", path.display()),
-        ));
+    if log_metadata(path)?.is_none() {
+        return Ok(0);
     }
     with_log_file_lock(path, || {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(error),
+        let Some(metadata) = log_metadata(path)? else {
+            return Ok(0);
         };
-        if crate::fs_util::is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("错误日志路径不是普通文件：{}", path.display()),
-            ));
-        }
         let prev_len = metadata.len();
         if prev_len == 0 {
             return Ok(0);
@@ -962,22 +911,31 @@ pub(crate) fn clear_error_log_at(path: &Path) -> std::io::Result<u64> {
     })
 }
 
-fn file_is_from_different_day(path: &Path, today: NaiveDate) -> std::io::Result<bool> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let modified = metadata.modified()?;
-    Ok(DateTime::<Utc>::from(modified)
+fn log_date(metadata: &fs::Metadata) -> std::io::Result<NaiveDate> {
+    Ok(DateTime::<Utc>::from(metadata.modified()?)
         .with_timezone(&beijing_offset())
-        .date_naive()
-        != today)
+        .date_naive())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "测量含大量同协议网址的错误日志脱敏"]
+    fn repeated_url_latency() {
+        let text = "https://example.test/x?token=hidden ".repeat(4000);
+        let mut samples = Vec::new();
+        for _ in 0..6 {
+            let start = Instant::now();
+            let clean = redact_embedded_urls(&text).unwrap();
+            samples.push(start.elapsed());
+            assert!(!clean.contains("hidden"));
+            assert_eq!(clean.matches("REDACTED").count(), 4000);
+        }
+        samples[1..].sort();
+        println!("redact_urls count=4000 median={:?}", samples[3]);
+    }
 
     #[test]
     fn recursive_log_sanitization_removes_credentials_and_url_secrets() {
@@ -1024,6 +982,50 @@ mod tests {
         assert!(!message.contains("name:pass"));
         assert!(!message.contains("url-secret"));
         assert!(message.contains("debug=1"));
+    }
+
+    #[test]
+    fn credentials_are_removed_even_with_spacing_or_invalid_urls() {
+        let mut line = concat!(
+            "区分大小写 bEaReR   first-secret, Basic\tsecond-secret\r\n",
+            "X-API-Key : third-secret\nProxy-Authorization:\tfourth-secret\n",
+            "HTTP://u:pass@[broken?token=fifth-secret https://example.test/a?access_token=sixth-secret&mode=debug. ",
+            "https://example.test/b?next=https%3A%2F%2Fexample.test%2F%3Fkey%3Dseventh-secret",
+        ).to_string();
+        sanitize_log_text(&mut line, MAX_LOG_ERROR_BYTES);
+        assert!(!line.contains("secret") && !line.contains("pass"), "{line}");
+        assert!(line.contains("mode=debug.") && line.contains("区分大小写"));
+        let once = line.clone();
+        sanitize_log_text(&mut line, MAX_LOG_ERROR_BYTES);
+        assert_eq!(line, once);
+    }
+
+    #[test]
+    fn temporary_signed_urls_and_nested_redirects_are_safe_for_diagnostics() {
+        let mut line = concat!(
+            "download https://bucket.test/x?X-Amz-Signature=private-a&X-Amz-Credential=private-b&mode=debug ",
+            "callback https://gateway.test/redirect/https://user:private-c@service.test/ ",
+            "read https://a.test/x?access%5ftoken=private-d&client_secret=private-e&plain=ok ",
+            "post https://a.test/Botprivate-f/hook/private-g https://example.test/WeBHook/private-h"
+        ).to_owned();
+        sanitize_log_text(&mut line, MAX_LOG_ERROR_BYTES);
+        assert!(!line.contains("private-"), "{line}");
+        assert!(line.contains("mode=debug") && line.contains("plain=ok"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_append_and_rotation_leave_link_targets_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("unrelated");
+        let path = temp.path().join(ERROR_LOG_FILE);
+        fs::write(&outside, "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        let today = beijing_now().date_naive();
+
+        assert!(append_log(&path, today, "{}").is_err());
+        assert!(clear_if_stale(&path, today.succ_opt().unwrap()).is_err());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "kept");
     }
 
     #[test]
@@ -1286,12 +1288,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(ERROR_LOG_FILE);
         let today = beijing_now().date_naive();
-        let mut writer = ErrorLogWriter;
 
-        writer.append(&path, today, r#"{"error":"first"}"#).unwrap();
-        writer
-            .append(&path, today, r#"{"error":"second"}"#)
-            .unwrap();
+        append_log(&path, today, r#"{"error":"first"}"#).unwrap();
+        append_log(&path, today, r#"{"error":"second"}"#).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
@@ -1305,14 +1304,9 @@ mod tests {
         let path = temp.path().join(ERROR_LOG_FILE);
         let first_day = beijing_now().date_naive();
         let next_day = first_day.succ_opt().unwrap();
-        let mut writer = ErrorLogWriter;
 
-        writer
-            .append(&path, first_day, r#"{"error":"old"}"#)
-            .unwrap();
-        writer
-            .append(&path, next_day, r#"{"error":"new"}"#)
-            .unwrap();
+        append_log(&path, first_day, r#"{"error":"old"}"#).unwrap();
+        append_log(&path, next_day, r#"{"error":"new"}"#).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
@@ -1326,9 +1320,8 @@ mod tests {
         let path = temp.path().join(ERROR_LOG_FILE);
         std::fs::write(&path, vec![b'x'; MAX_LOG_FILE_BYTES as usize]).unwrap();
         let today = beijing_now().date_naive();
-        let mut writer = ErrorLogWriter;
 
-        writer.append(&path, today, r#"{"error":"new"}"#).unwrap();
+        append_log(&path, today, r#"{"error":"new"}"#).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
@@ -1342,9 +1335,8 @@ mod tests {
         let path = temp.path().join(ERROR_LOG_FILE);
         std::fs::write(&path, b"{\"error\":\"complete\"}\n{\"error\":").unwrap();
         let today = beijing_now().date_naive();
-        let mut writer = ErrorLogWriter;
 
-        writer.append(&path, today, r#"{"error":"next"}"#).unwrap();
+        append_log(&path, today, r#"{"error":"next"}"#).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
@@ -1363,20 +1355,18 @@ mod tests {
                 let path = path.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
-                    let mut writer = ErrorLogWriter;
                     barrier.wait();
                     for entry_id in 0..20 {
-                        writer
-                            .append(
-                                &path,
-                                today,
-                                &serde_json::json!({
-                                    "thread": thread_id,
-                                    "entry": entry_id,
-                                })
-                                .to_string(),
-                            )
-                            .unwrap();
+                        append_log(
+                            &path,
+                            today,
+                            &serde_json::json!({
+                                "thread": thread_id,
+                                "entry": entry_id,
+                            })
+                            .to_string(),
+                        )
+                        .unwrap();
                     }
                 })
             })
