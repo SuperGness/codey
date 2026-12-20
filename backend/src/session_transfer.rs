@@ -424,6 +424,19 @@ fn session_export_source(home: &Path, session_id: &str) -> Result<SessionExportS
     } else {
         home.join(rollout_path)
     };
+    // Codex may compress a rollout before updating its SQLite path.
+    let rollout_path = if rollout_path.try_exists()? {
+        rollout_path
+    } else if rollout_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+    {
+        rollout_path.with_extension("jsonl.zst")
+    } else if is_compressed_rollout(&rollout_path) {
+        rollout_path.with_extension("")
+    } else {
+        rollout_path
+    };
     let rollout_path = checked_rollout_path(home, &rollout_path)?;
     let title = thread
         .get("title")
@@ -800,6 +813,28 @@ fn insert_thread(
     Ok(())
 }
 
+fn is_compressed_rollout(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let bytes = name.as_encoded_bytes();
+        bytes.len() >= 10 && bytes[bytes.len() - 10..].eq_ignore_ascii_case(b".jsonl.zst")
+    })
+}
+
+fn read_rollout_record(reader: &mut impl BufRead, line: &mut String, limit: u64) -> Result<bool> {
+    line.clear();
+    let read = reader
+        .take(limit + 1)
+        .read_line(line)
+        .context("读取会话 rollout 记录失败")?;
+    if read as u64 > limit {
+        anyhow::bail!(
+            "会话 rollout 单条记录超过安全上限（{} MB）",
+            limit / 1024 / 1024
+        );
+    }
+    Ok(read != 0)
+}
+
 fn write_session_bundle(
     writer: &mut impl Write,
     thread: &Map<String, Value>,
@@ -817,19 +852,17 @@ fn write_session_bundle(
 
     let file = File::open(rollout_path)
         .with_context(|| format!("读取会话数据失败：{}", rollout_path.display()))?;
-    let mut reader = BufReader::new(file);
+    let (input, record_limit): (Box<dyn Read>, _) = if is_compressed_rollout(rollout_path) {
+        let decoder = zstd::Decoder::new(file).context("打开压缩会话数据失败")?;
+        (Box::new(decoder), SESSION_ROLLOUT_RECORD_MAX_BYTES)
+    } else {
+        (Box::new(file), SESSION_TRANSFER_MAX_BYTES)
+    };
+    let mut reader = BufReader::new(input);
     let mut line = String::new();
     let mut found_session_meta = false;
     let mut records = 0usize;
-    loop {
-        line.clear();
-        if reader
-            .read_line(&mut line)
-            .with_context(|| format!("读取会话数据失败：{}", rollout_path.display()))?
-            == 0
-        {
-            break;
-        }
+    while read_rollout_record(&mut reader, &mut line, record_limit)? {
         if !line.trim().is_empty() {
             let value: Value =
                 serde_json::from_str(&line).context("会话 rollout 包含无效的 JSONL 记录")?;
@@ -1944,6 +1977,75 @@ mod tests {
             offset = progress.next_offset;
         }
         finish_import_transfer(home, project_path, &import.transfer_id).unwrap()
+    }
+
+    #[test]
+    fn exported_rollouts_follow_compression_migrations_and_round_trip() {
+        let source = tempdir().unwrap();
+        let home = source.path();
+        let id = "01900000-0000-7000-8000-000000000001";
+        let db = Connection::open(create_thread_db(home, id, home, "压缩会话")).unwrap();
+        let plain = home.join("sessions").join(format!("rollout-{id}.jsonl"));
+        let compressed = plain.with_extension("jsonl.zst");
+        let original = fs::read_to_string(&plain).unwrap();
+        let body =
+            format!("{original}{{\"type\":\"event_msg\",\"payload\":{{\"message\":\"中文\"}}}}\n");
+        let split = body.find('中').unwrap() + 1;
+        let mut frames = zstd::encode_all(&body.as_bytes()[..split], 1).unwrap();
+        frames.extend(zstd::encode_all(&body.as_bytes()[split..], 1).unwrap());
+        fs::write(&compressed, frames).unwrap();
+
+        let export = || {
+            let (_, bytes) = export_via_chunks(home, id);
+            serde_json::from_slice::<Value>(&bytes).unwrap()["rollout"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(export(), original);
+        fs::remove_file(&plain).unwrap();
+        assert_eq!(export(), body);
+        db.execute(
+            "UPDATE threads SET rollout_path=?1",
+            params![compressed.strip_prefix(home).unwrap().to_str().unwrap()],
+        )
+        .unwrap();
+        let (_, bytes) = export_via_chunks(home, id);
+        let target = tempdir().unwrap();
+        create_thread_db(target.path(), "seed", target.path(), "已有会话");
+        let imported = import_via_chunks(target.path(), target.path().to_str().unwrap(), &bytes);
+        assert_eq!(imported.session_id, id);
+        let (_, reexport) = export_via_chunks(target.path(), id);
+        let bundle: Value = serde_json::from_slice(&reexport).unwrap();
+        assert!(bundle["rollout"].as_str().unwrap().contains("中文"));
+
+        fs::write(&plain, &original).unwrap();
+        assert_eq!(export(), body);
+        fs::remove_file(compressed).unwrap();
+        assert_eq!(export(), original);
+    }
+
+    #[test]
+    fn incomplete_compressed_exports_fail_and_leave_no_transfer() {
+        let source = tempdir().unwrap();
+        let home = source.path();
+        create_thread_db(home, "test", home, "损坏会话");
+        let plain = home.join("sessions/rollout-test.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let mut frames = zstd::encode_all(&fs::read(&plain).unwrap()[..], 1).unwrap();
+        fs::remove_file(plain).unwrap();
+        frames.extend(zstd::encode_all(&b"{}\n"[..], 1).unwrap());
+        frames.pop();
+        for bytes in [vec![], b"not zstd".to_vec(), frames] {
+            fs::write(&compressed, bytes).unwrap();
+            assert!(start_export_transfer(home, "test").is_err());
+            assert_eq!(
+                fs::read_dir(home.join(SESSION_TRANSFER_DIR))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
     }
 
     #[test]

@@ -1038,6 +1038,23 @@
       [${projectImportAttribute}][data-busy="true"] { opacity: .9; }
       [${projectImportAttribute}]:hover { opacity: 1 !important; }
       [data-codey-session-action-row] { display: inline-flex !important; align-items: center !important; flex: 0 0 auto !important; flex-flow: row nowrap !important; gap: 1px !important; width: auto !important; min-width: max-content !important; white-space: nowrap !important; }
+      #codey-batch-export { -webkit-app-region: no-drag; box-sizing: border-box; width: min(480px, 94vw); max-height: 85vh; margin: auto; border: 1px solid #8884; border-radius: 16px; padding: 20px; color: CanvasText; background: Canvas; box-shadow: 0 18px 72px #0003; font: 14px/1.5 system-ui, sans-serif; }
+      #codey-batch-export::backdrop { background: #10141d66; }
+      #codey-batch-export h2 { margin: 0; font-size: 18px; font-weight: 650; }
+      #codey-batch-export p { margin: 5px 0 16px; opacity: .72; font-size: 13px; }
+      #codey-batch-export .codey-batch-export-controls, #codey-batch-export footer { display: flex; align-items: center; gap: 10px; }
+      #codey-batch-export input[type=search] { flex: 1; min-width: 0; border: 1px solid #8886; border-radius: 9px; padding: 7px 10px; color: inherit; background: color-mix(in srgb, CanvasText 5%, Canvas); }
+      #codey-batch-export input[type=checkbox] { width: 16px; height: 16px; accent-color: #5968de; }
+      #codey-batch-export section { overflow: auto; max-height: 42vh; margin: 12px 0; }
+      #codey-batch-export label { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 6px; cursor: pointer; }
+      #codey-batch-export label:hover { background: #8882; }
+      #codey-batch-export label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #codey-batch-export small { margin-left: auto; max-width: 52%; color: #b45309; overflow-wrap: anywhere; }
+      #codey-batch-export footer { padding-top: 12px; border-top: 1px solid #8884; }
+      #codey-batch-export footer span { margin-right: auto; font-size: 13px; overflow-wrap: anywhere; }
+      #codey-batch-export button { padding: 6px 12px; cursor: pointer; border: 1px solid #8885; border-radius: 9px; white-space: nowrap; color: inherit; background: #8882; }
+      #codey-batch-export footer button:last-child { border-color: CanvasText; color: Canvas; background: CanvasText; font-weight: 600; }
+      #codey-batch-export button:disabled { opacity: .45; cursor: default; }
       #${sidebarActionTooltipId} { position: fixed; z-index: 2147483647; max-width: min(20rem, calc(100vw - 16px)); pointer-events: none; }
       [data-codey-pet-control-blocked="true"] { display: none !important; pointer-events: none !important; }
     `;
@@ -1352,14 +1369,10 @@
     return handle.createWritable();
   };
 
-  const exportSession = async (thread, button) => {
-    const sessionId = threadSessionIdFromRow(thread);
+  const transferSession = async (sessionId, openWriter) => {
     if (!sessionId || sessionId.startsWith("client-new-thread:")) {
-      showRuntimeToast("导出失败：无法识别会话 ID", "error");
-      return;
+      throw new Error("无法识别会话 ID");
     }
-    button.disabled = true;
-    button.dataset.busy = "true";
     let transferId = "";
     let writable = null;
     try {
@@ -1371,12 +1384,7 @@
         throw new Error("导出准备结果不完整");
       }
       transferId = start.transferId;
-      try {
-        writable = await openSessionExportWriter(start.filename);
-      } catch (error) {
-        if (error?.name === "AbortError") return;
-        throw error;
-      }
+      writable = await openWriter(start.filename);
       const exportSize = Number(start.size);
       if (!Number.isSafeInteger(exportSize) || exportSize < 0) {
         throw new Error("导出文件大小无效");
@@ -1425,19 +1433,214 @@
         throw new Error(finish?.message || "清理导出临时文件失败");
       }
       transferId = "";
-      showRuntimeToast(`已导出会话：${start.filename}`);
+      return start.filename;
     } catch (error) {
       try {
         await writable?.abort?.();
       } catch {}
-      showRuntimeToast(`导出失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      throw error;
     } finally {
       if (transferId) {
-        void callBridge("/session/export/abort", { transferId }).catch(() => {});
+        await callBridge("/session/export/abort", { transferId }).catch(() => {});
       }
+    }
+  };
+
+  const exportSession = async (thread, button) => {
+    const sessionId = threadSessionIdFromRow(thread);
+    if (!sessionId || sessionId.startsWith("client-new-thread:")) {
+      showRuntimeToast("导出失败：无法识别会话 ID", "error");
+      return;
+    }
+    button.disabled = true;
+    button.dataset.busy = "true";
+    try {
+      const filename = await transferSession(sessionId, openSessionExportWriter);
+      showRuntimeToast(`已导出会话：${filename}`);
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        showRuntimeToast(`导出失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      }
+    } finally {
       button.disabled = false;
       delete button.dataset.busy;
     }
+  };
+
+  let batchExportStop = null;
+  const openBatchExport = (origin = null) => {
+    if (document.getElementById("codey-batch-export")) return;
+    if (typeof window.showDirectoryPicker !== "function") {
+      showRuntimeToast("当前客户端不支持选择文件夹，请单击会话旁的导出按钮逐份保存", "error");
+      return;
+    }
+    const sessions = new Map();
+    for (const row of document.querySelectorAll(
+      "[data-app-action-sidebar-thread-id][data-app-action-sidebar-thread-title]",
+    )) {
+      const id = threadSessionIdFromRow(row);
+      if (!id || id.startsWith("client-new-thread:") || threadHostIdFromRow(row) !== "local") continue;
+      if (!sessions.has(id)) {
+        sessions.set(id, String(row.getAttribute("data-app-action-sidebar-thread-title") || id));
+      }
+    }
+    if (!sessions.size) {
+      showRuntimeToast("侧栏中没有已加载的本机会话", "error");
+      return;
+    }
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "codey-batch-export";
+    dialog.setAttribute("aria-label", "批量导出会话");
+    const add = (parent, tag, content = "") => {
+      const element = document.createElement(tag);
+      element.textContent = content;
+      parent.appendChild(element);
+      return element;
+    };
+    add(dialog, "h2", "批量导出");
+    add(dialog, "p", "选择侧栏已加载的本机会话。导出按顺序进行，每份文件都可单独导入。");
+    const controls = add(dialog, "div");
+    controls.className = "codey-batch-export-controls";
+    const search = add(controls, "input");
+    search.type = "search";
+    search.value = "";
+    search.placeholder = "筛选会话";
+    search.setAttribute("aria-label", "筛选会话");
+    const selectVisible = add(controls, "button", "全选");
+    selectVisible.type = "button";
+    const list = add(dialog, "section");
+    const items = [];
+    const initialId = origin && threadHostIdFromRow(origin) === "local"
+      ? threadSessionIdFromRow(origin)
+      : "";
+    for (const [id, title] of sessions) {
+      const label = add(list, "label");
+      const checkbox = add(label, "input");
+      checkbox.type = "checkbox";
+      checkbox.checked = id === initialId;
+      const name = add(label, "span", title);
+      name.title = title;
+      const result = add(label, "small");
+      items.push({ checkbox, id, label, result, saved: false, title });
+    }
+    const empty = add(list, "p", "没有匹配的会话");
+    empty.hidden = true;
+    const footer = add(dialog, "footer");
+    const status = add(footer, "span");
+    status.setAttribute("role", "status");
+    const stop = add(footer, "button", "取消");
+    stop.type = "button";
+    const save = add(footer, "button", "导出");
+    save.type = "button";
+    let busy = false;
+    let stopping = false;
+    const selected = () => items.filter((item) => item.checkbox.checked && !item.saved);
+    const update = () => {
+      const query = search.value.trim().toLocaleLowerCase();
+      for (const item of items) {
+        item.label.hidden = !item.title.toLocaleLowerCase().includes(query);
+        item.checkbox.disabled = busy || item.saved;
+      }
+      const visible = items.filter((item) => !item.label.hidden && !item.saved);
+      empty.hidden = visible.length > 0;
+      selectVisible.disabled = busy || visible.length === 0;
+      selectVisible.textContent = visible.length && visible.every((item) => item.checkbox.checked)
+        ? "取消全选"
+        : "全选";
+      const pending = selected().length;
+      search.disabled = busy;
+      save.disabled = busy || pending === 0;
+      save.textContent = busy ? "正在导出…" : `导出 ${pending} 份`;
+      stop.textContent = busy ? "停止" : items.some((item) => item.saved) ? "完成" : "取消";
+      if (!busy) {
+        const saved = items.filter((item) => item.saved).length;
+        status.textContent = saved ? `已保存 ${saved} / ${items.length} 份` : `侧栏已加载 ${items.length} 份`;
+      }
+    };
+    const close = () => {
+      if (busy) {
+        stopping = true;
+        status.textContent = "当前文件完成后停止";
+        stop.disabled = true;
+        return;
+      }
+      dialog.close();
+      dialog.remove();
+      if (batchExportStop === close) batchExportStop = null;
+    };
+    batchExportStop = close;
+    search.addEventListener("input", update);
+    list.addEventListener("change", update);
+    selectVisible.addEventListener("click", () => {
+      const visible = items.filter((item) => !item.label.hidden && !item.saved);
+      const checked = visible.some((item) => !item.checkbox.checked);
+      visible.forEach((item) => { item.checkbox.checked = checked; });
+      update();
+    });
+    stop.addEventListener("click", close);
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      close();
+    });
+    save.addEventListener("click", async () => {
+      if (busy) return;
+      const queue = selected();
+      if (!queue.length) return;
+      busy = true;
+      stopping = false;
+      status.textContent = "请选择保存文件夹";
+      update();
+      let failureCount = 0;
+      try {
+        const parent = await window.showDirectoryPicker({ mode: "readwrite" });
+        if (disposed || stopping) return;
+        const folder = await parent.getDirectoryHandle(
+          `Codey-${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID()}`,
+          { create: true },
+        );
+        for (const [index, item] of queue.entries()) {
+          if (disposed || stopping) break;
+          status.textContent = `正在保存 ${index + 1} / ${queue.length}`;
+          item.result.textContent = "保存中";
+          let createdName = "";
+          try {
+            await transferSession(item.id, async (filename) => {
+              const file = await folder.getFileHandle(`${index + 1}-${filename}`, { create: true });
+              createdName = file.name;
+              return file.createWritable();
+            });
+            item.saved = true;
+            item.checkbox.checked = false;
+            item.result.textContent = "已保存";
+          } catch (error) {
+            failureCount += 1;
+            item.result.textContent = error instanceof Error ? error.message : String(error);
+            if (createdName) {
+              try {
+                await folder.removeEntry(createdName);
+              } catch {
+                item.result.textContent += "；未完成文件需手动清理";
+              }
+            }
+          }
+        }
+      } catch (error) {
+        if (error?.name !== "AbortError") {
+          status.textContent = error instanceof Error ? error.message : String(error);
+        }
+      } finally {
+        const shouldClose = stopping || disposed;
+        busy = false;
+        update();
+        if (failureCount && !shouldClose) status.textContent = `${failureCount} 份失败，可重新选择后重试`;
+        if (shouldClose) close();
+      }
+    });
+    update();
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    search.focus();
   };
 
   const installSessionExportButtons = (root = document) => {
@@ -1469,13 +1672,18 @@
       inheritNativeButtonClass(button, archiveControl);
       button.innerHTML = sessionExportIcon;
       wrapNativeButtonIcon(button, archiveControl);
-      attachSidebarActionTooltip(button, "导出会话数据");
+      attachSidebarActionTooltip(button, typeof window.showDirectoryPicker === "function"
+        ? "导出会话数据 · Shift + 单击批量选择" : "导出会话数据");
       ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
         button.addEventListener(eventName, stopSidebarActionEvent, true);
       });
       button.addEventListener("click", (event) => {
         stopSidebarActionEvent(event);
-        void exportSession(thread, button);
+        if (event.shiftKey && typeof window.showDirectoryPicker === "function") {
+          openBatchExport(thread);
+        } else {
+          void exportSession(thread, button);
+        }
       }, true);
       archiveControl.insertAdjacentElement("beforebegin", button);
     });
@@ -1563,6 +1771,24 @@
         chooseSessionImportFile("", button);
       }, true);
       optionsControl.insertAdjacentElement("beforebegin", button);
+      if (typeof window.showDirectoryPicker === "function") {
+        const batch = document.createElement("button");
+        batch.type = "button";
+        batch.setAttribute("data-codey-batch-export", "true");
+        batch.setAttribute("aria-label", "批量导出会话");
+        inheritNativeButtonClass(batch, newTaskControl || optionsControl);
+        batch.innerHTML = sessionExportIcon;
+        wrapNativeButtonIcon(batch, newTaskControl || optionsControl);
+        attachSidebarActionTooltip(batch, "批量导出会话");
+        ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
+          batch.addEventListener(eventName, stopSidebarActionEvent, true);
+        });
+        batch.addEventListener("click", (event) => {
+          stopSidebarActionEvent(event);
+          openBatchExport();
+        }, true);
+        button.insertAdjacentElement("beforebegin", batch);
+      }
     });
   };
 
@@ -5473,6 +5699,9 @@
   disposeInstall = () => {
     if (disposed) return;
     disposed = true;
+    batchExportStop?.();
+    document.getElementById("codey-batch-export")?.remove();
+    batchExportStop = null;
     try { sessionToolObserver?.disconnect?.(); } catch {}
     try { sidebarClassObserver?.disconnect?.(); } catch {}
     sidebarClassObserver = null;
@@ -5536,6 +5765,8 @@
   window.__codeySessionToolsInstall = {
     cleanupDeletedSessionWebviews,
     dispose: disposeInstall,
+    exportSession,
+    openBatchExport,
     openOfficialSessionDelete,
     tooltip: {
       show: scheduleSidebarActionTooltip,
