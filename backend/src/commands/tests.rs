@@ -1903,13 +1903,15 @@ async fn official_launch_commit_rebuilds_routes_after_a_newer_account_refresh() 
     store.set_default_account_id(Some("imported")).unwrap();
     store.remove_with_codex_login("removed", &home).unwrap();
     store
-        .update_route_settings_with_concurrency(
+        .apply_route_update(
             "existing",
-            Some("新名称".into()),
-            Some("新".into()),
-            None,
-            None,
-            Some(5),
+            crate::official_accounts::OfficialRouteUpdate {
+                route_name: Some(Some("新名称".into())),
+                route_short_name: Some(Some("新".into())),
+                upstream_proxy: Some(None),
+                base_url: Some(None),
+                max_concurrency: Some(5),
+            },
         )
         .unwrap();
     let siwc = serde_json::from_value(json!({

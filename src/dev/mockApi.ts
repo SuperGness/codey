@@ -431,7 +431,10 @@ if (import.meta.env.DEV) {
     const previewDeriveOfficialProfiles = () => {
       previewEnsureGeneratedRouteSettings();
       // 编号按全部账号的添加顺序计算；失效账号不生成线路，也不会让其余线路改号。
-      const addedOrder = [...previewOfficialAccounts].sort((left, right) => left.addedAt - right.addedAt);
+      const addedOrder = new Map([...previewOfficialAccounts]
+        .sort((left, right) => left.addedAt - right.addedAt)
+        .map((account, index) => [account.id, index + 1]));
+      const enabled = new Map(previewConfig.profiles.map((profile) => [profile.id, profile.enabled]));
       const defaultId = previewDefaultOfficialAccountId();
       const ordered = previewOfficialAccounts
         .filter((account) => !account.invalid)
@@ -442,10 +445,11 @@ if (import.meta.env.DEV) {
         });
       const officialProfiles: Profile[] = ordered.map((account) => {
         // 默认名称按添加顺序编号，和默认账号排在最前的显示顺序无关。
-        const index = addedOrder.findIndex((item) => item.id === account.id) + 1;
+        const index = addedOrder.get(account.id)!;
+        const id = previewOfficialProviderId(account);
         return {
-          id: previewOfficialProviderId(account),
-          enabled: true,
+          id,
+          enabled: enabled.get(id) ?? true,
           name: account.routeName ?? previewOfficialRouteName(index),
           shortName: account.routeShortName || fallbackRouteShortName(account.routeName ?? previewOfficialRouteName(index)),
           baseUrl: account.baseUrl ?? "",
@@ -478,7 +482,7 @@ if (import.meta.env.DEV) {
           ...Object.fromEntries(
             officialProfiles.map((profile) => [
               profile.id,
-              previewOfficialModels.map((model) => model.slug),
+              previewConfig.selectedModelsByProvider?.[profile.id] ?? previewOfficialModels.map((model) => model.slug),
             ]),
           ),
         },
@@ -1564,34 +1568,51 @@ if (import.meta.env.DEV) {
         };
       }
       if (command === "save_official_route_models") {
-        const routeId = String(args.routeId || "");
-        const models = uniqueModelIds((args.models as string[]) || []);
-        const targetProfile = previewConfig.profiles.find(
-          (profile) => profile.id === routeId,
-        );
-        if (!targetProfile || targetProfile.authMode !== "officialAccount" || models.length === 0) {
+        const efforts = args.reasoningEfforts;
+        if (efforts !== undefined && (!efforts || typeof efforts !== "object"
+          || Array.isArray(efforts) || Object.keys(efforts).length > 0)) {
+          return { status: "failed", message: "官方线路的思考强度由官方模型目录决定，请移除 reasoningEfforts 参数" };
+        }
+        const routeId = String(args.routeId || "").trim();
+        const targetProfile = previewConfig.profiles.find((profile) => profile.id === routeId);
+        if (targetProfile?.authMode !== "officialAccount") {
+          return { status: "failed", message: "找不到要更新模型的官方账号线路" };
+        }
+        if (!Array.isArray(args.models) || args.models.some((id) => typeof id !== "string")) {
+          return { status: "failed", message: "models 必须是模型 ID 字符串数组" };
+        }
+        const available = new Map(previewOfficialModels.map(({ slug }) => [modelKey(slug), slug]));
+        const models = [];
+        for (const id of uniqueModelIds(args.models)) {
+          const slug = available.get(modelKey(id));
+          if (!slug) return { status: "failed", message: `模型 ${id} 不在官方模型列表中` };
+          models.push(slug);
+        }
+        if (!models.length) {
           return { status: "failed", message: "官方线路至少需要保留一个模型" };
         }
-        if (args.accountId) {
-          const accountId = String(args.accountId).trim();
-          if (!previewOfficialAccounts.some((account) => account.id === accountId)) {
-            return { status: "failed", message: "找不到官方账号" };
-          }
-          const errors = validateOfficialRouteSettings({
-            routeName: String(args.routeName ?? ""),
-            routeShortName: String(args.routeShortName ?? ""),
-            baseUrl: String(args.baseUrl ?? ""),
-            upstreamProxy: String(args.upstreamProxy ?? ""),
-            maxConcurrency: String(args.maxConcurrency ?? targetProfile.maxConcurrency ?? 0),
-          }, previewConfig.profiles, previewOfficialAccounts, accountId);
-          const error = Object.values(errors).find(Boolean);
-          if (error) return { status: "failed", message: error };
+        const accountId = String(args.accountId ?? "").trim();
+        if (accountId && targetProfile.officialAccountId !== accountId) {
+          return { status: "failed", message: "官方账号与要保存的线路不匹配" };
         }
+        if (!accountId && (args.routeName !== undefined || args.routeShortName !== undefined)) {
+          return { status: "failed", message: "保存官方线路名称时必须提供 accountId" };
+        }
+        const account = previewOfficialAccounts.find((item) => item.id === targetProfile.officialAccountId)!;
+        const draft = {
+          routeName: String(args.routeName ?? account.routeName).trim(),
+          routeShortName: String(accountId ? args.routeShortName ?? "" : account.routeShortName).trim(),
+          baseUrl: String(args.baseUrl ?? account.baseUrl ?? "").trim(),
+          upstreamProxy: String(args.upstreamProxy ?? account.upstreamProxy ?? "").trim(),
+          maxConcurrency: String(args.maxConcurrency ?? account.maxConcurrency ?? 0),
+        };
+        const errors = validateOfficialRouteSettings(draft, previewConfig.profiles, previewOfficialAccounts, account.id);
+        const error = Object.values(errors).find(Boolean);
+        if (error) return { status: "failed", message: error };
         const providerId = routeProviderId(targetProfile);
-        const availableModels = previewOfficialModels.map((model) => model.slug);
         previewConfig.modelContextByProvider = { ...previewConfig.modelContextByProvider,
           [providerId]: Object.fromEntries(Object.entries((args.modelContexts as Record<string, import("../App.types").ModelContextConfig> | undefined)
-            ?? previewConfig.modelContextByProvider?.[providerId] ?? {}).filter(([model]) => includesModelId(availableModels, model))) };
+            ?? previewConfig.modelContextByProvider?.[providerId] ?? {}).filter(([model]) => available.has(modelKey(model)))) };
         previewConfig = {
           ...previewConfig,
           settingsRevision: previewConfig.settingsRevision + 1,
@@ -1638,23 +1659,12 @@ if (import.meta.env.DEV) {
             defaultModel,
           };
         }
-        const accountId = String(args.accountId || "").trim();
-        const account = accountId
-          ? previewOfficialAccounts.find((item) => item.id === accountId)
-          : undefined;
-        if (accountId) {
-          if (!account) return { status: "failed", message: "找不到官方账号" };
-          const routeOverride = (value: unknown) => {
-            const text = String(value ?? "").trim();
-            return text ? text : undefined;
-          };
-          account.routeName = String(args.routeName ?? "").trim();
-          account.routeShortName = routeOverride(args.routeShortName);
-          account.upstreamProxy = routeOverride(args.upstreamProxy);
-          if ("baseUrl" in args) account.baseUrl = routeOverride(args.baseUrl);
-          if (args.maxConcurrency !== undefined) account.maxConcurrency = Number(args.maxConcurrency);
-          previewDeriveOfficialProfiles();
-        }
+        account.routeName = draft.routeName;
+        account.routeShortName = draft.routeShortName;
+        account.baseUrl = draft.baseUrl || undefined;
+        account.upstreamProxy = draft.upstreamProxy || undefined;
+        account.maxConcurrency = Number(draft.maxConcurrency);
+        previewDeriveOfficialProfiles();
         return {
           status: "ok",
           config: previewConfig,
@@ -1662,7 +1672,7 @@ if (import.meta.env.DEV) {
           restartRequired: false,
           modelHotReloaded: true,
           customContextsRestored: false,
-          ...(account
+          ...(accountId
             ? {
                 accounts: previewOfficialAccounts,
                 defaultAccountId: previewDefaultOfficialAccountId(),

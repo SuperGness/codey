@@ -653,6 +653,16 @@ fn smallest_free_official_index(used_indices: &BTreeSet<usize>) -> usize {
 // Store
 // ---------------------------------------------------------------------------
 
+/// 外层 None 保持现状，Some(None) 清除覆盖值。空线路名与自动生成的名称需区分。
+#[derive(Default)]
+pub(crate) struct OfficialRouteUpdate {
+    pub route_name: Option<Option<String>>,
+    pub route_short_name: Option<Option<String>>,
+    pub upstream_proxy: Option<Option<String>>,
+    pub base_url: Option<Option<String>>,
+    pub max_concurrency: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct OfficialAccountStore {
     dir: PathBuf,
@@ -1056,123 +1066,70 @@ impl OfficialAccountStore {
         upstream_proxy: Option<String>,
         base_url: Option<String>,
     ) -> Result<()> {
-        self.update_route_settings_with_concurrency(
+        self.apply_route_update(
             id,
-            route_name,
-            route_short_name,
-            upstream_proxy,
-            base_url,
-            None,
+            OfficialRouteUpdate {
+                route_name: Some(route_name),
+                route_short_name: Some(route_short_name),
+                upstream_proxy: Some(upstream_proxy),
+                base_url: Some(base_url),
+                max_concurrency: None,
+            },
         )
     }
 
-    fn validate_optional_route_proxy(raw: Option<&str>) -> Result<()> {
-        let Some(proxy) = raw else {
-            return Ok(());
-        };
-        let parsed = reqwest::Url::parse(proxy).map_err(|_| {
-        anyhow!(
-            "upstreamProxy ({proxy:?}) 格式无效：请输入完整代理地址，例如 \"http://127.0.0.1:7890\" 或 \"socks5://127.0.0.1:1080\""
-        )
-    })?;
-        let scheme = parsed.scheme();
-        anyhow::ensure!(
-            matches!(scheme, "http" | "https" | "socks5" | "socks5h"),
-            "upstreamProxy ({proxy:?}) 协议不受支持：仅支持 http/https/socks5/socks5h，例如 \"http://127.0.0.1:7890\""
-        );
-        anyhow::ensure!(
-            parsed.host_str().is_some(),
-            "upstreamProxy ({proxy:?}) 缺少主机名，例如 \"http://127.0.0.1:7890\""
-        );
-        if matches!(scheme, "socks5" | "socks5h") {
+    /// 在同一个写锁内校验短名称、合并变更和写入，避免覆盖后台刚刷新的账号信息。
+    pub(crate) fn apply_route_update(&self, id: &str, changes: OfficialRouteUpdate) -> Result<()> {
+        let proxy = changes.upstream_proxy.map(route_setting);
+        if let Some(Some(raw)) = &proxy {
+            let url = crate::config::validate_outbound_proxy_url(raw, "upstreamProxy")
+                .map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
-                parsed.port().is_some(),
-                "upstreamProxy ({proxy:?}) 缺少端口：SOCKS5 代理必须显式指定端口，例如 \"socks5://127.0.0.1:1080\""
+                !matches!(url.scheme(), "socks5" | "socks5h") || url.port().is_some(),
+                "upstreamProxy 缺少端口，SOCKS5 代理必须显式指定端口"
             );
         }
-        Ok(())
-    }
-
-    fn validate_optional_route_base_url(raw: Option<&str>) -> Result<()> {
-        let Some(base_url) = raw else {
-            return Ok(());
-        };
-        let parsed = reqwest::Url::parse(base_url).map_err(|_| {
-        anyhow!(
-            "baseUrl ({base_url:?}) 格式无效：请输入完整的 http(s) 地址，例如 \"https://chatgpt.com/backend-api/codex\""
-        )
-    })?;
-        anyhow::ensure!(
-            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
-            "baseUrl ({base_url:?}) 必须是带主机名的 http/https 地址"
-        );
-        Ok(())
-    }
-
-    /// 未提供并发值时保留当前设置，显式传入 0 才解除限制。
-    pub fn update_route_settings_with_concurrency(
-        &self,
-        id: &str,
-        route_name: Option<String>,
-        route_short_name: Option<String>,
-        upstream_proxy: Option<String>,
-        base_url: Option<String>,
-        max_concurrency: Option<u32>,
-    ) -> Result<()> {
-        let normalized_proxy = route_setting(upstream_proxy);
-        let normalized_base_url = route_setting(base_url);
-        Self::validate_optional_route_proxy(normalized_proxy.as_deref())?;
-        Self::validate_optional_route_base_url(normalized_base_url.as_deref())?;
-        let _guard = self.lock_writes()?;
-        let mut record = self
-            .get(id)?
-            .ok_or_else(|| anyhow!("找不到官方账号：{id}"))?;
-        record.route_name = route_name.map(|name| name.trim().to_string());
-        record.route_short_name = route_setting(route_short_name);
-        record.upstream_proxy = normalized_proxy;
-        record.base_url = normalized_base_url;
-        if let Some(max_concurrency) = max_concurrency {
-            record.max_concurrency = max_concurrency;
-        }
-        self.write(&record)?;
-        if record.siwc.is_some() {
-            self.write_siwc_file(id, &record)?;
-        }
-        Ok(())
-    }
-
-    /// 模型同步只改明确提供的运行设置，避免覆盖同时更新的账号元数据。
-    pub fn update_route_runtime_settings(
-        &self,
-        id: &str,
-        upstream_proxy: Option<String>,
-        base_url: Option<Option<String>>,
-        max_concurrency: Option<u32>,
-    ) -> Result<()> {
-        let normalized_proxy = upstream_proxy.map(|v| route_setting(Some(v)));
-        let normalized_base_url = base_url.map(route_setting);
-        if let Some(proxy) = &normalized_proxy {
-            Self::validate_optional_route_proxy(proxy.as_deref())?;
-        }
-        if let Some(url) = &normalized_base_url {
-            Self::validate_optional_route_base_url(url.as_deref())?;
+        let base_url = changes.base_url.map(route_setting);
+        if let Some(Some(raw)) = &base_url {
+            crate::config::validate_outbound_api_url(raw, "baseUrl").map_err(anyhow::Error::msg)?;
         }
         let _guard = self.lock_writes()?;
-        let mut record = self
+        let previous = self
             .get(id)?
             .ok_or_else(|| anyhow!("找不到官方账号：{id}"))?;
-        if let Some(upstream_proxy) = normalized_proxy {
-            record.upstream_proxy = upstream_proxy;
+        let mut record = previous.clone();
+        if let Some(name) = changes.route_name {
+            record.route_name = name.map(|value| value.trim().to_owned());
         }
-        if let Some(base_url) = normalized_base_url {
+        if let Some(short_name) = changes.route_short_name {
+            record.route_short_name = route_setting(short_name);
+            if let Some(short) = &record.route_short_name
+                && let Some(other) = self
+                    .list()?
+                    .into_iter()
+                    .find(|other| other.id != id && other.route_short_name.as_ref() == Some(short))
+            {
+                let label = other.email.as_deref().unwrap_or(&other.id);
+                anyhow::bail!("短名称「{short}」已被官方账号 {label} 使用");
+            }
+        }
+        if let Some(proxy) = proxy {
+            record.upstream_proxy = proxy;
+        }
+        if let Some(base_url) = base_url {
             record.base_url = base_url;
         }
-        if let Some(max_concurrency) = max_concurrency {
-            record.max_concurrency = max_concurrency;
+        if let Some(limit) = changes.max_concurrency {
+            record.max_concurrency = limit;
         }
         self.write(&record)?;
-        if record.siwc.is_some() {
-            self.write_siwc_file(id, &record)?;
+        // 路由读取的直连文件也包含代理。若写入失败，不能留下与配置回滚结果不一致的账号记录。
+        if record.siwc.is_some()
+            && let Err(error) = self.write_siwc_file(id, &record)
+        {
+            self.write(&previous)
+                .with_context(|| format!("更新直连文件失败，{error:#}，恢复账号记录也失败"))?;
+            return Err(error);
         }
         Ok(())
     }
@@ -4407,6 +4364,108 @@ mod tests {
     }
 
     #[test]
+    fn editing_route_names_keeps_omitted_connection_settings_and_rolls_back_a_failed_mirror() {
+        let home = TempDir::new().unwrap();
+        let store = OfficialAccountStore::new(home.path().join("accounts"));
+        let mut original = OfficialAccountRecord::from_auth(
+            chatgpt_auth("account", "route@example.test", "2026-01-01T00:00:00Z"),
+            1,
+        )
+        .unwrap();
+        original.upstream_proxy = Some("http://127.0.0.1:8080".into());
+        original.base_url = Some("https://gateway.example/v1".into());
+        original.max_concurrency = 2;
+        store.upsert(&original).unwrap();
+        store
+            .apply_route_update(
+                &original.id,
+                OfficialRouteUpdate {
+                    route_short_name: Some(Some("主".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let saved = store.get(&original.id).unwrap().unwrap();
+        assert_eq!(saved.route_short_name.as_deref(), Some("主"));
+        assert_eq!(saved.upstream_proxy, original.upstream_proxy);
+        assert_eq!(saved.base_url, original.base_url);
+        assert_eq!(saved.max_concurrency, 2);
+
+        store
+            .attach_siwc(&saved.id, &siwc_credential("account", &[SIWC_PLAN_SCOPE]))
+            .unwrap();
+        let before = store.get(&saved.id).unwrap().unwrap();
+        let mirror = store.siwc_path(&saved.id);
+        fs::remove_file(&mirror).unwrap();
+        fs::create_dir(&mirror).unwrap();
+        let clear = || OfficialRouteUpdate {
+            upstream_proxy: Some(None),
+            base_url: Some(None),
+            max_concurrency: Some(0),
+            ..Default::default()
+        };
+        let error = store.apply_route_update(&saved.id, clear()).unwrap_err();
+        assert!(format!("{error:#}").contains("直连凭据"));
+        assert_eq!(store.get(&saved.id).unwrap().unwrap(), before);
+        fs::remove_dir(&mirror).unwrap();
+        store.apply_route_update(&saved.id, clear()).unwrap();
+        let cleared = store.get(&saved.id).unwrap().unwrap();
+        assert_eq!(cleared.upstream_proxy, None);
+        assert_eq!(cleared.base_url, None);
+        assert_eq!(cleared.max_concurrency, 0);
+        assert_eq!(cleared.siwc, before.siwc);
+    }
+
+    #[test]
+    fn simultaneous_route_edits_cannot_assign_the_same_short_name() {
+        let home = TempDir::new().unwrap();
+        let store = OfficialAccountStore::new(home.path().join("accounts"));
+        let gate = std::sync::Barrier::new(2);
+        let ids = ["first", "second"];
+        for id in ids {
+            let record = OfficialAccountRecord::from_auth(
+                chatgpt_auth(id, &format!("{id}@example.test"), "2026-01-01T00:00:00Z"),
+                1,
+            )
+            .unwrap();
+            store.upsert(&record).unwrap();
+        }
+        let results = std::thread::scope(|scope| {
+            let attempts = ids.map(|id| {
+                scope.spawn(|| {
+                    gate.wait();
+                    store.apply_route_update(
+                        id,
+                        OfficialRouteUpdate {
+                            route_short_name: Some(Some("主".into())),
+                            ..Default::default()
+                        },
+                    )
+                })
+            });
+            attempts.map(|attempt| attempt.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(
+            results
+                .into_iter()
+                .find_map(Result::err)
+                .unwrap()
+                .to_string()
+                .contains("短名称")
+        );
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .filter(|record| record.route_short_name.as_deref() == Some("主"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn official_concurrency_defaults_persists_and_preserves_omitted_updates() {
         let dir = TempDir::new().unwrap();
         let store = OfficialAccountStore::new(dir.path().join("accounts"));
@@ -4422,13 +4481,15 @@ mod tests {
         store.upsert(&legacy).unwrap();
 
         store
-            .update_route_settings_with_concurrency(
+            .apply_route_update(
                 &record.id,
-                Some("主账号".into()),
-                Some("主".into()),
-                None,
-                None,
-                Some(3),
+                OfficialRouteUpdate {
+                    route_name: Some(Some("主账号".into())),
+                    route_short_name: Some(Some("主".into())),
+                    upstream_proxy: Some(None),
+                    base_url: Some(None),
+                    max_concurrency: Some(3),
+                },
             )
             .unwrap();
         let reloaded = OfficialAccountStore::new(dir.path().join("accounts"));
@@ -4441,11 +4502,12 @@ mod tests {
 
         // 只同步模型或代理时不清除并发配置和其他账号元数据。
         store
-            .update_route_runtime_settings(
+            .apply_route_update(
                 &record.id,
-                Some("http://localhost:8080".into()),
-                None,
-                None,
+                OfficialRouteUpdate {
+                    upstream_proxy: Some(Some("http://localhost:8080".into())),
+                    ..Default::default()
+                },
             )
             .unwrap();
         store.ensure_generated_route_settings().unwrap();
@@ -4457,11 +4519,23 @@ mod tests {
         assert_eq!(saved.route_short_name.as_deref(), Some("新"));
 
         store
-            .update_route_runtime_settings(&record.id, None, None, Some(0))
+            .apply_route_update(
+                &record.id,
+                OfficialRouteUpdate {
+                    max_concurrency: Some(0),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(store.get(&record.id).unwrap().unwrap().max_concurrency, 0);
         store
-            .update_route_runtime_settings(&record.id, None, None, Some(u32::MAX))
+            .apply_route_update(
+                &record.id,
+                OfficialRouteUpdate {
+                    max_concurrency: Some(u32::MAX),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(
             store.get(&record.id).unwrap().unwrap().max_concurrency,
@@ -4483,7 +4557,13 @@ mod tests {
         store.upsert(&record).unwrap();
         let stale = store.get(&record.id).unwrap().unwrap();
         store
-            .update_route_runtime_settings(&record.id, None, None, Some(7))
+            .apply_route_update(
+                &record.id,
+                OfficialRouteUpdate {
+                    max_concurrency: Some(7),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let mut refreshed = stale.clone();
         refreshed.auth["tokens"]["access_token"] = json!("refreshed-token");
@@ -4517,7 +4597,13 @@ mod tests {
         );
         assert!(
             store
-                .update_route_runtime_settings(&record.id, None, None, Some(2))
+                .apply_route_update(
+                    &record.id,
+                    OfficialRouteUpdate {
+                        max_concurrency: Some(2),
+                        ..Default::default()
+                    }
+                )
                 .is_err()
         );
         assert!(store.get(&record.id).unwrap().is_none());
@@ -5821,13 +5907,15 @@ mod tests {
         // 同步检验：更新账号代理设置必须立刻刷新物化的 .siwc.json，不能继续走旧代理或裸连。
         store.attach_siwc(&record.id, &cred).unwrap();
         store
-            .update_route_settings_with_concurrency(
+            .apply_route_update(
                 &record.id,
-                None,
-                None,
-                Some("http://127.0.0.1:7890".into()),
-                None,
-                None,
+                OfficialRouteUpdate {
+                    route_name: Some(None),
+                    route_short_name: Some(None),
+                    upstream_proxy: Some(Some("http://127.0.0.1:7890".into())),
+                    base_url: Some(None),
+                    max_concurrency: None,
+                },
             )
             .unwrap();
         let materialized = read_siwc_credential_file(&store.siwc_path(&record.id))
@@ -5840,13 +5928,15 @@ mod tests {
 
         // 第一步暴露错误：缺端口的 SOCKS5 代理或非法 baseUrl 在保存入口立即拒收，不得落盘。
         let bad_socks = store
-            .update_route_settings_with_concurrency(
+            .apply_route_update(
                 &record.id,
-                None,
-                None,
-                Some("socks5://127.0.0.1".into()),
-                None,
-                None,
+                OfficialRouteUpdate {
+                    route_name: Some(None),
+                    route_short_name: Some(None),
+                    upstream_proxy: Some(Some("socks5://127.0.0.1".into())),
+                    base_url: Some(None),
+                    max_concurrency: None,
+                },
             )
             .unwrap_err();
         assert!(
@@ -5854,13 +5944,15 @@ mod tests {
             "{bad_socks}"
         );
         let bad_url = store
-            .update_route_settings_with_concurrency(
+            .apply_route_update(
                 &record.id,
-                None,
-                None,
-                None,
-                Some("not-a-url".into()),
-                None,
+                OfficialRouteUpdate {
+                    route_name: Some(None),
+                    route_short_name: Some(None),
+                    upstream_proxy: Some(None),
+                    base_url: Some(Some("not-a-url".into())),
+                    max_concurrency: None,
+                },
             )
             .unwrap_err();
         assert!(bad_url.to_string().contains("baseUrl"), "{bad_url}");

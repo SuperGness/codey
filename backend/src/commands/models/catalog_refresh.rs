@@ -18,6 +18,30 @@ pub(crate) struct RefreshedModelState {
     pub(crate) custom_contexts_restored: bool,
 }
 
+/// 调用方持有配置写锁。目录和模型设置一起提交，失败时恢复此前的目录。
+pub(super) async fn save_model_selection(
+    state: &Arc<AppState>,
+    mut config: CodeyConfig,
+    timings: &mut ModelOperationTimings,
+) -> Result<(CodeyConfig, RefreshedModelState), String> {
+    let prepared = refreshed_model_state_with_context_recovery(
+        &mut config,
+        false,
+        crate::native_update_ui::confirm_context_recovery,
+    )
+    .await?;
+    timings.mark("prepareModelsMs");
+    subagent_policy::reconcile_with_model_state(&mut config, Some(&prepared.model_state));
+    config = config.normalize();
+    config.settings_revision = config.settings_revision.saturating_add(1);
+    match save_config_to_store(state, config).await {
+        Ok(config) => Ok((config, prepared)),
+        Err(error) => {
+            Err(rollback_model_catalog_after_config_save_async(prepared.refresh, error).await)
+        }
+    }
+}
+
 pub(crate) fn runtime_catalog_inputs_changed(
     previous: &CodeyConfig,
     current: &CodeyConfig,

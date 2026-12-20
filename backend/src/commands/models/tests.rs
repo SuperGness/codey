@@ -1,6 +1,60 @@
 use super::*;
 
 #[test]
+#[ignore = "测量一万条声明的模型保存路径，不写配置"]
+fn large_model_settings_latency() {
+    use crate::config::{ModelContextConfig, ModelReasoningEffort};
+    let models: Vec<_> = (0..10_000)
+        .map(|id| format!("Vendor/model-{id:05}"))
+        .collect();
+    let contexts = models
+        .iter()
+        .map(|name| {
+            (
+                name.to_ascii_lowercase(),
+                ModelContextConfig {
+                    context_window_tokens: 128_000,
+                    reserve_output_tokens: None,
+                    auto_compact_token_limit: None,
+                },
+            )
+        })
+        .collect();
+    let efforts = models
+        .iter()
+        .map(|name| {
+            (
+                name.to_ascii_uppercase(),
+                vec![ModelReasoningEffort {
+                    level: "high".into(),
+                    value: "high".into(),
+                }],
+            )
+        })
+        .collect();
+    let mut samples = Vec::new();
+    for _ in 0..6 {
+        let mut config = CodeyConfig::default();
+        let begin = std::time::Instant::now();
+        set_model_contexts(&mut config, "route", Some(&contexts), &models).unwrap();
+        set_model_reasoning_efforts(&mut config, "route", Some(&efforts), &models).unwrap();
+        samples.push(begin.elapsed());
+        assert!(
+            config.model_context_by_provider["route"]
+                .keys()
+                .eq(models.iter())
+        );
+        assert!(
+            config.model_reasoning_efforts_by_provider["route"]
+                .keys()
+                .eq(models.iter())
+        );
+    }
+    samples[1..].sort();
+    println!("model_settings rows=10000 median={:?}", samples[3]);
+}
+
+#[test]
 fn plugin_reasoning_limits_preserve_capabilities_and_reject_unsupported_settings() {
     use crate::config::ModelReasoningEffort;
     let mut config = CodeyConfig::default();

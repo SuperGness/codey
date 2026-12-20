@@ -1013,13 +1013,15 @@ experimental_bearer_token = "sk-relay"
 
         // 模拟探测尚未提交时修改设置；清空 override 与 SIWC 也要覆盖旧值。
         store
-            .update_route_settings_with_concurrency(
+            .apply_route_update(
                 &record.id,
-                Some("新名称".into()),
-                Some("新".into()),
-                None,
-                None,
-                Some(5),
+                crate::official_accounts::OfficialRouteUpdate {
+                    route_name: Some(Some("新名称".into())),
+                    route_short_name: Some(Some("新".into())),
+                    upstream_proxy: Some(None),
+                    base_url: Some(None),
+                    max_concurrency: Some(5),
+                },
             )
             .unwrap();
         store.clear_siwc(&record.id).unwrap();

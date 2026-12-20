@@ -14,9 +14,7 @@ use super::{
     runtime_config_requires_restart, save_config_to_store, string_argument,
 };
 use crate::codex_config::codex_home;
-use crate::config::{
-    CodeyConfig, MAX_ROUTE_NAME_CHARS, MAX_ROUTE_SHORT_NAME_CHARS, validate_outbound_proxy_url,
-};
+use crate::config::CodeyConfig;
 use crate::official_accounts::{
     LoginPhase, OfficialAccountInvalid, OfficialAccountRecord, OfficialAccountStore,
     SiwcCredential, SiwcLoginPhase, agent_host_id, refresh_if_stale_cached, refresh_siwc_if_stale,
@@ -29,89 +27,70 @@ pub(super) async fn invoke(
     args: &Value,
 ) -> Result<Value, String> {
     match command {
-        "query_official_account_usage" => match (
-            optional_argument::<bool>(args, "forceRefresh"),
-            optional_argument::<String>(args, "accountId"),
-        ) {
-            (Ok(force), Ok(account_id)) => {
-                Ok(query_official_account_usage(state, force.unwrap_or(false), account_id).await)
-            }
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        },
+        "query_official_account_usage" => Ok(query_official_account_usage(
+            state,
+            optional_argument(args, "forceRefresh")?.unwrap_or(false),
+            optional_argument(args, "accountId")?,
+        )
+        .await),
         "query_official_account_subscription" => {
-            let account_id = string_argument(args, "accountId")?;
-            query_official_account_subscription(state, account_id).await
+            query_official_account_subscription(state, string_argument(args, "accountId")?).await
         }
-        "store_official_account_usage" => match (
-            argument::<u64>(args, "authGeneration"),
-            argument::<crate::account_usage::AccountUsageSnapshot>(args, "snapshot"),
-        ) {
-            (Ok(generation), Ok(snapshot)) => {
-                if !official_account_available_for_usage(&*state.config.read().await) {
-                    Err("当前没有可用的官方账号".to_string())
-                } else {
-                    state
-                        .account_usage_cache
-                        .cache_for_codex_home(codex_home())
-                        .lock()
-                        .await
-                        .store_displayed_snapshot(
-                            &crate::account_usage::codex_auth_path(codex_home()),
-                            generation,
-                            snapshot,
-                        )
-                        .map(|()| json!({"status": "ok"}))
-                        .map_err(|error| error.to_string())
-                }
+        "store_official_account_usage" => {
+            let generation = argument(args, "authGeneration")?;
+            let snapshot = argument(args, "snapshot")?;
+            if !official_account_available_for_usage(&*state.config.read().await) {
+                return Err("当前没有可用的官方账号".to_string());
             }
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        },
+            state
+                .account_usage_cache
+                .cache_for_codex_home(codex_home())
+                .lock()
+                .await
+                .store_displayed_snapshot(
+                    &crate::account_usage::codex_auth_path(codex_home()),
+                    generation,
+                    snapshot,
+                )
+                .map(|()| json!({"status":"ok"}))
+                .map_err(|error| error.to_string())
+        }
         "list_official_accounts" => list_official_accounts(state).await,
         "refresh_official_account_routes" => {
             refresh_official_route_after_account_change(state).await
         }
         "start_official_account_login" => start_official_account_login(state).await,
-        "poll_official_account_login" => match string_argument(args, "loginId") {
-            Ok(login_id) => poll_official_account_login(state, login_id).await,
-            Err(error) => Err(error),
-        },
-        "cancel_official_account_login" => match string_argument(args, "loginId") {
-            Ok(login_id) => cancel_official_account_login(state, login_id).await,
-            Err(error) => Err(error),
-        },
+        "poll_official_account_login" => {
+            poll_official_account_login(state, string_argument(args, "loginId")?).await
+        }
+        "cancel_official_account_login" => {
+            cancel_official_account_login(state, string_argument(args, "loginId")?).await
+        }
         "import_current_codex_login" => import_current_codex_login(state).await,
-        "import_official_account_credential" => match string_argument(args, "credential") {
-            Ok(credential) => import_official_account_credential(state, credential).await,
-            Err(error) => Err(error),
-        },
-        "export_official_account_credential" => match string_argument(args, "accountId") {
-            Ok(account_id) => export_official_account_credential(state, account_id).await,
-            Err(error) => Err(error),
-        },
-        "set_default_official_account" => match string_argument(args, "accountId") {
-            Ok(account_id) => set_default_official_account(state, account_id).await,
-            Err(error) => Err(error),
-        },
-        "remove_official_account" => match string_argument(args, "accountId") {
-            Ok(account_id) => remove_official_account(state, account_id).await,
-            Err(error) => Err(error),
-        },
-        "start_official_account_siwc" => match string_argument(args, "accountId") {
-            Ok(account_id) => start_official_account_siwc(state, account_id).await,
-            Err(error) => Err(error),
-        },
-        "poll_official_account_siwc" => match string_argument(args, "loginId") {
-            Ok(login_id) => poll_official_account_siwc(state, login_id).await,
-            Err(error) => Err(error),
-        },
-        "cancel_official_account_siwc" => match string_argument(args, "loginId") {
-            Ok(login_id) => cancel_official_account_siwc(state, login_id).await,
-            Err(error) => Err(error),
-        },
-        "remove_official_account_siwc" => match string_argument(args, "accountId") {
-            Ok(account_id) => remove_official_account_siwc(state, account_id).await,
-            Err(error) => Err(error),
-        },
+        "import_official_account_credential" => {
+            import_official_account_credential(state, string_argument(args, "credential")?).await
+        }
+        "export_official_account_credential" => {
+            export_official_account_credential(state, string_argument(args, "accountId")?).await
+        }
+        "set_default_official_account" => {
+            set_default_official_account(state, string_argument(args, "accountId")?).await
+        }
+        "remove_official_account" => {
+            remove_official_account(state, string_argument(args, "accountId")?).await
+        }
+        "start_official_account_siwc" => {
+            start_official_account_siwc(state, string_argument(args, "accountId")?).await
+        }
+        "poll_official_account_siwc" => {
+            poll_official_account_siwc(state, string_argument(args, "loginId")?).await
+        }
+        "cancel_official_account_siwc" => {
+            cancel_official_account_siwc(state, string_argument(args, "loginId")?).await
+        }
+        "remove_official_account_siwc" => {
+            remove_official_account_siwc(state, string_argument(args, "accountId")?).await
+        }
         _ => Err(format!("未知 Codey API 命令：{command}")),
     }
 }
@@ -1252,92 +1231,6 @@ pub(super) async fn drop_derived_official_routes(
         super::models::save_config_with_route_speed_changes(state, &previous, next, home).await?;
     *state.config.write().await = next;
     Ok(())
-}
-
-/// Writes one account's route overrides without re-deriving routes. Callers
-/// that already persist models in the same turn apply the derived routes once.
-pub(crate) async fn write_official_account_route_settings(
-    state: &Arc<AppState>,
-    account_id: String,
-    route_name: String,
-    route_short_name: String,
-    upstream_proxy: String,
-    base_url: String,
-    max_concurrency: Option<u32>,
-) -> Result<String, String> {
-    let account_id = account_id.trim().to_string();
-    if account_id.is_empty() {
-        return Err("缺少要保存线路设置的官方账号".to_string());
-    }
-    let route_name = route_name.trim().to_string();
-    let route_short_name = route_short_name.trim().to_string();
-    let upstream_proxy = upstream_proxy.trim().to_string();
-    if route_short_name.is_empty() {
-        return Err("请输入短名称".to_string());
-    }
-    // 与渲染层的线路名上限保持一致，避免直接调用后端接口写入界面无法保存的名称。
-    if route_name.chars().count() > MAX_ROUTE_NAME_CHARS {
-        return Err(format!("线路名最多 {MAX_ROUTE_NAME_CHARS} 个字符"));
-    }
-    if route_short_name.chars().count() > MAX_ROUTE_SHORT_NAME_CHARS {
-        return Err(format!("短名称最多 {MAX_ROUTE_SHORT_NAME_CHARS} 个字符"));
-    }
-    if !upstream_proxy.is_empty() {
-        validate_outbound_proxy_url(&upstream_proxy, "官方账号线路的上游代理")?;
-    }
-    // 留空或官方默认地址都表示不覆盖网关。
-    let base_url = crate::codex_provider::normalize_official_gateway_base_url(&base_url)?;
-    // Official and third-party routes share one short-name namespace because the
-    // short name prefixes every route-scoped model name.
-    if !route_short_name.is_empty()
-        && let Some(conflict) = state
-            .config
-            .read()
-            .await
-            .profiles
-            .iter()
-            .find(|profile| {
-                !profile.official_account && profile.short_name.trim() == route_short_name
-            })
-            .map(|profile| profile.name.clone())
-    {
-        return Err(format!(
-            "短名称「{route_short_name}」已被线路「{conflict}」使用"
-        ));
-    }
-
-    let store = state.official_accounts();
-    let saved_id = account_id.clone();
-    let saved_name = Some(route_name);
-    let saved_short_name = (!route_short_name.is_empty()).then_some(route_short_name);
-    let saved_proxy = (!upstream_proxy.is_empty()).then_some(upstream_proxy);
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let accounts = store.list()?;
-        if !accounts.iter().any(|record| record.id == saved_id) {
-            anyhow::bail!("找不到官方账号：{saved_id}");
-        }
-        if let Some(short_name) = saved_short_name.as_deref()
-            && let Some(other) = accounts.iter().find(|record| {
-                record.id != saved_id && record.route_short_name.as_deref() == Some(short_name)
-            })
-        {
-            let label = other.email.as_deref().unwrap_or(other.id.as_str());
-            anyhow::bail!("短名称「{short_name}」已被官方账号 {label} 使用");
-        }
-        store.update_route_settings_with_concurrency(
-            &saved_id,
-            saved_name,
-            saved_short_name,
-            saved_proxy,
-            base_url,
-            max_concurrency,
-        )?;
-        Ok(())
-    })
-    .await
-    .map_err(|error| format!("保存官方账号线路设置任务异常退出：{error}"))?
-    .map_err(|error| format!("{error:#}"))?;
-    Ok(account_id)
 }
 
 /// Re-runs the launch-time route preparation against the account store and

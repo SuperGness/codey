@@ -1,59 +1,44 @@
 use super::*;
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "参数逐项对应模型保存命令的请求字段"
-)]
-pub async fn save_selected_models(
+pub(super) struct ModelSelectionInput {
+    pub(super) official_models: Vec<String>,
+    pub(super) third_party_models: Vec<String>,
+    pub(super) manual_third_party_models: Vec<String>,
+    pub(super) deleted_third_party_models: Vec<String>,
+    pub(super) supports_auto_review: Option<bool>,
+    pub(super) route_id: Option<String>,
+    pub(super) reasoning_efforts:
+        Option<BTreeMap<String, Vec<crate::config::ModelReasoningEffort>>>,
+    pub(super) model_contexts: Option<BTreeMap<String, crate::config::ModelContextConfig>>,
+    pub(super) model_ultrafast: Option<BTreeMap<String, bool>>,
+}
+
+pub(super) async fn save_selected_models(
     state: &Arc<AppState>,
-    requested_official_models: Vec<String>,
-    requested_third_party_models: Vec<String>,
-    requested_manual_third_party_models: Vec<String>,
-    requested_deleted_third_party_models: Vec<String>,
-    requested_supports_auto_review: Option<bool>,
-    requested_route_id: Option<String>,
-    requested_model_reasoning_efforts: Option<
-        BTreeMap<String, Vec<crate::config::ModelReasoningEffort>>,
-    >,
-    requested_model_contexts: Option<BTreeMap<String, crate::config::ModelContextConfig>>,
-    requested_model_ultrafast: Option<BTreeMap<String, bool>>,
+    input: ModelSelectionInput,
 ) -> Result<Value, String> {
     let mut timings = ModelOperationTimings::new("save_selected_models");
-    validate_requested_model_list_bounds("官方模型", &requested_official_models)?;
-    validate_requested_model_list_bounds("其他模型", &requested_third_party_models)?;
-    validate_requested_model_list_bounds(
-        "手动添加的其他模型",
-        &requested_manual_third_party_models,
-    )?;
-    validate_requested_model_list_bounds(
-        "待删除的其他模型",
-        &requested_deleted_third_party_models,
-    )?;
-    validate_regular_route_model_list("官方模型", &requested_official_models)?;
-    validate_regular_route_model_list("其他模型", &requested_third_party_models)?;
-    validate_regular_route_model_list("手动添加的其他模型", &requested_manual_third_party_models)?;
-    validate_regular_route_model_list("待删除的其他模型", &requested_deleted_third_party_models)?;
+    for (label, models) in [
+        ("官方模型", &input.official_models),
+        ("其他模型", &input.third_party_models),
+        ("手动添加的其他模型", &input.manual_third_party_models),
+        ("待删除的其他模型", &input.deleted_third_party_models),
+    ] {
+        validate_requested_model_list_bounds(label, models)?;
+        validate_regular_route_model_list(label, models)?;
+    }
     if !state.config.read().await.local_router_enabled {
-        if requested_model_ultrafast.is_some() {
+        if input.model_ultrafast.is_some() {
             return Err("配置 Ultrafast 需要启用本地路由".into());
         }
-        return save_native_selected_models(
-            state,
-            requested_official_models,
-            requested_third_party_models,
-            requested_manual_third_party_models,
-            requested_deleted_third_party_models,
-            requested_route_id,
-            requested_model_reasoning_efforts,
-            requested_model_contexts,
-        )
-        .await;
+        return save_native_selected_models(state, input).await;
     }
     let _config_write_guard = state.config_write_lock.lock().await;
     timings.mark("validationAndLockMs");
     let mut config = state.config.read().await.clone();
     ensure_local_route_config_writable(&config)?;
-    let target_route_id = requested_route_id
+    let target_route_id = input
+        .route_id
         .as_deref()
         .map(str::trim)
         .filter(|route_id| !route_id.is_empty())
@@ -78,7 +63,7 @@ pub async fn save_selected_models(
         .get(&provider_id)
         .cloned()
         .unwrap_or_default();
-    if !requested_official_models.is_empty() {
+    if !input.official_models.is_empty() {
         return Err(
             "API Key 线路不能添加官方账号模型；该线路上游返回的同名模型请作为线路模型选择"
                 .to_string(),
@@ -87,12 +72,12 @@ pub async fn save_selected_models(
     let route_official_model_ids: &[String] = &[];
     let (supported_official, selected) = validate_manual_model_selection(
         route_official_model_ids,
-        &requested_official_models,
-        &requested_third_party_models,
+        &input.official_models,
+        &input.third_party_models,
     )?;
     let deleted_third_party_model_keys = validate_deleted_third_party_models(
         route_official_model_ids,
-        &requested_deleted_third_party_models,
+        &input.deleted_third_party_models,
     )?;
     let selected = selected
         .into_iter()
@@ -104,7 +89,7 @@ pub async fn save_selected_models(
         &selected,
         &upstream_models,
         &existing_manual_models,
-        &requested_manual_third_party_models,
+        &input.manual_third_party_models,
     )?;
     let declared_official_models = supported_official.clone();
     let mut supported_models = supported_official;
@@ -114,26 +99,23 @@ pub async fn save_selected_models(
         &deleted_third_party_model_keys,
     );
     preserve_selected_third_party_models_except(&mut supported_models, &selected, &HashSet::new());
-    if let Some(supported) = requested_supports_auto_review {
+    if let Some(supported) = input.supports_auto_review {
         set_provider_auto_review_support(&mut config, &provider_id, supported);
     }
     set_model_contexts(
         &mut config,
         &provider_id,
-        requested_model_contexts.as_ref(),
+        input.model_contexts.as_ref(),
         &supported_models,
     )?;
     set_model_reasoning_efforts(
         &mut config,
         &provider_id,
-        requested_model_reasoning_efforts.as_ref(),
+        input.reasoning_efforts.as_ref(),
         &supported_models,
     )?;
-    if let Some(requested) = requested_model_ultrafast {
-        validate_requested_model_list_bounds(
-            "Ultrafast 模型",
-            &requested.keys().cloned().collect::<Vec<_>>(),
-        )?;
+    if let Some(requested) = input.model_ultrafast {
+        validate_requested_model_list_bounds("Ultrafast 模型", requested.keys())?;
         let available = supported_models
             .iter()
             .map(|model| model_id::key(model))
@@ -186,28 +168,14 @@ pub async fn save_selected_models(
         }
     }
     config = config.normalize();
-    let RefreshedModelState {
-        refresh: catalog_refresh,
-        model_state,
-        custom_contexts_restored,
-    } = refreshed_model_state_with_context_recovery(
-        &mut config,
-        false,
-        crate::native_update_ui::confirm_context_recovery,
-    )
-    .await?;
-    timings.mark("prepareModelsMs");
-    subagent_policy::reconcile_with_model_state(&mut config, Some(&model_state));
-    config = config.normalize();
-    config.settings_revision = config.settings_revision.saturating_add(1);
-    let config = match save_config_to_store(state, config).await {
-        Ok(config) => config,
-        Err(error) => {
-            return Err(
-                rollback_model_catalog_after_config_save_async(catalog_refresh, error).await,
-            );
-        }
-    };
+    let (
+        config,
+        RefreshedModelState {
+            refresh: catalog_refresh,
+            model_state,
+            custom_contexts_restored,
+        },
+    ) = save_model_selection(state, config, &mut timings).await?;
     let model_catalog_fallback = catalog_refresh
         .as_ref()
         .is_some_and(|refresh| refresh.fallback);
@@ -216,9 +184,6 @@ pub async fn save_selected_models(
     let hot_reload = ModelHotReloadOutcome::queued(state, true);
     drop(_config_write_guard);
     timings.mark("saveConfigMs");
-    timings.mark("modelDeliveryMs");
-    let subagent_hot_reload = SubagentHotReloadOutcome::default();
-    timings.mark("subagentReloadMs");
     let restart_required = runtime_config_requires_restart(state, &config).await;
     Ok(add_subagent_hot_reload_to_response(
         hot_reload.add_to_response(json!({
@@ -229,40 +194,32 @@ pub async fn save_selected_models(
             "customContextsRestored":custom_contexts_restored,
             "restartRequired":restart_required,
         })),
-        subagent_hot_reload,
+        SubagentHotReloadOutcome::default(),
     ))
 }
 
-// Keep the existing command fields explicit, as in save_selected_models.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn save_native_selected_models(
+async fn save_native_selected_models(
     state: &Arc<AppState>,
-    requested_official_models: Vec<String>,
-    requested_third_party_models: Vec<String>,
-    requested_manual_third_party_models: Vec<String>,
-    requested_deleted_third_party_models: Vec<String>,
-    requested_route_id: Option<String>,
-    requested_model_reasoning_efforts: Option<
-        BTreeMap<String, Vec<crate::config::ModelReasoningEffort>>,
-    >,
-    requested_model_contexts: Option<BTreeMap<String, crate::config::ModelContextConfig>>,
+    input: ModelSelectionInput,
 ) -> Result<Value, String> {
     let previous = state.config.read().await.clone();
     if previous.local_router_enabled {
         return Err("本地路由已启用，请使用线路模型配置".to_string());
     }
     let context = native_provider_context(&previous).await?;
-    if context.provider.official && requested_model_reasoning_efforts.is_some() {
+    if context.provider.official && input.reasoning_efforts.is_some() {
         return Err("官方线路不支持声明思考强度".to_string());
     }
     if context.provider.official
-        && requested_model_contexts
+        && input
+            .model_contexts
             .as_ref()
             .is_some_and(|contexts| !contexts.is_empty())
     {
         return Err("官方线路不支持配置模型上下文参数".to_string());
     }
-    if let Some(route_id) = requested_route_id
+    if let Some(route_id) = input
+        .route_id
         .as_deref()
         .map(str::trim)
         .filter(|route_id| !route_id.is_empty())
@@ -287,10 +244,10 @@ pub(crate) async fn save_native_selected_models(
     let mut next = config_with_native_selected_models(
         &latest,
         &context.provider,
-        &requested_official_models,
-        &requested_third_party_models,
-        &requested_manual_third_party_models,
-        &requested_deleted_third_party_models,
+        &input.official_models,
+        &input.third_party_models,
+        &input.manual_third_party_models,
+        &input.deleted_third_party_models,
     )?;
     let available = if context.provider.official {
         next.upstream_models_by_provider
@@ -307,13 +264,13 @@ pub(crate) async fn save_native_selected_models(
     set_model_contexts(
         &mut next,
         &context.provider.id,
-        requested_model_contexts.as_ref(),
+        input.model_contexts.as_ref(),
         &available,
     )?;
     set_model_reasoning_efforts(
         &mut next,
         &context.provider.id,
-        requested_model_reasoning_efforts.as_ref(),
+        input.reasoning_efforts.as_ref(),
         &available,
     )?;
     let model_state = native_model_state_for_provider(&next, &context.provider, codex_home())?;
@@ -329,7 +286,6 @@ pub(crate) async fn save_native_selected_models(
     let public_config = redacted_config(&next);
     let hot_reload = ModelHotReloadOutcome::queued(state, true);
     drop(_config_write_guard);
-    let subagent_hot_reload = SubagentHotReloadOutcome::default();
     let restart_required = runtime_config_requires_restart(state, &next).await;
     Ok(add_subagent_hot_reload_to_response(
         hot_reload.add_to_response(json!({
@@ -338,7 +294,7 @@ pub(crate) async fn save_native_selected_models(
             "modelState":model_state,
             "restartRequired":restart_required,
         })),
-        subagent_hot_reload,
+        SubagentHotReloadOutcome::default(),
     ))
 }
 
@@ -462,16 +418,14 @@ pub(crate) fn set_model_contexts(
             }
             return Ok(());
         }
-        validate_requested_model_list_bounds(
-            "上下文配置模型",
-            &requested.keys().cloned().collect::<Vec<_>>(),
-        )?;
+        validate_requested_model_list_bounds("上下文配置模型", requested.keys())?;
+        let available = model_id::index(available.iter().map(|model| (model, model)));
         let mut canonical = BTreeMap::new();
         for (model, policy) in requested {
             policy.validate()?;
             let model = available
-                .iter()
-                .find(|candidate| model_id::equal(candidate, model))
+                .get(&model_id::key(model))
+                .copied()
                 .ok_or_else(|| format!("上下文配置模型 {model} 不在该线路的可用列表中"))?;
             if canonical.insert(model.clone(), policy.clone()).is_some() {
                 return Err(format!("模型 {model} 的上下文配置重复"));
@@ -500,10 +454,18 @@ pub(crate) fn set_model_reasoning_efforts(
             }
             return Ok(());
         }
-        validate_requested_model_list_bounds(
-            "思考强度模型",
-            &requested.keys().cloned().collect::<Vec<_>>(),
-        )?;
+        validate_requested_model_list_bounds("思考强度模型", requested.keys())?;
+        let available = model_id::index(available.iter().map(|model| (model, model)));
+        let plugin = config
+            .profiles
+            .iter()
+            .find(|profile| profile.provider_id() == provider_id)
+            .and_then(|profile| profile.plugin_route_spec.as_ref());
+        let capabilities = model_id::index(
+            plugin
+                .into_iter()
+                .flat_map(|spec| &spec.model_reasoning_efforts),
+        );
         let mut canonical = BTreeMap::new();
         for (model, efforts) in requested {
             if efforts.len() > crate::config::MAX_MODEL_REASONING_EFFORTS {
@@ -512,21 +474,12 @@ pub(crate) fn set_model_reasoning_efforts(
                     crate::config::MAX_MODEL_REASONING_EFFORTS
                 ));
             }
+            let key = model_id::key(model);
             let canonical_model = available
-                .iter()
-                .find(|candidate| model_id::equal(candidate, model))
+                .get(&key)
+                .copied()
                 .ok_or_else(|| format!("模型 {model} 不在该线路的可用模型列表中"))?;
-            let plugin_levels = config
-                .profiles
-                .iter()
-                .find(|profile| profile.provider_id() == provider_id)
-                .and_then(|profile| profile.plugin_route_spec.as_ref())
-                .and_then(|spec| {
-                    spec.model_reasoning_efforts
-                        .iter()
-                        .find(|(candidate, _)| model_id::equal(candidate, canonical_model))
-                        .map(|(_, levels)| levels.as_slice())
-                });
+            let plugin_levels = capabilities.get(&key);
             let mut seen_levels = HashSet::new();
             let mut canonical_efforts = Vec::with_capacity(efforts.len());
             for effort in efforts {
@@ -588,10 +541,11 @@ pub(crate) fn set_model_reasoning_efforts(
     Ok(())
 }
 
-pub(crate) fn validate_requested_model_list_bounds(
+pub(crate) fn validate_requested_model_list_bounds<'a>(
     label: &str,
-    models: &[String],
+    models: impl IntoIterator<Item = &'a String, IntoIter: ExactSizeIterator>,
 ) -> Result<(), String> {
+    let models = models.into_iter();
     if models.len() > provider_models::MAX_PROVIDER_MODELS {
         return Err(format!(
             "{label}数量超过安全上限 {}",
@@ -599,7 +553,6 @@ pub(crate) fn validate_requested_model_list_bounds(
         ));
     }
     if models
-        .iter()
         .map(|model| model.trim())
         .any(|model| model.len() > provider_models::MAX_PROVIDER_MODEL_ID_BYTES)
     {

@@ -1,7 +1,7 @@
-use super::super::official_accounts::{
-    refresh_official_route_after_account_change, write_official_account_route_settings,
-};
+use super::super::official_accounts::refresh_official_route_after_account_change;
 use super::*;
+use crate::config::{MAX_ROUTE_NAME_CHARS, MAX_ROUTE_SHORT_NAME_CHARS};
+use crate::official_accounts::OfficialRouteUpdate;
 
 pub async fn save_default_model(
     state: &Arc<AppState>,
@@ -119,6 +119,30 @@ pub async fn save_official_route_models(
     {
         return Err("官方账号与要保存的线路不匹配".to_string());
     }
+    if account_id.is_some() {
+        let short = route_short_name.as_deref().unwrap_or_default().trim();
+        if short.is_empty() {
+            return Err("请输入短名称".into());
+        }
+        if route_name
+            .as_deref()
+            .is_some_and(|name| name.trim().chars().count() > MAX_ROUTE_NAME_CHARS)
+        {
+            return Err(format!("线路名最多 {MAX_ROUTE_NAME_CHARS} 个字符"));
+        }
+        if short.chars().count() > MAX_ROUTE_SHORT_NAME_CHARS {
+            return Err(format!("短名称最多 {MAX_ROUTE_SHORT_NAME_CHARS} 个字符"));
+        }
+        if let Some(other) = config
+            .profiles
+            .iter()
+            .find(|p| !p.official_account && p.short_name.trim() == short)
+        {
+            return Err(format!("短名称「{short}」已被线路「{}」使用", other.name));
+        }
+    } else if route_name.is_some() || route_short_name.is_some() {
+        return Err("保存官方线路名称时必须提供 accountId".into());
+    }
     if let Some(enabled) = requested_enabled {
         config.profiles[profile_index].enabled = enabled;
     }
@@ -126,11 +150,8 @@ pub async fn save_official_route_models(
         config.profiles[profile_index].max_concurrency = max_concurrency;
     }
     // 参数缺席表示保持现状；空字符串表示清除代理。地址合法性由配置校验把关。
-    let mut mirrored_proxy: Option<String> = None;
-    if let Some(upstream_proxy) = requested_upstream_proxy.as_deref() {
-        let upstream_proxy = upstream_proxy.trim().to_string();
-        config.profiles[profile_index].upstream_proxy = upstream_proxy.clone();
-        mirrored_proxy = Some(upstream_proxy);
+    if let Some(proxy) = &requested_upstream_proxy {
+        config.profiles[profile_index].upstream_proxy = proxy.trim().to_owned();
     }
     // 参数缺席表示保持现状；空字符串表示恢复官方默认网关。
     if let Some(base_url) = normalized_base_url.as_ref() {
@@ -157,56 +178,35 @@ pub async fn save_official_route_models(
         .insert(provider_id, selected_models);
     config = config.normalize();
     config.profiles[profile_index].validate()?;
-    let RefreshedModelState {
-        refresh: catalog_refresh,
-        model_state,
-        custom_contexts_restored,
-    } = refreshed_model_state_with_context_recovery(
-        &mut config,
-        false,
-        crate::native_update_ui::confirm_context_recovery,
-    )
-    .await?;
-    timings.mark("prepareModelsMs");
-    subagent_policy::reconcile_with_model_state(&mut config, Some(&model_state));
-    config = config.normalize();
-    config.settings_revision = config.settings_revision.saturating_add(1);
-    let config = match save_config_to_store(state, config).await {
-        Ok(config) => config,
-        Err(error) => {
-            return Err(
-                rollback_model_catalog_after_config_save_async(catalog_refresh, error).await,
-            );
-        }
-    };
+    let (
+        config,
+        RefreshedModelState {
+            refresh: catalog_refresh,
+            model_state,
+            custom_contexts_restored,
+        },
+    ) = save_model_selection(state, config, &mut timings).await?;
     // 派生线路的运行设置同时写入账号记录。配置锁贯穿提交与回滚，防止失败
     // 时恢复旧配置覆盖另一次保存；账号更新只合并指定字段，不覆盖新凭据。
-    let mut saved_account_id = None;
-    let account_save = if let Some(account_id) = account_id {
-        write_official_account_route_settings(
-            state,
-            account_id.to_string(),
-            route_name.unwrap_or_default(),
-            route_short_name.unwrap_or_default(),
-            requested_upstream_proxy.clone().unwrap_or_default(),
-            requested_base_url.clone().unwrap_or_default(),
-            requested_max_concurrency,
-        )
-        .await
-        .map(|account_id| saved_account_id = Some(account_id))
-    } else if (mirrored_proxy.is_some()
-        || normalized_base_url.is_some()
-        || requested_max_concurrency.is_some())
-        && let Some(account_id) = route_account_id
+    let saved_account_id = account_id.map(str::to_owned);
+    let account_save = if let Some(id) = route_account_id
+        && (account_id.is_some()
+            || requested_upstream_proxy.is_some()
+            || normalized_base_url.is_some()
+            || requested_max_concurrency.is_some())
     {
-        persist_official_account_runtime_settings(
-            state,
-            account_id,
-            mirrored_proxy,
-            normalized_base_url,
-            requested_max_concurrency,
-        )
-        .await
+        let update = OfficialRouteUpdate {
+            route_name: route_name.map(Some),
+            route_short_name: route_short_name.map(Some),
+            upstream_proxy: requested_upstream_proxy.map(Some),
+            base_url: normalized_base_url,
+            max_concurrency: requested_max_concurrency,
+        };
+        let store = state.official_accounts();
+        tokio::task::spawn_blocking(move || store.apply_route_update(&id, update))
+            .await
+            .map_err(|error| format!("保存官方账号线路设置任务异常退出：{error}"))
+            .and_then(|result| result.map_err(|error| format!("{error:#}")))
     } else {
         Ok(())
     };
@@ -221,40 +221,25 @@ pub async fn save_official_route_models(
     let queued_hot_reload = ModelHotReloadOutcome::queued(state, true);
     drop(_config_write_guard);
     timings.mark("saveConfigMs");
-    let (response, subagent_hot_reload) = if saved_account_id.is_some() {
-        let refresh = refresh_official_route_after_account_change(state).await?;
+    let response = if let Some(id) = saved_account_id {
+        let mut response = refresh_official_route_after_account_change(state).await?;
         timings.mark("modelDeliveryMs");
-        let subagent_hot_reload = SubagentHotReloadOutcome::default();
-        timings.mark("subagentReloadMs");
-        let mut response = refresh;
-        if let Some(object) = response.as_object_mut() {
-            object.insert(
-                "customContextsRestored".to_string(),
-                Value::Bool(custom_contexts_restored),
-            );
-            object.insert("accountId".to_string(), json!(saved_account_id));
-        }
-        (response, subagent_hot_reload)
+        response["customContextsRestored"] = json!(custom_contexts_restored);
+        response["accountId"] = json!(id);
+        response
     } else {
-        let hot_reload = queued_hot_reload;
-        timings.mark("modelDeliveryMs");
-        let subagent_hot_reload = SubagentHotReloadOutcome::default();
-        timings.mark("subagentReloadMs");
         let restart_required = runtime_config_requires_restart(state, &config).await;
-        (
-            hot_reload.add_to_response(json!({
-                "status":"ok",
-                "config":redacted_config(&config),
-                "modelState":model_state,
-                "customContextsRestored":custom_contexts_restored,
-                "restartRequired":restart_required,
-            })),
-            subagent_hot_reload,
-        )
+        queued_hot_reload.add_to_response(json!({
+            "status":"ok",
+            "config":redacted_config(&config),
+            "modelState":model_state,
+            "customContextsRestored":custom_contexts_restored,
+            "restartRequired":restart_required,
+        }))
     };
     Ok(add_subagent_hot_reload_to_response(
         response,
-        subagent_hot_reload,
+        SubagentHotReloadOutcome::default(),
     ))
 }
 
@@ -287,23 +272,6 @@ pub(crate) fn ordered_official_selection(
         return Err("官方账号线路至少需要保留一个模型".to_string());
     }
     Ok(selected)
-}
-
-/// 模型设置命令未携带完整账号表单时，只合并明确提供的线路运行设置。
-async fn persist_official_account_runtime_settings(
-    state: &Arc<AppState>,
-    account_id: String,
-    upstream_proxy: Option<String>,
-    base_url: Option<Option<String>>,
-    max_concurrency: Option<u32>,
-) -> Result<(), String> {
-    let store = state.official_accounts();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        store.update_route_runtime_settings(&account_id, upstream_proxy, base_url, max_concurrency)
-    })
-    .await
-    .map_err(|error| format!("保存官方账号线路运行设置任务异常退出：{error}"))?
-    .map_err(|error| format!("{error:#}"))
 }
 
 pub(crate) fn current_model_state(

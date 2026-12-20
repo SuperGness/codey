@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::Result;
 
@@ -101,7 +101,10 @@ pub(super) fn normalize_prompt_optimization_upstream_protocol(value: &str) -> St
 }
 
 /// 线路上游代理地址。与 API URL 不同，代理地址允许携带用户名密码（代理认证）。
-pub(crate) fn validate_outbound_proxy_url(value: &str, label: &str) -> Result<(), String> {
+pub(crate) fn validate_outbound_proxy_url(
+    value: &str,
+    label: &str,
+) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(value)
         .map_err(|_| format!("{label}不是有效的代理地址（http/https/socks5/socks5h）"))?;
     if url.host_str().is_none() || !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
@@ -109,6 +112,11 @@ pub(crate) fn validate_outbound_proxy_url(value: &str, label: &str) -> Result<()
         return Err(format!("{label}必须是 http、https、socks5 或 socks5h 地址"));
     }
     reqwest::Proxy::all(url.clone()).map_err(|_| format!("{label}无法用作代理"))?;
+    validate_outbound_host(&url, label)?;
+    Ok(url)
+}
+
+fn validate_outbound_host(url: &reqwest::Url, label: &str) -> Result<(), String> {
     let unusable_host = url
         .host_str()
         .and_then(|host| {
@@ -134,8 +142,7 @@ pub(crate) fn validate_outbound_proxy_url(value: &str, label: &str) -> Result<()
 /// RFC 1929 凭据限长 255 字节。凭据不会交给 Chromium 命令行，启动时由
 /// 本地认证中继注入上游。
 pub(crate) fn validate_codex_launch_proxy(value: &str) -> Result<(), String> {
-    validate_outbound_proxy_url(value, "Codex 启动代理")?;
-    let url = reqwest::Url::parse(value).expect("启动代理地址已通过校验");
+    let url = validate_outbound_proxy_url(value, "Codex 启动代理")?;
     // 非特殊协议（socks5/socks5h）解析出的 path 是空串而非 "/"。
     if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
         return Err("Codex 启动代理只能包含协议、地址、端口和认证信息".into());
@@ -167,23 +174,7 @@ pub(crate) fn validate_outbound_api_url(value: &str, label: &str) -> Result<reqw
     // Loopback and private ranges stay allowed (local model servers such as
     // Ollama are a supported target). Unspecified and link-local literals are
     // never a usable API host and usually mean a pasted metadata address.
-    let unusable_host = url
-        .host_str()
-        .and_then(|host| {
-            host.trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .ok()
-        })
-        .is_some_and(|ip| match ip {
-            std::net::IpAddr::V4(ip) => {
-                ip.is_unspecified() || ip.is_link_local() || ip.is_broadcast()
-            }
-            std::net::IpAddr::V6(ip) => ip.is_unspecified() || ip.is_unicast_link_local(),
-        });
-    if unusable_host {
-        return Err(format!("{label}不能指向未指定地址或链路本地地址"));
-    }
+    validate_outbound_host(&url, label)?;
     Ok(url)
 }
 pub(super) fn normalize_model_reasoning_effort_values(efforts: &mut Vec<ModelReasoningEffort>) {
@@ -504,22 +495,16 @@ impl CodeyConfig {
         &self,
         provider_id: &str,
     ) -> BTreeMap<String, Vec<ModelReasoningEffort>> {
-        let Some(profile) = self
+        let user_models = self.model_reasoning_efforts_by_provider.get(provider_id);
+        let Some(capabilities) = self
             .profiles
             .iter()
             .find(|profile| profile.provider_id() == provider_id)
+            .and_then(|profile| profile.plugin_route_spec.as_ref())
+            .map(|spec| &spec.model_reasoning_efforts)
         else {
-            return self
-                .model_reasoning_efforts_by_provider
-                .get(provider_id)
-                .cloned()
-                .unwrap_or_default();
+            return user_models.cloned().unwrap_or_default();
         };
-        let capabilities = profile
-            .plugin_route_spec
-            .as_ref()
-            .map(|spec| spec.model_reasoning_efforts.clone())
-            .unwrap_or_default();
         let mut effective = capabilities
             .iter()
             .map(|(model, levels)| {
@@ -535,14 +520,14 @@ impl CodeyConfig {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let Some(user_models) = self.model_reasoning_efforts_by_provider.get(provider_id) else {
+        let Some(user_models) = user_models else {
             return effective;
         };
+        let capabilities =
+            model_id::index(capabilities.iter().map(|(id, levels)| (id, (id, levels))));
         for (model, configured) in user_models {
-            let capability = capabilities
-                .iter()
-                .find(|(candidate, _)| model_id::equal(candidate, model));
-            let Some((canonical_model, allowed_levels)) = capability else {
+            let Some(&(canonical_model, allowed_levels)) = capabilities.get(&model_id::key(model))
+            else {
                 effective.insert(model.clone(), configured.clone());
                 continue;
             };
@@ -595,22 +580,19 @@ impl CodeyConfig {
     }
 
     pub(crate) fn retain_model_contexts(&mut self, provider_id: &str, available: &[String]) {
-        if let Some(models) = self.model_context_by_provider.get_mut(provider_id) {
-            models.retain(|model, _| {
-                available
-                    .iter()
-                    .any(|candidate| model_id::equal(candidate, model))
-            });
-        }
-        if let Some(models) = self
+        let contexts = self.model_context_by_provider.get_mut(provider_id);
+        let efforts = self
             .model_reasoning_efforts_by_provider
-            .get_mut(provider_id)
-        {
-            models.retain(|model, _| {
-                available
-                    .iter()
-                    .any(|candidate| model_id::equal(candidate, model))
-            });
+            .get_mut(provider_id);
+        if contexts.is_none() && efforts.is_none() {
+            return;
+        }
+        let keys: HashSet<_> = available.iter().map(|model| model_id::key(model)).collect();
+        if let Some(models) = contexts {
+            models.retain(|model, _| keys.contains(&model_id::key(model)));
+        }
+        if let Some(models) = efforts {
+            models.retain(|model, _| keys.contains(&model_id::key(model)));
         }
     }
 

@@ -311,15 +311,18 @@ pub(crate) fn renderer_native_model_catalog_value(
             })
         })
         .collect::<Vec<_>>();
+    let third_party = model_id::index(
+        model_state
+            .third_party_model_metadata
+            .iter()
+            .map(|entry| (&entry.slug, entry)),
+    );
     for model in model_state
         .third_party_models
         .iter()
         .filter(|model| !model_id::equal(model, local_router::CODEX_AUTO_REVIEW_MODEL))
     {
-        let details = model_state
-            .third_party_model_metadata
-            .iter()
-            .find(|details| model_id::equal(&details.slug, model));
+        let details = third_party.get(&model_id::key(model));
         let mut entry = json!({ "model": model, "display_name": model });
         if let Some(details) = details {
             entry["supported_reasoning_efforts"] = json!(details.supported_reasoning_efforts);
@@ -402,10 +405,11 @@ pub(crate) fn renderer_route_model_catalog(
             .map(Vec::as_slice);
         let reasoning_efforts = config.model_reasoning_efforts_for_provider(&provider_id);
         let default_model = config.default_model_for_profile(profile);
+        let route_state;
         let state = if provider_id == config.current_provider_id().unwrap_or_default() {
-            active_model_state.clone()
+            active_model_state
         } else {
-            model_catalog::selection_state_in_context(
+            route_state = model_catalog::selection_state_in_context(
                 codex_home(),
                 profile.official_account,
                 upstream_models,
@@ -415,7 +419,8 @@ pub(crate) fn renderer_route_model_catalog(
                 default_model.as_deref(),
                 &context,
             )
-            .unwrap_or_default()
+            .unwrap_or_default();
+            &route_state
         };
         let route_name = profile.name.trim();
         let route_prefix = profile.display_short_name();

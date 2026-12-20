@@ -201,3 +201,53 @@ test("官方子代理同名模型保持官方能力，不采用第三方或用�
   assert.deepEqual(official.supportedReasoningEfforts, capability);
   assert.equal(official.defaultReasoningEffort, "high");
 });
+
+test("上游模型名与对象属性同名时，编辑和保存仍按真实模型 ID 区分", async () => {
+  const ids = ["constructor", "__proto__", "Vendor/MODEL"];
+  const saved = [];
+  const graph = createModuleGraph(new URL("../src/useModelSelection.ts", import.meta.url), {
+    stubs: { "./api": { invoke: async (_, args) => { saved.push(args); return {}; } } },
+  });
+  const config = {
+    localRouterEnabled: true, activeProfileId: "r", profiles: [{ id: "r", name: "R" }],
+    selectedModelsByProvider: { r: ids }, declaredOfficialModelsByProvider: {},
+    modelReasoningEffortsByProvider: { r: Object.fromEntries(ids.map(id => [id.toLowerCase(), efforts(["high"])])) },
+  };
+  const render = () => {
+    graph.restart();
+    return graph.exports.useModelSelection({
+      config, currentProvider: null, runOperation: (_, run) => run(), applyConfigResult: () => false,
+    });
+  };
+  render().openModelPicker({
+    upstreamModels: ids, thirdPartyModels: ids, manualThirdPartyModels: [],
+    officialModels: [], officialModelIds: [],
+  }, "", "r");
+  for (const id of ids) assert.deepEqual(render().draftReasoningEfforts[id.toLowerCase()], efforts(["high"]));
+  render().updateDraftModelContext("__proto__", { contextWindowTokens: 120000 });
+  await render().saveModelSelection();
+  assert.deepEqual(Object.keys(saved[0].reasoningEfforts), ids);
+  assert.deepEqual(saved[0].modelContexts, { ["__proto__"]: { contextWindowTokens: 120000 } });
+});
+
+test("非 ASCII 模型 ID 和同名对象属性不会让其他线路的配置失效", () => {
+  const graph = createModuleGraph(new URL("../src/subagentModels.ts", import.meta.url));
+  const config = {
+    localRouterEnabled: true,
+    profiles: [
+      { id: "empty", sourceProviderId: "constructor", name: "Empty", authMode: "apiKey" },
+      { id: "active", sourceProviderId: "__proto__", name: "Active", authMode: "apiKey" },
+    ],
+    selectedModelsByProvider: { ["__proto__"]: ["É/Model", "é/model", "É/MODEL"] },
+    declaredOfficialModelsByProvider: {},
+    modelReasoningEffortsByProvider: {
+      ["__proto__"]: { "É/model": efforts(["high"]), "é/model": efforts(["low"]) },
+    },
+  };
+  const state = { officialModels: [], officialModelIds: [], thirdPartyModelMetadata: [] };
+  const options = graph.exports.buildSubagentModelOptions(config, state, false);
+  assert.deepEqual(options.map(x => [x.routeId, x.modelId, x.supportedReasoningEfforts]), [
+    ["active", "É/Model", ["high"]],
+    ["active", "é/model", ["low"]],
+  ]);
+});

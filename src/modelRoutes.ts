@@ -1,8 +1,18 @@
 import type { Config, Profile } from "./App.types";
-import { modelIdsEqual } from "./modelIds";
+import { modelKey, modelSetting, uniqueModelIds } from "./modelIds";
 
 export function routeProviderId(profile: Profile) {
   return profile.sourceProviderId || profile.id;
+}
+
+export function enabledModelsForRoute(config: Config, profile: Profile, officialCatalog: readonly string[]) {
+  const providerId = routeProviderId(profile);
+  const selected = modelSetting(config.selectedModelsByProvider, providerId) ?? [];
+  if (profile.authMode === "officialAccount") {
+    return uniqueModelIds(selected.length ? selected : officialCatalog);
+  }
+  const declared = modelSetting(config.declaredOfficialModelsByProvider, providerId) ?? [];
+  return uniqueModelIds([...selected, ...declared]);
 }
 
 export function sortRoutesByEnabled(profiles: readonly Profile[]) {
@@ -23,9 +33,12 @@ function encodeRouteComponent(value: string) {
   }).join("");
 }
 
+export function routeModelPrefix(profile: Profile) {
+  return `${encodeRouteComponent(routeProviderId(profile))}/`;
+}
+
 export function routeModelAlias(profile: Profile, model: string) {
-  const normalized = model.trim();
-  return `${encodeRouteComponent(routeProviderId(profile))}/${normalized}`;
+  return routeModelPrefix(profile) + model.trim();
 }
 
 export function globalDefaultForRoute(
@@ -33,7 +46,10 @@ export function globalDefaultForRoute(
   profile: Profile,
   models: string[],
 ) {
-  return models.find((model) =>
-    modelIdsEqual(routeModelAlias(profile, model), config.defaultModel),
-  ) || "";
+  if (!models.length) return "";
+  const prefix = modelKey(routeModelPrefix(profile));
+  const selected = modelKey(config.defaultModel);
+  if (!selected.startsWith(prefix)) return "";
+  const id = selected.slice(prefix.length);
+  return models.find((model) => modelKey(model) === id) || "";
 }

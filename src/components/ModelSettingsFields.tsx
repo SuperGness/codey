@@ -99,15 +99,9 @@ export function ModelSettingsFields({
   const selectedLevels = new Set(
     (reasoning?.efforts ?? []).map((effort) => effort.level),
   );
-  const followsTemplate = reasoning
-    ? reasoningEffortsEqual(
-        normalizeReasoningEfforts(reasoning.efforts),
-        reasoning.autoEfforts,
-      )
-    : true;
-  const declaredLevels = reasoning
-    ? normalizeReasoningEfforts(reasoning.efforts).map((effort) => effort.level)
-    : [];
+  const normalized = normalizeReasoningEfforts(reasoning?.efforts ?? []);
+  const followsTemplate = !reasoning || reasoningEffortsEqual(normalized, reasoning.autoEfforts);
+  const declaredLevels = normalized.map(effort => effort.level);
   const levelOptions = reasoning?.supportedLevels?.length
     ? MODEL_REASONING_EFFORT_LEVELS.filter((level) =>
         reasoning.supportedLevels!.includes(level),

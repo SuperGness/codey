@@ -29,8 +29,8 @@ import {
 } from "./notifications";
 import type { NotificationChannel } from "./notifications";
 import { errorText, withTimeout } from "./appUtils";
-import { modelIdsEqual, uniqueModelIds } from "./modelIds";
-import { globalDefaultForRoute, routeProviderId } from "./modelRoutes";
+import { includesModelId, modelSetting, uniqueModelIds } from "./modelIds";
+import { enabledModelsForRoute, globalDefaultForRoute, routeProviderId } from "./modelRoutes";
 import { prefixedRouteName } from "./routeShortNames";
 import { customContextRestoredNote, subagentUpdateNote, type ModelRuntimeUpdate } from "./modelSelectionNotice";
 import { PromptOptimizationCard } from "./PromptOptimizationCard";
@@ -90,19 +90,16 @@ function thirdPartyRouteModelState(
   catalog: ModelState,
 ): ModelState {
   const providerId = routeProviderId(route);
-  const selectedModels = uniqueModelIds([
-    ...(config.selectedModelsByProvider[providerId] || []),
-    ...(config.declaredOfficialModelsByProvider[providerId] || []),
-  ]);
+  const selectedModels = enabledModelsForRoute(config, route, []);
   return {
     officialModels: [],
     officialModelIds: [],
     thirdPartyModels: selectedModels,
     thirdPartyModelMetadata: catalog.thirdPartyModelMetadata,
     manualThirdPartyModels:
-      config.manualThirdPartyModelsByProvider[providerId] || [],
+      modelSetting(config.manualThirdPartyModelsByProvider, providerId) ?? [],
     upstreamModels: uniqueModelIds([
-      ...(config.upstreamModelsByProvider[providerId] || []),
+      ...(modelSetting(config.upstreamModelsByProvider, providerId) ?? []),
       ...selectedModels,
     ]),
     defaultModel:
@@ -889,7 +886,7 @@ export function App({
           ? `自动同步失败：${errorText(error)}。请重试以读取当前账号可用模型。`
           : `自动同步失败：${errorText(error)}。仍可手动录入当前线路支持的模型 ID。`;
         const providerId = routeProviderId(savedRoute);
-        const savedTiers = savedConfig.upstreamSpeedTiersByProvider?.[providerId];
+        const savedTiers = modelSetting(savedConfig.upstreamSpeedTiersByProvider, providerId);
         const syncedUltrafastModels = savedRoute.officialSiwc
           ? []
           : savedTiers
@@ -992,17 +989,8 @@ export function App({
     if (!config) return;
     const profile = config.profiles.find((candidate) => candidate.id === routeId);
     if (!profile) return;
-    const providerId = profile.sourceProviderId || profile.id;
-    const configuredOfficialModels = config.selectedModelsByProvider[providerId] || [];
-    const enabledModels = profile.authMode === "officialAccount"
-      ? configuredOfficialModels.length > 0
-        ? configuredOfficialModels
-        : modelState.officialModelIds
-      : [
-          ...(config.selectedModelsByProvider[providerId] || []),
-          ...(config.declaredOfficialModelsByProvider[providerId] || []),
-        ];
-    if (!enabledModels.some((candidate) => modelIdsEqual(candidate, model))) {
+    const enabledModels = enabledModelsForRoute(config, profile, modelState.officialModelIds);
+    if (!includesModelId(enabledModels, model)) {
       setNotice({ tone: "error", text: `模型 ${model} 不属于该线路` });
       return;
     }

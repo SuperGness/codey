@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) fn key(model: &str) -> String {
     model.trim().to_ascii_lowercase()
@@ -6,6 +6,18 @@ pub(crate) fn key(model: &str) -> String {
 
 pub(crate) fn equal(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
+}
+
+/// 批量查找按 ID 忽略大小写，保留原列表中首次匹配的值和拼写。
+pub(crate) fn index<K: AsRef<str>, V>(
+    entries: impl IntoIterator<Item = (K, V)>,
+) -> HashMap<String, V> {
+    let entries = entries.into_iter();
+    let mut index = HashMap::with_capacity(entries.size_hint().0);
+    for (model, value) in entries {
+        index.entry(key(model.as_ref())).or_insert(value);
+    }
+    index
 }
 
 /// Call only after checking current aliases and raw ids. Model names may
@@ -63,11 +75,13 @@ pub(crate) fn sort_by_selection_order<T>(
     selected_models: &[String],
     slug: impl Fn(&T) -> Option<&str>,
 ) {
-    let mut positions = std::collections::HashMap::new();
-    for (index, model) in selected_models.iter().enumerate() {
-        positions.entry(key(model)).or_insert(index);
-    }
-    items.sort_by_key(|item| {
+    let positions = index(
+        selected_models
+            .iter()
+            .enumerate()
+            .map(|(i, model)| (model, i)),
+    );
+    items.sort_by_cached_key(|item| {
         slug(item)
             .and_then(|slug| positions.get(&key(slug)).copied())
             .unwrap_or(usize::MAX)

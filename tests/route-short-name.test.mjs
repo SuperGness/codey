@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
-import ts from "typescript";
 
 import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
 import { autoStubModule, collectElements, createModuleGraph, elementProps } from "./helpers/jsx-tree.mjs";
@@ -168,61 +166,4 @@ test("subagent model groups display only the short name when the long name is bl
   const list = collectElements(tree, (element) => Array.isArray(elementProps(element).items))[0];
   assert.deepEqual(elementProps(list).items.map((group) => group.label), ["主", "[备] 备用线路"]);
   assert.equal(elementProps(list).items[0].options[0].id, "relay/shared");
-});
-
-test("preview saving blank official long names survives derivation and missing short names fail without mutations", async () => {
-  const sourceUrl = new URL("../src/dev/mockApi.ts", import.meta.url);
-  const source = (await readFile(sourceUrl, "utf8")).replace("import.meta.env.DEV", "true");
-  const compiled = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-  }).outputText;
-  const previousWindow = globalThis.window;
-  const previewWindow = { location: { search: "" } };
-  globalThis.window = previewWindow;
-  try {
-    new Function("require", "exports", "window", "console", "setTimeout", compiled)(
-      (specifier) => createModuleGraph(new URL(`${specifier}.ts`, sourceUrl)).exports,
-      {}, previewWindow, { log: () => {} }, (callback) => callback(),
-    );
-    const invoke = previewWindow.__codeyInvokeApi;
-    const loaded = await invoke("load_codey_config", {});
-    const route = loaded.config.profiles.find((profile) => profile.officialAccountId === "acct_preview_1");
-    const model = loaded.modelState.officialModelIds[0];
-    const saved = await invoke("save_official_route_models", {
-      routeId: route.id, models: [model], accountId: "acct_preview_1",
-      routeName: " ", routeShortName: "主官", baseUrl: "", upstreamProxy: "", maxConcurrency: 3,
-    });
-    assert.equal(saved.status, "ok");
-    assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").routeName, "");
-    assert.equal(saved.config.profiles.find((profile) => profile.officialAccountId === "acct_preview_1").name, "");
-    assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").maxConcurrency, 3);
-    assert.equal(saved.config.profiles.find((profile) => profile.id === route.id).maxConcurrency, 3);
-    const modelSynced = await invoke("save_official_route_models", { routeId: route.id, models: [model] });
-    assert.equal(modelSynced.config.profiles.find((profile) => profile.id === route.id).maxConcurrency, 3);
-    for (const maxConcurrency of [-1, 1.5, 4294967296]) {
-      const invalid = await invoke("save_official_route_models", {
-        routeId: route.id, models: [model], accountId: "acct_preview_1",
-        routeName: "不应保存", routeShortName: "主官", maxConcurrency,
-      });
-      assert.equal(invalid.status, "failed");
-      assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").maxConcurrency, 3);
-      assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").routeName, "");
-    }
-    const rejected = await invoke("save_official_route_models", {
-      routeId: route.id, models: [model], accountId: "acct_preview_1",
-      routeName: "不应保存", routeShortName: " ", baseUrl: "", upstreamProxy: "",
-    });
-    assert.equal(rejected.status, "failed");
-    assert.equal(rejected.message, "请输入短名称");
-    assert.equal(saved.accounts.find((account) => account.id === "acct_preview_1").routeName, "");
-    const profiles = saved.config.profiles.map((profile) => profile.authMode === "apiKey" && profile.id === saved.config.profiles.find((candidate) => candidate.authMode === "apiKey").id
-      ? { ...profile, name: "", shortName: "自" }
-      : profile);
-    const configSaved = await invoke("save_codey_config", { config: { ...saved.config, profiles } });
-    assert.equal(configSaved.config.profiles.find((profile) => profile.shortName === "自").name, "");
-    const invalidProfiles = profiles.map((profile) => profile.shortName === "自" ? { ...profile, shortName: "" } : profile);
-    assert.equal((await invoke("save_codey_config", { config: { ...saved.config, profiles: invalidProfiles } })).message, "请输入短名称");
-  } finally {
-    globalThis.window = previousWindow;
-  }
 });

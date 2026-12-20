@@ -50,14 +50,14 @@ import {
   TextArea,
   Tooltip,
 } from "./components/ui";
-import { modelIdsEqual, modelKey, moveModelId, uniqueModelIds } from "./modelIds";
+import { indexModelSettings, modelIdsEqual, modelKey, modelSetting, moveModelId, uniqueModelIds } from "./modelIds";
 import {
   MAX_ROUTE_NAME_CHARACTERS,
   validateOfficialRouteSettings,
   type OfficialRouteSettingsDraft,
 } from "./officialRouteSettings";
 import { headersTextFromMap, parseHeadersText } from "./requestHeaders";
-import { globalDefaultForRoute, routeProviderId, sortRoutesByEnabled } from "./modelRoutes";
+import { enabledModelsForRoute, globalDefaultForRoute, routeProviderId, sortRoutesByEnabled } from "./modelRoutes";
 import { maskEmail, maskUrl } from "./sensitiveText";
 import {
   MAX_ROUTE_SHORT_NAME_CHARACTERS,
@@ -438,6 +438,7 @@ function ModelSectionComponent({
     },
     [config.profiles, nativeProfile, officialAccountAvailable, routeConfigReadOnly, pendingRouteToggle],
   );
+  const officialContexts = indexModelSettings(officialModelContextDraft);
   const officialDisplayNames = useMemo(
     () =>
       new Map(
@@ -468,23 +469,11 @@ function ModelSectionComponent({
       return visibleProfiles.filter((profile) => profile.enabled !== false).map((profile) => {
         const providerId = routeProviderId(profile);
         const official = profile.authMode === "officialAccount";
-        const configuredModels = config.selectedModelsByProvider[providerId] || [];
         const models = routeConfigReadOnly
           ? official
-            ? uniqueModelIds(
-                nativeOfficialModels.length > 0
-                  ? nativeOfficialModels
-                  : modelState.officialModelIds,
-              )
+            ? uniqueModelIds(nativeOfficialModels.length ? nativeOfficialModels : modelState.officialModelIds)
             : modelState.thirdPartyModels
-            : official
-              ? uniqueModelIds(
-                  configuredModels.length > 0 ? configuredModels : officialCatalog,
-                )
-            : uniqueModelIds([
-                ...configuredModels,
-                ...(config.declaredOfficialModelsByProvider[providerId] || []),
-              ]);
+          : enabledModelsForRoute(config, profile, officialCatalog);
         return {
           profile,
           providerId,
@@ -562,14 +551,14 @@ function ModelSectionComponent({
     );
     if (official && officialScope === "models") {
       const providerId = routeProviderId(profile);
-      const configuredModels = config.selectedModelsByProvider[providerId] || [];
+      const configuredModels = modelSetting(config.selectedModelsByProvider, providerId) ?? [];
       const catalogKeys = new Set(officialCatalog.map(modelKey));
       const enabledModels = configuredModels.filter((model) => catalogKeys.has(modelKey(model)));
       setOfficialModelDraft(
         uniqueModelIds(enabledModels.length > 0 ? enabledModels : officialCatalog),
       );
       setOfficialModelContextDraft(
-        config.modelContextByProvider?.[providerId] || {},
+        modelSetting(config.modelContextByProvider, providerId) ?? {},
       );
     } else {
       setOfficialModelDraft([]);
@@ -709,7 +698,7 @@ function ModelSectionComponent({
     }
     const accountId = routeDraft.officialAccountId ?? defaultOfficialAccount?.id ?? "";
     const officialProviderId = routeProviderId(routeDraft);
-    const configuredOfficialModels = config.selectedModelsByProvider[officialProviderId] || [];
+    const configuredOfficialModels = modelSetting(config.selectedModelsByProvider, officialProviderId) ?? [];
     const currentOfficialModels = configuredOfficialModels.length > 0
       ? configuredOfficialModels
       : officialCatalog;
@@ -1688,9 +1677,7 @@ function ModelSectionComponent({
                                 <ModelSettingsFields
                                   model={model}
                                   disabled={isBusy}
-                                  policy={Object.entries(officialModelContextDraft).find(
-                                    ([candidate]) => modelIdsEqual(candidate, model),
-                                  )?.[1]}
+                                  policy={officialContexts.get(modelKey(model))}
                                   onChange={(policy) => {
                                     setOfficialModelContextDraft((current) => {
                                       const next = Object.fromEntries(
@@ -1698,8 +1685,7 @@ function ModelSectionComponent({
                                           ([candidate]) => !modelIdsEqual(candidate, model),
                                         ),
                                       );
-                                      if (policy) next[model] = policy;
-                                      return next;
+                                      return policy ? { ...next, [model]: policy } : next;
                                     });
                                   }}
                                 />

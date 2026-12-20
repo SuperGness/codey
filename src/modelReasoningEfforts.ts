@@ -1,5 +1,7 @@
 import type { ModelReasoningEffort } from "./App.types";
 
+export const DEFAULT_THIRD_PARTY_REASONING_EFFORTS = ["low", "medium", "high", "xhigh"];
+
 /// 与后端 MODEL_REASONING_EFFORT_LEVELS 保持一致。
 export const MODEL_REASONING_EFFORT_LEVELS: readonly string[] = [
   "low",
@@ -33,7 +35,7 @@ export function normalizeReasoningEfforts(
     const level = effort.level.trim();
     if (!isReasoningEffortLevel(level) || byLevel.has(level)) continue;
     const value = reasoningEffortValue(effort);
-    if (!value || valueEncoder.encode(value).byteLength > MAX_MODEL_REASONING_EFFORT_VALUE_BYTES) {
+    if (value !== level && valueEncoder.encode(value).byteLength > MAX_MODEL_REASONING_EFFORT_VALUE_BYTES) {
       continue;
     }
     byLevel.set(level, { level, value });

@@ -306,15 +306,7 @@ pub(crate) fn render_context_catalog_overlay(
         .get_mut("models")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| anyhow::anyhow!("自定义模型目录缺少 models 数组：{}", source.display()))?;
-    let mut indices = BTreeMap::new();
-    for (index, model) in models.iter().enumerate() {
-        if let Some(slug) = model.get("slug").and_then(Value::as_str) {
-            indices
-                .entry(model_id::key(slug))
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(index));
-        }
-    }
+    let indices = catalog_positions(models);
     let mut targets = contexts
         .iter()
         .map(|(model, policy)| (model_id::key(model), (model.as_str(), Some(policy))))
@@ -362,24 +354,21 @@ pub(crate) fn render_context_catalog_overlay(
                         let models = read_context_fallback_models(&runtime_path)
                             .with_context(missing_model)
                             .map_err(target_error)?;
-                        runtime_models.insert(models)
+                        let positions = catalog_positions(&models);
+                        runtime_models.insert((models, positions))
                     }
                 };
-                let mut matches = fallback.iter().filter(|candidate| {
-                    candidate
-                        .get("slug")
-                        .and_then(Value::as_str)
-                        .is_some_and(|slug| model_id::key(slug) == key)
-                });
-                let candidate = matches
-                    .next()
+                let (entries, positions) = fallback;
+                let position = positions
+                    .get(&key)
                     .ok_or_else(|| target_error(missing_model()))?;
-                if matches.next().is_some() {
-                    return Err(target_error(anyhow::anyhow!(
+                let index = position.ok_or_else(|| {
+                    target_error(anyhow::anyhow!(
                         "Codey 运行时模型目录中的{kind}重复：{model}（{}）",
                         runtime_path.display()
-                    )));
-                }
+                    ))
+                })?;
+                let candidate = &entries[index];
                 if !runtime_compatible_models(std::slice::from_ref(candidate)) {
                     return Err(target_error(anyhow::anyhow!(
                         "Codey 运行时模型目录中的{kind}缺少 Codex 必需字段：{model}（{}）",
@@ -456,53 +445,63 @@ pub(crate) fn prepare_context_catalog_overlay(
     Ok(path)
 }
 
+// 自定义目录和补齐来源都必须拒绝同名模型，None 表示名称有歧义。
+fn catalog_positions(models: &[Value]) -> BTreeMap<String, Option<usize>> {
+    let mut positions = BTreeMap::new();
+    for (index, model) in models.iter().enumerate() {
+        if let Some(slug) = model.get("slug").and_then(Value::as_str) {
+            positions
+                .entry(model_id::key(slug))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(index));
+        }
+    }
+    positions
+}
+
+fn apply_context_overrides(
+    model: &mut Value,
+    plugin: Option<&crate::config::ModelContextConfig>,
+    user: Option<&crate::config::ModelContextConfig>,
+) -> Result<()> {
+    prepare_cached_context_window(model);
+    if let Some(policy) = plugin {
+        apply_model_context(model, Some(policy))?;
+        model["codey_context_source"] = json!("plugin_declared");
+    }
+    apply_model_context(model, user)
+}
+
+fn catalog_key(model: &Value, index: usize) -> Result<String> {
+    let slug = model
+        .get("slug")
+        .and_then(Value::as_str)
+        .filter(|slug| !slug.trim().is_empty())
+        .with_context(|| format!("模型目录 models[{index}].slug 必须是非空字符串"))?;
+    Ok(model_id::key(slug))
+}
+
 pub(super) fn apply_overrides_to_models(
     models: &mut [Value],
     overrides: CatalogOverrides<'_>,
 ) -> Result<()> {
-    for model in models {
+    let plugins = model_id::index(overrides.plugin_contexts);
+    let contexts = model_id::index(overrides.contexts);
+    let efforts = model_id::index(overrides.reasoning_efforts);
+    let names = model_id::index(overrides.display_names);
+    for (index, model) in models.iter_mut().enumerate() {
+        let key = catalog_key(model, index)?;
         if let Some(policies) = overrides.speed_tiers {
-            let policy = policies.get(&model_id::key(model["slug"].as_str().unwrap()));
-            apply_model_speed_policy(model, policy);
+            apply_model_speed_policy(model, policies.get(&key));
         }
-        // Always start from the catalog declaration, including when an override
-        // was removed or only a plugin policy remains.
-        prepare_cached_context_window(model);
-        let plugin_policy = model.get("slug").and_then(Value::as_str).and_then(|slug| {
-            overrides
-                .plugin_contexts
-                .iter()
-                .find(|(key, _)| model_id::equal(key, slug))
-                .map(|(_, policy)| policy)
-        });
-        if let Some(policy) = plugin_policy {
-            apply_model_context(model, Some(policy))?;
-            model["codey_context_source"] = json!("plugin_declared");
-        }
-        let policy = model.get("slug").and_then(Value::as_str).and_then(|slug| {
-            overrides
-                .contexts
-                .iter()
-                .find(|(key, _)| model_id::equal(key, slug))
-                .map(|(_, policy)| policy)
-        });
-        apply_model_context(model, policy)?;
-        let declaration = model.get("slug").and_then(Value::as_str).and_then(|slug| {
-            overrides
-                .reasoning_efforts
-                .iter()
-                .find(|(key, _)| model_id::equal(key, slug))
-                .map(|(_, efforts)| efforts.as_slice())
-        });
-        apply_model_reasoning_efforts(model, declaration);
-        if let Some(display_name) = model.get("slug").and_then(Value::as_str).and_then(|slug| {
-            overrides
-                .display_names
-                .iter()
-                .find(|(key, _)| model_id::equal(key, slug))
-                .map(|(_, name)| name)
-        }) {
-            model["display_name"] = json!(display_name);
+        apply_context_overrides(
+            model,
+            plugins.get(&key).copied(),
+            contexts.get(&key).copied(),
+        )?;
+        apply_model_reasoning_efforts(model, efforts.get(&key).map(|levels| levels.as_slice()));
+        if let Some(name) = names.get(&key) {
+            model["display_name"] = json!(name);
         }
         normalize_third_party_compaction_identity(model);
     }
@@ -513,27 +512,11 @@ pub(crate) fn reproject_catalog_models_context(
     models: &mut [Value],
     config: &crate::config::CodeyConfig,
 ) -> Result<()> {
-    let plugin_contexts = config.runtime_plugin_model_contexts();
-    let contexts = config.runtime_model_contexts();
-    for model in models {
-        prepare_cached_context_window(model);
-        let plugin_policy = model.get("slug").and_then(Value::as_str).and_then(|slug| {
-            plugin_contexts
-                .iter()
-                .find(|(key, _)| model_id::equal(key, slug))
-                .map(|(_, policy)| policy)
-        });
-        if let Some(policy) = plugin_policy {
-            apply_model_context(model, Some(policy))?;
-            model["codey_context_source"] = json!("plugin_declared");
-        }
-        let policy = model.get("slug").and_then(Value::as_str).and_then(|slug| {
-            contexts
-                .iter()
-                .find(|(key, _)| model_id::equal(key, slug))
-                .map(|(_, policy)| policy)
-        });
-        apply_model_context(model, policy)?;
+    let plugins = model_id::index(config.runtime_plugin_model_contexts());
+    let contexts = model_id::index(config.runtime_model_contexts());
+    for (index, model) in models.iter_mut().enumerate() {
+        let key = catalog_key(model, index)?;
+        apply_context_overrides(model, plugins.get(&key), contexts.get(&key))?;
     }
     Ok(())
 }
@@ -792,11 +775,7 @@ fn render_catalog_for_provider(
     {
         return Err(RuntimeModelCacheUnavailable.into());
     }
-    let official_slugs = official_models
-        .iter()
-        .filter_map(|model| model.get("slug").and_then(Value::as_str))
-        .map(model_id::key)
-        .collect::<HashSet<_>>();
+    let official_by_slug = catalog_by_slug(&official_models);
     let selected_model_keys = selected_models
         .iter()
         .map(|model| model_id::key(model))
@@ -854,14 +833,17 @@ fn render_catalog_for_provider(
             let model_id = model_id.trim();
             let model_key = model_id::key(model_id);
             if model_id.is_empty()
-                || official_slugs.contains(&model_key)
+                || official_by_slug.contains_key(&model_key)
                 || (provider_models_synced && !upstream.contains(&model_key))
                 || !seen.insert(model_key)
             {
                 continue;
             }
-            let source_template =
-                official_template_for_route_alias(official_models.as_slice(), model_id);
+            let source_template = model_id::parse_alias(model_id).and_then(|alias| {
+                official_by_slug
+                    .get(&model_id::key(alias.upstream_model))
+                    .copied()
+            });
             // A derived official route only mirrors the model list of its own
             // account. A model the local Codex cache no longer carries is
             // dropped like the raw official entry above instead of falling back
@@ -1637,17 +1619,12 @@ pub(super) fn route_scoped_upstream_model_id(model_id: &str) -> &str {
         .unwrap_or(model_id)
 }
 
-fn official_entry_for_route_model<'a>(
-    official_models: &'a [Value],
-    route_model_id: &str,
-) -> Option<&'a Value> {
-    let upstream_model_id = route_scoped_upstream_model_id(route_model_id);
-    official_models.iter().find(|model| {
-        model
-            .get("slug")
-            .and_then(Value::as_str)
-            .is_some_and(|slug| model_id::equal(slug, upstream_model_id))
-    })
+fn catalog_by_slug(models: &[Value]) -> std::collections::HashMap<String, &Value> {
+    model_id::index(
+        models
+            .iter()
+            .filter_map(|model| Some((model.get("slug")?.as_str()?, model))),
+    )
 }
 
 fn third_party_model_metadata_from_entries(
@@ -1657,15 +1634,13 @@ fn third_party_model_metadata_from_entries(
         &std::collections::BTreeMap<String, Vec<crate::config::ModelReasoningEffort>>,
     >,
 ) -> Vec<ThirdPartyModelAvailability> {
+    let declarations = model_id::index(declarations.into_iter().flatten());
+    let official = catalog_by_slug(official_entries);
     let availability = |slug: String, entry: Option<&Value>| {
         let auto_supported_reasoning_efforts = entry
             .map(third_party_reasoning_efforts_from_value)
             .unwrap_or_else(fallback_third_party_reasoning_efforts);
-        let reasoning_efforts = declarations
-            .into_iter()
-            .flat_map(|declarations| declarations.iter())
-            .find(|(model, _)| model_id::equal(model, &slug))
-            .map(|(_, efforts)| efforts.clone());
+        let reasoning_efforts = declarations.get(&model_id::key(&slug)).copied().cloned();
         let supported_reasoning_efforts = match &reasoning_efforts {
             Some(efforts) => model_id::dedupe_preserving_first(
                 efforts.iter().map(|effort| effort.value.as_str()),
@@ -1705,7 +1680,9 @@ fn third_party_model_metadata_from_entries(
         }
         metadata.push(availability(
             model.clone(),
-            official_entry_for_route_model(official_entries, model),
+            official
+                .get(&model_id::key(route_scoped_upstream_model_id(model)))
+                .copied(),
         ));
     }
     metadata
@@ -1866,16 +1843,6 @@ fn expose_supported_model(model: &mut Value) {
     if model.get("visibility").and_then(Value::as_str) == Some("list") {
         model["supported_in_api"] = json!(true);
     }
-}
-
-fn official_template_for_route_alias<'a>(
-    official_models: &'a [Value],
-    route_model_id: &str,
-) -> Option<&'a Value> {
-    if !route_model_id.contains('/') {
-        return None;
-    }
-    official_entry_for_route_model(official_models, route_model_id)
 }
 
 /// Whether one runtime catalog id is a route alias of a derived official

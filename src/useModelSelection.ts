@@ -21,7 +21,8 @@ import {
   AUTO_REVIEW_MODEL,
   canConfigureUltrafast,
   includesModelId,
-  modelIdsEqual,
+  indexModelSettings,
+  modelSetting,
   modelKey,
   orderModelIdsBy,
   partitionModelIdsByKey,
@@ -33,6 +34,7 @@ import { routeProviderId } from "./modelRoutes";
 import { modelSelectionNotice, type ModelRuntimeUpdate } from "./modelSelectionNotice";
 import {
   autoReasoningEfforts,
+  DEFAULT_THIRD_PARTY_REASONING_EFFORTS,
   normalizeReasoningEfforts,
   reasoningEffortsEqual,
   resolveModelReasoningEfforts,
@@ -42,8 +44,6 @@ const MAX_MODEL_ID_BYTES = 512;
 const MAX_MODEL_COUNT = 10_000;
 const modelIdEncoder = new TextEncoder();
 const AUTO_REVIEW_MODEL_KEY = modelKey(AUTO_REVIEW_MODEL);
-/// 线路模板没有给出档位时使用的默认思考强度。
-const DEFAULT_THIRD_PARTY_REASONING_EFFORTS = ["low", "medium", "high", "xhigh"];
 
 const pickerSelection = (state: ModelState) =>
   [
@@ -104,9 +104,9 @@ export function useModelSelection({
   const updateDraftModelContext = useCallback((model: string, policy: ModelContextConfig | undefined) => {
     setDraftModelContexts((current) => {
       const next = { ...current };
-      for (const key of Object.keys(next)) if (modelKey(key) === modelKey(model)) delete next[key];
-      if (policy) next[model] = policy;
-      return next;
+      const target = modelKey(model);
+      for (const key of Object.keys(next)) if (modelKey(key) === target) delete next[key];
+      return policy ? { ...next, [model]: policy } : next;
     });
   }, []);
   const updateDraftReasoningEffort = useCallback(
@@ -122,7 +122,7 @@ export function useModelSelection({
     setDraftReasoningEfforts((current) => ({
       ...current,
       [modelKey(model)]:
-        reasoningEffortAutoByModel[modelKey(model)] ??
+        modelSetting(reasoningEffortAutoByModel, modelKey(model)) ??
         autoReasoningEfforts(DEFAULT_THIRD_PARTY_REASONING_EFFORTS),
     }));
   }, [reasoningEffortAutoByModel]);
@@ -148,9 +148,9 @@ export function useModelSelection({
     const profile = config?.profiles.find(
       (entry) => entry.id === (modelPickerRouteId ?? config.activeProfileId),
     );
-    return Object.fromEntries(Object.entries(
-      profile?.pluginOwnerId ? profile.pluginRouteSpec?.modelReasoningEfforts ?? {} : {},
-    ).map(([model, levels]) => [modelKey(model), levels]));
+    return Object.fromEntries(indexModelSettings(
+      profile?.pluginOwnerId ? profile.pluginRouteSpec?.modelReasoningEfforts : undefined,
+    ));
   }, [config?.activeProfileId, config?.profiles, modelPickerRouteId]);
   const officialSlugKeys = useMemo(
     () =>
@@ -223,6 +223,8 @@ export function useModelSelection({
       config?.localRouterEnabled,
       config?.profiles,
       config?.selectedModelsByProvider,
+      config?.declaredOfficialModelsByProvider,
+      config?.modelReasoningEffortsByProvider,
       currentProvider,
       modelState,
       officialAccountAvailable,
@@ -238,39 +240,35 @@ export function useModelSelection({
     const profile = config?.profiles.find((candidate) => candidate.id === (routeId ?? config.activeProfileId));
     const providerId = routeId && profile ? routeProviderId(profile) : currentProvider?.id || (profile ? routeProviderId(profile) : "");
     // 官方目录按 Codex 缓存顺序返回，草稿要沿用线路已保存的模型顺序，保存时才不会打乱。
-    setDraftModels(orderModelIdsBy(
-      pickerSelection(state),
-      config?.selectedModelsByProvider[providerId] || [],
-    ));
-    setDraftModelContexts(config?.modelContextByProvider?.[providerId] || {});
-    setDraftModelUltrafast(Object.fromEntries(Object.entries(config?.modelUltrafastByProvider?.[providerId] ?? {})
-      .map(([model, value]) => [modelKey(model), value])));
-    const storedReasoningEfforts = config?.modelReasoningEffortsByProvider?.[providerId];
+    const selected = pickerSelection(state);
+    setDraftModels(orderModelIdsBy(selected, modelSetting(config?.selectedModelsByProvider, providerId) ?? []));
+    setDraftModelContexts(modelSetting(config?.modelContextByProvider, providerId) ?? {});
+    const ultrafast = modelSetting(config?.modelUltrafastByProvider, providerId);
+    setDraftModelUltrafast(Object.fromEntries(indexModelSettings(ultrafast)));
+    const stored = indexModelSettings(modelSetting(config?.modelReasoningEffortsByProvider, providerId));
+    const capabilities = indexModelSettings(
+      profile?.pluginOwnerId ? profile.pluginRouteSpec?.modelReasoningEfforts : undefined,
+    );
+    const metadata = new Map<string, string[] | undefined>();
+    for (const entry of state.thirdPartyModelMetadata ?? []) {
+      const key = modelKey(entry.slug);
+      if (!metadata.has(key)) metadata.set(key, entry.autoSupportedReasoningEfforts);
+    }
     const reasoningModels = uniqueModelIds([
       ...state.upstreamModels,
       ...state.thirdPartyModels,
       ...state.manualThirdPartyModels,
-      ...pickerSelection(state),
+      ...selected,
     ]);
-    const autoEfforts: Record<string, ModelReasoningEffort[]> = {};
-    const draftEfforts: Record<string, ModelReasoningEffort[]> = {};
+    const autoEfforts: Record<string, ModelReasoningEffort[]> = Object.create(null);
+    const draftEfforts: Record<string, ModelReasoningEffort[]> = Object.create(null);
     for (const model of reasoningModels) {
       const key = modelKey(model);
-      if (autoEfforts[key]) continue;
-      const declared = state.thirdPartyModelMetadata?.find(
-        (entry) => modelKey(entry.slug) === key,
-      )?.autoSupportedReasoningEfforts;
-      const stored = Object.entries(storedReasoningEfforts ?? {}).find(([name]) =>
-        modelIdsEqual(name, model))?.[1];
-      const capability = profile?.pluginOwnerId
-        ? Object.entries(profile.pluginRouteSpec?.modelReasoningEfforts ?? {}).find(
-            ([name]) => modelIdsEqual(name, model),
-          )?.[1]
-        : undefined;
+      const declared = metadata.get(key);
       const resolved = resolveModelReasoningEfforts(
         declared?.length ? declared : DEFAULT_THIRD_PARTY_REASONING_EFFORTS,
-        stored,
-        capability,
+        stored.get(key),
+        capabilities.get(key),
       );
       autoEfforts[key] = resolved.autoEfforts;
       draftEfforts[key] = resolved.efforts;
@@ -468,12 +466,11 @@ export function useModelSelection({
     summary: string,
     closePicker: boolean,
   ) => {
-    const declaredReasoningEfforts: Record<string, ModelReasoningEffort[]> = {};
+    const modelsByKey = new Map(thirdPartyModelOptions.map(model => [modelKey(model), model]));
+    const declaredReasoningEfforts: Record<string, ModelReasoningEffort[]> = Object.create(null);
     if (config?.localRouterEnabled === true) {
       for (const [key, efforts] of Object.entries(draftReasoningEfforts)) {
-        const model = thirdPartyModelOptions.find(
-          (candidate) => modelKey(candidate) === key,
-        );
+        const model = modelsByKey.get(key);
         if (!model) continue;
         const normalized = normalizeReasoningEfforts(efforts);
         if (reasoningEffortsEqual(normalized, reasoningEffortAutoByModel[key] ?? [])) {
@@ -482,10 +479,10 @@ export function useModelSelection({
         declaredReasoningEfforts[model] = normalized;
       }
     }
+    const officialKeys = new Set(modelEditorState.officialModelIds.map(modelKey));
     const modelContexts = Object.fromEntries(
       Object.entries(draftModelContexts).filter(([model]) =>
-        includesModelId(modelEditorState.officialModelIds, model) ||
-        (!officialOnly && includesModelId(thirdPartyModelOptions, model)),
+        officialKeys.has(modelKey(model)) || modelsByKey.has(modelKey(model)),
       ),
     );
     const contextUpdate = config?.localRouterEnabled === true ? { modelContexts } : {};

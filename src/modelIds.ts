@@ -1,6 +1,23 @@
 export const AUTO_REVIEW_MODEL = "codex-auto-review";
 
-export const modelKey = (model: string) => model.trim().toLowerCase();
+// 后端和 SQLite NOCASE 只折叠 ASCII 大小写，保留其余模型 ID 字符。
+export const modelKey = (model: string) =>
+  model.trim().replace(/[A-Z]+/g, (ascii) => ascii.toLowerCase());
+
+// 上游模型 ID 可以是 constructor 或 __proto__，只读取配置本身的属性。
+export function modelSetting<T>(settings: Record<string, T> | undefined, key: string): T | undefined {
+  return settings && Object.prototype.hasOwnProperty.call(settings, key) ? settings[key] : undefined;
+}
+
+// 和按顺序查找一致，同名配置只取第一项。
+export function indexModelSettings<T>(settings?: Record<string, T>) {
+  const index = new Map<string, T>();
+  for (const [model, value] of Object.entries(settings ?? {})) {
+    const key = modelKey(model);
+    if (!index.has(key)) index.set(key, value);
+  }
+  return index;
+}
 
 export const canConfigureUltrafast = (model: string) => {
   const key = modelKey(model);
