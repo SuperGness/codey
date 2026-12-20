@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+#[cfg(any(windows, target_os = "macos", test))]
 use std::path::Path;
 use std::time::Duration;
 
