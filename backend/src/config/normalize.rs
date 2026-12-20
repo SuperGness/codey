@@ -696,18 +696,10 @@ impl CodeyConfig {
             });
     }
 
-    /// Whether official ChatGPT routes can be served this launch.
-    ///
-    /// The loopback provider keeps Codex's native OpenAI authentication when
-    /// an official route is available. A separate Codey-only header protects
-    /// the local gateway, which still replaces authentication per route before
-    /// forwarding third-party traffic.
+    /// Codex 的侧栏等功能依赖本次启动的登录身份。禁用官方线路只影响
+    /// runtime_profiles 返回的线路，转发凭据仍由各线路独立选择。
     pub(crate) fn router_requires_openai_auth(&self) -> bool {
         self.official_account_available_this_launch
-            && self
-                .profiles
-                .iter()
-                .any(|profile| profile.enabled && profile.official_account)
     }
 
     /// Whether one derived official route can be used this launch. Routes

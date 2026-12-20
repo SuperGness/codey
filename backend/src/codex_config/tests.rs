@@ -1818,6 +1818,49 @@ fn runtime_router_provider_advertises_websockets_only_when_enabled() {
     assert_eq!(provider["supports_websockets"].as_bool(), Some(true));
 }
 
+#[tokio::test]
+async fn disabled_official_route_keeps_codex_login_without_enabling_that_route() {
+    use crate::config::{AUTH_MODE_OFFICIAL_ACCOUNT, ProviderProfile};
+
+    let mut relay = ProviderProfile::new("Relay");
+    relay.id = "relay".into();
+    relay.base_url = "https://relay.example/v1".into();
+    relay.normalize();
+    let mut official = ProviderProfile::new("Official");
+    official.id = "official".into();
+    official.auth_mode = AUTH_MODE_OFFICIAL_ACCOUNT.into();
+    official.enabled = false;
+    official.normalize();
+
+    let mut config = CodeyConfig {
+        profiles: vec![relay, official],
+        local_router_enabled: true,
+        ..CodeyConfig::default()
+    };
+    for logged_in in [true, false] {
+        config.official_account_available_this_launch = logged_in;
+        let snapshot = local_router::RouterSnapshot::from_config(&config);
+        assert_eq!(snapshot.routes.len(), 1);
+        assert!(snapshot.routes.contains_key("relay"));
+        assert!(!snapshot.routes.contains_key("official"));
+        assert!(snapshot.default_official_provider.is_none());
+
+        let router = local_router::LocalRouter::start(&config).await.unwrap();
+        let endpoint = router.endpoint();
+        router.stop().await.unwrap();
+        let provider = local_router_provider_table(&endpoint);
+        assert_eq!(provider["requires_openai_auth"].as_bool(), Some(logged_in));
+        assert_eq!(
+            provider.get("experimental_bearer_token").is_none(),
+            logged_in
+        );
+        assert_eq!(
+            provider["http_headers"][local_router::ROUTER_AUTH_HEADER].as_str(),
+            Some(endpoint.token.as_str())
+        );
+    }
+}
+
 #[test]
 fn runtime_router_separates_openai_identity_from_auth_shape() {
     let mut endpoint = crate::local_router::RuntimeRouterEndpoint {
