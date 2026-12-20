@@ -55,7 +55,8 @@ fn metadata_with_version(content: &[u8]) -> Result<(String, String, Option<Strin
             .any(|token| token.starts_with(['!', '&', '*'])),
         "Skill 元数据不支持 YAML 标签、锚点或别名"
     );
-    let value: Value = crate::simple_yaml::parse_yaml_to_json(&yaml).context("Skill YAML 无效")?;
+    let value: Value = crate::simple_yaml::parse_yaml_to_json(&yaml)
+        .map_err(|error| anyhow::anyhow!("SKILL.md 元数据无效，{error}"))?;
     let name = value
         .get("name")
         .and_then(Value::as_str)
@@ -171,8 +172,8 @@ fn dependencies(path: &Path, cache: &mut fsutil::ReadCache) -> (Vec<Value>, Vec<
                 .any(|token| token.starts_with(['!', '&', '*'])),
             "Skill 依赖声明不支持 YAML 标签、锚点或别名"
         );
-        let value: Value =
-            crate::simple_yaml::parse_yaml_to_json(text).context("Skill 依赖声明 YAML 无效")?;
+        let value: Value = crate::simple_yaml::parse_yaml_to_json(text)
+            .map_err(|error| anyhow::anyhow!("agents/openai.yaml 依赖声明无效，{error}"))?;
         let Some(tools) = value.get("dependencies").and_then(|d| d.get("tools")) else {
             return Ok(vec![]);
         };

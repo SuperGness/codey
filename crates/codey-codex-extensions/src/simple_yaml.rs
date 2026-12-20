@@ -16,10 +16,9 @@ pub(crate) fn parse_yaml_to_json(input: &str) -> Result<Value> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut lines = Vec::new();
     for raw in input.lines() {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
         let indent = raw.bytes().take_while(|&b| b == b' ').count();
         ensure!(
-            !raw[..indent].contains('\t') && raw.as_bytes().get(indent).is_none_or(|&b| b != b'\t'),
+            raw.as_bytes().get(indent) != Some(&b'\t'),
             "YAML 缩进不支持制表符"
         );
         let trimmed = raw[indent..].trim_end();
@@ -137,9 +136,14 @@ fn parse_mapping_into(
             break;
         }
         let Some((key_raw, val_raw)) = split_mapping_entry(trimmed) else {
-            bail!("YAML 映射行缺少冒号分隔符：{trimmed}");
+            bail!("YAML 第 {} 行缺少冒号分隔符", *idx + 1);
         };
         let key = parse_key(key_raw)?;
+        ensure!(
+            !map.contains_key(&key),
+            "YAML 第 {} 行的字段 {key} 重复",
+            *idx + 1
+        );
         *idx += 1;
         let value = parse_mapping_value(lines, idx, map_indent, val_raw)?;
         map.insert(key, value);
@@ -212,8 +216,7 @@ fn parse_block_scalar(
         if line.indent < indent {
             break;
         }
-        let content = line.raw.get(indent..).unwrap_or("");
-        collected.push(content);
+        collected.push(&line.raw[indent..]);
         *idx += 1;
     }
     let mut trailing_empty = 0usize;
@@ -241,9 +244,7 @@ fn parse_block_scalar(
         '+' => {
             if !out.is_empty() || trailing_empty > 0 {
                 out.push('\n');
-                for _ in 0..trailing_empty {
-                    out.push('\n');
-                }
+                out.extend(std::iter::repeat_n('\n', trailing_empty));
             }
         }
         _ => {
@@ -255,46 +256,39 @@ fn parse_block_scalar(
     Ok(out)
 }
 
-fn split_mapping_entry(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
+// 冒号、逗号和注释只在引号外有语法含义。按字节保留原始切片，避免复制每个元素。
+fn unquoted(s: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let mut quote = None;
     let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
+    s.bytes().enumerate().filter(move |&(_, b)| {
         if escaped {
             escaped = false;
-            continue;
-        }
-        if in_double {
-            if b == b'\\' {
+        } else if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            } else if q == b'"' && b == b'\\' {
                 escaped = true;
-            } else if b == b'"' {
-                in_double = false;
             }
-            continue;
+        } else if matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+        } else {
+            return true;
         }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
+        false
+    })
+}
+
+fn split_mapping_entry(s: &str) -> Option<(&str, &str)> {
+    if s.starts_with(['[', '{']) {
+        return None;
+    }
+    for (i, b) in unquoted(s) {
+        if b == b'#' && (i == 0 || s.as_bytes()[i - 1].is_ascii_whitespace()) {
+            break;
         }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return None,
-            b':' => {
-                let next = bytes.get(i + 1);
-                if next.is_none_or(u8::is_ascii_whitespace) {
-                    let key = s[..i].trim();
-                    if key.is_empty() {
-                        return None;
-                    }
-                    let val = s.get(i + 1..).unwrap_or("");
-                    return Some((key, val));
-                }
-            }
-            _ => {}
+        if b == b':' && s.as_bytes().get(i + 1).is_none_or(u8::is_ascii_whitespace) {
+            let key = s[..i].trim();
+            return (!key.is_empty()).then_some((key, &s[i + 1..]));
         }
     }
     None
@@ -330,19 +324,18 @@ fn parse_scalar(raw: &str) -> Result<Value> {
     if s.starts_with('\'') {
         return Ok(Value::String(parse_single_quoted(s)?));
     }
-    if s == "[]" {
-        return Ok(Value::Array(Vec::new()));
-    }
-    if s == "{}" {
-        return Ok(Value::Object(Map::new()));
-    }
     if s.starts_with('[') && s.ends_with(']') {
         return parse_flow_array(&s[1..s.len() - 1]);
     }
     if s.starts_with('{') && s.ends_with('}') {
-        return serde_json::from_str(s).or_else(|_| bail!("不支持的 YAML 内联对象语法：{s}"));
+        let value: Value = serde_json::from_str(s)
+            .map_err(|error| anyhow::anyhow!("YAML 内联对象必须使用 JSON 语法，{error}"))?;
+        // 合法 JSON 中每个引号外的冒号对应一个字段。解析后数量减少说明有同名键被覆盖。
+        let fields = unquoted(s).filter(|&(_, byte)| byte == b':').count();
+        ensure!(field_count(&value) == fields, "YAML 内联对象有重复字段");
+        return Ok(value);
     }
-    ensure!(!s.starts_with(['[', '{']), "YAML 流式集合未闭合：{s}");
+    ensure!(!s.starts_with(['[', '{']), "YAML 流式集合未闭合");
     if matches!(s, "true" | "True" | "TRUE") {
         return Ok(Value::Bool(true));
     }
@@ -365,88 +358,46 @@ fn parse_scalar(raw: &str) -> Result<Value> {
     Ok(Value::String(s.to_string()))
 }
 
+fn field_count(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => map.len() + map.values().map(field_count).sum::<usize>(),
+        Value::Array(items) => items.iter().map(field_count).sum(),
+        _ => 0,
+    }
+}
+
 fn parse_flow_array(inner: &str) -> Result<Value> {
     let mut items = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            current.push(ch);
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
+    let mut start = 0;
+    let mut stack = Vec::new();
+    for (i, byte) in unquoted(inner) {
+        match byte {
+            b'[' | b'{' => {
+                // 内联数组可能在一行内嵌套上万层，在递归解析前限定深度。
+                ensure!(stack.len() < 63, "YAML 内联集合嵌套超过 64 层");
+                stack.push(if byte == b'[' { b']' } else { b'}' });
             }
-            continue;
-        }
-        if in_single {
-            current.push(ch);
-            if ch == '\'' {
-                in_single = false;
+            b']' | b'}' => ensure!(stack.pop() == Some(byte), "YAML 内联集合括号不匹配"),
+            b',' if stack.is_empty() => {
+                let item = inner[start..i].trim();
+                ensure!(!item.is_empty(), "YAML 数组第 {} 项为空", items.len() + 1);
+                items.push(parse_scalar(item)?);
+                start = i + 1;
             }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_double = true;
-                current.push(ch);
-            }
-            '\'' => {
-                in_single = true;
-                current.push(ch);
-            }
-            ',' => {
-                if !current.trim().is_empty() {
-                    items.push(parse_scalar(&current)?);
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
+            _ => {}
         }
     }
-    ensure!(!in_single && !in_double, "YAML 流式数组引号未闭合");
-    if !current.trim().is_empty() {
-        items.push(parse_scalar(&current)?);
+    ensure!(stack.is_empty(), "YAML 内联集合未闭合");
+    if !inner[start..].trim().is_empty() {
+        items.push(parse_scalar(&inner[start..])?);
     }
     Ok(Value::Array(items))
 }
 
 fn strip_inline_comment(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return &s[..i],
-            _ => {}
+    for (i, b) in unquoted(s) {
+        if b == b'#' && (i == 0 || s.as_bytes()[i - 1].is_ascii_whitespace()) {
+            return &s[..i];
         }
     }
     s

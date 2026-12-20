@@ -1824,3 +1824,56 @@ fn inventory_read_cache_does_not_charge_repeated_reads() {
     }
     cache.ensure_complete().unwrap();
 }
+
+#[test]
+fn ambiguous_skill_identity_cannot_pass_preview_or_installation() {
+    let f = Fixture::new("");
+    let manifest = "---\nname: original\ndescription: fine\n'name': replacement\n---\n";
+    fs::write(f.source.join("SKILL.md"), manifest).unwrap();
+    let preview = f
+        .service
+        .dispatch(json!({"action":"preview_skill_install","sourcePath":f.source}));
+    let install = f.mutate(json!({"action":"install_skill","sourcePath":f.source}));
+    for result in [preview, install] {
+        let detail = result.unwrap_err().to_string();
+        assert!(
+            detail.contains("name") && detail.contains("重复"),
+            "{detail}"
+        );
+    }
+    assert!(!f.home.join("skills/replacement").exists());
+    assert_eq!(
+        fs::read_to_string(f.source.join("SKILL.md")).unwrap(),
+        manifest
+    );
+}
+
+#[test]
+fn dependency_mapping_keys_and_quoted_array_delimiters_are_unambiguous() {
+    use crate::simple_yaml::parse_yaml_to_json;
+    let err = parse_yaml_to_json("tools:\n  - type: mcp\n    value: original\n    \"type\": other")
+        .unwrap_err();
+    assert!(err.to_string().contains("type"));
+    let ambiguous = r#"dependencies: {"tools":[{"type":"mcp","t\u0079pe":"other"}]}"#;
+    let err = parse_yaml_to_json(ambiguous).unwrap_err();
+    assert!(err.to_string().contains("重复"), "{err}");
+    let url = r#"{"type":"mcp","url":"https://example.com:9000/a, \"b:c\""}"#;
+    assert_eq!(
+        parse_yaml_to_json(url).unwrap()["url"],
+        "https://example.com:9000/a, \"b:c\""
+    );
+    let data =
+        parse_yaml_to_json("items: ['a, #b', [c, \"d, e\"], {\"name\":\"x\",\"value\":4}] # end")
+            .unwrap();
+    assert_eq!(
+        data["items"],
+        json!(["a, #b", ["c", "d, e"], {"name":"x","value":4}])
+    );
+}
+
+#[test]
+fn deeply_nested_flow_input_is_rejected_before_recursive_parsing() {
+    let yaml = format!("items: {}0{}", "[".repeat(15_000), "]".repeat(15_000));
+    let err = crate::simple_yaml::parse_yaml_to_json(&yaml).unwrap_err();
+    assert!(err.to_string().contains("嵌套"));
+}
