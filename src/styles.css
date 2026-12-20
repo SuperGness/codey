@@ -978,6 +978,7 @@ button,
   --page-pad-inline: max(var(--page-pad), calc((100cqi - 860px) / 2));
   position: relative;
   display: flex;
+  flex-direction: column;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -993,6 +994,7 @@ button,
 
 .settings-page {
   display: flex;
+  flex: 1;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
@@ -1038,6 +1040,57 @@ button,
 
 .app-shell.embedded .settings-page-header-host .settings-page-header {
   padding-right: max(56px, var(--page-pad-inline));
+}
+
+.pinned-announcement {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 12px var(--page-pad-inline) 0;
+  padding: 7px 6px 7px 12px;
+  border: 1px solid var(--codey-amber-border);
+  border-radius: var(--codey-radius-control);
+  background: var(--codey-amber-soft);
+  color: var(--codey-text-soft);
+  font-size: 12.5px;
+  line-height: 1.55;
+  animation: codey-page-enter 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app-shell.embedded .pinned-announcement {
+  margin-right: max(56px, var(--page-pad-inline));
+}
+
+.pinned-announcement-icon {
+  flex: none;
+  margin-top: 5px;
+  color: var(--codey-tint-orange);
+}
+
+.pinned-announcement-copy {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding-block: 2px;
+  overflow-wrap: anywhere;
+}
+
+.pinned-announcement-copy strong {
+  margin-right: 6px;
+  color: var(--codey-text);
+  font-weight: 600;
+}
+
+.pinned-announcement-close {
+  flex: none;
+  color: var(--codey-muted) !important;
+}
+
+.pinned-announcement-close:hover {
+  color: var(--codey-text) !important;
 }
 
 /* 关闭按钮：悬浮的圆形玻璃。 */
@@ -1259,6 +1312,11 @@ button,
 
   .app-shell.embedded .settings-page-header-host .settings-page-header {
     padding-right: calc(var(--page-pad) + 4px);
+  }
+
+  .pinned-announcement,
+  .app-shell.embedded .pinned-announcement {
+    margin: 10px calc(var(--page-pad) + 4px) 0;
   }
 
   .settings-save-bar {
@@ -1742,6 +1800,7 @@ button,
 @media (prefers-reduced-motion: reduce) {
   .settings-modal-shell,
   .settings-page:not([hidden]),
+  .pinned-announcement,
   .settings-save-bar,
   .codex-status-card.is-pending .codex-status-dot {
     animation: none !important;

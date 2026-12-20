@@ -1,6 +1,6 @@
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -73,6 +73,16 @@ fn runtime_feature_status_value(
     })
 }
 
+fn codey_launch_id() -> &'static str {
+    static LAUNCH_ID: OnceLock<String> = OnceLock::new();
+    LAUNCH_ID.get_or_init(|| {
+        let started_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis());
+        format!("{}-{started_ms}", std::process::id())
+    })
+}
+
 pub async fn runtime_status(state: &Arc<AppState>) -> Result<Value, String> {
     runtime_status_with_options(state, false).await
 }
@@ -136,6 +146,7 @@ pub(super) async fn runtime_status_with_options(
         "configApply": apply_status,
         "running": runtime.is_some(),
         "appVersion": env!("CARGO_PKG_VERSION"),
+        "codeyLaunchId": codey_launch_id(),
         "codeyUpdatePolicy": codey_update_policy,
         "clientPlatform": current_update_platform(),
         "activeProfileId": active_profile_id,
@@ -891,6 +902,21 @@ mod tests {
         assert_eq!(
             runtime_feature_status_value(false, true, 0)["notificationChannelsActive"],
             serde_json::Value::Bool(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_status_keeps_one_launch_id_per_codey_process() {
+        let state = Arc::new(AppState::default());
+        let first = super::runtime_status(&state).await.unwrap()["codeyLaunchId"].clone();
+        let launch_id = first.as_str().expect("launch id must be a string");
+
+        assert!(launch_id.starts_with(&format!("{}-", std::process::id())));
+        assert_eq!(
+            super::runtime_status(&Arc::new(AppState::default()))
+                .await
+                .unwrap()["codeyLaunchId"],
+            first
         );
     }
 

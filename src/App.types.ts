@@ -256,6 +256,7 @@ export type RuntimeStatus = {
     blockingRoutes: Array<{ routeId: string; routeName: string; reason: string }>;
   };
   appVersion?: string;
+  codeyLaunchId?: string;
   availableUpdate?: UpdateCheck;
   codexAppVersion?: string;
   clientPlatform?: string;

@@ -34,6 +34,8 @@ import { enabledModelsForRoute, globalDefaultForRoute, routeProviderId } from ".
 import { prefixedRouteName } from "./routeShortNames";
 import { customContextRestoredNote, subagentUpdateNote, type ModelRuntimeUpdate } from "./modelSelectionNotice";
 import { PromptOptimizationCard } from "./PromptOptimizationCard";
+import { PinnedAnnouncementBanner } from "./PinnedAnnouncementBanner";
+import { pinnedAnnouncementFor } from "./pinnedAnnouncement";
 import { CodeyBrandMark, SettingsModalShell, ToastContainerReadyContext } from "./SettingsModalShell";
 import { SettingsPageHeader } from "./SettingsPageHeader";
 import { SettingsLayout, type SettingsPageId } from "./SettingsLayout";
@@ -1403,6 +1405,8 @@ export function App({
         ? "running"
         : "stopped";
 
+  const pinnedAnnouncement = pinnedAnnouncementFor(status.codexAppVersion);
+
   const brand = (
     <div className="sidebar-brand">
       <CodeyBrandMark />
@@ -1612,6 +1616,9 @@ export function App({
         hidden={usageAnalysisOpen}
         brand={brand}
         contentRef={settingsScroll}
+        contentHeader={
+          <PinnedAnnouncementBanner announcement={pinnedAnnouncement} launchId={status.codeyLaunchId} />
+        }
         contentFooter={saveBar}
         sidebarFooter={sidebarFooter}
         navigationRequest={navRequest}

@@ -245,3 +245,21 @@ test("content footer floats inside the content region and survives page switches
   assert.equal(contains(region("settings-content"), "save-bar"), true);
   assert.deepEqual(harness.unmounts, []);
 });
+
+test("content header stays pinned above every page and survives page switches", () => {
+  const harness = layoutHarness();
+  const header = { type: "pinned-announcement", props: {} };
+  const content = () => harness.find("div").find(node => node.props.className === "settings-content");
+  const headerOutsidePages = () =>
+    harness.find("section").every(section => !JSON.stringify(section).includes("pinned-announcement"));
+
+  harness.render(false, true, { contentHeader: header });
+  assert.equal(content().props.children[0]?.type, "pinned-announcement");
+  assert.equal(headerOutsidePages(), true);
+
+  harness.find("button").find(node => node.props.id.endsWith("-menu-plugins")).props.onClick();
+  harness.render(false, true, { contentHeader: header });
+  assert.equal(content().props.children[0]?.type, "pinned-announcement");
+  assert.equal(harness.find("pinned-announcement").length, 1);
+  assert.deepEqual(harness.unmounts, []);
+});

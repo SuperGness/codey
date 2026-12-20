@@ -203,6 +203,7 @@ if (import.meta.env.DEV) {
         : new URLSearchParams(window.location.search).get("platform") === "linux"
           ? "linux"
           : "macos";
+    const previewLaunchId = `preview-${Date.now()}`;
     let previewInjectionMode = new URLSearchParams(window.location.search).get("injection") === "none"
       ? "" : "cli";
     const configRepairPreview = new URLSearchParams(window.location.search).get("configRepair");
@@ -952,6 +953,7 @@ if (import.meta.env.DEV) {
         return {
           running: true,
           appVersion: "0.2.0",
+          codeyLaunchId: previewLaunchId,
           codexAppVersion: "26.601.21317",
           clientPlatform: previewClientPlatform,
           officialAccountAvailable: previewOfficialAccounts.some(
