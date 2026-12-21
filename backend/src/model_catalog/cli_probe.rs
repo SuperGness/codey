@@ -140,6 +140,61 @@ fn selected_app_cli_candidates(
         .collect()
 }
 
+const DEBUG_MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn run_codex_debug_models(cli: &Path, home: &Path, bundled: bool) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(cli);
+    command.args(["debug", "models"]);
+    if bundled {
+        command.arg("--bundled");
+    }
+    command
+        .env("CODEX_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(codey_runtime_core::windows_create_no_window());
+    }
+    let mut child = command
+        .spawn()
+        .context("无法启动 Codex 命令行读取模型目录")?;
+    let mut stdout = child.stdout.take().expect("已为 Codex 命令行配置输出管道");
+    // The catalog is larger than the pipe buffer, so it must be drained while
+    // the deadline is being polled.
+    let reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        stdout.read_to_end(&mut buffer).map(|_| buffer)
+    });
+    let deadline = std::time::Instant::now() + DEBUG_MODELS_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = reader
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("读取模型目录的线程异常退出"))?;
+                anyhow::ensure!(status.success(), "Codex 命令行读取模型目录失败（{status}）");
+                return output.context("读取 Codex 模型目录输出失败");
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                result.context("等待 Codex 命令行退出失败")?;
+                bail!("读取 Codex 模型目录超时");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod selection_tests {
     use super::*;
@@ -264,60 +319,5 @@ mod selection_tests {
             |_| Some(runtime.clone()),
         );
         assert_eq!(candidates, vec![runtime]);
-    }
-}
-
-const DEBUG_MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn run_codex_debug_models(cli: &Path, home: &Path, bundled: bool) -> Result<Vec<u8>> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let mut command = Command::new(cli);
-    command.args(["debug", "models"]);
-    if bundled {
-        command.arg("--bundled");
-    }
-    command
-        .env("CODEX_HOME", home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(codey_runtime_core::windows_create_no_window());
-    }
-    let mut child = command
-        .spawn()
-        .context("无法启动 Codex 命令行读取模型目录")?;
-    let mut stdout = child.stdout.take().expect("已为 Codex 命令行配置输出管道");
-    // The catalog is larger than the pipe buffer, so it must be drained while
-    // the deadline is being polled.
-    let reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        stdout.read_to_end(&mut buffer).map(|_| buffer)
-    });
-    let deadline = std::time::Instant::now() + DEBUG_MODELS_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = reader
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("读取模型目录的线程异常退出"))?;
-                anyhow::ensure!(status.success(), "Codex 命令行读取模型目录失败（{status}）");
-                return output.context("读取 Codex 模型目录输出失败");
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                result.context("等待 Codex 命令行退出失败")?;
-                bail!("读取 Codex 模型目录超时");
-            }
-        }
     }
 }
