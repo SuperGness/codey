@@ -29,6 +29,8 @@ codey-plugin-sdk = { path = "../crates/codey-plugin-sdk" }
 codey-codex-extensions = { path = "../crates/codey-codex-extensions" }
 libloading.workspace = true
 zip.workspace = true
+flate2 = "1"
+tar = { version = "0.4.46", default-features = false }
 tempfile.workspace = true
 futures-util.workspace = true
 http-body = "1"
@@ -53,7 +55,6 @@ webpki-roots = "1"
 zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
-flate2 = "1"
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

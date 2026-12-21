@@ -118,7 +118,8 @@ pub(super) fn remove_from(doc: &mut DocumentMut) -> bool {
             reserved_in_use = true;
         }
     }
-    if let Some(features) = doc.get_mut("features") {
+    // Item::get_mut 会为缺失的键插入占位项，清理旧配置时只查找表中已有的键。
+    if let Some(features) = doc.get_mut("features").and_then(Item::as_table_like_mut) {
         if let Some(agents) = features
             .get_mut("multi_agent_v2")
             .and_then(Item::as_table_like_mut)
@@ -128,6 +129,7 @@ pub(super) fn remove_from(doc: &mut DocumentMut) -> bool {
         if !reserved_in_use
             && let Some(namespaces) = features
                 .get_mut("code_mode")
+                .and_then(Item::as_table_like_mut)
                 .and_then(|mode| mode.get_mut("direct_only_tool_namespaces"))
                 .and_then(Item::as_array_mut)
         {
@@ -189,6 +191,19 @@ direct_only_tool_namespaces = ["mcp__other", "mcp__codey_fastctx"]
                 .unwrap();
             assert_eq!(names.len(), 1);
             assert_eq!(names.get(0).and_then(Value::as_str), Some("mcp__other"));
+        }
+    }
+
+    #[test]
+    fn removing_retired_guidance_does_not_create_code_mode() {
+        for config in [
+            "[features]\nhooks = true\n",
+            "features = { hooks = true }\n",
+        ] {
+            let mut doc = parse_document(config).unwrap();
+            doc["developer_instructions"] = value(GUIDANCE);
+            assert!(remove_from(&mut doc));
+            assert_eq!(doc.to_string(), config);
         }
     }
 

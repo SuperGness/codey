@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { prepareOlem, supportsBundledOlem } from "./olem.mjs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -152,16 +151,11 @@ export function ensureUnlockedCodeyOnWindows({
   return true;
 }
 
-export async function developmentEnvironment({ root, args, env: source }) {
+export async function developmentEnvironment({ env: source }) {
   const env = { ...source };
-  const build = cargoOutput({ root, args, env });
-  const explicit = env.CODEY_OLEM_SOURCE || env.CODEY_OLEM_VERSION || env.CODEY_OLEM_SHA256;
-  if (explicit || (build && supportsBundledOlem(build.target))) {
-    if (!build) throw new Error("无法确定 Cargo 输出目录，未准备内置 Olem");
-    env.CODEY_OLEM_VERSION = await prepareOlem(build);
-  } else {
-    delete env.CODEY_OLEM_VERSION;
-  }
+  delete env.CODEY_OLEM_SOURCE;
+  delete env.CODEY_OLEM_VERSION;
+  delete env.CODEY_OLEM_SHA256;
   return env;
 }
 

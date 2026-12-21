@@ -703,7 +703,7 @@ pub struct CodeyConfig {
     /// relay so Chromium never receives credentials.
     #[serde(default)]
     pub codex_launch_proxy: String,
-    /// 内置 Olem 只在用户主动启用后的下一次启动生效。
+    /// Olem 组件按需安装，下次启动时加载。
     #[serde(default)]
     pub olem_enabled: bool,
     /// Temporarily enables Codey's opinionated Codex multi-agent V2 setup for

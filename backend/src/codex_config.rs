@@ -276,20 +276,17 @@ pub(crate) fn apply_runtime_router_config(
     let _runtime_config_lock = RuntimeConfigLock::acquire(&marker)?;
     let backup_root = marker.with_file_name("codex-backups");
     let olem_command = if options.olem_enabled {
-        let binary = olem::binary_path()?;
-        if olem::available(&binary) {
-            Some(binary)
-        } else {
-            crate::error_log::record_failure(
-                "olem_binary_missing",
-                "apply_runtime_router_config",
-                format!(
-                    "内置 Olem 不存在或无法执行，本次未启用：{}",
-                    binary.display()
-                ),
-                serde_json::json!({}),
-            );
-            None
+        match crate::olem_manager::current(&crate::olem_manager::root()) {
+            Ok(installed) => installed.map(|item| item.path),
+            Err(error) => {
+                crate::error_log::record_failure(
+                    "olem_binary_invalid",
+                    "apply_runtime_router_config",
+                    format!("Olem 验证失败，本次未启用：{error:#}"),
+                    serde_json::json!({}),
+                );
+                None
+            }
         }
     } else {
         None

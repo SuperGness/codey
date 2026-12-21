@@ -136,7 +136,7 @@ test("summarizeInjectionScripts flags failed internal scripts without counting t
   assert.equal(failedSummary.failedInjectionScriptCount, 0);
 });
 
-test("buildEnabledOptimizationFeatures reports active embedded Olem tools", () => {
+test("buildEnabledOptimizationFeatures reports active Codey-managed Olem tools", () => {
   const [olemFeature] = runtimeStatusPresentation.buildEnabledOptimizationFeatures(
     { running: true, olemActive: true },
     { userConfigured: false, detectionFailed: false, available: true },
@@ -145,7 +145,7 @@ test("buildEnabledOptimizationFeatures reports active embedded Olem tools", () =
   assert.equal(olemFeature.name, "Olem 文件工具");
   assert.equal(
     olemFeature.detail,
-    "Codey 内置 Olem 已随当前运行实例加载",
+    "Codey 已加载独立安装的 Olem",
   );
 });
 
@@ -173,7 +173,9 @@ test("Olem setting distinguishes pending enable, pending disable and a blocked l
   assert.match(details(ok, true, true).description, /本次已加载/);
   assert.match(details(ok, false, true).description, /下次启动 Codex 时关闭/);
   assert.equal(details(ok, false, false).blockedReason, "");
-  assert.match(details({ ...ok, available: false }, true, false).description, /未找到/);
+  assert.equal(details({ ...ok, available: false }, false, false).blockedReason, "");
+  assert.match(details({ ...ok, available: false }, false, false).description, /启用时将下载并安装/);
+  assert.match(details({ ...ok, unsupported: true }, false, false).blockedReason, /暂不支持/);
   assert.match(details({ ...ok, userConfigured: true }, false, false).description, /会话钩子/);
   assert.match(details({ ...ok, detectionFailed: true }, false, false).blockedReason, /无法读取/);
   const project = { ...ok, projectName: "demo", userConfigured: true };

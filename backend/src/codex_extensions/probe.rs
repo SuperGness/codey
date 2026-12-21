@@ -50,7 +50,7 @@ async fn probe(config: &Value, project_dir: Option<PathBuf>) -> Result<ProbeSucc
         bail!("请仅配置 command 或 url 中的一项");
     }
     if command {
-        probe_stdio(config, project_dir).await
+        probe_stdio(config, project_dir, &[]).await
     } else {
         probe_http(config).await
     }
@@ -361,7 +361,27 @@ fn resume_process(child: &Child) -> Result<()> {
     Ok(())
 }
 
-async fn probe_stdio(config: &Value, project_dir: Option<PathBuf>) -> Result<ProbeSuccess> {
+/// 受管组件在正式启用前使用相同的隔离进程和握手检查，不执行工具。
+pub(crate) async fn verify_managed_stdio(
+    config: &Value,
+    cwd: PathBuf,
+    expected_version: &str,
+    required_tools: &[&str],
+) -> Result<()> {
+    let result = tokio::time::timeout(TIMEOUT, probe_stdio(config, Some(cwd), required_tools))
+        .await
+        .map_err(|_| anyhow!("MCP 兼容性检查超时"))??;
+    if result.server_info["version"] != expected_version {
+        bail!("MCP 服务版本与下载版本不一致");
+    }
+    Ok(())
+}
+
+async fn probe_stdio(
+    config: &Value,
+    project_dir: Option<PathBuf>,
+    required_tools: &[&str],
+) -> Result<ProbeSuccess> {
     let executable = required_string(config, "command")?;
     #[cfg(windows)]
     if [
@@ -490,7 +510,19 @@ async fn probe_stdio(config: &Value, project_dir: Option<PathBuf>) -> Result<Pro
         write_message(&mut input, initialized()).await?;
         let message = if has_tools {
             write_message(&mut input, tools_request()).await?;
-            tools_summary(&stdio_response(&mut output, 2).await?)?
+            let result = stdio_response(&mut output, 2).await?;
+            let summary = tools_summary(&result)?;
+            for name in required_tools {
+                if !result["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == *name))
+                {
+                    bail!("MCP 服务缺少所需工具 {name}");
+                }
+            }
+            summary
+        } else if !required_tools.is_empty() {
+            bail!("MCP 服务未声明工具能力");
         } else {
             "握手完成；服务未声明 tools 能力，未执行工具".into()
         };

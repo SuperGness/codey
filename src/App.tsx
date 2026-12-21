@@ -160,6 +160,7 @@ export function App({
   );
   const [olemStatus, setOlemStatus] =
     useState<OlemStatus>(UNKNOWN_OLEM_STATUS);
+  const olemOperationRef = useRef(false);
   const [usageAnalysisOpen, setUsageAnalysisOpen] = useState(false);
   const loadGenerationRef = useRef(0);
   const settingsScroll = useRef<HTMLDivElement>(null);
@@ -233,6 +234,26 @@ export function App({
   const provider = providerStatus?.provider;
   const isBusy = busy !== null;
   const configLoaded = config !== null;
+  // 后台检查或旧版升级补装可能先于控制台开始。仅有进行中的任务才继续查询。
+  useEffect(() => {
+    if (!overlayActive || !configLoaded || olemOperationRef.current) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    async function readStatus() {
+      try {
+        const next = await invoke<OlemStatus>("get_olem_status");
+        if (cancelled || olemOperationRef.current) return;
+        setOlemStatus(next);
+        if (next.installing || next.checking) timer = window.setTimeout(readStatus, 500);
+      } catch (reason) {
+        if (!cancelled && !olemOperationRef.current) {
+          setOlemStatus((old) => ({ ...old, installing: false, checking: false, installError: errorText(reason) }));
+        }
+      }
+    }
+    void readStatus();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [overlayActive, configLoaded]);
   const setSubagentOptimization = useCallback((enabled: boolean) => {
     updateDraft((current) => ({ ...current, subagentOptimization: enabled }));
   }, [updateDraft]);
@@ -1258,6 +1279,72 @@ export function App({
   const handleFetchRouteModels = useStableEvent((route: Profile) => {
     void fetchRouteModels(route);
   });
+  async function runOlemOperation(
+    command: "check_olem_update" | "install_olem",
+    args: Record<string, unknown> = {},
+  ) {
+    if (olemOperationRef.current) return false;
+    olemOperationRef.current = true;
+    setOlemStatus((current) => ({
+      ...current,
+      checking: command === "check_olem_update",
+      installing: command === "install_olem",
+      installError: undefined,
+    }));
+    try {
+      let next = await invoke<OlemStatus>(command, args);
+      setOlemStatus(next);
+      while (next.installing || next.checking) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 500));
+        next = await invoke<OlemStatus>("get_olem_status");
+        setOlemStatus(next);
+      }
+      if (next.installError) throw new Error(next.installError);
+      if (command === "install_olem") {
+        if (!next.available) throw new Error("Olem 安装完成后仍不可用，请重试安装");
+        if (next.userConfigured || next.detectionFailed) throw new Error("Codex 配置已变化，未启用 Olem");
+        void refreshStatus().catch(() => undefined);
+      }
+      if (command === "check_olem_update") {
+        setNotice({
+          tone: "success",
+          text: next.latestVersion ? `发现 Olem 更新 v${next.latestVersion}` : "Olem 已是最新版本",
+        });
+      }
+      return true;
+    } catch (error) {
+      const message = errorText(error);
+      setOlemStatus((current) => ({
+        ...current,
+        checking: false,
+        installing: false,
+        installError: message,
+      }));
+      setNotice({ tone: "error", text: `Olem 操作失败：${message}` });
+      return false;
+    } finally {
+      olemOperationRef.current = false;
+    }
+  }
+
+  const handleToggleOlem = useStableEvent(async (checked: boolean) => {
+    if (!checked) {
+      updateDraft((current) => ({ ...current, olemEnabled: false }));
+      return;
+    }
+    if (!olemStatus.available) {
+      const installed = await runOlemOperation("install_olem");
+      if (!installed) return;
+    }
+    updateDraft((current) => ({ ...current, olemEnabled: true }));
+  });
+  const handleCheckOlemUpdate = useStableEvent(async () =>
+    runOlemOperation("check_olem_update"));
+  const handleUpdateOlem = useStableEvent(async () => {
+    if (!olemStatus.latestVersion) return;
+    await runOlemOperation("install_olem", { version: olemStatus.latestVersion });
+  });
+
   const handleToggleLocalRouter = useStableEvent((checked: boolean) => {
     if (!config) return;
     editConfig({
@@ -1656,6 +1743,9 @@ export function App({
                 isBusy={isBusy}
                 configEditingDisabled={isBusy && busy !== "save"}
                 onConfigChange={handleConfigChange}
+                onToggleOlem={handleToggleOlem}
+                onCheckOlemUpdate={handleCheckOlemUpdate}
+                onUpdateOlem={handleUpdateOlem}
                 onAddChannel={handleAddNotificationChannel}
                 onChannelChange={handleNotificationChannelChange}
                 onRequestRemoveChannel={handleRequestRemoveNotificationChannel}

@@ -2,7 +2,6 @@ use super::*;
 use crate::subagent_gate::{HookCommands, hook_commands_for_executable};
 
 pub(super) const NAMESPACE: &str = "mcp__olem";
-const BINARY: &str = if cfg!(windows) { "olem.exe" } else { "olem" };
 const HOOKS: [(&str, &str, &str); 2] = [
     ("SessionStart", "session_start", "session-start"),
     ("PreCompact", "pre_compact", "pre-compact"),
@@ -21,12 +20,14 @@ pub(crate) struct OlemStatus {
     pub project_name: Option<String>,
     pub external_server_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<&'static str>,
+    pub version: Option<String>,
+    #[serde(flatten)]
+    pub component: crate::olem_manager::ComponentStatus,
 }
 
 impl OlemStatus {
     pub(crate) fn can_enable(&self) -> bool {
-        self.available && self.configuration_allows_registration()
+        self.available && !self.component.unsupported && self.configuration_allows_registration()
     }
 
     pub(super) fn configuration_allows_registration(&self) -> bool {
@@ -34,28 +35,11 @@ impl OlemStatus {
     }
 }
 
-pub(super) fn binary_path() -> Result<PathBuf> {
-    Ok(std::env::current_exe()
-        .context("定位 Codey 内置 Olem 失败")?
-        .with_file_name(BINARY))
-}
-
-pub(super) fn available(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    path.is_file()
-}
-
 pub(crate) fn olem_status(home: &Path) -> Result<OlemStatus> {
-    status_at(home, &binary_path()?, &lease_marker_path())
+    status_at(home, &crate::olem_manager::root(), &lease_marker_path())
 }
 
-pub(super) fn status_at(home: &Path, binary: &Path, marker: &Path) -> Result<OlemStatus> {
+pub(super) fn status_at(home: &Path, root: &Path, marker: &Path) -> Result<OlemStatus> {
     // Windows 上连续写入等长配置时，文件时间可能不变。
     let snapshot = ConfigManager::for_home(home).reload()?;
     let hooks = read_hook_file(&home.join("hooks.json"))?;
@@ -66,17 +50,14 @@ pub(super) fn status_at(home: &Path, binary: &Path, marker: &Path) -> Result<Ole
         .context("解析 Codey 运行配置记录失败")?
         .filter(|state| state.runtime_hooks_applied && state.runtime_home == home)
         .and_then(|state| state.olem_command);
-    let available = available(binary);
-    Ok(OlemStatus {
-        available,
-        version: option_env!("CODEY_OLEM_VERSION").filter(|_| available),
-        ..configuration_status(
-            home,
-            snapshot.document(),
-            hooks.as_deref(),
-            running.as_deref(),
-        )?
-    })
+    let mut status = configuration_status(
+        home,
+        snapshot.document(),
+        hooks.as_deref(),
+        running.as_deref(),
+    )?;
+    crate::olem_manager::installed_status(root, running.as_deref(), &mut status);
+    Ok(status)
 }
 
 fn inspect_config(
@@ -101,7 +82,7 @@ fn project_file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn inspect_project(home: &Path, root: &Path) -> Result<OlemStatus> {
+pub(super) fn inspect_project(home: &Path, root: &Path) -> Result<OlemStatus> {
     let dir = root.join(".codex");
     let metadata = match fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OlemStatus::default()),
@@ -295,6 +276,24 @@ fn is_olem_hook(command: &str, event: &str) -> bool {
     })
 }
 
+pub(super) fn is_olem_server(server: &Item) -> bool {
+    let args = server
+        .get("args")
+        .and_then(Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    server
+        .get("command")
+        .and_then(Item::as_str)
+        .is_some_and(|command| {
+            matches_command(
+                &std::iter::once(command).chain(args).collect::<Vec<_>>(),
+                None,
+            )
+        })
+}
+
 // 同名服务会占用注册位置，但不一定是已启用的 Olem。
 pub(super) fn configured_server(doc: &DocumentMut) -> Result<Option<(&str, bool)>> {
     let Some(servers) = doc.get("mcp_servers") else {
@@ -305,21 +304,7 @@ pub(super) fn configured_server(doc: &DocumentMut) -> Result<Option<(&str, bool)
         .context("mcp_servers 必须是 TOML 表")?;
     let mut conflict = None;
     for (id, server) in servers.iter() {
-        let args = server
-            .get("args")
-            .and_then(Item::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str);
-        let recognized = server
-            .get("command")
-            .and_then(Item::as_str)
-            .is_some_and(|command| {
-                matches_command(
-                    &std::iter::once(command).chain(args).collect::<Vec<_>>(),
-                    None,
-                )
-            });
+        let recognized = is_olem_server(server);
         if recognized
             && server
                 .get("enabled")
@@ -450,9 +435,7 @@ pub(super) fn register(doc: &mut DocumentMut, command: &Path) -> Result<()> {
     let servers = ensure_root_table(doc, "mcp_servers")?;
     let mut server = Table::new();
     server["command"] = value(command.to_string_lossy().as_ref());
-    server["args"] = value(Array::from_iter([
-        "mcp", "--global", "--host", "codex", "--mode", "full",
-    ]));
+    server["args"] = value(Array::from_iter(crate::olem_manager::MCP_ARGS));
     server["startup_timeout_sec"] = value(120);
     server["tool_timeout_sec"] = value(300);
     servers.insert("olem", Item::Table(server));

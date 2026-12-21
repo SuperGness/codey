@@ -382,7 +382,7 @@ async fn cancellation_kills_owned_descendant_process_group() {
     let fixture = tempfile::tempdir().unwrap();
     let pid_file = fixture.path().join("pid");
     let config = json!({"command":"/bin/sh","args":["-c","sleep 60 & echo $$ $! > \"$1\"; wait","fixture",pid_file]});
-    let task = tokio::spawn(async move { probe_stdio(&config, None).await });
+    let task = tokio::spawn(async move { probe_stdio(&config, None, &[]).await });
     tokio::time::timeout(Duration::from_secs(3), async {
         while std::fs::read_to_string(&pid_file)
             .unwrap_or_default()

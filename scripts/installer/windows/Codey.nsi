@@ -41,10 +41,22 @@ Icon "${PROJECT_ROOT}\backend\icons\Codey.ico"
   ClearErrors
 !macroend
 
+; 旧版 Codey 安装器总会同时安装这两份 Olem 声明，可据此识别其管理的遗留文件。
+; 仅在两份声明都存在时清理，避免碰触用户自行放入安装目录的 olem.exe。
+!macro RemoveBundledOlemIfManaged suffix
+  IfFileExists "$INSTDIR\licenses\Olem\LICENSE" 0 ${suffix}_done
+  IfFileExists "$INSTDIR\licenses\Olem\THIRD_PARTY_NOTICES.md" 0 ${suffix}_done
+  Delete /REBOOTOK "$INSTDIR\olem.exe"
+  Delete "$INSTDIR\licenses\Olem\LICENSE"
+  Delete "$INSTDIR\licenses\Olem\THIRD_PARTY_NOTICES.md"
+  RMDir "$INSTDIR\licenses\Olem"
+${suffix}_done:
+!macroend
+
 Section "Codey" SEC_CODEY
   SectionIn RO
   SetOutPath "$INSTDIR"
-  ; 共享后台进程可能仍在使用旧文件。先在同一卷中暂存两个程序，失败时恢复旧版。
+  ; 共享后台进程可能仍在使用旧文件。先在同一卷中暂存 Codey，失败时恢复旧版。
   ClearErrors
   GetTempFileName $0 "$INSTDIR"
   IfErrors failed
@@ -54,52 +66,34 @@ Section "Codey" SEC_CODEY
   SetOutPath "$0"
   IfErrors cleanup
   SetOverwrite try
-  File "${PROJECT_ROOT}\target\release\olem.exe"
-  IfErrors cleanup
   File "/oname=Codey.exe" "${PROJECT_ROOT}\target\release\codey.exe"
   IfErrors cleanup
   SetOverwrite on
   SetOutPath "$INSTDIR"
-  IfFileExists "$0\olem.exe" 0 cleanup
   IfFileExists "$0\Codey.exe" 0 cleanup
-  IfFileExists "$INSTDIR\olem.exe" 0 install_olem
-  Rename "$INSTDIR\olem.exe" "$0\previous-olem.exe"
-  IfErrors cleanup
-install_olem:
-  Rename "$0\olem.exe" "$INSTDIR\olem.exe"
-  IfErrors restore_olem
   IfFileExists "$INSTDIR\Codey.exe" 0 install_codey
   Rename "$INSTDIR\Codey.exe" "$0\previous-Codey.exe"
-  IfErrors rollback_olem
+  IfErrors cleanup
 install_codey:
   Rename "$0\Codey.exe" "$INSTDIR\Codey.exe"
   IfErrors 0 installed
-  IfFileExists "$0\previous-Codey.exe" 0 rollback_olem
+  IfFileExists "$0\previous-Codey.exe" 0 cleanup
   Rename "$0\previous-Codey.exe" "$INSTDIR\Codey.exe"
-rollback_olem:
-  Delete "$INSTDIR\olem.exe"
-restore_olem:
-  IfFileExists "$0\previous-olem.exe" 0 cleanup
-  Rename "$0\previous-olem.exe" "$INSTDIR\olem.exe"
 cleanup:
   SetOutPath "$INSTDIR"
-  Delete "$0\olem.exe"
   Delete "$0\Codey.exe"
   RMDir "$0"
 failed:
   SetErrorLevel 1
-  Abort "无法更新 Codey 或 Olem，请关闭占用安装文件的程序后重试。"
+  Abort "无法更新 Codey，请关闭占用安装文件的程序后重试。"
 installed:
-  Delete /REBOOTOK "$0\previous-olem.exe"
   Delete /REBOOTOK "$0\previous-Codey.exe"
   RMDir /REBOOTOK "$0"
   !insertmacro RemoveRetiredFileTools
+  !insertmacro RemoveBundledOlemIfManaged upgrade
   File "${PROJECT_ROOT}\README.md"
   File "${PROJECT_ROOT}\LICENSE"
   File "${PROJECT_ROOT}\THIRD_PARTY_NOTICES.md"
-  SetOutPath "$INSTDIR\licenses\Olem"
-  File "${PROJECT_ROOT}\target\release\licenses\Olem\LICENSE"
-  File "${PROJECT_ROOT}\target\release\licenses\Olem\THIRD_PARTY_NOTICES.md"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -143,15 +137,12 @@ Section "Uninstall"
   DeleteRegValue HKLM "${APPCOMPAT_LAYERS_KEY}" "$INSTDIR\Codey.exe"
   ClearErrors
   Delete "$INSTDIR\Codey.exe"
-  Delete /REBOOTOK "$INSTDIR\olem.exe"
   !insertmacro RemoveRetiredFileTools
+  !insertmacro RemoveBundledOlemIfManaged uninstall
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\version.txt"
-  Delete "$INSTDIR\licenses\Olem\LICENSE"
-  Delete "$INSTDIR\licenses\Olem\THIRD_PARTY_NOTICES.md"
-  RMDir "$INSTDIR\licenses\Olem"
   Delete "$INSTDIR\licenses\ComputerUse\LICENSE"
   RMDir "$INSTDIR\licenses\ComputerUse"
   RMDir "$INSTDIR\licenses"

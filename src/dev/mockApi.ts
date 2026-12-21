@@ -1,7 +1,7 @@
 // Development-only preview data and a mock Codey bridge API. Loaded from
 // main.tsx via a dynamic import that only exists in Vite dev builds, so this
 // module never ships in the production overlay.
-import type { ProviderStatus, Config, ModelState, OfficialAccount, Profile } from "../App.types";
+import type { ProviderStatus, Config, ModelState, OfficialAccount, Profile, OlemStatus } from "../App.types";
 import { pluginConfigBusinessValuesEqual, type CodeyPlugin } from "../codeyPlugins";
 import { parsePluginConfigDocument } from "../pluginConfigDocument";
 import { createCodexExtensionsPreview } from "./codexExtensionsMock";
@@ -16,7 +16,6 @@ import { routeModelAlias, routeProviderId } from "../modelRoutes";
 import { fallbackRouteShortName, validateThirdPartyRouteShortName } from "../routeShortNames";
 import { MAX_ROUTE_NAME_CHARACTERS, validateOfficialRouteSettings } from "../officialRouteSettings";
 import { previewOfficialModels, previewUpstreamModels } from "./previewModels";
-import { version as bundledOlemVersion } from "../../scripts/olem-release.json";
 
 function eligiblePreviewOutputDurationMs(item: {
   outputTokens?: number | null;
@@ -206,16 +205,20 @@ if (import.meta.env.DEV) {
           : "macos";
     let previewLaunchId = `preview-${Date.now()}`;
     const previewOlem = new URLSearchParams(window.location.search).get("olem");
-    const previewOlemStatus = {
+    let previewOlemStatus: OlemStatus = {
       userConfigured: previewOlem === "external" || previewOlem === "conflict" || previewOlem === "project",
       externalServerEnabled: previewOlem === "external",
       serverId: previewOlem === "external" ? "my-olem" : previewOlem === "conflict" || previewOlem === "project" ? "olem" : undefined,
       projectName: previewOlem === "project" ? "demo" : undefined,
       detectionFailed: previewOlem === "unknown",
-      available: previewOlem !== "missing",
-      version: previewOlem === "missing" ? undefined : bundledOlemVersion,
+      unsupported: previewOlem === "unsupported",
+      available: !["missing", "install-error", "unsupported"].includes(previewOlem ?? ""),
+      version: ["missing", "install-error", "unsupported"].includes(previewOlem ?? "") ? undefined : previewOlem === "outdated" ? "1.2.2" : "1.2.3",
+      runningVersion: previewOlem === "outdated" ? "1.2.2" : undefined,
+      latestVersion: previewOlem === "outdated" ? "1.2.3" : undefined,
     };
-    let previewOlemActive = false;
+    let previewOlemOperation: { kind: "install" | "check"; version?: string; pollsRemaining: number } | null = null;
+    let previewOlemActive = previewOlem === "outdated";
     let previewInjectionMode = new URLSearchParams(window.location.search).get("injection") === "none"
       ? "" : "cli";
     const configRepairPreview = new URLSearchParams(window.location.search).get("configRepair");
@@ -412,7 +415,7 @@ if (import.meta.env.DEV) {
       slimCodexPet: true,
       gpuLaunchMode: "off" as const,
       codexLaunchProxy: "",
-      olemEnabled: false,
+      olemEnabled: previewOlemActive,
       subagentOptimization: false,
       scopeGuard: false,
       subagentModel: "gpt-5.6-terra",
@@ -933,6 +936,48 @@ if (import.meta.env.DEV) {
       if (command === "open_olem_repository") {
         window.open("https://github.com/SuperGness/olem", "_blank", "noopener,noreferrer");
         return { status: "ok" };
+      }
+      if (command === "get_olem_status") {
+        if (!previewOlemOperation) return { ...previewOlemStatus };
+        const operation = previewOlemOperation;
+        if (operation.pollsRemaining > 0) {
+          operation.pollsRemaining -= 1;
+          return {
+            ...previewOlemStatus,
+            installing: operation.kind === "install",
+            checking: operation.kind === "check",
+            downloadedBytes: operation.kind === "install" ? 280_000 : undefined,
+            totalBytes: operation.kind === "install" ? 560_000 : undefined,
+          };
+        }
+        previewOlemOperation = null;
+        if (operation.kind === "install") {
+          previewOlemStatus = {
+            ...previewOlemStatus,
+            available: true,
+            version: operation.version ?? "1.2.3",
+            latestVersion: undefined,
+            installError: undefined,
+          };
+        } else {
+          previewOlemStatus = {
+            ...previewOlemStatus,
+            latestVersion: previewOlemStatus.version === "1.2.2" ? "1.2.3" : undefined,
+          };
+        }
+        return { ...previewOlemStatus, installing: false, checking: false };
+      }
+      if (command === "check_olem_update") {
+        if (previewOlem === "check-error") throw new Error("预览：Olem 更新检查失败");
+        previewOlemOperation = { kind: "check", pollsRemaining: 1 };
+        return { ...previewOlemStatus, checking: true };
+      }
+      if (command === "install_olem") {
+        if (previewOlem === "install-error") throw new Error("预览：下载失败，请检查网络后重试");
+        if (previewOlemStatus.unsupported) throw new Error("预览：当前系统或架构暂不支持 Olem");
+        const version = typeof args?.version === "string" ? args.version : undefined;
+        previewOlemOperation = { kind: "install", version, pollsRemaining: 1 };
+        return { ...previewOlemStatus, installing: true, downloadedBytes: 0, totalBytes: 560_000 };
       }
       if (command === "query_olem_gain") {
         const mode = new URLSearchParams(window.location.search).get("olemGain");
@@ -1731,6 +1776,7 @@ if (import.meta.env.DEV) {
         previewLaunchId = `preview-${Date.now()}`;
         previewOlemActive = previewConfig.olemEnabled && previewOlemStatus.available &&
           !previewOlemStatus.userConfigured && !previewOlemStatus.detectionFailed;
+        previewOlemStatus.runningVersion = previewOlemActive ? previewOlemStatus.version : undefined;
         return { status: "restarting" };
       }
       if (command === "repair_codex_config") {

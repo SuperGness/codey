@@ -4,6 +4,8 @@ import {
   IconBellOff,
   IconCpu2,
   IconFileSearch,
+  IconRefresh,
+  IconDownload,
   IconHelpCircle,
   IconInfoCircle,
   IconNetwork,
@@ -435,6 +437,9 @@ type FeaturePolicyCardProps = {
   isBusy: boolean;
   configEditingDisabled: boolean;
   onConfigChange: (config: Config) => void;
+  onToggleOlem: (checked: boolean) => void;
+  onCheckOlemUpdate: () => void;
+  onUpdateOlem: () => void;
   onAddChannel?: (channel: NotificationChannel) => Promise<boolean>;
   onChannelChange?: (
     channelId: string,
@@ -475,6 +480,9 @@ function FeaturePolicyCardComponent({
   isBusy,
   configEditingDisabled,
   onConfigChange,
+  onToggleOlem,
+  onCheckOlemUpdate,
+  onUpdateOlem,
   onAddChannel,
   onChannelChange,
   onRequestRemoveChannel,
@@ -492,13 +500,14 @@ function FeaturePolicyCardComponent({
   const { blockedReason: olemBlockedReason, description: olemDescription } =
     olemSettingDetails(olemStatus, config.olemEnabled, olemActive);
   const olemBlocked = Boolean(olemBlockedReason);
+  const olemBusy = Boolean(olemStatus.installing || olemStatus.checking);
+  const pendingVersion = olemActive && olemStatus.available && olemStatus.runningVersion &&
+    olemStatus.runningVersion !== olemStatus.version;
   const olemSwitch = (
     <Switch
       checked={config.olemEnabled}
-      disabled={configEditingDisabled || (olemBlocked && !config.olemEnabled)}
-      onCheckedChange={(checked) =>
-        onConfigChange({ ...config, olemEnabled: checked })
-      }
+      disabled={configEditingDisabled || olemBusy || (olemBlocked && !config.olemEnabled)}
+      onCheckedChange={onToggleOlem}
       aria-label="启用 Olem 文件工具"
     />
   );
@@ -690,9 +699,20 @@ function FeaturePolicyCardComponent({
                 <div className="feature-card-title">
                   <strong>Olem 文件工具</strong>
                   {olemStatus.version ? (
-                    <Badge variant="secondary" className="font-mono">内置 v{olemStatus.version}</Badge>
-                  ) : null}
+                    <Badge variant="secondary" className="font-mono">v{olemStatus.version}</Badge>
+                  ) : !olemBlocked && <Badge variant="secondary">未安装</Badge>}
                   <OlemActions popupContainer={popupContainer} />
+                  {!olemBlocked && olemStatus.available && !olemStatus.installing && (
+                    <Button size="xs" variant="ghost" disabled={isBusy} isPending={olemStatus.checking} onClick={onCheckOlemUpdate}>
+                      <IconRefresh aria-hidden="true" className={olemStatus.checking ? "animate-spin" : undefined} />
+                      {olemStatus.checking ? "正在检查…" : "检查更新"}
+                    </Button>
+                  )}
+                  {!olemBlocked && !olemBusy && olemStatus.available && olemStatus.latestVersion && (
+                    <Button size="xs" variant="secondary" disabled={isBusy} onClick={onUpdateOlem}>
+                      <IconDownload aria-hidden="true" />更新至 v{olemStatus.latestVersion}
+                    </Button>
+                  )}
                 </div>
                 {olemBlocked ? (
                   <Tooltip
@@ -711,8 +731,31 @@ function FeaturePolicyCardComponent({
                   olemSwitch
                 )}
               </div>
-              <div className="feature-card-body">
-                <small>{olemDescription}</small>
+              <div className="feature-card-body olem-management">
+                {olemStatus.installing ? (
+                  <div className="olem-download-progress" role="status">
+                    <span>{olemStatus.totalBytes && olemStatus.downloadedBytes === olemStatus.totalBytes
+                      ? "正在验证 Olem 兼容性…"
+                      : olemStatus.totalBytes
+                        ? `正在下载 Olem · ${Math.floor((olemStatus.downloadedBytes ?? 0) * 100 / olemStatus.totalBytes)}%`
+                        : olemStatus.downloadedBytes ? "正在下载 Olem…" : "正在查找最新兼容版本…"}</span>
+                    <progress max={olemStatus.totalBytes} value={olemStatus.totalBytes ? olemStatus.downloadedBytes : undefined} aria-label="Olem 下载进度" />
+                  </div>
+                ) : (
+                  <small>{pendingVersion && config.olemEnabled && !olemBlocked
+                    ? `当前运行 v${olemStatus.runningVersion}，重启 Codex 后使用 v${olemStatus.version}`
+                    : olemDescription}</small>
+                )}
+                {!olemBlocked && !olemBusy && (olemStatus.installError || (!olemStatus.available && config.olemEnabled)) && (
+                  <div className="olem-install-error">
+                    {olemStatus.installError && <span role="alert">{olemStatus.installError}</span>}
+                    {!olemStatus.available && (
+                      <Button size="xs" variant="secondary" disabled={isBusy} onClick={() => onToggleOlem(true)}>
+                        {config.olemEnabled ? "重新安装" : "重试并启用"}
+                      </Button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -795,6 +838,9 @@ export const FeaturePolicyCard = memo(FeaturePolicyCardComponent, (prev, next) =
     prev.config === next.config &&
     prev.olemStatus === next.olemStatus &&
     prev.olemActive === next.olemActive &&
+    prev.onToggleOlem === next.onToggleOlem &&
+    prev.onCheckOlemUpdate === next.onCheckOlemUpdate &&
+    prev.onUpdateOlem === next.onUpdateOlem &&
     prev.isWindowsClient === next.isWindowsClient &&
     prev.popupContainer === next.popupContainer &&
     prev.isBusy === next.isBusy &&

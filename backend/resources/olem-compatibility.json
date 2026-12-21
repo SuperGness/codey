@@ -1,0 +1,5 @@
+{
+  "minimum": "0.1.14",
+  "before": "0.2.0",
+  "requiredTools": ["olem_explore", "olem_apply", "olem_impact", "olem_verify", "olem_code_mode"]
+}

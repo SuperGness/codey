@@ -139,7 +139,7 @@ export type Config = {
   slimCodexPet: boolean;
   gpuLaunchMode: "off" | "disableGpu" | "disableGpuRasterization";
   codexLaunchProxy: string;
-  /** 下次启动时加载 Codey 内置 Olem 文件工具。 */
+  /** 下次启动时加载 Codey 管理的 Olem 文件工具。 */
   olemEnabled: boolean;
   subagentOptimization: boolean;
   scopeGuard: boolean;
@@ -184,8 +184,19 @@ export type OlemStatus = {
   detectionFailed: boolean;
   serverId?: string;
   projectName?: string;
+  /** 已安装且可供下次启动使用的本地版本。 */
   available: boolean;
   version?: string;
+  unsupported?: boolean;
+  /** 当前运行的 Codex 实例实际加载的版本。 */
+  runningVersion?: string;
+  /** 有可更新版本时返回。 */
+  latestVersion?: string;
+  installing?: boolean;
+  checking?: boolean;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  installError?: string;
 };
 
 export type Maintenance = {
@@ -274,7 +285,7 @@ export type RuntimeStatus = {
   codexAppPath?: string;
   maintenance?: Maintenance;
   injectionScripts?: InjectionScriptStatus[];
-  /** 本次启动是否已注册 Codey 内置 Olem 工具。 */
+  /** 本次启动是否已注册 Codey 管理的 Olem 工具。 */
   olemActive?: boolean;
   subagentOptimizationActive?: boolean;
   notificationChannelsActive?: boolean;

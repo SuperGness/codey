@@ -90,6 +90,37 @@ function previewApi(context, search = "", log = () => {}) {
   return previewWindow.__codeyInvokeApi;
 }
 
+test("Olem mock supports first install, update checks and failures without release pins", async context => {
+  assert.doesNotMatch(source, /scripts\/olem-release\.json/);
+  const invoke = previewApi(context, "?olem=missing");
+  const before = await invoke("get_olem_status", {});
+  assert.equal(before.available, false);
+  const started = await invoke("install_olem", {});
+  assert.equal(started.installing, true);
+  let status = await invoke("get_olem_status", {});
+  assert.equal(status.installing, true);
+  status = await invoke("get_olem_status", {});
+  assert.equal(status.available, true);
+  assert.equal(status.version, "1.2.3");
+  assert.equal(status.installing, false);
+});
+
+test("Olem mock reports an update and allows explicit version installation", async context => {
+  const invoke = previewApi(context, "?olem=outdated");
+  const check = await invoke("check_olem_update", {});
+  assert.equal(check.checking, true);
+  let status = await invoke("get_olem_status", {});
+  assert.equal(status.checking, true);
+  status = await invoke("get_olem_status", {});
+  assert.equal(status.latestVersion, "1.2.3");
+  const started = await invoke("install_olem", { version: status.latestVersion });
+  assert.equal(started.installing, true);
+  await invoke("get_olem_status", {});
+  status = await invoke("get_olem_status", {});
+  assert.equal(status.version, "1.2.3");
+  assert.equal(status.latestVersion, undefined);
+});
+
 test("Olem preview reports local gains and supports empty, partial and failed reads", async context => {
   const { countOlemCalls, estimateOlemGain } = await loadTypeScriptModule(new URL("../src/olemGain.ts", import.meta.url));
   const invoke = previewApi(context);

@@ -30,6 +30,7 @@ mod model_list;
 mod native_update_ui;
 mod notifications;
 mod official_accounts;
+mod olem_manager;
 mod pending_approval;
 mod pet_slim_patch;
 mod plugin_log_terminal;

@@ -185,23 +185,7 @@ mock_ps() {
 `;
   const script = mocks + updateSource.replaceAll("/usr/bin/open", "mock_open").replaceAll("/bin/ps", "mock_ps");
   const requests = path.join(root, "requests");
-  const tool = "Contents/MacOS/olem";
-  const notices = "Contents/Resources/licenses/Olem";
-  for (const scenario of ["unconfirmed", "missing-tool", "not-executable", "missing-notice", "empty-notice", "retry"]) {
-    if (scenario !== "unconfirmed") {
-      fs.writeFileSync(path.join(payload, "Contents/Info.plist"),
-        '<plist version="1.0"><dict><key>CodeyOlemVersion</key><string>1.2.3</string></dict></plist>');
-      fs.mkdirSync(path.join(payload, notices), { recursive: true });
-      fs.writeFileSync(path.join(payload, notices, "LICENSE"), "license");
-      fs.rmSync(path.join(payload, tool), { force: true });
-      if (scenario !== "missing-tool") {
-        fs.writeFileSync(path.join(payload, tool), "tool", { mode: scenario === "not-executable" ? 0o644 : 0o755 });
-      }
-      fs.rmSync(path.join(payload, notices, "THIRD_PARTY_NOTICES.md"), { force: true });
-      if (scenario !== "missing-notice") {
-        fs.writeFileSync(path.join(payload, notices, "THIRD_PARTY_NOTICES.md"), scenario === "empty-notice" ? "" : "notices");
-      }
-    }
+  for (const scenario of ["unconfirmed", "retry"]) {
     const archive = path.join(root, "update.zip");
     execFileSync("/usr/bin/ditto", ["-c", "-k", "--keepParent", payload, archive]);
     const bytes = fs.readFileSync(archive);
@@ -217,40 +201,30 @@ mock_ps() {
       assert.match(result.stderr, /未检测到新版 Codey 桌面进程/);
       assert.ok(count > 1);
       assert.equal(fs.readFileSync(path.join(app, executable), "utf8"), "old");
-    } else if (scenario !== "retry") {
-      assert.equal(result.status, 1, result.stderr);
-      assert.match(result.stderr, /检查内置 Olem/, scenario);
-      assert.equal(count, 0);
-      assert.equal(fs.readFileSync(path.join(app, executable), "utf8"), "old");
     } else {
       assert.equal(result.status, 0, result.stderr);
       assert.equal(count, 2);
       assert.equal(fs.readFileSync(path.join(app, executable), "utf8"), "new");
-      assert.equal(fs.readFileSync(path.join(app, tool), "utf8"), "tool");
     }
     assert.deepEqual(fs.readdirSync(root).filter(name => name.startsWith(".codey-update")), []);
   }
 });
 
-test("desktop packages ship the pinned Olem executable and its matching notices", () => {
-  for (const expected of ["README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/Olem/LICENSE", "licenses/Olem/THIRD_PARTY_NOTICES.md"]) {
+test("desktop release packages exclude Olem and preserve Codey installer cleanup", () => {
+  for (const expected of ["README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]) {
     assert.ok(macBuildScript.includes(expected));
-    assert.ok(workflow.includes(`Contents/Resources/${expected}`));
-    assert.ok(windowsInstallerScript.includes(expected.replaceAll("/", "\\")));
   }
-  assert.doesNotMatch(workflow, /vars\.CODEY_OLEM_/);
-  assert.equal(workflow.match(/require\('\.\/scripts\/olem-release\.json'\)\.version/g)?.length, 2);
-  assert.ok(workflow.includes("./target/release/olem.exe --version"));
-  assert.match(workflow, /test -x "\$APP\/Contents\/MacOS\/olem"/);
-  assert.match(macBuildScript, /chmodSync\(bundledOlemBinary, 0o755\)/);
-  assert.ok(macBuildScript.includes("<key>CodeyOlemVersion</key>"));
-  assert.ok(workflow.includes("Print :CodeyOlemVersion"));
-  assert.ok(macBuildScript.indexOf("await prepareOlem(") < macBuildScript.indexOf('if (process.platform !== "darwin")'));
-  assert.match(windowsInstallerScript, /File "\$\{PROJECT_ROOT\}\\target\\release\\olem\.exe"/);
-  assert.match(windowsInstallerScript, /Rename "\$0\\previous-olem\.exe" "\$INSTDIR\\olem\.exe"/);
-  assert.doesNotMatch(windowsInstallerScript, /taskkill|Stop-Process/i);
+  assert.doesNotMatch(macBuildScript, /prepareOlem|CODEY_OLEM_VERSION|CodeyOlemVersion|licenses\/Olem/);
+  assert.match(workflow, /unzip -Z1 "\$ARCHIVE"[\s\S]*Olem files must not be present in the macOS release archive/);
+  assert.match(workflow, /7z l -slt \$installer[\s\S]*Olem files must not be present in the Windows release installer/);
+  assert.doesNotMatch(workflow, /vars\.CODEY_OLEM_|olem-release\.json|target\/release\/olem/);
+  assert.match(windowsInstallerScript, /File "\/oname=Codey\.exe"/);
+  assert.doesNotMatch(windowsInstallerScript, /File .*olem\.exe|target\\release\\licenses\\Olem/);
   assert.match(windowsInstallerScript, /Delete \/REBOOTOK "\$INSTDIR\\codey-fastctx\.exe"/);
+  assert.match(windowsInstallerScript, /IfFileExists "\$INSTDIR\\licenses\\Olem\\LICENSE"/);
+  assert.match(windowsInstallerScript, /IfFileExists "\$INSTDIR\\licenses\\Olem\\THIRD_PARTY_NOTICES\.md"/);
   assert.match(windowsInstallerScript, /Delete \/REBOOTOK "\$INSTDIR\\olem\.exe"/);
+  assert.doesNotMatch(windowsInstallerScript, /taskkill|Stop-Process/i);
 });
 
 test("Windows release publishes the installer without a portable zip", () => {

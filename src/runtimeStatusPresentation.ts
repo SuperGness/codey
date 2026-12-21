@@ -39,22 +39,24 @@ export function olemSettingDetails(status: OlemStatus, enabled: boolean, active:
   let blockedReason = "";
   const scope = status.projectName ? `项目 ${status.projectName} ` : "Codex ";
   if (status.detectionFailed) {
-    blockedReason = `无法读取 ${scope}配置，内置 Olem 暂不可用`;
+    blockedReason = `无法读取 ${scope}配置，Olem 暂不可用`;
   } else if (status.userConfigured) {
     blockedReason = status.serverId
-      ? `${scope}已配置服务 ${status.serverId}，将跳过内置 Olem`
-      : `${scope}已配置 Olem 会话钩子，将跳过内置 Olem`;
-  } else if (!status.available) {
-    blockedReason = "未找到可运行的内置 Olem 程序";
+      ? `${scope}已配置服务 ${status.serverId}，Codey 不会重复加载 Olem`
+      : `${scope}已配置 Olem 会话钩子，Codey 不会重复加载 Olem`;
+  } else if (status.unsupported) {
+    blockedReason = "当前系统或架构暂不支持 Olem 文件工具";
   }
 
   let description = blockedReason;
   if (active && !enabled) {
-    description = "当前仍在使用内置 Olem，下次启动 Codex 时关闭";
+    description = "当前仍在使用 Olem，下次启动 Codex 时关闭";
   } else if (active) {
     description = blockedReason ? `本次已加载。下次启动时，${blockedReason}` : "本次已加载，可检索和编辑代码、分析影响并运行检查";
   } else if (!blockedReason) {
-    description = enabled ? "下次启动 Codex 时加载内置 Olem" : "可检索和编辑本地代码、分析改动影响并运行项目检查";
+    description = !status.available
+      ? enabled ? "Olem 尚未安装，安装后重启 Codex 生效" : "启用时将下载并安装最新兼容版本，重启 Codex 后生效"
+      : enabled ? "下次启动 Codex 时加载 Olem" : "可检索和编辑本地代码、分析改动影响并运行项目检查";
   }
   return { blockedReason, description };
 }
@@ -117,7 +119,7 @@ export function buildEnabledOptimizationFeatures(
               ? `（${olemStatus.serverId}）`
               : ""
           }`
-        : "Codey 内置 Olem 已随当前运行实例加载",
+        : "Codey 已加载独立安装的 Olem",
       sourceLabel: externalOlem ? "外部配置" : "Codey",
     },
     ...appliedFeatures,

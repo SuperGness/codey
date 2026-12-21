@@ -214,6 +214,58 @@
   row-gap: 3px;
 }
 
+.feature-card-body.olem-management {
+  padding-right: 0;
+}
+
+.olem-management {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+
+.olem-management > small {
+  display: block;
+}
+
+.olem-download-progress,
+.olem-install-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  color: var(--codey-muted);
+  font-size: 12px;
+}
+
+.olem-download-progress progress {
+  width: min(100%, 220px);
+  height: 5px;
+  accent-color: var(--codey-blue);
+}
+
+.olem-install-error {
+  color: var(--codey-red);
+}
+
+.olem-install-error > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.olem-management button {
+  flex: 0 0 auto;
+}
+
+@container settings-content (max-width: 430px) {
+  .olem-install-error {
+    align-items: flex-start;
+  }
+}
+
 @media (max-width: 600px) {
   .olem-header > :last-child {
     align-self: flex-start;

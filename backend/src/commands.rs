@@ -113,6 +113,7 @@ const MAX_VISIBLE_SESSION_TIMESTAMPS: usize = 200;
 pub struct AppState {
     pub store: ConfigStore,
     pub config: RwLock<CodeyConfig>,
+    pub(crate) olem: crate::olem_manager::Manager,
     config_write_lock: Mutex<()>,
     provider_model_sync_lock: Mutex<()>,
     config_apply: BlockingMutex<config_apply::ApplyQueue>,
@@ -156,7 +157,7 @@ pub struct AppState {
     restart_in_progress: AtomicBool,
     shutting_down: AtomicBool,
     restart_task: Mutex<Option<ScheduledRestart>>,
-    runtime_generation: AtomicU64,
+    pub(crate) runtime_generation: AtomicU64,
     runtime_intent: watch::Sender<u64>,
     #[cfg(any(windows, test))]
     codex_crash_recovery: Mutex<runtime::CrashRecoveryBudget>,
@@ -266,6 +267,7 @@ impl AppState {
         Self {
             store,
             config: RwLock::new(config),
+            olem: crate::olem_manager::Manager::default(),
             config_write_lock: Mutex::new(()),
             provider_model_sync_lock: Mutex::new(()),
             config_apply: BlockingMutex::new(config_apply::ApplyQueue::default()),
@@ -1190,8 +1192,20 @@ async fn invoke_command(
     command: &str,
     args: Value,
 ) -> Result<Value, String> {
+    use crate::olem_manager::{self, Action};
+    let component_result = |result: anyhow::Result<OlemStatus>| {
+        result
+            .map(|status| json!(status))
+            .map_err(|error| format!("{error:#}"))
+    };
     match command {
         "load_codey_config" => load_codey_config(state).await,
+        "get_olem_status" => component_result(olem_manager::status(state).await),
+        "check_olem_update" => component_result(olem_manager::start(state, Action::Check).await),
+        "install_olem" => {
+            let version = optional_argument(&args, "version")?;
+            component_result(olem_manager::start(state, Action::Install(version)).await)
+        }
         "query_olem_gain" => tokio::task::spawn_blocking(|| {
             let gain = crate::codex_config::query_olem_gain(codex_home())?;
             serde_json::to_value(gain).map_err(anyhow::Error::from)
@@ -1557,7 +1571,7 @@ pub async fn load_codey_config(state: &Arc<AppState>) -> Result<Value, String> {
     timings.mark("providerStatusMs");
     let model_state = current_model_state_async(&config).await?;
     timings.mark("modelStateMs");
-    let olem_status = current_olem_status();
+    let olem_status = current_olem_status(state);
     let public_config = redacted_config(&config);
     timings.mark("publicConfigMs");
     Ok(json!({
@@ -2022,7 +2036,7 @@ async fn save_codey_config_locked(
         crate::config::validate_codex_launch_proxy(codex_launch_proxy)?;
     }
     config.codex_launch_proxy = codex_launch_proxy.to_string();
-    let olem_status = current_olem_status();
+    let olem_status = current_olem_status(state);
     // 程序暂时不可用或用户后来配置了 Olem 时，保存其他设置不应丢失已有选择。
     config.olem_enabled =
         config_input.olem_enabled && (previous.olem_enabled || olem_status.can_enable());
@@ -2360,8 +2374,10 @@ fn retain_route_scoped_config(config: &mut CodeyConfig) {
         .retain(|provider_id, _| provider_ids.contains(provider_id));
 }
 
-fn current_olem_status() -> OlemStatus {
-    olem_status_or_blocked(olem_status(codex_home()))
+fn current_olem_status(state: &AppState) -> OlemStatus {
+    state
+        .olem
+        .decorate(olem_status_or_blocked(olem_status(codex_home())))
 }
 
 fn olem_status_or_blocked<E>(status: Result<OlemStatus, E>) -> OlemStatus {
@@ -3253,7 +3269,8 @@ async fn runtime_config_requires_restart(state: &Arc<AppState>, current: &CodeyC
         return false;
     };
     let pending_subagent = runtime.subagent_restart_config().await;
-    runtime_requires_restart(&runtime, pending_subagent.as_ref(), current)
+    (current.olem_enabled && state.olem.pending_restart())
+        || runtime_requires_restart(&runtime, pending_subagent.as_ref(), current)
 }
 
 #[cfg(test)]

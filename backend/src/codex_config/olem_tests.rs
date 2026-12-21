@@ -53,7 +53,11 @@ impl Fixture {
     }
 
     fn status(&self) -> Result<OlemStatus> {
-        olem::status_at(&self.home, &self.binary, &self.marker)
+        olem::status_at(
+            &self.home,
+            &self.marker.with_file_name("olem"),
+            &self.marker,
+        )
     }
 
     fn restore(&self) {
@@ -441,6 +445,26 @@ fn malformed_hook_roots_block_registration_without_modifying_user_files() {
 }
 
 #[test]
+fn subagents_without_olem_skip_missing_direct_namespaces() {
+    for config in [
+        "[features]\nhooks = true\n",
+        "[features]\ncode_mode = { enabled = true }\n",
+    ] {
+        let f = Fixture::new();
+        let path = f.home.join("config.toml");
+        fs::write(&path, config).unwrap();
+        let applied = f.apply(false, false, true).unwrap();
+        assert!(
+            !applied.runtime_config_overrides.iter().any(|entry| {
+                entry.starts_with("features.code_mode.direct_only_tool_namespaces=")
+            })
+        );
+        f.restore();
+        assert_eq!(fs::read_to_string(path).unwrap(), config);
+    }
+}
+
+#[test]
 fn direct_namespace_preserves_boolean_code_mode_and_other_services() {
     let f = Fixture::new();
     for (mode, expected) in [
@@ -554,8 +578,10 @@ fn failed_role_commit_rolls_back_the_lease_and_keeps_olem_hooks_and_permissions(
 #[test]
 #[ignore = "需指定 CODEY_TEST_OLEM，使用本机 Codex、Python 3 和 Rust 工具链"]
 fn native_olem_with_codey_runtime() {
+    use std::os::unix::fs::PermissionsExt;
     let source = PathBuf::from(std::env::var_os("CODEY_TEST_OLEM").expect("CODEY_TEST_OLEM"));
-    assert!(source.is_absolute() && olem::available(&source));
+    assert!(source.is_absolute() && source.is_file());
+    assert_ne!(source.metadata().unwrap().permissions().mode() & 0o111, 0);
     let f = Fixture::new();
     fs::create_dir_all(f.binary.parent().unwrap()).unwrap();
     fs::copy(&source, &f.binary).unwrap();

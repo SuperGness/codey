@@ -327,7 +327,7 @@ pub struct CodeyRuntime {
     pub codex_app_path: PathBuf,
     pub maintenance: MaintenanceStatus,
     pub applied_config: CodeyConfig,
-    /// 启动时实际注册了内置 Olem。用户设置可能因外部配置或程序缺失而未生效。
+    /// 本次实际注册了 Codey 管理的 Olem，遇到外部配置或程序缺失时跳过。
     pub(crate) olem_active: bool,
     context_budgets: model_catalog::RuntimeContextBudgets,
     global_context_budget: crate::codex_config::GlobalContextBudget,
