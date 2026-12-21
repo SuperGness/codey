@@ -982,9 +982,10 @@ if (import.meta.env.DEV) {
       if (command === "query_olem_gain") {
         const mode = new URLSearchParams(window.location.search).get("olemGain");
         if (mode === "error") throw new Error("预览：Olem 统计暂时不可用");
-        const empty = mode === "empty" || mode === "calls-only";
+        const empty = mode === "empty" || mode === "calls-only" || mode === "no-projects";
         return {
-          toolCalls: mode === "no-history" ? null : mode === "empty"
+          noTrustedProjects: mode === "no-projects",
+          toolCalls: mode === "no-history" || mode === "no-projects" ? null : mode === "empty" || mode === "savings-only"
             ? { explore: 0, apply: 0, impact: 0, verify: 0, codeMode: 0 }
             : { explore: 386, apply: 72, impact: 29, verify: 48, codeMode: 15 },
           projectCount: empty ? 0 : 6,

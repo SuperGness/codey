@@ -8,7 +8,7 @@ import {
 } from "./components/ui";
 import { formatBytes } from "./formatters";
 import {
-  bytesPerToken, countOlemCalls, estimateOlemGain, olemCallTypes, type OlemGain, usdPerMillionTokens,
+  bytesPerToken, countOlemCalls, emptyOlemGainReason, estimateOlemGain, olemCallTypes, type OlemGain, usdPerMillionTokens,
 } from "./olemGain";
 
 const counts = new Intl.NumberFormat("zh-CN");
@@ -50,27 +50,32 @@ function GainSummary({ gain }: { gain: OlemGain }) {
 
 function ToolCallSummary({ gain }: { gain: OlemGain }) {
   const calls = gain.toolCalls;
+  if (!calls) {
+    return (
+      <div className="olem-calls olem-calls-unavailable">
+        <strong>预计替代原生工具次数暂不可用</strong>
+        <p className="olem-note">{gain.toolCallError || "未找到 Codex 本地调用索引。收益记录只覆盖部分操作，无法据此推算总次数。"}</p>
+      </div>
+    );
+  }
+  const total = countOlemCalls(calls);
   return (
     <details className="olem-calls">
       <summary>
         <span>预计替代原生工具</span>
-        <strong>{calls ? `${counts.format(countOlemCalls(calls))} 次` : "暂不可用"}</strong>
+        <strong>{counts.format(total)} 次</strong>
         <IconChevronDown size={16} aria-hidden="true" />
       </summary>
-      {calls && (
-        <dl className="olem-call-types">
-          {olemCallTypes.map(([key, label]) => (
-            <div key={key}>
-              <dt>{label}</dt>
-              <dd>{counts.format(calls[key])} 次</dd>
-            </div>
-          ))}
-        </dl>
-      )}
+      <dl className="olem-call-types">
+        {olemCallTypes.map(([key, label]) => (
+          <div key={key}>
+            <dt>{label}</dt>
+            <dd>{counts.format(calls[key])} 次</dd>
+          </div>
+        ))}
+      </dl>
       <p className="olem-note">
-        {calls
-          ? "每次已完成的 Olem 调用按替代 1 次估算。只统计 Codex 本地索引中能匹配到已信任项目的调用，按调用 ID 去重。"
-          : gain.toolCallError || "未找到 Codex 本地工具调用索引，暂时无法估算替代次数。"}
+        每次已完成的 Olem 调用按替代 1 次估算。只统计 Codex 本地索引中能匹配到已信任项目的调用，按调用 ID 去重。
       </p>
     </details>
   );
@@ -131,9 +136,13 @@ export function OlemActions({ popupContainer }: { popupContainer: HTMLElement | 
                 {gain.incomplete && <p className="olem-warning">部分记录无法读取，未计入总览。</p>}
               </>
             ) : (
-              <p className="olem-empty">{loading ? "正在读取本地记录…" : "暂无可用于估算 Token 和费用的收益记录。"}</p>
+              <p className="olem-empty">{gain ? emptyOlemGainReason(gain) : "正在读取本地记录…"}</p>
             )}
-            {gain && <ToolCallSummary gain={gain} />}
+            {gain && !gain.noTrustedProjects && <ToolCallSummary gain={gain} />}
+            {gain?.toolCalls && gain.toolCallError && <p className="olem-warning">{gain.toolCallError}</p>}
+            {gain?.toolCalls && !gain.toolCallError && hasSavings && countOlemCalls(gain.toolCalls) === 0 && (
+              <p className="olem-note">本地索引中没有匹配到已完成的调用。清理会话或更换 Codex 数据目录后，项目收益记录仍可能保留。</p>
+            )}
           </div>
           <div className="olem-gain-footer">
             {gain && hasSavings && <span>{counts.format(gain.projectCount)} 个项目 · {counts.format(gain.eventCount)} 条收益记录</span>}

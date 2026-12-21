@@ -358,6 +358,9 @@
   border-radius: 10px;
 }
 
+.olem-calls-unavailable { padding-top: 12px; }
+.olem-calls-unavailable strong { display: block; margin-bottom: 4px; }
+
 .olem-calls summary {
   display: flex;
   align-items: center;

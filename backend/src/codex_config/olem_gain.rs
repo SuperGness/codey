@@ -1,5 +1,8 @@
+mod history;
+
 use super::{olem, read_codex_config_document};
 use crate::fs_util::{is_symlink_or_reparse_point, read_bounded};
+#[cfg(test)]
 use crate::sqlite_util::THREAD_HISTORY_DB;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
@@ -18,6 +21,8 @@ pub(crate) struct OlemGain {
     duplicate_read_saved_bytes: u64,
     log_saved_bytes: u64,
     incomplete: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    no_trusted_projects: bool,
     tool_calls: Option<ToolCalls>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_error: Option<String>,
@@ -35,15 +40,47 @@ struct ToolCalls {
 
 pub(crate) fn query_olem_gain(home: &Path) -> Result<OlemGain> {
     let doc = read_codex_config_document(&home.join("config.toml"))?;
-    let projects: HashMap<_, _> = olem::project_trust(&doc)
-        .map(|(root, trusted)| (workspace_key(root.to_owned()), trusted))
-        .collect();
-    let roots = projects
+    let mut projects = HashMap::new();
+    for (root, trusted) in olem::project_trust(&doc) {
+        // 同一路径的不同写法发生冲突时，保留明确的不信任设置。
+        projects
+            .entry(workspace_key(root.to_owned()))
+            .and_modify(|v| *v &= trusted)
+            .or_insert(trusted);
+    }
+    let mut roots: HashSet<_> = projects
         .iter()
-        .filter_map(|(root, &trusted)| trusted.then_some(root.as_path()));
-    let mut gain = collect(roots, &workspace_cache())?;
-    match read_tool_calls(home, &projects) {
-        Ok(calls) => gain.tool_calls = calls,
+        .filter_map(|(root, &trusted)| trusted.then_some(root.clone()))
+        .collect();
+    if roots.is_empty() {
+        return Ok(OlemGain {
+            no_trusted_projects: true,
+            ..Default::default()
+        });
+    }
+    let history = history::read(home, &doc, &projects);
+    let mut incomplete = false;
+    if let Ok(Some(records)) = &history {
+        // 只补充已完成调用使用过的可信子目录，不遍历整个项目，也不跟随子目录链接。
+        for (cwd, root) in &records.subdirs {
+            match crate::fs_util::ensure_managed_non_symlink_path(root, cwd) {
+                Ok(meta) if meta.is_dir() => {
+                    roots.insert(cwd.clone());
+                }
+                Ok(_) => (),
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(_) => incomplete = true,
+            }
+        }
+    }
+    let mut gain = collect(roots.iter().map(PathBuf::as_path), &workspace_cache())?;
+    gain.incomplete |= incomplete;
+    match history {
+        Ok(Some(records)) => {
+            gain.tool_calls = Some(records.calls);
+            gain.tool_call_error = records.warning;
+        }
+        Ok(None) => (),
         Err(error) => gain.tool_call_error = Some(format!("无法读取 Codex 工具调用记录：{error}")),
     }
     Ok(gain)
@@ -73,20 +110,31 @@ fn collect<'a>(projects: impl Iterator<Item = &'a Path>, cache: &Path) -> Result
         }
     }
     if !non_git.is_empty() {
-        match fs::read_dir(cache) {
-            Ok(entries) => {
-                for entry in entries {
-                    match cached_workspace(entry, &non_git) {
-                        Ok(Some(dir)) => {
-                            common_dirs.insert(dir);
+        // Olem 无法写入主缓存时，会把非 Git 工作区放到系统临时目录。
+        let temporary = std::env::temp_dir().join("olem-workspaces");
+        for base in [cache, temporary.as_path()] {
+            if non_git.is_empty() {
+                break;
+            }
+            // macOS 临时目录常以 /var 开头，先解析缓存根目录，保留对下层链接的限制。
+            match base.canonicalize().and_then(fs::read_dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match cached_workspace(entry, &mut non_git) {
+                            Ok(Some(dir)) => {
+                                common_dirs.insert(dir);
+                            }
+                            Ok(None) => (),
+                            Err(_) => gain.incomplete = true,
                         }
-                        Ok(None) => (),
-                        Err(_) => gain.incomplete = true,
+                        if non_git.is_empty() {
+                            break;
+                        }
                     }
                 }
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(_) => gain.incomplete = true,
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => (),
-            Err(_) => gain.incomplete = true,
         }
     }
     // 同一仓库的所有工作树共用一份统计库，子目录和链接工作树只计一次。
@@ -169,8 +217,16 @@ fn workspace_cache() -> PathBuf {
 
 fn workspace_key(root: PathBuf) -> PathBuf {
     #[cfg(windows)]
-    if let Some(path) = root.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
-        return PathBuf::from(path);
+    if let Some(path) = root.to_str() {
+        return PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path).to_lowercase());
+    }
+    #[cfg(target_os = "macos")]
+    for prefix in ["/tmp", "/var"] {
+        if let Ok(rel) = root.strip_prefix(prefix) {
+            return Path::new("/private")
+                .join(prefix.trim_start_matches('/'))
+                .join(rel);
+        }
     }
     root
 }
@@ -178,7 +234,7 @@ fn workspace_key(root: PathBuf) -> PathBuf {
 // 非 Git 项目在用户缓存中登记。只匹配可信项目，不使用清单中的路径打开统计库。
 fn cached_workspace(
     entry: std::io::Result<fs::DirEntry>,
-    roots: &HashSet<PathBuf>,
+    roots: &mut HashSet<PathBuf>,
 ) -> Result<Option<PathBuf>> {
     #[derive(Deserialize)]
     struct Workspace {
@@ -196,55 +252,12 @@ fn cached_workspace(
         return Ok(None);
     }
     let workspace: Workspace = serde_json::from_slice(&read_bounded(&meta, 64 * 1024)?)?;
-    Ok(roots
-        .contains(&workspace_key(workspace.worktree_root))
-        .then(|| entry.path()))
-}
-
-// Olem 只为部分操作写入收益记录。替代次数单独按 Codex 已完成的工具调用估算，
-// 只提取调用 ID、工具名和工作目录，分支会话中重复出现的同一调用只计一次。
-fn read_tool_calls(home: &Path, projects: &HashMap<PathBuf, bool>) -> Result<Option<ToolCalls>> {
-    if !home.join(THREAD_HISTORY_DB).try_exists()? {
+    let key = workspace_key(workspace.worktree_root);
+    if !roots.contains(&key) || !entry.path().join("olem/olem.db").try_exists()? {
         return Ok(None);
     }
-    // SQLite 的 NOFOLLOW 也拒绝父路径里的链接，如 macOS 的 /var。只解析 Codex 目录。
-    let db = home.canonicalize()?.join(THREAD_HISTORY_DB);
-    let connection = open_stats_db(&db, "thread_items")?;
-    let mut statement = connection.prepare(
-        "SELECT item_id, json_extract(item_json, '$.tool'), json_extract(item_json, '$.arguments.cwd')
-           FROM thread_items
-          WHERE item_type = 'mcpToolCall'
-            AND json_extract(item_json, '$.server') = 'olem'
-            AND json_extract(item_json, '$.status') = 'completed'
-            AND json_type(item_json, '$.arguments.cwd') = 'text'",
-    )?;
-    let mut rows = statement.query([])?;
-    let mut calls = ToolCalls::default();
-    let mut seen = HashSet::new();
-    while let Some(row) = rows.next()? {
-        let count = match row.get_ref(1)?.as_str()? {
-            "olem_explore" => &mut calls.explore,
-            "olem_apply" => &mut calls.apply,
-            "olem_impact" => &mut calls.impact,
-            "olem_verify" => &mut calls.verify,
-            "olem_code_mode" => &mut calls.code_mode,
-            _ => continue,
-        };
-        let cwd = workspace_key(PathBuf::from(row.get_ref(2)?.as_str()?));
-        // 仅按路径匹配配置，避免访问历史调用参数指定的文件或网络目录。
-        if cwd
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-            || cwd.ancestors().find_map(|p| projects.get(p)) != Some(&true)
-        {
-            continue;
-        }
-        let id = row.get_ref(0)?.as_str()?;
-        if !id.is_empty() && seen.insert(id.to_owned()) {
-            *count += 1;
-        }
-    }
-    Ok(Some(calls))
+    roots.remove(&key);
+    Ok(Some(entry.path()))
 }
 
 // 只读取 Olem 的本地计数，不启动 CLI，也不扫描宿主的会话日志。
@@ -358,13 +371,13 @@ mod tests {
         )?;
         let db = Connection::open(home.join(THREAD_HISTORY_DB))?;
         db.execute_batch(
-            "CREATE TABLE thread_items(item_type TEXT, item_id TEXT, item_json TEXT);
-            INSERT INTO thread_items VALUES ('userMessage', 'skip', 'unrelated message');",
+            "CREATE TABLE thread_items(thread_id TEXT, item_type TEXT, item_id TEXT, item_json TEXT);
+            INSERT INTO thread_items VALUES ('t', 'userMessage', 'skip', 'unrelated message');",
         )?;
         let add = |id: &str, server: &str, tool: &str, status: &str, cwd: &Path| {
             let item = serde_json::json!({"server": server, "tool": tool, "status": status, "arguments": {"cwd": cwd}});
             db.execute(
-                "INSERT INTO thread_items VALUES ('mcpToolCall', ?1, ?2)",
+                "INSERT INTO thread_items VALUES ('t', 'mcpToolCall', ?1, ?2)",
                 [id, &item.to_string()],
             )
         };
@@ -401,6 +414,141 @@ mod tests {
                 "explore": 2, "apply": 1, "impact": 1, "verify": 1, "codeMode": 1,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_thread_cwd_and_nested_repositories_in_configured_sqlite_home() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let base = home.join("work");
+        let repo = base.join("nested");
+        let blocked = repo.join("private");
+        fixture(&base.join(".git"))?;
+        fixture(&repo.join(".git"))?;
+        fixture(&blocked.join(".git"))?;
+        fs::create_dir_all(repo.join("src"))?;
+        fs::create_dir(base.join(".codex"))?;
+        fs::write(
+            base.join(".codex/config.toml"),
+            "[mcp_servers.workspace_search]\ncommand='olem'\nargs=['mcp']\n",
+        )?;
+        let indexes = home.join("custom index");
+        fs::create_dir(&indexes)?;
+        fs::write(
+            home.join("config.toml"),
+            format!(
+                "sqlite_home='{}'\n[projects.'{}']\ntrust_level='trusted'\n[projects.'{}']\ntrust_level='untrusted'\n[mcp_servers.local_search]\ncommand='olem'\nargs=['mcp']\n",
+                indexes.display(),
+                base.display(),
+                blocked.display()
+            ),
+        )?;
+        fs::write(home.join(THREAD_HISTORY_DB), b"wrong index")?;
+        let db = Connection::open(indexes.join(THREAD_HISTORY_DB))?;
+        db.execute_batch("CREATE TABLE thread_items(thread_id TEXT, item_type TEXT, item_id TEXT, item_json TEXT);
+            INSERT INTO thread_items VALUES ('t','mcpToolCall','bad','{');")?;
+        let state = Connection::open(indexes.join("state_5.sqlite"))?;
+        state.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT);")?;
+        state.execute(
+            "INSERT INTO threads VALUES ('t', ?1)",
+            [base.to_string_lossy().as_ref()],
+        )?;
+        for (id, server, args) in [
+            ("implicit", "local_search", serde_json::json!({})),
+            (
+                "project",
+                "workspace_search",
+                serde_json::json!({"cwd":base}),
+            ),
+            ("relative", "olem", serde_json::json!({"cwd":"nested"})),
+            ("relative", "olem", serde_json::json!({"cwd":"nested"})),
+            (
+                "text",
+                "Olem",
+                serde_json::json!(serde_json::json!({"cwd":repo.join("src")}).to_string()),
+            ),
+            ("denied", "olem", serde_json::json!({"cwd":blocked})),
+            ("outside", "olem", serde_json::json!({"cwd":home})),
+            (
+                "parent",
+                "olem",
+                serde_json::json!({"cwd":"nested/../nested"}),
+            ),
+            ("other", "other", serde_json::json!({})),
+        ] {
+            let item = serde_json::json!({"server":server,"tool":"olem_explore","status":"completed","arguments":args});
+            db.execute(
+                "INSERT INTO thread_items VALUES ('t','mcpToolCall',?1,?2)",
+                [id, &item.to_string()],
+            )?;
+        }
+        let gain = query_olem_gain(home)?;
+        assert_eq!(gain.tool_call_error, None);
+        assert_eq!(gain.tool_calls.unwrap().explore, 4);
+        assert_eq!(
+            (
+                gain.project_count,
+                gain.event_count,
+                gain.duplicate_read_saved_bytes,
+                gain.log_saved_bytes
+            ),
+            (2, 6, 22, 194)
+        );
+        assert!(!gain.incomplete);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_thread_metadata_preserves_other_calls_and_reports_incomplete_counts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        assert!(query_olem_gain(home)?.no_trusted_projects);
+        let repo = home.join("project");
+        fs::write(
+            home.join("config.toml"),
+            format!("[projects.'{}']\ntrust_level='trusted'\n", repo.display()),
+        )?;
+        let indexes = home.join("sqlite");
+        fs::create_dir(&indexes)?;
+        let db = Connection::open(indexes.join(THREAD_HISTORY_DB))?;
+        db.execute_batch("CREATE TABLE thread_items(thread_id TEXT, item_type TEXT, item_id TEXT, item_json TEXT);")?;
+        for (id, args) in [
+            ("valid", serde_json::json!({"cwd":repo})),
+            ("missing", serde_json::json!({})),
+        ] {
+            let item = serde_json::json!({"server":"olem","tool":"olem_verify","status":"completed","arguments":args});
+            db.execute(
+                "INSERT INTO thread_items VALUES ('t','mcpToolCall',?1,?2)",
+                [id, &item.to_string()],
+            )?;
+        }
+        let gain = query_olem_gain(home)?;
+        assert_eq!(gain.tool_calls.unwrap().verify, 1);
+        assert!(gain.tool_call_error.unwrap().contains("会话目录"));
+        assert!(!indexes.join("state_5.sqlite").exists());
+        db.execute("DELETE FROM thread_items WHERE item_id='valid'", [])?;
+        let unresolved = query_olem_gain(home)?;
+        assert!(unresolved.tool_calls.is_none());
+        assert!(unresolved.tool_call_error.unwrap().contains("会话目录"));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_project_keys_match_verbatim_and_case_variants() {
+        assert_eq!(
+            workspace_key(PathBuf::from(r"\\?\C:\Users\Kim\Demo")),
+            workspace_key(PathBuf::from("c:/users/kim/demo"))
+        );
+    }
+
+    #[test]
+    #[ignore = "指定 CODEY_TEST_GAIN_HOME，只读核对本地收益汇总"]
+    fn local_olem_gain() -> Result<()> {
+        let root = PathBuf::from(std::env::var_os("CODEY_TEST_GAIN_HOME").context("缺少测试目录")?);
+        let gain = query_olem_gain(&root)?;
+        println!("{}", serde_json::to_string(&gain)?);
         Ok(())
     }
 

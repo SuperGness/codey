@@ -18,9 +18,18 @@ export type OlemGain = {
   duplicateReadSavedBytes: number;
   logSavedBytes: number;
   incomplete: boolean;
+  noTrustedProjects?: boolean;
   toolCalls: OlemToolCalls | null;
   toolCallError?: string;
 };
+
+export function emptyOlemGainReason(gain: OlemGain) {
+  if (gain.noTrustedProjects) return "未找到已信任的本地项目。请先在 Codex 中打开并信任要统计的项目。";
+  if (gain.toolCalls && countOlemCalls(gain.toolCalls) > 0) {
+    return "已有 Olem 调用，尚未找到节省记录。普通检索和编辑不一定减少文本，不能按调用次数推算费用。";
+  }
+  return "尚未找到 Olem 收益记录。避免重复读取或折叠日志后，才能估算节省的 Token 和费用。";
+}
 
 // 与 Olem gain 的本地估算一致，两类节省的字节数分别向上取整。
 export const bytesPerToken = 4;

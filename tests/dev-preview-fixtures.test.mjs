@@ -122,7 +122,7 @@ test("Olem mock reports an update and allows explicit version installation", asy
 });
 
 test("Olem preview reports local gains and supports empty, partial and failed reads", async context => {
-  const { countOlemCalls, estimateOlemGain } = await loadTypeScriptModule(new URL("../src/olemGain.ts", import.meta.url));
+  const { countOlemCalls, emptyOlemGainReason, estimateOlemGain } = await loadTypeScriptModule(new URL("../src/olemGain.ts", import.meta.url));
   const invoke = previewApi(context);
   const gain = await invoke("query_olem_gain", {});
   assert.deepEqual(estimateOlemGain(gain), { reads: 374909, logs: 871696, total: 1246605, cost: "$3.7398" });
@@ -139,6 +139,11 @@ test("Olem preview reports local gains and supports empty, partial and failed re
   const callsOnly = await query("calls-only");
   assert.equal(callsOnly.eventCount, 0);
   assert.equal(countOlemCalls(callsOnly.toolCalls), 550);
+  assert.match(emptyOlemGainReason(callsOnly), /已有 Olem 调用/);
+  assert.match(emptyOlemGainReason(await query("no-projects")), /未找到已信任/);
+  const savingsOnly = await query("savings-only");
+  assert.equal(countOlemCalls(savingsOnly.toolCalls), 0);
+  assert.equal(estimateOlemGain(savingsOnly).total, 1246605);
   const noHistory = await query("no-history");
   assert.equal(noHistory.toolCalls, null);
   assert.equal(estimateOlemGain(noHistory).total, 1246605);
