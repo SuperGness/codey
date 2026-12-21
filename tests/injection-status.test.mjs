@@ -90,7 +90,9 @@ test("runtime feature presentation exposes only confirmed user-facing behavior",
     {
       userConfigured: true,
       detectionFailed: false,
-      serverId: "fastctx-local",
+      serverId: "olem-local",
+      externalServerEnabled: true,
+      available: true,
     },
   );
 
@@ -98,8 +100,8 @@ test("runtime feature presentation exposes only confirmed user-facing behavior",
     features.map(({ id, icon, sourceLabel }) => ({ id, icon, sourceLabel })),
     [
       {
-        id: "fastctx-context-tools",
-        icon: "fastctx",
+        id: "olem-file-tools",
+        icon: "olem",
         sourceLabel: "外部配置",
       },
       { id: "builtin-ready", icon: "code", sourceLabel: "内置" },
@@ -116,7 +118,7 @@ test("runtime feature presentation exposes only confirmed user-facing behavior",
       },
     ],
   );
-  assert.equal(features[0].detail, "Codex 已配置 FastCtx（fastctx-local）");
+  assert.equal(features[0].detail, "Codex 已配置 Olem（olem-local）");
   assert.equal(features.some((feature) => feature.id === "internal-ready"), false);
   assert.equal(features.some((feature) => feature.id === "not-confirmed"), false);
 });

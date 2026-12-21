@@ -18,7 +18,7 @@ import {
 } from "@tabler/icons-react";
 
 import type {
-  FastContextToolsStatus,
+  OlemStatus,
   PluginMarketplaceStatus,
   RuntimeStatus,
 } from "./App.types";
@@ -46,7 +46,7 @@ const OPTIMIZATION_FEATURE_ICONS: Record<
   typeof Activity
 > = {
   code: Code,
-  fastctx: Zap,
+  olem: Zap,
   notifications: PlugZap,
   subagent: Cpu,
 };
@@ -60,7 +60,7 @@ type OperationsRuntimeStatus = Pick<
   | "restartInProgress"
   | "maintenance"
   | "injectionScripts"
-  | "fastContextToolsActive"
+  | "olemActive"
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
@@ -68,7 +68,7 @@ type OperationsRuntimeStatus = Pick<
 
 type OperationsPanelProps = {
   active?: boolean;
-  fastContextToolsStatus: FastContextToolsStatus;
+  olemStatus: OlemStatus;
   status: OperationsRuntimeStatus;
   busy: string | null;
   isBusy: boolean;
@@ -78,7 +78,7 @@ type OperationsPanelProps = {
 };
 
 function OperationsPanelComponent({
-  fastContextToolsStatus,
+  olemStatus,
   status,
   busy,
   isBusy,
@@ -146,16 +146,19 @@ function OperationsPanelComponent({
     () =>
       buildEnabledOptimizationFeatures(
         { ...status, injectionScripts },
-        fastContextToolsStatus,
+        olemStatus,
       ).map((feature) => ({
         ...feature,
         icon: OPTIMIZATION_FEATURE_ICONS[feature.icon],
       })),
     [
-      fastContextToolsStatus.serverId,
-      fastContextToolsStatus.userConfigured,
+      olemStatus.serverId,
+      olemStatus.userConfigured,
+      olemStatus.externalServerEnabled,
+      olemStatus.detectionFailed,
+      olemStatus.available,
       status.activeNotificationChannelCount,
-      status.fastContextToolsActive,
+      status.olemActive,
       status.notificationChannelsActive,
       status.running,
       status.subagentOptimizationActive,
@@ -588,7 +591,7 @@ export const OperationsPanel = memo(OperationsPanelComponent, (prev, next) => {
   if (prev.active === false && next.active === false) return true;
   if (prev.active !== next.active) return false;
   return (
-    prev.fastContextToolsStatus === next.fastContextToolsStatus &&
+    prev.olemStatus === next.olemStatus &&
     prev.status === next.status &&
     prev.busy === next.busy &&
     prev.isBusy === next.isBusy &&

@@ -1,12 +1,12 @@
 import type {
-  FastContextToolsStatus,
+  OlemStatus,
   InjectionScriptStatus,
   RuntimeStatus,
 } from "./App.types";
 
 type OptimizationFeatureIcon =
   | "code"
-  | "fastctx"
+  | "olem"
   | "notifications"
   | "subagent";
 
@@ -22,7 +22,7 @@ type OptimizationRuntimeStatus = Pick<
   RuntimeStatus,
   | "running"
   | "injectionScripts"
-  | "fastContextToolsActive"
+  | "olemActive"
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
@@ -35,9 +35,33 @@ type InjectionStatusSummary = {
   unverifiedInjectionScriptCount: number;
 };
 
+export function olemSettingDetails(status: OlemStatus, enabled: boolean, active: boolean) {
+  let blockedReason = "";
+  const scope = status.projectName ? `项目 ${status.projectName} ` : "Codex ";
+  if (status.detectionFailed) {
+    blockedReason = `无法读取 ${scope}配置，内置 Olem 暂不可用`;
+  } else if (status.userConfigured) {
+    blockedReason = status.serverId
+      ? `${scope}已配置服务 ${status.serverId}，将跳过内置 Olem`
+      : `${scope}已配置 Olem 会话钩子，将跳过内置 Olem`;
+  } else if (!status.available) {
+    blockedReason = "未找到可运行的内置 Olem 程序";
+  }
+
+  let description = blockedReason;
+  if (active && !enabled) {
+    description = "当前仍在使用内置 Olem，下次启动 Codex 时关闭";
+  } else if (active) {
+    description = blockedReason ? `本次已加载。下次启动时，${blockedReason}` : "本次已加载，可检索和编辑代码、分析影响并运行检查";
+  } else if (!blockedReason) {
+    description = enabled ? "下次启动 Codex 时加载内置 Olem" : "可检索和编辑本地代码、分析改动影响并运行项目检查";
+  }
+  return { blockedReason, description };
+}
+
 export function buildEnabledOptimizationFeatures(
   status: OptimizationRuntimeStatus,
-  fastContextToolsStatus: FastContextToolsStatus,
+  olemStatus: OlemStatus,
 ): EnabledOptimizationFeature[] {
   const injectedFeatures = (status.injectionScripts ?? [])
     .filter(
@@ -78,25 +102,23 @@ export function buildEnabledOptimizationFeatures(
     });
   }
 
-  const fastContextToolsActive =
-    status.fastContextToolsActive === true ||
-    (status.running && fastContextToolsStatus.userConfigured);
-  if (!fastContextToolsActive) return appliedFeatures;
+  const externalOlem = !status.olemActive && !olemStatus.projectName && olemStatus.userConfigured &&
+    olemStatus.externalServerEnabled && !olemStatus.detectionFailed;
+  if (!status.running || (!status.olemActive && !externalOlem)) return appliedFeatures;
 
-  const externalFastContextTools = fastContextToolsStatus.userConfigured;
   return [
     {
-      id: "fastctx-context-tools",
-      icon: "fastctx",
-      name: "FastCtx 上下文加速",
-      detail: externalFastContextTools
-        ? `Codex 已配置 FastCtx${
-            fastContextToolsStatus.serverId
-              ? `（${fastContextToolsStatus.serverId}）`
+      id: "olem-file-tools",
+      icon: "olem",
+      name: "Olem 文件工具",
+      detail: externalOlem
+        ? `Codex 已配置 Olem${
+            olemStatus.serverId
+              ? `（${olemStatus.serverId}）`
               : ""
           }`
-        : "Codey 内置 FastCtx 已随当前运行实例加载",
-      sourceLabel: externalFastContextTools ? "外部配置" : "Codey",
+        : "Codey 内置 Olem 已随当前运行实例加载",
+      sourceLabel: externalOlem ? "外部配置" : "Codey",
     },
     ...appliedFeatures,
   ];

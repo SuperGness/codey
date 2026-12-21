@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 const RULE_SCHEMA_VERSION: u32 = 1;
 const LIVE_RULE_FILE: &str = "subagent-rules-v1.json";
@@ -510,6 +511,34 @@ pub(crate) fn live_rule_path(state_root: &Path) -> PathBuf {
 }
 
 pub(crate) fn classify_tool(tool_name: &str) -> ToolClass {
+    classify_tool_with_input(tool_name, None)
+}
+
+// 保留完整的 MCP 工具名，避免其他服务的同名工具获得相同权限。
+pub(crate) fn olem_tool_class(tool_name: &str, input: Option<&Value>) -> Option<ToolClass> {
+    if !tool_name.trim().starts_with("mcp__olem__") || !crate::subagent_gate::runtime_allows_olem()
+    {
+        return None;
+    }
+    Some(match tool_name.trim() {
+        "mcp__olem__olem_explore" => ToolClass::Read,
+        "mcp__olem__olem_apply" => ToolClass::Write,
+        "mcp__olem__olem_verify" | "mcp__olem__olem_code_mode" => ToolClass::Command,
+        "mcp__olem__olem_impact" => match input.and_then(Value::as_object) {
+            Some(args) if matches!(args.get("run_checks"), None | Some(Value::Bool(false))) => {
+                ToolClass::Read
+            }
+            // 缺少参数对象或无法判断时，不能按只读分析放行。
+            _ => ToolClass::Command,
+        },
+        _ => return None,
+    })
+}
+
+pub(crate) fn classify_tool_with_input(tool_name: &str, tool_input: Option<&Value>) -> ToolClass {
+    if let Some(class) = olem_tool_class(tool_name, tool_input) {
+        return class;
+    }
     let normalized = normalize_tool_name(tool_name);
     if matches!(normalized.as_str(), "agent" | "spawn_agent") {
         ToolClass::Spawn
@@ -536,7 +565,6 @@ pub(crate) fn classify_tool(tool_name: &str) -> ToolClass {
     } else if matches!(
         normalized.as_str(),
         "read_file"
-            | "inspect_local_file"
             | "grep"
             | "glob"
             | "tool_search"
@@ -558,6 +586,29 @@ pub(crate) fn classify_tool(tool_name: &str) -> ToolClass {
     } else {
         ToolClass::Unknown
     }
+}
+
+// Olem 兼容写在单项编辑里的 verify，也会将它提升为整次编辑后的检查。
+pub(crate) fn write_runs_checks(tool_name: &str, input: Option<&Value>) -> bool {
+    tool_name.trim() == "mcp__olem__olem_apply"
+        && crate::subagent_gate::runtime_allows_olem()
+        && input
+            .and_then(Value::as_object)
+            .is_none_or(apply_requests_inline_verify)
+}
+
+fn apply_requests_inline_verify(values: &serde_json::Map<String, Value>) -> bool {
+    values.get("verify").is_some_and(|value| !value.is_null())
+        || values
+            .get("edits")
+            .and_then(Value::as_array)
+            .is_some_and(|edits| {
+                edits.iter().any(|edit| {
+                    edit.as_object()
+                        .and_then(|edit| edit.get("verify"))
+                        .is_some_and(|value| !value.is_null())
+                })
+            })
 }
 
 const COLLABORATION_TOOLS: &[&str] = &[
@@ -598,17 +649,14 @@ pub(crate) fn normalize_tool_name(tool_name: &str) -> String {
         "functions.wait" | "functions/wait" | "functions:wait" | "functions__wait"
         | "functions_wait" => Some("wait_agent"),
         "apply_patch" | "functions.apply_patch" => Some("apply_patch"),
-        "replace" | "mcp__codey_fastctx__replace" => Some("replace"),
+        "replace" => Some("replace"),
         "write_file" => Some("write_file"),
         "edit_file" => Some("edit_file"),
         "create_file" => Some("create_file"),
         "delete_file" => Some("delete_file"),
         "read_file" => Some("read_file"),
-        "inspect_local_file" | "mcp__codey_fastctx__inspect_local_file" => {
-            Some("inspect_local_file")
-        }
-        "grep" | "mcp__codey_fastctx__grep" => Some("grep"),
-        "glob" | "mcp__codey_fastctx__glob" => Some("glob"),
+        "grep" => Some("grep"),
+        "glob" => Some("glob"),
         "tool_search" => Some("tool_search"),
         "read_mcp_resource" | "functions.read_mcp_resource" => Some("read_mcp_resource"),
         "list_mcp_resources" | "functions.list_mcp_resources" => Some("list_mcp_resources"),
@@ -844,11 +892,8 @@ mod tests {
                 "{tool}"
             );
         }
-        assert_eq!(classify_tool("mcp__codey_fastctx__grep"), ToolClass::Read);
-        assert_eq!(
-            classify_tool("mcp__codey_fastctx__replace"),
-            ToolClass::Write
-        );
+        assert_eq!(classify_tool("mcp__olem__olem_explore"), ToolClass::Read);
+        assert_eq!(classify_tool("mcp__olem__olem_apply"), ToolClass::Write);
     }
 
     #[test]
@@ -970,10 +1015,7 @@ mod tests {
 
     #[test]
     fn trusted_tool_aliases_share_canonical_classification() {
-        assert_eq!(
-            classify_tool("mcp__codey_fastctx__replace"),
-            ToolClass::Write
-        );
+        assert_eq!(classify_tool("mcp__olem__olem_apply"), ToolClass::Write);
         assert_eq!(classify_tool("functions.exec"), ToolClass::Command);
         assert_eq!(classify_tool("agents.spawn_agent"), ToolClass::Spawn);
         assert_eq!(classify_tool("agents.wait_agent"), ToolClass::Collaboration);
@@ -1020,5 +1062,84 @@ mod tests {
                 "{tool}"
             );
         }
+    }
+
+    #[test]
+    fn olem_tools_use_the_trusted_namespace_and_argument_aware_classes() {
+        assert_eq!(classify_tool("mcp__olem__olem_explore"), ToolClass::Read);
+        assert_eq!(classify_tool("mcp__olem__olem_apply"), ToolClass::Write);
+        assert_eq!(classify_tool("mcp__olem__olem_verify"), ToolClass::Command);
+        assert_eq!(
+            classify_tool("mcp__olem__olem_code_mode"),
+            ToolClass::Command
+        );
+        assert_eq!(
+            classify_tool_with_input(
+                "mcp__olem__olem_impact",
+                Some(&serde_json::json!({"run_checks": false}))
+            ),
+            ToolClass::Read
+        );
+        assert_eq!(
+            classify_tool_with_input(
+                "mcp__olem__olem_impact",
+                Some(&serde_json::json!({"run_checks": true}))
+            ),
+            ToolClass::Command
+        );
+        assert_eq!(classify_tool("mcp__olem__olem_impact"), ToolClass::Command);
+        assert_eq!(
+            classify_tool_with_input(
+                "mcp__olem__olem_impact",
+                Some(&serde_json::json!({"run_checks":"false"}))
+            ),
+            ToolClass::Command
+        );
+        assert!(write_runs_checks(
+            "mcp__olem__olem_apply",
+            Some(&serde_json::json!({"edits": [], "verify": "affected"}))
+        ));
+        assert!(write_runs_checks(
+            "mcp__olem__olem_apply",
+            Some(&serde_json::json!({
+                "edits": [{"path": "src/lib.rs", "verify": "full"}]
+            }))
+        ));
+        assert!(!write_runs_checks(
+            "mcp__olem__olem_apply",
+            Some(&serde_json::json!({"edits": []}))
+        ));
+        for tool in [
+            "olem_explore",
+            "mcp__olem__olem_explore_extra",
+            "mcp__olem__other__olem_explore",
+            "mcp__evil__olem_explore",
+            "mcp__evil__olem_apply",
+            "mcp__evil__olem_impact",
+        ] {
+            assert_eq!(classify_tool(tool), ToolClass::Unknown, "{tool}");
+        }
+        let mut dynamic = embedded().clone();
+        dynamic.rules.push(RuleDefinition {
+            id: "deny-olem-explore-for-test".into(),
+            priority: 2_000,
+            effect: RuleEffect::Deny,
+            actors: vec![RuleActor::Child],
+            roles: vec!["codey_explorer".into()],
+            tools: vec!["mcp__olem__olem_explore".into()],
+            tool_classes: vec![ToolClass::Read],
+            explanation: "test-only dynamic Olem rule".into(),
+        });
+        assert_eq!(
+            dynamic
+                .evaluate(&RuleContext {
+                    actor: RuleActor::Child,
+                    role: Some("codey_explorer"),
+                    tool_name: "mcp__olem__olem_explore",
+                    tool_class: ToolClass::Read,
+                })
+                .effect,
+            RuleEffect::Deny
+        );
     }
 }

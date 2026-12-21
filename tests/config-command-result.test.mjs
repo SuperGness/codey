@@ -153,8 +153,8 @@ test("App does not broadcast rejected save or route results", async () => {
     applyCommandResult: () => false,
     adoptSavedConfig: () => { throw new Error("the shared boundary owns config adoption"); },
     adoptRouteConfig: () => { throw new Error("the shared boundary owns config adoption"); },
-    setFastContextToolsStatus: value => effects.push(value),
-    UNKNOWN_FAST_CONTEXT_TOOLS_STATUS: {},
+    setOlemStatus: value => effects.push(value),
+    UNKNOWN_OLEM_STATUS: {},
     window: { dispatchEvent: event => effects.push(event) },
     refreshStatus: async () => effects.push("refresh"),
   };

@@ -96,7 +96,7 @@ function modelSectionProps() {
       codexAppPath: "",
       declaredOfficialModelsByProvider: {},
       defaultModel: "",
-      fastContextTools: false,
+      olemEnabled: false,
       gpuLaunchMode: "off",
       hideFullAccessWarning: false,
       initialRouteImportCompleted: true,

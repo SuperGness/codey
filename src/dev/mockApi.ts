@@ -16,6 +16,7 @@ import { routeModelAlias, routeProviderId } from "../modelRoutes";
 import { fallbackRouteShortName, validateThirdPartyRouteShortName } from "../routeShortNames";
 import { MAX_ROUTE_NAME_CHARACTERS, validateOfficialRouteSettings } from "../officialRouteSettings";
 import { previewOfficialModels, previewUpstreamModels } from "./previewModels";
+import { version as bundledOlemVersion } from "../../scripts/olem-release.json";
 
 function eligiblePreviewOutputDurationMs(item: {
   outputTokens?: number | null;
@@ -203,7 +204,18 @@ if (import.meta.env.DEV) {
         : new URLSearchParams(window.location.search).get("platform") === "linux"
           ? "linux"
           : "macos";
-    const previewLaunchId = `preview-${Date.now()}`;
+    let previewLaunchId = `preview-${Date.now()}`;
+    const previewOlem = new URLSearchParams(window.location.search).get("olem");
+    const previewOlemStatus = {
+      userConfigured: previewOlem === "external" || previewOlem === "conflict" || previewOlem === "project",
+      externalServerEnabled: previewOlem === "external",
+      serverId: previewOlem === "external" ? "my-olem" : previewOlem === "conflict" || previewOlem === "project" ? "olem" : undefined,
+      projectName: previewOlem === "project" ? "demo" : undefined,
+      detectionFailed: previewOlem === "unknown",
+      available: previewOlem !== "missing",
+      version: previewOlem === "missing" ? undefined : bundledOlemVersion,
+    };
+    let previewOlemActive = false;
     let previewInjectionMode = new URLSearchParams(window.location.search).get("injection") === "none"
       ? "" : "cli";
     const configRepairPreview = new URLSearchParams(window.location.search).get("configRepair");
@@ -400,7 +412,7 @@ if (import.meta.env.DEV) {
       slimCodexPet: true,
       gpuLaunchMode: "off" as const,
       codexLaunchProxy: "",
-      fastContextTools: false,
+      olemEnabled: false,
       subagentOptimization: false,
       scopeGuard: false,
       subagentModel: "gpt-5.6-terra",
@@ -918,6 +930,25 @@ if (import.meta.env.DEV) {
         return { pluginId: plugin.id, version: plugin.version, path: plugin.configPath, content: pluginConfigContent, sha256: await configHash(pluginConfigContent) };
       }
 
+      if (command === "open_olem_repository") {
+        window.open("https://github.com/SuperGness/olem", "_blank", "noopener,noreferrer");
+        return { status: "ok" };
+      }
+      if (command === "query_olem_gain") {
+        const mode = new URLSearchParams(window.location.search).get("olemGain");
+        if (mode === "error") throw new Error("预览：Olem 统计暂时不可用");
+        const empty = mode === "empty" || mode === "calls-only";
+        return {
+          toolCalls: mode === "no-history" ? null : mode === "empty"
+            ? { explore: 0, apply: 0, impact: 0, verify: 0, codeMode: 0 }
+            : { explore: 386, apply: 72, impact: 29, verify: 48, codeMode: 15 },
+          projectCount: empty ? 0 : 6,
+          eventCount: empty ? 0 : 1248,
+          duplicateReadSavedBytes: empty ? 0 : 1499635,
+          logSavedBytes: empty ? 0 : 3486781,
+          incomplete: mode === "partial",
+        };
+      }
       if (command === "load_codey_config") {
         if (previewConfigLoadFailed) throw new Error("预览：配置路径不存在");
         return {
@@ -928,10 +959,7 @@ if (import.meta.env.DEV) {
             (account) => account.isDefault,
           ),
           providerStatus: previewProviderStatus(),
-          fastContextToolsStatus: {
-            userConfigured: false,
-            detectionFailed: false,
-          },
+          olemStatus: previewOlemStatus,
         };
       }
       if (command === "runtime_status") {
@@ -959,7 +987,7 @@ if (import.meta.env.DEV) {
           officialAccountAvailable: previewOfficialAccounts.some(
             (account) => account.isDefault,
           ),
-          restartRequired: false,
+          restartRequired: previewConfig.olemEnabled !== previewOlemActive,
           restartInProgress: false,
           activeProfileId: previewConfig.activeProfileId,
           activeProfileName:
@@ -1026,7 +1054,7 @@ if (import.meta.env.DEV) {
               detail: "渲染器控制与按需加载 API 可用",
             },
           ],
-          fastContextToolsActive: previewConfig.fastContextTools,
+          olemActive: previewOlemActive,
           subagentOptimizationActive: previewConfig.subagentOptimization,
           notificationChannelsActive: activeNotificationChannelCount > 0,
           activeNotificationChannelCount,
@@ -1326,11 +1354,8 @@ if (import.meta.env.DEV) {
           config: previewConfig,
           modelState: previewModelState,
           providerStatus: previewProviderStatus(),
-          fastContextToolsStatus: {
-            userConfigured: false,
-            detectionFailed: false,
-          },
-          restartRequired: false,
+          olemStatus: previewOlemStatus,
+          restartRequired: previewConfig.olemEnabled !== previewOlemActive,
         };
       }
       if (command === "sync_current_provider") {
@@ -1703,6 +1728,9 @@ if (import.meta.env.DEV) {
         };
       }
       if (command === "restart_codey") {
+        previewLaunchId = `preview-${Date.now()}`;
+        previewOlemActive = previewConfig.olemEnabled && previewOlemStatus.available &&
+          !previewOlemStatus.userConfigured && !previewOlemStatus.detectionFailed;
         return { status: "restarting" };
       }
       if (command === "repair_codex_config") {

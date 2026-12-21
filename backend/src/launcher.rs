@@ -327,6 +327,8 @@ pub struct CodeyRuntime {
     pub codex_app_path: PathBuf,
     pub maintenance: MaintenanceStatus,
     pub applied_config: CodeyConfig,
+    /// 启动时实际注册了内置 Olem。用户设置可能因外部配置或程序缺失而未生效。
+    pub(crate) olem_active: bool,
     context_budgets: model_catalog::RuntimeContextBudgets,
     global_context_budget: crate::codex_config::GlobalContextBudget,
     context_budget_lease_active: bool,
@@ -619,6 +621,7 @@ struct StartupModelCatalog {
 }
 
 struct PreparedProviderState {
+    olem_active: bool,
     runtime_config: CodeyConfig,
     runtime_config_overrides: Vec<String>,
     context_budgets: model_catalog::RuntimeContextBudgets,
@@ -1053,7 +1056,7 @@ async fn prepare_codex_startup_state(
     let runtime_default_model = runtime_default_model(config, use_official_catalog, &model_state);
     let runtime_model_contexts = config.runtime_enabled_model_contexts();
     let remote_compaction_models = config.runtime_remote_compaction_model_aliases();
-    let fast_context_tools = config.fast_context_tools;
+    let olem_enabled = config.olem_enabled;
     let scope_guard = config.scope_guard;
     let config_for_blocking = config.clone();
     let mut runtime_subagent_config = config.clone();
@@ -1083,7 +1086,7 @@ async fn prepare_codex_startup_state(
                 model_contexts: Some(&runtime_model_contexts),
                 required_catalog_models: &required_catalog_models,
                 default_model: runtime_default_model.as_deref(),
-                fast_context_tools,
+                olem_enabled,
                 subagent_optimization,
                 subagent_model: &subagent_model,
                 subagent_reasoning_effort: &subagent_reasoning_effort,
@@ -1098,8 +1101,8 @@ async fn prepare_codex_startup_state(
             applied.model_catalog_path.as_deref(),
             applied.global_context_budget,
         )?;
-        runtime_subagent_config.fast_context_tools = applied.fast_context_tools_active;
         Ok::<_, anyhow::Error>(PreparedProviderState {
+            olem_active: applied.olem_active,
             runtime_config: runtime_subagent_config,
             runtime_config_overrides: applied.runtime_config_overrides,
             context_budgets,
@@ -1119,7 +1122,7 @@ async fn prepare_codex_startup_state(
             serde_json::json!({
                 "profile": current_profile.name,
                 "provider": ROUTER_PROVIDER_ID,
-                "fastContextTools": config.fast_context_tools,
+                "olemEnabled": config.olem_enabled,
                 "subagentOptimization": config.subagent_optimization,
                 "taskJoinFailed": true,
             }),
@@ -1134,7 +1137,7 @@ async fn prepare_codex_startup_state(
             serde_json::json!({
                 "profile": current_profile.name,
                 "provider": ROUTER_PROVIDER_ID,
-                "fastContextTools": config.fast_context_tools,
+                "olemEnabled": config.olem_enabled,
                 "subagentOptimization": config.subagent_optimization,
             }),
         );
@@ -1852,12 +1855,12 @@ async fn prepare_native_runtime_state(
     config: &CodeyConfig,
 ) -> Result<PreparedProviderState> {
     let runtime_config_home = home.to_path_buf();
-    let fast_context_tools = config.fast_context_tools;
+    let olem_enabled = config.olem_enabled;
     let subagent_optimization = config.subagent_optimization;
     let scope_guard = config.scope_guard;
     let stream_max_retries = config.stream_max_retries;
     let native_subagent_config = config.clone();
-    let (mut runtime_config, applied) = tokio::task::spawn_blocking(move || {
+    let (runtime_config, applied) = tokio::task::spawn_blocking(move || {
         let native_subagent_config = reconciled_native_subagent_runtime_config(
             &native_subagent_config,
             &runtime_config_home,
@@ -1871,7 +1874,7 @@ async fn prepare_native_runtime_state(
                 model_contexts: None,
                 required_catalog_models: &Default::default(),
                 default_model: None,
-                fast_context_tools,
+                olem_enabled,
                 subagent_optimization,
                 subagent_model: &native_subagent_config.subagent_model,
                 subagent_reasoning_effort: &native_subagent_config.subagent_reasoning_effort,
@@ -1886,8 +1889,8 @@ async fn prepare_native_runtime_state(
     .map_err(|error| {
         anyhow::Error::new(error).context("应用原生 Provider 运行配置任务异常退出")
     })??;
-    runtime_config.fast_context_tools = applied.fast_context_tools_active;
     Ok(PreparedProviderState {
+        olem_active: applied.olem_active,
         runtime_config,
         runtime_config_overrides: applied.runtime_config_overrides,
         context_budgets: Default::default(),
@@ -2578,7 +2581,7 @@ impl CodeyRuntime {
         self.applied_config.subagent_optimization
             && config.subagent_optimization
             && self.applied_config.local_router_enabled == config.local_router_enabled
-            && self.applied_config.fast_context_tools == config.fast_context_tools
+            && self.applied_config.olem_enabled == config.olem_enabled
     }
 
     pub(crate) fn subagent_reconcile_config(&self, config: &CodeyConfig) -> Result<CodeyConfig> {
@@ -2696,6 +2699,7 @@ impl CodeyRuntime {
                 prepare_native_runtime_state(home, config).await
             };
         let PreparedProviderState {
+            olem_active,
             runtime_config,
             runtime_config_overrides,
             context_budgets,
@@ -2840,6 +2844,7 @@ impl CodeyRuntime {
                 subagent_route_catalog_installed: runtime_config_overrides
                     .iter()
                     .any(|entry| entry.starts_with("model_catalog_json=")),
+                olem_active,
                 applied_config: runtime_config,
                 injection_statuses,
                 injection_scripts,

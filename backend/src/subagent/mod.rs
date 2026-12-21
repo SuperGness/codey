@@ -5,7 +5,6 @@
 //! concerns are migrated behind this boundary.
 
 pub(crate) mod api;
-pub(crate) mod hook_composer;
 pub(crate) mod lifecycle;
 pub(crate) mod protocol;
 pub(crate) mod rules;

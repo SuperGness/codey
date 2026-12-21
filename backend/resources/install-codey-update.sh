@@ -50,6 +50,16 @@ tmp_dir="$(/usr/bin/mktemp -d "$app_parent/.codey-update.XXXXXX")"
 /usr/bin/ditto -x -k "$staged_archive" "$tmp_dir/payload"
 new_bundle="$tmp_dir/payload/Codey.app"
 test -x "$new_bundle/Contents/MacOS/codey"
+# 只检查声明内置 Olem 的应用，兼容未提供该组件的版本。
+if [ -f "$new_bundle/Contents/Info.plist" ] && /usr/libexec/PlistBuddy -c 'Print :CodeyOlemVersion' "$new_bundle/Contents/Info.plist" >/dev/null 2>&1; then
+  phase='检查内置 Olem'
+  test -x "$new_bundle/Contents/MacOS/olem"
+  for item in MacOS/olem Resources/licenses/Olem/LICENSE Resources/licenses/Olem/THIRD_PARTY_NOTICES.md; do
+    test -f "$new_bundle/Contents/$item"
+    test -s "$new_bundle/Contents/$item"
+    test ! -L "$new_bundle/Contents/$item"
+  done
+fi
 phase=替换应用
 backup_bundle="$tmp_dir/previous.app"
 /bin/mv "$app_bundle" "$backup_bundle"

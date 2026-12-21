@@ -2,6 +2,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, w
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { prepareOlem } from "./olem.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -25,14 +26,18 @@ if (process.env.CODEY_SKIP_OVERLAY_BUILD === "1") {
   if (overlay.status !== 0) process.exit(overlay.status ?? 1);
 }
 
+const output = join(root, "target", "release");
+const olemVersion = await prepareOlem({ root, output, profile: "release" });
 const cargo = spawnSync(
   "cargo",
   [
     "build",
     "--release",
+    "--target-dir", join(root, "target"),
     "-p",
     "codey",
-    "--bins",
+    "--locked",
+    "--bin", "codey",
     "--manifest-path",
     join(root, "Cargo.toml"),
   ],
@@ -40,41 +45,41 @@ const cargo = spawnSync(
     cwd: root,
     stdio: "inherit",
     // 上面已经生成 dist-overlay，告知 backend/build.rs 不必再跑一次 Vite。
-    env: { ...process.env, CODEY_SKIP_OVERLAY_BUILD: "1" },
+    env: { ...process.env, CODEY_SKIP_OVERLAY_BUILD: "1", CODEY_OLEM_VERSION: olemVersion },
   },
 );
 
 if (cargo.status !== 0) process.exit(cargo.status ?? 1);
 if (process.platform !== "darwin") process.exit(0);
 
-const binary = join(root, "target", "release", "codey");
-const fastctxBinary = join(root, "target", "release", "codey-fastctx");
-const app = join(root, "target", "release", "bundle", "macos", "Codey.app");
+const binary = join(output, "codey");
+const olemBinary = join(output, "olem");
+const app = join(output, "bundle", "macos", "Codey.app");
 const contents = join(app, "Contents");
 const macos = join(contents, "MacOS");
 const resources = join(contents, "Resources");
 const bundledBinary = join(macos, "codey");
-const bundledFastctxBinary = join(macos, "codey-fastctx");
+const bundledOlemBinary = join(macos, "olem");
 
 rmSync(app, { recursive: true, force: true });
 mkdirSync(macos, { recursive: true });
 mkdirSync(resources, { recursive: true });
 copyFileSync(binary, bundledBinary);
-copyFileSync(fastctxBinary, bundledFastctxBinary);
+copyFileSync(olemBinary, bundledOlemBinary);
 copyFileSync(join(root, "backend", "icons", "Codey.icns"), join(resources, "Codey.icns"));
 for (const [source, destination] of [
   ["README.md", "README.md"],
   ["LICENSE", "LICENSE"],
   ["THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"],
-  ["licenses/FastCtx/LICENSE-APACHE", "licenses/FastCtx/LICENSE-APACHE"],
-  ["licenses/FastCtx/NOTICE", "licenses/FastCtx/NOTICE"],
+  ["target/release/licenses/Olem/LICENSE", "licenses/Olem/LICENSE"],
+  ["target/release/licenses/Olem/THIRD_PARTY_NOTICES.md", "licenses/Olem/THIRD_PARTY_NOTICES.md"],
 ]) {
   const bundledDestination = join(resources, ...destination.split("/"));
   mkdirSync(dirname(bundledDestination), { recursive: true });
   copyFileSync(join(root, ...source.split("/")), bundledDestination);
 }
 chmodSync(bundledBinary, 0o755);
-chmodSync(bundledFastctxBinary, 0o755);
+chmodSync(bundledOlemBinary, 0o755);
 writeFileSync(
   join(contents, "Info.plist"),
   `<?xml version="1.0" encoding="UTF-8"?>
@@ -91,6 +96,7 @@ writeFileSync(
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleVersion</key><string>${version}</string>
+  <key>CodeyOlemVersion</key><string>${olemVersion}</string>
   <key>LSMinimumSystemVersion</key><string>10.13</string>
   <key>LSMultipleInstancesProhibited</key><true/>
   <key>LSUIElement</key><true/>

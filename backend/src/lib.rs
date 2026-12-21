@@ -15,8 +15,6 @@ mod conversation_stats;
 #[cfg(windows)]
 mod desktop_instance;
 mod error_log;
-pub mod fastctx;
-mod fastctx_route_gate;
 mod fs_util;
 mod hook_io;
 mod http_response;
@@ -248,10 +246,6 @@ pub fn record_process_failure_with_recoverability(
 
 pub fn run_subagent_gate_hook_if_requested() -> Result<bool> {
     subagent_gate::run_hook_if_requested()
-}
-
-pub fn run_fastctx_route_hook_if_requested() -> Result<bool> {
-    fastctx_route_gate::run_hook_if_requested()
 }
 
 pub fn run_scope_guard_hook_if_requested() -> Result<bool> {

@@ -703,10 +703,9 @@ pub struct CodeyConfig {
     /// relay so Chromium never receives credentials.
     #[serde(default)]
     pub codex_launch_proxy: String,
-    /// Publishes Codey's embedded FastCtx file tools to Codex for the next
-    /// runtime. Disabled by default so existing tool behavior is unchanged.
+    /// 内置 Olem 只在用户主动启用后的下一次启动生效。
     #[serde(default)]
-    pub fast_context_tools: bool,
+    pub olem_enabled: bool,
     /// Temporarily enables Codey's opinionated Codex multi-agent V2 setup for
     /// the next runtime. Disabled by default and restored on shutdown.
     #[serde(default)]
@@ -860,7 +859,7 @@ impl Default for CodeyConfig {
             slim_codex_pet: true,
             gpu_launch_mode: GpuLaunchMode::Off,
             codex_launch_proxy: String::new(),
-            fast_context_tools: false,
+            olem_enabled: false,
             subagent_optimization: false,
             scope_guard: false,
             subagent_model: default_subagent_model(),

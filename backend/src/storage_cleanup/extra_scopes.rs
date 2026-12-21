@@ -1103,41 +1103,6 @@ fn scan_active_logs(c: &mut ScanCollector, roots: &StorageCleanupRoots, cancel: 
     push_group(c, parent, resolved, protected, cancel);
 }
 
-fn scan_fastctx_jobs(c: &mut ScanCollector, roots: &StorageCleanupRoots, cancel: &CancelFlag) {
-    let Some(fastctx_dir) = &roots.fastctx_dir else {
-        return;
-    };
-    let jobs_dir = fastctx_dir.join("jobs");
-    let entries: Vec<PathBuf> = list_children(&jobs_dir, |_| true)
-        .into_iter()
-        .filter(|path| !entry_has_contended_lock(path))
-        .collect();
-    if entries.is_empty() {
-        return;
-    }
-    push_tree_group(
-        c,
-        ParentSpec {
-            id: "fastctx-jobs",
-            group: CleanupGroupKind::Manual,
-            category: CleanupCategory::RotatedLogs,
-            title: "FastCtx 已结束后台任务日志",
-            source_label: format!("FastCtx 任务目录（{}）", jobs_dir.display()),
-            basis: "FastCtx 后台任务产生的完整输出日志，超过一天未更新且未持锁",
-            impact: "删除后无法再按旧 job id 查询对应后台任务的输出日志",
-        },
-        vec![TreeChild::new(
-            "jobs",
-            "超过一天的后台任务输出日志",
-            fastctx_dir,
-            entries,
-            "项",
-            Some(RUNTIME_IDLE),
-        )],
-        cancel,
-    );
-}
-
 pub(super) fn scan_rotated_logs(
     c: &mut ScanCollector,
     roots: &StorageCleanupRoots,
@@ -1189,9 +1154,6 @@ pub(super) fn scan_rotated_logs(
 
     if !cancel.is_cancelled() {
         scan_active_logs(c, roots, cancel);
-    }
-    if !cancel.is_cancelled() {
-        scan_fastctx_jobs(c, roots, cancel);
     }
 }
 

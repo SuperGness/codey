@@ -514,31 +514,30 @@ async fn delete_bridge_rejects_partial_or_mistyped_targets_before_starting_work(
 }
 
 #[test]
-fn user_fastctx_prevents_enabling_the_embedded_tools() {
-    let available = FastContextToolsStatus::default();
-    assert!(embedded_fast_context_tools_enabled(true, &available));
-    assert!(!embedded_fast_context_tools_enabled(false, &available));
-
-    let user_configured = FastContextToolsStatus {
-        user_configured: true,
-        detection_failed: false,
-        server_id: Some("fastctx".to_string()),
+fn embedded_olem_requires_an_available_program_and_no_external_configuration() {
+    let available = OlemStatus {
+        available: true,
+        ..Default::default()
     };
-    assert!(!embedded_fast_context_tools_enabled(true, &user_configured));
-
-    let detection_failed = FastContextToolsStatus {
-        user_configured: false,
-        detection_failed: true,
-        server_id: None,
-    };
-    assert!(!embedded_fast_context_tools_enabled(
-        true,
-        &detection_failed
-    ));
-    assert_eq!(
-        fast_context_tools_status_or_blocked::<&str>(Err("invalid config")),
-        detection_failed
+    assert!(available.can_enable());
+    assert!(!OlemStatus::default().can_enable());
+    assert!(
+        !OlemStatus {
+            user_configured: true,
+            ..available.clone()
+        }
+        .can_enable()
     );
+    assert!(
+        !OlemStatus {
+            detection_failed: true,
+            ..available
+        }
+        .can_enable()
+    );
+    let failed = olem_status_or_blocked::<&str>(Err("invalid config"));
+    assert!(failed.detection_failed);
+    assert!(!failed.can_enable());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

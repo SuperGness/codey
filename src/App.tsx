@@ -59,7 +59,7 @@ import type {
   AppProps,
   ProviderStatus,
   Config,
-  FastContextToolsStatus,
+  OlemStatus,
   ModelState,
   PluginMarketplaceStatus,
   Notice,
@@ -71,9 +71,11 @@ const extensionRequest: ExtensionTransport = request => invoke("codex_extensions
 const X = IconX;
 const FEEDBACK_GROUP_QR_BASE_URL =
   "https://pub-2d17a6a8bc22426a92e297a59f55ccc3.r2.dev/qr.png";
-const UNKNOWN_FAST_CONTEXT_TOOLS_STATUS: FastContextToolsStatus = {
+const UNKNOWN_OLEM_STATUS: OlemStatus = {
   userConfigured: false,
+  externalServerEnabled: false,
   detectionFailed: true,
+  available: false,
 };
 const CONFIG_LOAD_TIMEOUT_MS = 30_000;
 const PLUGIN_MARKETPLACE_STATUS_TIMEOUT_MS = 15_000;
@@ -156,8 +158,8 @@ export function App({
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(
     null,
   );
-  const [fastContextToolsStatus, setFastContextToolsStatus] =
-    useState<FastContextToolsStatus>(UNKNOWN_FAST_CONTEXT_TOOLS_STATUS);
+  const [olemStatus, setOlemStatus] =
+    useState<OlemStatus>(UNKNOWN_OLEM_STATUS);
   const [usageAnalysisOpen, setUsageAnalysisOpen] = useState(false);
   const loadGenerationRef = useRef(0);
   const settingsScroll = useRef<HTMLDivElement>(null);
@@ -257,7 +259,7 @@ export function App({
       restartInProgress: status.restartInProgress,
       maintenance: status.maintenance,
       injectionScripts: status.injectionScripts,
-      fastContextToolsActive: status.fastContextToolsActive,
+      olemActive: status.olemActive,
       subagentOptimizationActive: status.subagentOptimizationActive,
       notificationChannelsActive: status.notificationChannelsActive,
       activeNotificationChannelCount: status.activeNotificationChannelCount,
@@ -270,7 +272,7 @@ export function App({
       status.restartInProgress,
       status.maintenance,
       status.injectionScripts,
-      status.fastContextToolsActive,
+      status.olemActive,
       status.subagentOptimizationActive,
       status.notificationChannelsActive,
       status.activeNotificationChannelCount,
@@ -386,7 +388,7 @@ export function App({
         configLoadError?: string;
         officialAccountAvailable?: boolean;
         providerStatus?: ProviderStatus;
-        fastContextToolsStatus?: FastContextToolsStatus;
+        olemStatus?: OlemStatus;
       }>("load_codey_config");
       window.clearTimeout(timer);
       if (!current()) return;
@@ -400,8 +402,8 @@ export function App({
           officialAccountAvailable: result.officialAccountAvailable,
         }));
       }
-      setFastContextToolsStatus(
-        result.fastContextToolsStatus ?? UNKNOWN_FAST_CONTEXT_TOOLS_STATUS,
+      setOlemStatus(
+        result.olemStatus ?? UNKNOWN_OLEM_STATUS,
       );
       if (result.modelState) setModelState(result.modelState);
       if (!activeRef.current) {
@@ -502,11 +504,11 @@ export function App({
       subagentConfigHealth?: string;
       subagentConfigRepairReasons?: string[];
       subagentConfigHotReloadError?: string;
-      fastContextToolsStatus?: FastContextToolsStatus;
+      olemStatus?: OlemStatus;
     }>("save_codey_config", { config: next });
     if (!applyCommandResult(result, (incoming) => adoptSavedConfig(incoming, submittedDraft))) return result;
-    setFastContextToolsStatus(
-      result.fastContextToolsStatus ?? UNKNOWN_FAST_CONTEXT_TOOLS_STATUS,
+    setOlemStatus(
+      result.olemStatus ?? UNKNOWN_OLEM_STATUS,
     );
     window.dispatchEvent(
       new CustomEvent("codey:config-changed", {
@@ -1633,7 +1635,7 @@ export function App({
               />
               <OperationsPanel
                 active={active}
-                fastContextToolsStatus={fastContextToolsStatus}
+                olemStatus={olemStatus}
                 status={operationsStatus}
                 busy={busy}
                 isBusy={isBusy}
@@ -1644,7 +1646,8 @@ export function App({
               <div className="overview-config">
               <FeaturePolicyCard
                 config={config}
-                fastContextToolsStatus={fastContextToolsStatus}
+                olemStatus={olemStatus}
+                olemActive={status.running && status.olemActive === true}
                 isWindowsClient={status.clientPlatform === "windows"}
                 active={active}
                 popupContainer={popupContainer}

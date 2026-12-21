@@ -114,9 +114,8 @@ pub(crate) struct StorageCleanupRoots {
     pub codex_app_cache_dir: Option<PathBuf>,
     pub codex_bundle_cache_dir: Option<PathBuf>,
     pub codex_app_logs_dir: Option<PathBuf>,
-    /// 早期独立 `~/.codey` 遗留目录与 FastCtx 数据目录；不存在或与当前受管目录重合时为 `None`。
+    /// 早期独立 `~/.codey` 遗留目录，不存在或与当前受管目录重合时为 `None`。
     pub legacy_codey_dir: Option<PathBuf>,
-    pub fastctx_dir: Option<PathBuf>,
     pub current_version: String,
     pub available_update_version: Option<String>,
     pub shutting_down_for_update: bool,
@@ -135,7 +134,6 @@ impl StorageCleanupRoots {
             self.codex_bundle_cache_dir.as_ref(),
             self.codex_app_logs_dir.as_ref(),
             self.legacy_codey_dir.as_ref(),
-            self.fastctx_dir.as_ref(),
         ]
         .into_iter()
         .flatten()

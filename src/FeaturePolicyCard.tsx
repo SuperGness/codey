@@ -18,7 +18,7 @@ import {
 
 import type {
   Config,
-  FastContextToolsStatus,
+  OlemStatus,
   SubagentRoleId,
 } from "./App.types";
 import {
@@ -30,6 +30,8 @@ import {
   Tooltip,
 } from "./components/ui";
 import { ModelCombobox } from "./components/ModelCombobox";
+import { OlemActions } from "./OlemActions";
+import { olemSettingDetails } from "./runtimeStatusPresentation";
 import { routeProviderId } from "./modelRoutes";
 import {
   resolveSubagentModelOption,
@@ -426,7 +428,8 @@ export const SubagentPolicyCard = memo(SubagentPolicyCardComponent, (prev, next)
 type FeaturePolicyCardProps = {
   active?: boolean;
   config: Config;
-  fastContextToolsStatus: FastContextToolsStatus;
+  olemStatus: OlemStatus;
+  olemActive: boolean;
   isWindowsClient: boolean;
   popupContainer: HTMLElement | null;
   isBusy: boolean;
@@ -465,7 +468,8 @@ const LAUNCH_PROXY_TOOLTIP_CONTENT = (
 
 function FeaturePolicyCardComponent({
   config,
-  fastContextToolsStatus,
+  olemStatus,
+  olemActive,
   isWindowsClient,
   popupContainer,
   isBusy,
@@ -485,28 +489,17 @@ function FeaturePolicyCardComponent({
   const gpuLaunchModeStyle = {
     "--gpu-mode-offset": `${gpuLaunchModeIndex * 100}%`,
   } as CSSProperties;
-  const fastctxStatusBlocksEmbedded =
-    fastContextToolsStatus.userConfigured ||
-    fastContextToolsStatus.detectionFailed;
-  const fastContextToolsEnabled =
-    config.fastContextTools && !fastctxStatusBlocksEmbedded;
-  const fastctxBlockedReason = fastContextToolsStatus.detectionFailed
-    ? "暂时无法确认 Codex 配置中的 FastCtx 状态，为避免重复加载，Codey 内置 FastCtx 不可开启"
-    : fastContextToolsStatus.userConfigured
-      ? `已检测到 Codex 配置中的 FastCtx${
-          fastContextToolsStatus.serverId
-            ? `（${fastContextToolsStatus.serverId}）`
-            : ""
-        }，为避免重复加载，Codey 内置 FastCtx 不可开启`
-      : "";
-  const fastContextToolsSwitch = (
+  const { blockedReason: olemBlockedReason, description: olemDescription } =
+    olemSettingDetails(olemStatus, config.olemEnabled, olemActive);
+  const olemBlocked = Boolean(olemBlockedReason);
+  const olemSwitch = (
     <Switch
-      checked={fastContextToolsEnabled}
-      disabled={configEditingDisabled || fastctxStatusBlocksEmbedded}
+      checked={config.olemEnabled}
+      disabled={configEditingDisabled || (olemBlocked && !config.olemEnabled)}
       onCheckedChange={(checked) =>
-        onConfigChange({ ...config, fastContextTools: checked })
+        onConfigChange({ ...config, olemEnabled: checked })
       }
-      aria-label="启用 FastCtx 上下文工具"
+      aria-label="启用 Olem 文件工具"
     />
   );
 
@@ -688,43 +681,38 @@ function FeaturePolicyCardComponent({
             </div>
 
             <div
-              className={`feature-card ${fastContextToolsEnabled ? "active" : ""}`}
+              className={`feature-card ${config.olemEnabled && !olemBlocked ? "active" : ""}`}
             >
               <span className="feature-card-icon" aria-hidden="true">
                 <IconFileSearch size={15} />
               </span>
-              <div className="feature-card-header">
+              <div className="feature-card-header olem-header">
                 <div className="feature-card-title">
-                  <strong>FastCtx 上下文工具</strong>
-                  <Badge variant="secondary" className="font-mono">v0.2.6</Badge>
+                  <strong>Olem 文件工具</strong>
+                  {olemStatus.version ? (
+                    <Badge variant="secondary" className="font-mono">内置 v{olemStatus.version}</Badge>
+                  ) : null}
+                  <OlemActions popupContainer={popupContainer} />
                 </div>
-                {fastctxStatusBlocksEmbedded ? (
+                {olemBlocked ? (
                   <Tooltip
-                    content={fastctxBlockedReason}
+                    content={olemBlockedReason}
                     position="top"
                   >
                     <span
-                      className="fastctx-disabled-switch-tooltip"
+                      className="olem-disabled-switch-tooltip"
                       tabIndex={0}
-                      aria-label={fastctxBlockedReason}
+                      aria-label={olemBlockedReason}
                     >
-                      {fastContextToolsSwitch}
+                      {olemSwitch}
                     </span>
                   </Tooltip>
                 ) : (
-                  fastContextToolsSwitch
+                  olemSwitch
                 )}
               </div>
               <div className="feature-card-body">
-                <small>
-                  {fastctxStatusBlocksEmbedded
-                    ? fastContextToolsStatus.detectionFailed
-                      ? "暂时无法确认 FastCtx 状态，内置工具保持关闭"
-                      : "已检测到已配置的 FastCtx，Codey 不会重复加载内置工具"
-                    : config.fastContextTools
-                      ? "下次启动加载 Codey 内置 FastCtx 文件工具"
-                      : "保持 Codex 默认文件工具，不加载额外 MCP"}
-                </small>
+                <small>{olemDescription}</small>
               </div>
             </div>
 
@@ -805,7 +793,8 @@ export const FeaturePolicyCard = memo(FeaturePolicyCardComponent, (prev, next) =
   if (prev.active !== next.active) return false;
   return (
     prev.config === next.config &&
-    prev.fastContextToolsStatus === next.fastContextToolsStatus &&
+    prev.olemStatus === next.olemStatus &&
+    prev.olemActive === next.olemActive &&
     prev.isWindowsClient === next.isWindowsClient &&
     prev.popupContainer === next.popupContainer &&
     prev.isBusy === next.isBusy &&

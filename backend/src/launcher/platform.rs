@@ -1238,12 +1238,11 @@ pub(crate) fn windows_process_in_session(
     }
 }
 
-/// Machine-level services and the elevated sandbox installer are outside
-/// desktop cleanup ownership, even when their session or image path cannot be
-/// read: retry snapshots also extend descendants without session filtering.
-/// Exact names avoid exempting ordinary app helpers with service-like names.
+/// Windows 快照无法可靠区分 Olem 的 MCP 和共享后台进程。管道关闭后由 MCP 自行退出，
+/// 后台进程及其检查任务与系统服务一样，不属于 Codey 的清理范围。
 #[cfg(any(windows, test))]
-const WINDOWS_CODEX_SERVICE_EXECUTABLE_NAMES: &[&str] = &[
+const WINDOWS_UNMANAGED_EXECUTABLE_NAMES: &[&str] = &[
+    "olem.exe",
     "codex-windows-sandbox-service.exe",
     "codex-windows-sandbox-setup.exe",
     "elevation_service.exe",
@@ -1251,17 +1250,17 @@ const WINDOWS_CODEX_SERVICE_EXECUTABLE_NAMES: &[&str] = &[
 ];
 
 #[cfg(any(windows, test))]
-fn windows_executable_name_is_codex_service(name: &str) -> bool {
-    WINDOWS_CODEX_SERVICE_EXECUTABLE_NAMES
+fn windows_executable_name_is_unmanaged(name: &str) -> bool {
+    WINDOWS_UNMANAGED_EXECUTABLE_NAMES
         .iter()
         .any(|service| name.eq_ignore_ascii_case(service))
 }
 
 #[cfg(any(windows, test))]
-fn windows_executable_is_codex_service(path: &Path) -> bool {
+fn windows_executable_is_unmanaged(path: &Path) -> bool {
     normalized_windows_path(path)
         .rsplit_once('\\')
-        .is_some_and(|(_, name)| windows_executable_name_is_codex_service(name))
+        .is_some_and(|(_, name)| windows_executable_name_is_unmanaged(name))
 }
 
 /// 托盘 GUID 在各安装目录间共享；只有当前会话没有潜在持有者时才能删除。
@@ -1291,7 +1290,7 @@ fn windows_codex_tray_cleanup_is_safe<'a>(
         if is_codex_name(name) || path_name.is_some_and(is_codex_name) {
             return true;
         }
-        if windows_executable_name_is_codex_service(name)
+        if windows_executable_name_is_unmanaged(name)
             && path_name.is_none_or(|path_name| path_name.eq_ignore_ascii_case(name))
         {
             return false;
@@ -1344,8 +1343,7 @@ pub(super) fn windows_owned_process_ids_from_snapshot<'a>(
         .filter(|(candidate_process_id, _, executable_path)| {
             Some(*candidate_process_id) == process_id
                 || executable_path.is_some_and(|path| {
-                    windows_path_is_within(path, app_dir)
-                        && !windows_executable_is_codex_service(path)
+                    windows_path_is_within(path, app_dir) && !windows_executable_is_unmanaged(path)
                 })
         })
         .map(|(candidate_process_id, _, _)| *candidate_process_id)
@@ -1364,7 +1362,7 @@ pub(super) fn windows_extend_tracked_descendants_from_snapshot<'a>(
         let previous_len = process_ids.len();
         for (candidate_process_id, parent_process_id, executable_path) in &processes {
             if process_ids.contains(parent_process_id)
-                && !executable_path.is_some_and(windows_executable_is_codex_service)
+                && !executable_path.is_some_and(windows_executable_is_unmanaged)
             {
                 process_ids.insert(*candidate_process_id);
             }
@@ -1408,7 +1406,7 @@ fn windows_discover_tracked_descendants_from_snapshot<'a>(
             };
             // Toolhelp 保留旧父 PID；早于当前父进程创建的孤儿不属于它。
             if creation_time.is_some_and(|created| created < parent_creation_time)
-                || executable_path.is_some_and(windows_executable_is_codex_service)
+                || executable_path.is_some_and(windows_executable_is_unmanaged)
             {
                 continue;
             }
@@ -1515,7 +1513,7 @@ async fn terminate_windows_codex_processes_with_snapshot(
         .context("检测待停止的 Windows Codex 进程失败")?
         .into_iter()
         .filter(|process| windows_process_in_session(process.session_id, current_session))
-        .filter(|process| !windows_executable_name_is_codex_service(&process.exe_file))
+        .filter(|process| !windows_executable_name_is_unmanaged(&process.exe_file))
         .collect::<Vec<_>>();
     let mut process_ids = windows_owned_process_ids_from_snapshot(
         app_dir,
@@ -1581,7 +1579,7 @@ async fn terminate_windows_codex_processes_with_snapshot(
         let current_processes = snapshot()
             .context("确认 Windows Codex 进程清理结果失败")?
             .into_iter()
-            .filter(|process| !windows_executable_name_is_codex_service(&process.exe_file))
+            .filter(|process| !windows_executable_name_is_unmanaged(&process.exe_file))
             .collect::<Vec<_>>();
         let previous_process_ids = process_ids.clone();
         let discovery_process_ids = windows_discover_tracked_descendants_from_snapshot(
@@ -1789,6 +1787,26 @@ mod compatibility_tests {
     }
 
     #[test]
+    fn windows_cleanup_does_not_follow_the_shared_olem_process_tree() {
+        let processes = [
+            (10, 0, Some(Path::new(r"C:\Codex\Codex.exe"))),
+            (11, 10, Some(Path::new(r"C:\Codex\helper.exe"))),
+            (12, 11, Some(Path::new(r"C:\Codey\Olem.exe"))),
+            (13, 12, Some(Path::new(r"C:\Codey\olem.exe"))),
+            (14, 13, Some(Path::new(r"C:\Rust\cargo.exe"))),
+        ];
+        let owned =
+            windows_owned_process_ids_from_snapshot(Path::new(r"C:\Codex"), None, processes);
+        assert_eq!(owned, HashSet::from([10, 11]));
+        let initial = HashMap::from([(10, Some(1)), (11, Some(1))]);
+        let observed = windows_discover_tracked_descendants_from_snapshot(
+            &initial,
+            processes.map(|(pid, parent, path)| (pid, parent, path, Some(1))),
+        );
+        assert_eq!(observed, owned);
+    }
+
+    #[test]
     fn tray_cleanup_blocks_codex_names_from_either_process_query() {
         let app_dir = Path::new(r"C:\Apps\Codex");
         for session in [Some(1), None] {
@@ -1874,7 +1892,7 @@ mod compatibility_tests {
     #[test]
     fn tray_cleanup_exempts_known_system_services() {
         let app_dir = Path::new(r"C:\Apps\Codex");
-        for name in WINDOWS_CODEX_SERVICE_EXECUTABLE_NAMES {
+        for name in WINDOWS_UNMANAGED_EXECUTABLE_NAMES {
             let path = app_dir.join("resources").join(name.to_ascii_uppercase());
             for session in [Some(1), None] {
                 for path in [Some(path.as_path()), None] {

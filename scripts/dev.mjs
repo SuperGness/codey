@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { prepareOlem, supportsBundledOlem } from "./olem.mjs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,21 +21,23 @@ export function cargoProfile(args) {
   return cargoArgs.includes("--release") ? "release" : "debug";
 }
 
-export function codeyExecutablePaths({ root, args, env }) {
+function cargoOutput({ root, args, env }) {
   const separator = args.indexOf("--");
   const cargoArgs = separator === -1 ? args : args.slice(0, separator);
   const profile = cargoProfile(cargoArgs);
-  const target = optionValue(cargoArgs, "--target");
+  const target = optionValue(cargoArgs, "--target") ?? env.CARGO_BUILD_TARGET;
+  // Cargo 还接受 JSON 目标文件，无法确定输出目录时不操作已有程序。
+  if (!/^[A-Za-z0-9_-]+$/.test(profile)) return;
+  if (target && !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(target)) return;
+  const targetDir = optionValue(cargoArgs, "--target-dir") ?? env.CARGO_TARGET_DIR;
+  const directory = profile === "dev" || profile === "test" ? "debug" : profile === "bench" ? "release" : profile;
+  const output = join(targetDir ? resolve(root, targetDir) : join(root, "target"), target ?? "", directory);
+  return { root, output, profile: directory, target, env };
+}
 
-  // Cargo accepts a JSON target specification path too. Do not risk touching an
-  // unrelated executable when its output directory cannot be derived safely.
-  if (!/^[A-Za-z0-9_-]+$/.test(profile)) return [];
-  if (target && !/^[A-Za-z0-9_.-]+$/.test(target)) return [];
-
-  const targetDirectory = env.CARGO_TARGET_DIR
-    ? resolve(root, env.CARGO_TARGET_DIR)
-    : join(root, "target");
-  return [join(targetDirectory, target ?? "", profile, "codey.exe").toLowerCase()];
+export function codeyExecutablePaths(options) {
+  const build = cargoOutput(options);
+  return build ? [join(build.output, "codey.exe").toLowerCase()] : [];
 }
 
 export function forceKillEnabled(env) {
@@ -149,35 +152,35 @@ export function ensureUnlockedCodeyOnWindows({
   return true;
 }
 
-function main() {
+export async function developmentEnvironment({ root, args, env: source }) {
+  const env = { ...source };
+  const build = cargoOutput({ root, args, env });
+  const explicit = env.CODEY_OLEM_SOURCE || env.CODEY_OLEM_VERSION || env.CODEY_OLEM_SHA256;
+  if (explicit || (build && supportsBundledOlem(build.target))) {
+    if (!build) throw new Error("无法确定 Cargo 输出目录，未准备内置 Olem");
+    env.CODEY_OLEM_VERSION = await prepareOlem(build);
+  } else {
+    delete env.CODEY_OLEM_VERSION;
+  }
+  return env;
+}
+
+async function main() {
   const args = process.argv.slice(2);
   if (!ensureUnlockedCodeyOnWindows({ args })) {
     process.exitCode = 1;
     return;
   }
 
-  // `cargo run` 只构建被运行的 bin；先完整 build 一次，确保 codey-fastctx
-  // sidecar 与主程序位于同一目录（`--` 之后的运行时参数不属于 build）。
-  const separator = args.indexOf("--");
-  const cargoArgs = separator === -1 ? args : args.slice(0, separator);
-  const build = spawnSync(
-    "cargo",
-    ["build", "--manifest-path", join(projectRoot, "Cargo.toml"), ...cargoArgs],
-    { cwd: projectRoot, stdio: "inherit" },
-  );
-  if (build.status !== 0) {
-    process.exitCode = build.status ?? 1;
-    return;
-  }
-
+  const env = await developmentEnvironment({ root: projectRoot, args, env: process.env });
   const cargo = spawnSync(
     "cargo",
     ["run", "--manifest-path", join(projectRoot, "Cargo.toml"), ...args],
-    { cwd: projectRoot, stdio: "inherit" },
+    { cwd: projectRoot, stdio: "inherit", env },
   );
   process.exitCode = cargo.status ?? 1;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main();
+  await main();
 }

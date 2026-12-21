@@ -1,6 +1,4 @@
-//! Shared stdin/stdout plumbing for the Codex Hook entry points
-//! (`subagent_gate` and `fastctx_route_gate`). Both run as short-lived
-//! processes that read one JSON payload and answer with one JSON line.
+//! Codex 钩子从标准输入读取事件，通过标准输出返回一行 JSON。
 
 use std::io::{Read, Write};
 

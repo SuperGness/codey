@@ -459,6 +459,13 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             && std::env::var_os(CLI_WRAPPER_SUBAGENT_ENV).as_deref() == Some(OsStr::new("1"))
         {
             command.env(crate::subagent_gate::RUNTIME_ACTIVE_ENV, "1");
+            let embedded_olem =
+                runtime_override_string(&runtime_overrides, "mcp_servers.olem.command")
+                    .is_some_and(|command| !command.trim().is_empty());
+            command.env(
+                crate::subagent_gate::RUNTIME_OLEM_ENV,
+                if embedded_olem { "1" } else { "0" },
+            );
             command.env(
                 crate::subagent_gate::RUNTIME_ID_ENV,
                 crate::uuid::Uuid::new_v4().to_string(),
@@ -1872,17 +1879,74 @@ mod tests {
     }
 
     #[test]
-    fn title_generation_uses_misc_model_and_keeps_disabled_fastctx_valid() {
+    fn desktop_session_instructions_keep_one_olem_guide_only_for_embedded_tools() {
+        use crate::codex_config_guidance::CODEY_OLEM_GUIDANCE;
+        use serde_json::{Value, json};
+        let embedded = vec!["mcp_servers.olem.command=olem".to_owned()];
+        let mut collaboration = embedded.clone();
+        collaboration.push(format!(
+            "features.multi_agent_v2.root_agent_usage_hint_text={}",
+            toml_edit::Value::from(CODEY_OLEM_GUIDANCE)
+        ));
+        let relay = |message: &Value, overrides: &[String], router: bool| -> Value {
+            let mut output = Vec::new();
+            forward_app_server_input(
+                message.to_string().as_bytes(),
+                &mut output,
+                overrides,
+                None,
+                router,
+                None,
+            )
+            .unwrap();
+            serde_json::from_slice(&output).unwrap()
+        };
+        for method in ["thread/start", "thread/resume", "thread/fork"] {
+            let message = json!({"method":method,"params":{"threadId":"id","developerInstructions":"Desktop 说明\n"}});
+            for router in [false, true] {
+                let result = relay(&message, &embedded, router);
+                assert_eq!(
+                    result["params"]["developerInstructions"],
+                    format!("Desktop 说明\n\n{CODEY_OLEM_GUIDANCE}")
+                );
+                assert_eq!(
+                    relay(&result, &embedded, router)["params"]["developerInstructions"],
+                    result["params"]["developerInstructions"]
+                );
+            }
+            assert_eq!(relay(&message, &[], false), message);
+            assert_eq!(relay(&message, &collaboration, false), message);
+        }
+        let config =
+            json!({"method":"thread/start","params":{"config":{"developer_instructions":"local"}}});
+        assert_eq!(
+            relay(&config, &embedded, false)["params"]["config"]["developer_instructions"],
+            format!("local\n\n{CODEY_OLEM_GUIDANCE}")
+        );
+        for params in [
+            json!({}),
+            json!({"developerInstructions":null}),
+            json!({"developerInstructions":"keep","ephemeral":true}),
+            json!({"developerInstructions":"keep","threadSource":"thread_title"}),
+            json!({"developerInstructions":"keep","config":{"mcp_servers":{"olem":{"enabled":false}}}}),
+            json!({"developerInstructions":"keep","config":{"mcp_servers.olem.command":"external"}}),
+        ] {
+            let message = json!({"method":"thread/start","params":params});
+            assert_eq!(relay(&message, &embedded, false), message);
+        }
+    }
+
+    #[test]
+    fn title_generation_uses_misc_model_and_keeps_disabled_olem_valid() {
         for local_router_enabled in [false, true] {
             for method in ["thread/start", "thread/fork"] {
-                let overrides =
-                    vec!["mcp_servers.codey_fastctx.command=\"/Codey path/codey\"".to_string()];
+                let overrides = vec!["mcp_servers.olem.command=\"/Codey path/codey\"".to_string()];
                 let mut expected = serde_json::json!({
                     "id":"title:1", "method":method,
                     "params":{"threadId":"source", "ephemeral":true,
                         "threadSource":"thread_title", "model":"native-title-model",
                         "modelProvider":null, "excludeTurns":true,
-                        "config":{"mcp_servers":{"codey_fastctx":{"enabled":false},
+                        "config":{"mcp_servers":{"olem":{"enabled":false},
                             "user_server":{"enabled":false}}, "features.hooks":false}}
                 });
                 let turn = "{\"id\":2,\"method\":\"turn/start\",\"params\":{\"threadId\":\"temporary\",\"turnTrigger\":\"thread_title\",\"model\":null,\"effort\":null}}\r\n";
@@ -1900,7 +1964,7 @@ mod tests {
                 let newline = output.iter().position(|byte| *byte == b'\n').unwrap();
                 let actual: serde_json::Value = serde_json::from_slice(&output[..newline]).unwrap();
                 expected["params"]["model"] = "configured/title-model".into();
-                expected["params"]["config"]["mcp_servers"]["codey_fastctx"]["command"] =
+                expected["params"]["config"]["mcp_servers"]["olem"]["command"] =
                     "/Codey path/codey".into();
                 if local_router_enabled {
                     expected["params"]["modelProvider"] = "codey_router".into();
@@ -1921,13 +1985,13 @@ mod tests {
             for method in ["thread/start", "thread/fork"] {
                 let input = serde_json::json!({"id":1,"method":method,"params":{
                     "threadSource":"thread_title","ephemeral":true,"model":"native-title-model",
-                    "config":{"mcp_servers":{"codey_fastctx":{"enabled":false}}}
+                    "config":{"mcp_servers":{"olem":{"enabled":false}}}
                 }});
                 let mut output = Vec::new();
                 forward_app_server_input(
                     input.to_string().as_bytes(),
                     &mut output,
-                    &["mcp_servers.codey_fastctx.command=codey".into()],
+                    &["mcp_servers.olem.command=codey".into()],
                     None,
                     false,
                     misc_model,
@@ -1936,7 +2000,7 @@ mod tests {
                 let actual: serde_json::Value = serde_json::from_slice(&output).unwrap();
                 assert_eq!(actual["params"]["model"], "native-title-model");
                 assert_eq!(
-                    actual["params"]["config"]["mcp_servers"]["codey_fastctx"],
+                    actual["params"]["config"]["mcp_servers"]["olem"],
                     serde_json::json!({"enabled":false,"command":"codey"})
                 );
                 assert!(actual["params"].get("modelProvider").is_none());
@@ -1982,7 +2046,7 @@ mod tests {
                     }
                     let mut params = serde_json::json!({"model":"gpt-6-luna","threadId":"ordinary",
                         "turnTrigger":"thread_title", "input":"Generate a title",
-                        "config":{"mcp_servers":{"codey_fastctx":{"enabled":false}}}});
+                        "config":{"mcp_servers":{"olem":{"enabled":false}}}});
                     if let Some(source) = source {
                         params["threadSource"] = source.into();
                     }
@@ -2007,7 +2071,7 @@ mod tests {
         forward_app_server_input(
             input.as_bytes(),
             &mut output,
-            &["mcp_servers.codey_fastctx.command=codey".into()],
+            &["mcp_servers.olem.command=codey".into()],
             None,
             false,
             Some("configured/title-model"),
@@ -2027,12 +2091,12 @@ mod tests {
         ] {
             let mut message = serde_json::json!({"method":"thread/start","params":{
                 "threadSource":"thread_title","ephemeral":true,
-                "config":{"mcp_servers":{"codey_fastctx":server,"user":{"enabled":false}}}
+                "config":{"mcp_servers":{"olem":server,"user":{"enabled":false}}}
             }});
             let before = message.clone();
             assert!(!rewrite_title_generation_request(
                 &mut message,
-                &["mcp_servers.codey_fastctx.command=codey".into()],
+                &["mcp_servers.olem.command=codey".into()],
                 None
             ));
             assert_eq!(message, before);
@@ -2047,7 +2111,7 @@ mod tests {
         for overrides in [
             vec!["model_provider=codey_router".into()],
             vec!["model_provider=codey_router_remote".into()],
-            vec!["mcp_servers.codey_fastctx.command=codey".into()],
+            vec!["mcp_servers.olem.command=codey".into()],
         ] {
             assert!(app_server_input_relay_required(&overrides, None));
         }

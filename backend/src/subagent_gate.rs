@@ -33,8 +33,8 @@ use state::*;
 pub(crate) use sweep::spawn_stale_session_state_sweep;
 
 pub(crate) const HOOK_ARGUMENT: &str = "--codey-subagent-gate-hook";
-pub(crate) const COMBINED_HOOK_ARGUMENT: &str = "--codey-subagent-gate-hook-with-fastctx";
 pub(crate) const RUNTIME_ACTIVE_ENV: &str = "CODEY_SUBAGENT_GATE_ACTIVE";
+pub(crate) const RUNTIME_OLEM_ENV: &str = "CODEY_SUBAGENT_GATE_OLEM";
 pub(crate) const RUNTIME_ID_ENV: &str = "CODEY_SUBAGENT_GATE_RUNTIME_ID";
 pub(crate) const HOOK_TIMEOUT_SECONDS: u64 = 5;
 pub(crate) const SESSION_END_HOOK_TIMEOUT_SECONDS: u64 = 3;
@@ -124,20 +124,12 @@ struct ObservedRuntimeSubagentSelection {
     reasoning_effort: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HookMode {
-    SubagentOnly,
-    WithFastctx,
-}
-
 pub fn run_hook_if_requested() -> Result<bool> {
-    let mode = match std::env::args_os().nth(1).as_deref() {
-        Some(argument) if argument == OsStr::new(HOOK_ARGUMENT) => HookMode::SubagentOnly,
-        Some(argument) if argument == OsStr::new(COMBINED_HOOK_ARGUMENT) => HookMode::WithFastctx,
-        _ => return Ok(false),
-    };
+    if std::env::args_os().nth(1).as_deref() != Some(OsStr::new(HOOK_ARGUMENT)) {
+        return Ok(false);
+    }
     let gate_active = runtime_gate_is_active(std::env::var_os(RUNTIME_ACTIVE_ENV).as_deref());
-    if mode == HookMode::SubagentOnly && !gate_active {
+    if !gate_active {
         write_hook_output(&json!({}))?;
         return Ok(true);
     }
@@ -149,31 +141,19 @@ pub fn run_hook_if_requested() -> Result<bool> {
     let input = match parse_hook_input(&raw) {
         Ok(input) => input,
         Err(output) => {
-            write_hook_output(&if gate_active { output } else { json!({}) })?;
+            write_hook_output(&output)?;
             return Ok(true);
         }
     };
     let state_root = crate::codex_config::codex_home().join(STATE_DIRECTORY);
-    let runtime_id = current_runtime_id();
-    let output = match (mode, gate_active) {
-        (HookMode::SubagentOnly, _) => runtime_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("缺少 {RUNTIME_ID_ENV} 环境变量"))
-            .and_then(|runtime_id| handle_hook_for_runtime(&input, &state_root, runtime_id)),
-        (HookMode::WithFastctx, true) => runtime_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("缺少 {RUNTIME_ID_ENV} 环境变量"))
-            .and_then(|runtime_id| {
-                combined_hook_output_for_runtime(&input, &state_root, runtime_id, true)
-            }),
-        (HookMode::WithFastctx, false) => {
-            combined_hook_output_for_runtime(&input, &state_root, "", false)
-        }
-    }
-    .unwrap_or_else(|error| {
-        eprintln!("Codey 子代理门禁 Hook 失败：{error:#}");
-        fail_closed_output(&input, &error)
-    });
+    let output = current_runtime_id()
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("缺少 {RUNTIME_ID_ENV} 环境变量"))
+        .and_then(|runtime_id| handle_hook_for_runtime(&input, &state_root, runtime_id))
+        .unwrap_or_else(|error| {
+            eprintln!("Codey 子代理门禁 Hook 失败：{error:#}");
+            fail_closed_output(&input, &error)
+        });
     write_hook_output(&output)?;
     Ok(true)
 }
@@ -215,6 +195,12 @@ fn runtime_gate_is_active(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
 }
 
+// 门禁进程只信任本次启动注册的内置命名空间，避免给用户的同名 MCP 授权。
+pub(crate) fn runtime_allows_olem() -> bool {
+    !runtime_gate_is_active(std::env::var_os(RUNTIME_ACTIVE_ENV).as_deref())
+        || runtime_gate_is_active(std::env::var_os(RUNTIME_OLEM_ENV).as_deref())
+}
+
 fn current_runtime_id() -> Option<String> {
     std::env::var(RUNTIME_ID_ENV)
         .ok()
@@ -237,13 +223,17 @@ pub(crate) fn hook_commands() -> Result<HookCommands> {
 
 pub(crate) fn hook_commands_for(argument: &str) -> Result<HookCommands> {
     let executable = std::env::current_exe().context("定位 Codey 子代理门禁程序失败")?;
-    Ok(HookCommands {
-        command: format!("{} {argument}", quote_posix(&executable)),
+    Ok(hook_commands_for_executable(&executable, argument))
+}
+
+pub(crate) fn hook_commands_for_executable(executable: &Path, argument: &str) -> HookCommands {
+    HookCommands {
+        command: format!("{} {argument}", quote_posix(executable)),
         command_windows: format!(
             "{} {argument}",
-            powershell_executable_invocation(&executable)
+            powershell_executable_invocation(executable)
         ),
-    })
+    }
 }
 
 pub(crate) fn hook_trust_hash(
@@ -288,29 +278,6 @@ fn handle_hook_for_runtime(
     runtime_id: &str,
 ) -> Result<Value> {
     handle_hook_for_runtime_at(input, state_root, runtime_id, current_timestamp_millis())
-}
-
-fn combined_hook_output_for_runtime(
-    input: &HookInput,
-    state_root: &Path,
-    runtime_id: &str,
-    gate_active: bool,
-) -> Result<Value> {
-    let gate_output = if gate_active {
-        handle_hook_for_runtime(input, state_root, runtime_id)?
-    } else {
-        json!({})
-    };
-    Ok(crate::subagent::hook_composer::first_decision(
-        gate_output,
-        || {
-            crate::fastctx_route_gate::hook_output(
-                &input.hook_event_name,
-                input.tool_name.as_deref(),
-                input.tool_input.as_ref(),
-            )
-        },
-    ))
 }
 
 fn handle_hook_for_runtime_at(
@@ -1124,7 +1091,7 @@ fn pre_tool_use_output(
     if input
         .tool_name
         .as_deref()
-        .is_some_and(is_root_read_only_tool)
+        .is_some_and(|tool_name| is_root_read_only_tool(tool_name, input.tool_input.as_ref()))
         || read_only_batch_active(state_root, runtime_id, &input.session_id, now_ms)?
     {
         return Ok(json!({}));
@@ -1150,19 +1117,34 @@ fn read_only_batch_active(
     )
 }
 
-fn active_root_scope(read_only_batch: bool) -> &'static str {
-    if read_only_batch {
-        "活动子代理都不会改文件，主代理可以继续独立的写入和命令；改动它们正在检索的文件后用 agents.send_message 告知对应子代理。所有子代理结算前不得形成最终结论或结束当前任务。"
+fn allowed_root_reads(olem: bool) -> &'static str {
+    if olem {
+        "read_file、grep、glob、view_image 和 Olem 只读查询（olem_explore、未执行检查的 olem_impact）"
     } else {
-        "所有子代理终态或被根成功中断前只能使用 agents.* 协作工具和 read_file、inspect_local_file、grep、glob、view_image 五项只读工具，不得形成最终结论或结束当前任务。"
+        "read_file、grep、glob、view_image"
     }
 }
 
-fn is_root_read_only_tool(tool_name: &str) -> bool {
-    matches!(
+fn active_root_scope(read_only_batch: bool) -> String {
+    if read_only_batch {
+        "活动子代理都不会改文件，主代理可以继续独立的写入和命令。改动它们正在检索的文件后用 agents.send_message 告知对应子代理。所有子代理结束前不得形成最终结论或结束当前任务。".to_string()
+    } else {
+        let reads = allowed_root_reads(runtime_allows_olem());
+        format!(
+            "子代理全部结束前只能使用 agents.* 协作工具和本轮可用的只读工具（{reads}），不得结束任务。"
+        )
+    }
+}
+
+fn is_root_read_only_tool(tool_name: &str, tool_input: Option<&Value>) -> bool {
+    if matches!(
         normalized_collaboration_tool(tool_name).as_str(),
-        "read_file" | "inspect_local_file" | "grep" | "glob" | "view_image"
-    )
+        "read_file" | "grep" | "glob" | "view_image"
+    ) {
+        return true;
+    }
+    crate::subagent::rules::olem_tool_class(tool_name, tool_input)
+        == Some(crate::subagent::rules::ToolClass::Read)
 }
 
 fn requested_spawn_role(tool_input: Option<&Value>) -> Option<&str> {
@@ -1763,6 +1745,7 @@ fn fail_closed_output(input: &HookInput, error: &anyhow::Error) -> Value {
 }
 
 fn pre_tool_denial(active: usize, protocol_issue: Option<&str>) -> Value {
+    let reads = allowed_root_reads(runtime_allows_olem());
     let compatibility = protocol_issue
         .map(|issue| format!(" 检测到 Hook 协议兼容性异常：{issue}。"))
         .unwrap_or_else(|| {
@@ -1774,7 +1757,7 @@ fn pre_tool_denial(active: usize, protocol_issue: Option<&str>) -> Value {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": format!(
-                "Codey 子代理门禁：仍有 {active} 个子代理尚未确认进入终态。现在只可调用本轮已提供的 agents.* 协作工具和五项只读工具（read_file、inspect_local_file、grep、glob、view_image），写入、命令和结束任务须等全部结算；可用 agents.list_agents 或 agents.agent_status 核对状态，再对仍在运行的代理调用可用的 agents.wait_agent。工具未注册时不要重复调用；门禁恢复计时由根调用、用户输入和 Stop 共同推进，恢复后由主代理核验并继续工作。{compatibility}"
+                "Codey 子代理门禁：仍有 {active} 个子代理尚未确认进入终态。现在只可调用本轮已提供的 agents.* 协作工具、只读工具（{reads}），写入、命令和结束任务须等全部结算；可用 agents.list_agents 或 agents.agent_status 核对状态，再对仍在运行的代理调用可用的 agents.wait_agent。工具未注册时不要重复调用；门禁恢复计时由根调用、用户输入和 Stop 共同推进，恢复后由主代理核验并继续工作。{compatibility}"
             ),
         }
     })

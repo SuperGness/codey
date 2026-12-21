@@ -2767,7 +2767,8 @@ pub(crate) fn authorize_child_tool(
         tool_input,
     } = context;
     let loaded_rules = rules::load_logged(state_root);
-    let tool_class = rules::classify_tool(tool_name);
+    let tool_class = rules::classify_tool_with_input(tool_name, tool_input);
+    let inline_check = rules::write_runs_checks(tool_name, tool_input);
     let store = LedgerStore::open(state_root, session_id)?;
     let mut ledger = store.load(runtime_id, session_id, now_ms)?;
     let agent_hash = hash_component(agent_id);
@@ -2936,6 +2937,18 @@ pub(crate) fn authorize_child_tool(
         tool_name,
         tool_class,
     });
+    let command_decision = inline_check.then(|| {
+        loaded_rules.rules.evaluate(&RuleContext {
+            actor: RuleActor::Child,
+            role,
+            tool_name,
+            tool_class: ToolClass::Command,
+        })
+    });
+    let effective_decision = command_decision
+        .as_ref()
+        .filter(|decision| decision.effect == RuleEffect::Deny)
+        .unwrap_or(&decision);
     let capability_denial = match tool_class {
         ToolClass::Read => match bound_reservation {
             None => Some(format!(
@@ -3029,6 +3042,9 @@ pub(crate) fn authorize_child_tool(
                 reservation.attempt_id
                 ))
             }
+            Some(reservation) if inline_check && !reservation_declares_command(reservation) => Some(format!(
+                "Codey 能力门禁：当前子代理没有 command.execute 权限，不能在 {tool_name} 中运行检查。"
+            )),
             Some(_) => None,
         },
         ToolClass::Collaboration if !safe_child_reporting_tool(tool_name, tool_input) => {
@@ -3047,7 +3063,7 @@ pub(crate) fn authorize_child_tool(
         now_ms,
         &trace,
         TraceEventKind::RuleEvaluated,
-        if decision.effect == RuleEffect::Allow && capability_denial.is_none() {
+        if effective_decision.effect == RuleEffect::Allow && capability_denial.is_none() {
             ExecutionStatus::Running
         } else {
             ExecutionStatus::Failed
@@ -3058,21 +3074,22 @@ pub(crate) fn authorize_child_tool(
         Some(agent_id),
         role,
     );
-    audit
-        .attributes
-        .insert("rule.id".into(), Value::String(decision.rule_id.clone()));
+    audit.attributes.insert(
+        "rule.id".into(),
+        Value::String(effective_decision.rule_id.clone()),
+    );
     audit.attributes.insert(
         "rule.priority".into(),
-        Value::Number(decision.priority.into()),
+        Value::Number(effective_decision.priority.into()),
     );
     audit.attributes.insert(
         "rule.effect".into(),
-        Value::String(format!("{:?}", decision.effect).to_ascii_lowercase()),
+        Value::String(format!("{:?}", effective_decision.effect).to_ascii_lowercase()),
     );
     audit.attributes.insert(
         "rule.conflicts".into(),
         Value::Array(
-            decision
+            effective_decision
                 .conflicts
                 .iter()
                 .cloned()
@@ -3114,16 +3131,16 @@ pub(crate) fn authorize_child_tool(
     if let Some(turn_id) = turn_id {
         audit.turn_hash = Some(hash_component(turn_id));
     }
-    if capability_denial.is_some() || decision.effect == RuleEffect::Deny {
+    if capability_denial.is_some() || effective_decision.effect == RuleEffect::Deny {
         TraceRecorder::new(state_root).record_best_effort(&audit);
     }
     if let Some(reason) = capability_denial {
         return Ok(Some(reason));
     }
-    if decision.effect == RuleEffect::Deny {
+    if effective_decision.effect == RuleEffect::Deny {
         return Ok(Some(format!(
             "Codey 规则门禁：规则 `{}`（优先级 {}）拒绝工具 `{tool_name}`：{}",
-            decision.rule_id, decision.priority, decision.explanation
+            effective_decision.rule_id, effective_decision.priority, effective_decision.explanation
         )));
     }
     Ok(None)
@@ -3435,6 +3452,125 @@ mod tests {
                 denial.contains(UNBOUND_ATTEMPT_ERROR_CODE),
                 "{tool_name}: {denial}"
             );
+        }
+    }
+
+    #[test]
+    fn olem_tool_permissions_follow_arguments_and_capabilities() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        admit_and_bind(
+            root,
+            "olem-session",
+            "olem_task",
+            "codey_worker",
+            "olem-agent",
+            "/repo",
+            0,
+            10,
+        );
+        for (tool_name, tool_input) in [
+            ("mcp__olem__olem_explore", None),
+            ("mcp__olem__olem_impact", Some(json!({"symbols": ["foo"]}))),
+            (
+                "mcp__olem__olem_impact",
+                Some(json!({"symbols": ["foo"], "run_checks": true})),
+            ),
+            ("mcp__olem__olem_apply", Some(json!({"edits": []}))),
+            (
+                "mcp__olem__olem_apply",
+                Some(json!({"edits": [], "verify": "affected"})),
+            ),
+            ("mcp__olem__olem_verify", Some(json!({"scope": "affected"}))),
+            (
+                "mcp__olem__olem_code_mode",
+                Some(json!({"code": "return 1;"})),
+            ),
+        ] {
+            assert_eq!(
+                authorize_child_tool_with_context(
+                    root,
+                    "runtime-a",
+                    "olem-session",
+                    ChildToolContext {
+                        agent_id: "olem-agent",
+                        agent_type: Some("codey_worker"),
+                        transcript_path: None,
+                        turn_id: Some("olem-turn"),
+                        tool_name,
+                        tool_input: tool_input.as_ref(),
+                    },
+                    20,
+                )
+                .unwrap(),
+                None,
+                "{tool_name}"
+            );
+        }
+
+        let store = LedgerStore::open(root, "olem-session").unwrap();
+        let mut ledger = store
+            .load("runtime-a", "olem-session", 21)
+            .unwrap()
+            .unwrap();
+        ledger
+            .reservations
+            .get_mut("olem_task")
+            .unwrap()
+            .capabilities
+            .retain(|capability| capability != "command.execute");
+        store.save(&mut ledger, 21).unwrap();
+        drop(store);
+        for (tool_name, input, needs_command) in [
+            ("mcp__olem__olem_apply", json!({"edits": []}), false),
+            (
+                "mcp__olem__olem_apply",
+                json!({"edits": [], "verify": "affected"}),
+                true,
+            ),
+            (
+                "mcp__olem__olem_apply",
+                json!({"edits": [{"verify": "full"}]}),
+                true,
+            ),
+            (
+                "mcp__olem__olem_impact",
+                json!({"paths": ["src/lib.rs"]}),
+                false,
+            ),
+            ("mcp__olem__olem_impact", json!({"run_checks": true}), true),
+            ("mcp__olem__olem_verify", json!({}), true),
+            (
+                "mcp__olem__olem_code_mode",
+                json!({"code": "return 1"}),
+                true,
+            ),
+        ] {
+            let result = authorize_child_tool_with_context(
+                root,
+                "runtime-a",
+                "olem-session",
+                ChildToolContext {
+                    agent_id: "olem-agent",
+                    agent_type: Some("codey_worker"),
+                    transcript_path: None,
+                    turn_id: Some("olem-turn"),
+                    tool_name,
+                    tool_input: Some(&input),
+                },
+                22,
+            )
+            .unwrap();
+            if needs_command {
+                assert!(
+                    result
+                        .as_deref()
+                        .is_some_and(|s| s.contains("command.execute")),
+                    "{tool_name}: {result:?}"
+                );
+            } else {
+                assert_eq!(result, None, "{tool_name}");
+            }
         }
     }
 

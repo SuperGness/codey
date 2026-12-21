@@ -174,12 +174,6 @@ fn describe(root_id: &str, name: &str) -> Option<&'static str> {
             "desktop-device-id" => "早期设备标识",
             _ => return None,
         },
-        "fastctx" => match stem {
-            "jobs" => "后台任务输出日志",
-            "bin" => "FastCtx 运行程序",
-            "config.toml" => "FastCtx 配置",
-            _ => return None,
-        },
         _ => return None,
     };
     Some(text)
@@ -345,7 +339,6 @@ pub(super) fn scan_storage_overview(
             "早期 Codey 遗留目录",
             roots.legacy_codey_dir.as_ref(),
         ),
-        ("fastctx", "FastCtx 数据目录", roots.fastctx_dir.as_ref()),
     ];
     let active_paths: Vec<(&PathBuf, Option<PathBuf>)> = candidates
         .iter()

@@ -61,12 +61,12 @@ pub(super) struct CodexAppVersionCache {
 }
 
 fn runtime_feature_status_value(
-    fast_context_tools_active: bool,
+    olem_active: bool,
     subagent_optimization_active: bool,
     active_notification_channel_count: usize,
 ) -> Value {
     json!({
-        "fastContextToolsActive": fast_context_tools_active,
+        "olemActive": olem_active,
         "subagentOptimizationActive": subagent_optimization_active,
         "notificationChannelsActive": active_notification_channel_count > 0,
         "activeNotificationChannelCount": active_notification_channel_count,
@@ -118,9 +118,7 @@ pub(super) async fn runtime_status_with_options(
     let restart_required = runtime.as_ref().is_some_and(|runtime| {
         runtime_requires_restart(runtime, subagent_restart_config.as_ref(), &config)
     });
-    let fast_context_tools_active = runtime
-        .as_ref()
-        .is_some_and(|runtime| runtime.applied_config.fast_context_tools);
+    let olem_active = runtime.as_ref().is_some_and(|runtime| runtime.olem_active);
     let subagent_optimization_active = runtime
         .as_ref()
         .is_some_and(|runtime| runtime.applied_config.subagent_optimization);
@@ -160,7 +158,7 @@ pub(super) async fn runtime_status_with_options(
     if let (Some(status), Some(feature_status)) = (
         status.as_object_mut(),
         runtime_feature_status_value(
-            fast_context_tools_active,
+            olem_active,
             subagent_optimization_active,
             active_notification_channel_count,
         )
@@ -893,7 +891,7 @@ mod tests {
         assert_eq!(
             runtime_feature_status_value(true, false, 2),
             serde_json::json!({
-                "fastContextToolsActive": true,
+                "olemActive": true,
                 "subagentOptimizationActive": false,
                 "notificationChannelsActive": true,
                 "activeNotificationChannelCount": 2,

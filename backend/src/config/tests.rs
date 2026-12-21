@@ -1905,12 +1905,28 @@ fn gpu_launch_modes_round_trip_as_mutually_exclusive_values() {
 }
 
 #[test]
-fn fast_context_tools_default_to_disabled_for_existing_configs() {
-    let config = serde_json::from_str::<CodeyConfig>(r#"{"activeProfileId":"","profiles":[]}"#)
-        .unwrap()
-        .normalize();
-
-    assert!(!config.fast_context_tools);
+fn olem_defaults_off_and_never_inherits_retired_file_tools() {
+    assert!(!CodeyConfig::default().olem_enabled);
+    for settings in [
+        r#"{}"#,
+        r#"{"fastContextTools":true}"#,
+        r#"{"fastContextTools":false}"#,
+    ] {
+        let mut config = serde_json::from_str::<CodeyConfig>(settings)
+            .unwrap()
+            .normalize();
+        assert!(!config.olem_enabled);
+        config.olem_enabled = true;
+        let saved = serde_json::to_value(&config).unwrap();
+        assert!(saved.get("fastContextTools").is_none());
+        assert_eq!(saved["olemEnabled"], true);
+        assert!(
+            serde_json::from_value::<CodeyConfig>(saved)
+                .unwrap()
+                .normalize()
+                .olem_enabled
+        );
+    }
 }
 
 #[test]

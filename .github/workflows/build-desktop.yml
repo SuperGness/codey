@@ -303,14 +303,17 @@ jobs:
           set -euo pipefail
           APP="target/release/bundle/macos/Codey.app"
           test -x "$APP/Contents/MacOS/codey"
-          test -x "$APP/Contents/MacOS/codey-fastctx"
+          test -x "$APP/Contents/MacOS/olem"
           test -f "$APP/Contents/Resources/Codey.icns"
           test -f "$APP/Contents/Resources/README.md"
           test -f "$APP/Contents/Resources/LICENSE"
           test -f "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
-          test -f "$APP/Contents/Resources/licenses/FastCtx/LICENSE-APACHE"
-          test -f "$APP/Contents/Resources/licenses/FastCtx/NOTICE"
+          test -f "$APP/Contents/Resources/licenses/Olem/LICENSE"
+          test -f "$APP/Contents/Resources/licenses/Olem/THIRD_PARTY_NOTICES.md"
           plutil -lint "$APP/Contents/Info.plist"
+          OLEM_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CodeyOlemVersion' "$APP/Contents/Info.plist")"
+          test "$OLEM_VERSION" = "$(node -p "require('./scripts/olem-release.json').version")"
+          test "$("$APP/Contents/MacOS/olem" --version)" = "olem $OLEM_VERSION"
           if codesign --verify "$APP" >/dev/null 2>&1; then
             echo "Expected an unsigned macOS bundle, but codesign verification succeeded." >&2
             exit 1
@@ -510,6 +513,11 @@ jobs:
         id: package
         shell: pwsh
         run: |
+          foreach ($file in @('olem.exe', 'licenses/Olem/LICENSE', 'licenses/Olem/THIRD_PARTY_NOTICES.md')) {
+            if (-not (Test-Path -PathType Leaf "target/release/$file")) { throw "Missing $file" }
+          }
+          $olemVersion = node -p "require('./scripts/olem-release.json').version"
+          if ((& ./target/release/olem.exe --version) -ne "olem $olemVersion") { throw "Unexpected Olem version" }
           $version = node -p "require('./package.json').version"
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $version = $env:GITHUB_REF_NAME.TrimStart("v", "V")

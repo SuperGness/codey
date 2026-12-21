@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::codex_config_guidance::CODEY_OLEM_GUIDANCE;
 use anyhow::{Context, Result};
 use memchr::{memchr, memmem};
 
@@ -656,6 +657,14 @@ pub(super) fn forward_app_server_input_with_catalog_file(
             "Codey 原生会话恢复地址必须指向本机路由",
         ));
     }
+    let needs_olem_guidance =
+        super::runtime_override_string(runtime_overrides, "mcp_servers.olem.command")
+            .is_some_and(|command| !command.trim().is_empty())
+            && !super::runtime_override_string(
+                runtime_overrides,
+                "features.multi_agent_v2.root_agent_usage_hint_text",
+            )
+            .is_some_and(|hint| hint.contains(CODEY_OLEM_GUIDANCE));
     loop {
         clear_and_shrink_line(&mut line);
         if input.read_until(b'\n', &mut line)? == 0 {
@@ -705,6 +714,9 @@ pub(super) fn forward_app_server_input_with_catalog_file(
                             runtime_overrides,
                             resolved_misc_model.as_deref(),
                         );
+                        if needs_olem_guidance {
+                            changed |= preserve_olem_guidance(&mut message);
+                        }
                         if local_router_enabled {
                             if message.get("params").is_none_or(serde_json::Value::is_null) {
                                 message["params"] = serde_json::json!({});
@@ -817,6 +829,40 @@ pub(super) fn route_local_app_server_input(
     forward_app_server_input(input, output, runtime_overrides, codex_home, true, None)
 }
 
+// Desktop 的会话指令会覆盖启动参数。只补充内置工具的说明，保留原指令和会话级服务选择。
+fn preserve_olem_guidance(message: &mut serde_json::Value) -> bool {
+    let Some(params) = message.get_mut("params") else {
+        return false;
+    };
+    if params["ephemeral"] == true
+        || params["threadSource"] == "thread_title"
+        || params["config"]["mcp_servers"].get("olem").is_some()
+        || params["config"].as_object().is_some_and(|config| {
+            config
+                .keys()
+                .any(|key| key == "mcp_servers.olem" || key.starts_with("mcp_servers.olem."))
+        })
+    {
+        return false;
+    }
+    let instructions = if params["developerInstructions"].is_string() {
+        params.get_mut("developerInstructions")
+    } else {
+        params.pointer_mut("/config/developer_instructions")
+    };
+    let Some(serde_json::Value::String(text)) = instructions else {
+        return false;
+    };
+    if text.contains(CODEY_OLEM_GUIDANCE) {
+        return false;
+    }
+    if !text.is_empty() && !text.ends_with("\n\n") {
+        text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    text.push_str(CODEY_OLEM_GUIDANCE);
+    true
+}
+
 /// Desktop 用来源和临时会话标记识别标题任务，也可能从已有会话分支。
 /// 后续标题 turn/start 传 model:null，沿用临时会话的模型。
 #[cfg(any(windows, target_os = "macos", test))]
@@ -850,18 +896,18 @@ pub(super) fn rewrite_title_generation_request(
         params.insert("model".into(), model.into());
         changed = true;
     }
-    // Desktop 用 {enabled:false} 禁用 MCP。CLI 注入的 FastCtx 传输字段在
+    // Desktop 用 {enabled:false} 禁用 MCP。CLI 注入的 Olem 传输字段在
     // 此覆盖层缺失时会使配置解析失败；补齐禁用条目的 command，不启动服务。
     if let Some(server) = params
         .get_mut("config")
         .and_then(|config| config.get_mut("mcp_servers"))
-        .and_then(|servers| servers.get_mut("codey_fastctx"))
+        .and_then(|servers| servers.get_mut("olem"))
         .and_then(serde_json::Value::as_object_mut)
         && server.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
         && !server.contains_key("command")
         && !server.contains_key("url")
         && let Some(command) =
-            super::runtime_override_string(runtime_overrides, "mcp_servers.codey_fastctx.command")
+            super::runtime_override_string(runtime_overrides, "mcp_servers.olem.command")
                 .filter(|command| !command.trim().is_empty())
     {
         server.insert("command".into(), command.into());
@@ -877,7 +923,7 @@ pub(crate) fn app_server_input_relay_required(
 ) -> bool {
     super::local_router_runtime_enabled(overrides)
         || misc_model.is_some_and(|model| !model.trim().is_empty())
-        || super::runtime_override_string(overrides, "mcp_servers.codey_fastctx.command").is_some()
+        || super::runtime_override_string(overrides, "mcp_servers.olem.command").is_some()
 }
 
 #[cfg(any(windows, target_os = "macos", test))]

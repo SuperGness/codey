@@ -84,9 +84,7 @@ use wechat_claw::{
 
 use crate::account_usage;
 use crate::cdp;
-use crate::codex_config::{
-    FastContextToolsStatus, codex_home, fast_context_tools_status, reconcile_runtime_subagent_roles,
-};
+use crate::codex_config::{OlemStatus, codex_home, olem_status, reconcile_runtime_subagent_roles};
 use crate::codex_provider;
 use crate::codex_provider::OfficialAccountProfileStatus;
 use crate::config::{
@@ -1194,6 +1192,16 @@ async fn invoke_command(
 ) -> Result<Value, String> {
     match command {
         "load_codey_config" => load_codey_config(state).await,
+        "query_olem_gain" => tokio::task::spawn_blocking(|| {
+            let gain = crate::codex_config::query_olem_gain(codex_home())?;
+            serde_json::to_value(gain).map_err(anyhow::Error::from)
+        })
+        .await
+        .map_err(|error| format!("Olem 收益统计任务异常退出：{error}"))?
+        .map_err(|error| format!("无法读取 Olem 收益：{error:#}")),
+        "open_olem_repository" => {
+            open_browser_page("https://github.com/SuperGness/olem".into()).await
+        }
         "save_codey_config" => {
             save_codey_config_input(state, codey_config_save_input(&args)?).await
         }
@@ -1324,7 +1332,10 @@ pub async fn open_route_request_logs(
         .as_ref()
         .and_then(|runtime| runtime.local_router_endpoint())
         .ok_or_else(|| "本地路由尚未运行，无法打开请求日志".to_string())?;
-    let url = endpoint.request_log_url(theme);
+    open_browser_page(endpoint.request_log_url(theme)).await
+}
+
+async fn open_browser_page(url: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || open_system_browser(&url))
         .await
         .map_err(|error| format!("打开系统浏览器任务异常退出：{error}"))??;
@@ -1546,12 +1557,8 @@ pub async fn load_codey_config(state: &Arc<AppState>) -> Result<Value, String> {
     timings.mark("providerStatusMs");
     let model_state = current_model_state_async(&config).await?;
     timings.mark("modelStateMs");
-    let fast_context_tools_status = current_fast_context_tools_status();
-    let mut public_config = redacted_config(&config);
-    public_config.fast_context_tools = embedded_fast_context_tools_enabled(
-        public_config.fast_context_tools,
-        &fast_context_tools_status,
-    );
+    let olem_status = current_olem_status();
+    let public_config = redacted_config(&config);
     timings.mark("publicConfigMs");
     Ok(json!({
         "config": public_config,
@@ -1562,7 +1569,7 @@ pub async fn load_codey_config(state: &Arc<AppState>) -> Result<Value, String> {
         "officialAccountStatus": config.official_account_status_this_launch,
         "providerStatus": provider_status,
         "modelState": model_state,
-        "fastContextToolsStatus": fast_context_tools_status,
+        "olemStatus": olem_status,
     }))
 }
 
@@ -1857,7 +1864,7 @@ struct SavedCodeyConfig {
     config_apply: Value,
     config: CodeyConfig,
     reconcile_subagent_config: bool,
-    fast_context_tools_status: FastContextToolsStatus,
+    olem_status: OlemStatus,
 }
 
 async fn save_codey_config_locked(
@@ -2015,11 +2022,10 @@ async fn save_codey_config_locked(
         crate::config::validate_codex_launch_proxy(codex_launch_proxy)?;
     }
     config.codex_launch_proxy = codex_launch_proxy.to_string();
-    let fast_context_tools_status = current_fast_context_tools_status();
-    config.fast_context_tools = embedded_fast_context_tools_enabled(
-        config_input.fast_context_tools,
-        &fast_context_tools_status,
-    );
+    let olem_status = current_olem_status();
+    // 程序暂时不可用或用户后来配置了 Olem 时，保存其他设置不应丢失已有选择。
+    config.olem_enabled =
+        config_input.olem_enabled && (previous.olem_enabled || olem_status.can_enable());
     config.subagent_optimization = config_input.subagent_optimization;
     let mut explicitly_configured_subagent_models = Vec::new();
     let default_role_supplied = subagent_roles_present
@@ -2113,7 +2119,7 @@ async fn save_codey_config_locked(
         config_apply: Value::Null,
         config,
         reconcile_subagent_config,
-        fast_context_tools_status,
+        olem_status,
     })
 }
 
@@ -2354,22 +2360,15 @@ fn retain_route_scoped_config(config: &mut CodeyConfig) {
         .retain(|provider_id, _| provider_ids.contains(provider_id));
 }
 
-fn current_fast_context_tools_status() -> FastContextToolsStatus {
-    fast_context_tools_status_or_blocked(fast_context_tools_status(codex_home()))
+fn current_olem_status() -> OlemStatus {
+    olem_status_or_blocked(olem_status(codex_home()))
 }
 
-fn fast_context_tools_status_or_blocked<E>(
-    status: Result<FastContextToolsStatus, E>,
-) -> FastContextToolsStatus {
-    status.unwrap_or(FastContextToolsStatus {
-        user_configured: false,
+fn olem_status_or_blocked<E>(status: Result<OlemStatus, E>) -> OlemStatus {
+    status.unwrap_or(OlemStatus {
         detection_failed: true,
-        server_id: None,
+        ..Default::default()
     })
-}
-
-fn embedded_fast_context_tools_enabled(requested: bool, status: &FastContextToolsStatus) -> bool {
-    requested && !status.user_configured && !status.detection_failed
 }
 
 async fn finish_codey_config_save(
@@ -2396,7 +2395,7 @@ async fn finish_codey_config_save(
         "config":public_config,
         "providerStatus":provider_status,
         "modelState":model_state,
-        "fastContextToolsStatus":saved.fast_context_tools_status,
+        "olemStatus":saved.olem_status,
         "restartRequired":restart_required,
         "routeRequestLogHotReloaded":route_request_log_hot_reload.reloaded(),
         "routeRequestLogHealth":route_request_log_hot_reload.health(),
@@ -2705,7 +2704,7 @@ async fn hot_reload_runtime_subagent_config_locked(
     let current_config = state.config.read().await.clone();
     let config_matches = current_config.subagent_optimization
         && RuntimeSubagentConfig::from_config(&current_config) == desired_config
-        && current_config.fast_context_tools == config.fast_context_tools;
+        && current_config.olem_enabled == config.olem_enabled;
     if !config_matches {
         return SubagentHotReloadOutcome::superseded(
             "Codey 设置在子代理配置热更新前已被更新；已跳过过期配置",
@@ -2763,7 +2762,7 @@ async fn hot_reload_runtime_subagent_config_locked(
             let latest_config = state.config.read().await.clone();
             let config_matches = latest_config.subagent_optimization
                 && RuntimeSubagentConfig::from_config(&latest_config) == desired_config
-                && latest_config.fast_context_tools == config.fast_context_tools;
+                && latest_config.olem_enabled == config.olem_enabled;
             let current_runtime = state.runtime.lock().await.clone();
             let same_runtime = current_runtime
                 .as_ref()
@@ -3148,6 +3147,7 @@ fn config_requires_restart(applied: &CodeyConfig, current: &CodeyConfig) -> bool
 fn misc_model_change_requires_restart_with_catalog(
     applied: &CodeyConfig,
     current: &CodeyConfig,
+    olem_active: bool,
     has_active_catalog: bool,
 ) -> bool {
     if applied
@@ -3157,9 +3157,8 @@ fn misc_model_change_requires_restart_with_catalog(
     {
         return false;
     }
-    let launch_had_input_relay = applied.local_router_enabled
-        || applied.fast_context_tools
-        || applied.misc_model_catalog_id().is_some();
+    let launch_had_input_relay =
+        applied.local_router_enabled || olem_active || applied.misc_model_catalog_id().is_some();
     if !launch_had_input_relay {
         return true;
     }
@@ -3187,6 +3186,7 @@ fn config_requires_restart_with_route_status(
         provider_route_restart_required,
         applied,
         current,
+        applied.olem_enabled,
         !applied.uses_builtin_official_model_catalog(),
     )
 }
@@ -3195,6 +3195,7 @@ fn config_requires_restart_with_catalog_status(
     provider_route_restart_required: bool,
     applied: &CodeyConfig,
     current: &CodeyConfig,
+    olem_active: bool,
     has_active_catalog: bool,
 ) -> bool {
     provider_route_restart_required
@@ -3205,11 +3206,16 @@ fn config_requires_restart_with_catalog_status(
         || applied.slim_codex_pet != current.slim_codex_pet
         || applied.gpu_launch_mode != current.gpu_launch_mode
         || applied.codex_launch_proxy != current.codex_launch_proxy
-        || applied.fast_context_tools != current.fast_context_tools
+        || applied.olem_enabled != current.olem_enabled
         || applied.subagent_optimization != current.subagent_optimization
         || applied.scope_guard != current.scope_guard
         || route_speed_change_requires_restart(applied, current)
-        || misc_model_change_requires_restart_with_catalog(applied, current, has_active_catalog)
+        || misc_model_change_requires_restart_with_catalog(
+            applied,
+            current,
+            olem_active,
+            has_active_catalog,
+        )
 }
 
 pub(super) fn provider_route_restart_required_for_runtime(
@@ -3234,6 +3240,7 @@ fn runtime_requires_restart(
                 || runtime.subagent_routes_require_restart(current),
             &runtime.applied_config,
             current,
+            runtime.olem_active,
             runtime.has_active_or_launch_model_catalog(),
         )
         || (current.subagent_optimization

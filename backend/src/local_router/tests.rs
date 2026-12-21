@@ -7647,7 +7647,7 @@ fn namespace_tools_expand_to_stable_unique_function_names_and_choices() {
         "input":"hello",
         "tools":[{
             "type":"namespace",
-            "name":"mcp__codey_fastctx",
+            "name":"mcp__project_files",
             "tools":[{
                 "type":"function",
                 "name":"grep",
@@ -7659,15 +7659,15 @@ fn namespace_tools_expand_to_stable_unique_function_names_and_choices() {
                 "name":"files",
                 "tools":[{
                     "type":"function",
-                    "name":"inspect_local_file_with_an_extremely_long_leaf_name",
+                    "name":"lookup_project_entry_with_an_extremely_long_leaf_name",
                     "parameters":{"type":"object","properties":{"path":{"type":"string"}}}
                 }]
             }]
         }],
         "tool_choice":{
             "type":"function",
-            "namespace":"mcp__codey_fastctx.files",
-            "name":"inspect_local_file_with_an_extremely_long_leaf_name"
+            "namespace":"mcp__project_files.files",
+            "name":"lookup_project_entry_with_an_extremely_long_leaf_name"
         }
     });
 
@@ -7779,16 +7779,16 @@ fn undeclared_namespace_history_calls_rebuild_flat_function_names() {
         "input":"hello",
         "tools":[{
             "type":"namespace",
-            "name":"mcp__codey_fastctx",
+            "name":"mcp__olem",
             "tools":[{
                 "type":"function",
-                "name":"glob",
-                "parameters":{"type":"object","properties":{"pattern":{"type":"string"}}}
+                "name":"olem_explore",
+                "parameters":{"type":"object","properties":{"query":{"type":"string"}}}
             }]
         }]
     }))
     .unwrap();
-    let glob_name = declared.body["tools"][0]["function"]["name"]
+    let explore_name = declared.body["tools"][0]["function"]["name"]
         .as_str()
         .unwrap()
         .to_string();
@@ -7800,12 +7800,12 @@ fn undeclared_namespace_history_calls_rebuild_flat_function_names() {
             {"role":"user","content":"continue"},
             {
                 "type":"function_call",
-                "call_id":"call-glob",
-                "namespace":"mcp__codey_fastctx",
-                "name":"glob",
-                "arguments":"{\"pattern\":\"**/*.rs\"}"
+                "call_id":"call-explore",
+                "namespace":"mcp__olem",
+                "name":"olem_explore",
+                "arguments":"{\"query\":\"main\"}"
             },
-            {"type":"function_call_output","call_id":"call-glob","output":"src/lib.rs"},
+            {"type":"function_call_output","call_id":"call-explore","output":"src/lib.rs"},
             {
                 "type":"function_call",
                 "call_id":"call-js",
@@ -7820,7 +7820,7 @@ fn undeclared_namespace_history_calls_rebuild_flat_function_names() {
 
     assert_eq!(
         converted.body["messages"][1]["tool_calls"][0]["function"]["name"],
-        Value::String(glob_name)
+        Value::String(explore_name)
     );
     assert_eq!(
         converted.body["messages"][3]["tool_calls"][0]["function"]["name"],
@@ -7830,7 +7830,10 @@ fn undeclared_namespace_history_calls_rebuild_flat_function_names() {
         ))
     );
     assert_eq!(converted.body["messages"][2]["role"], "tool");
-    assert_eq!(converted.body["messages"][2]["tool_call_id"], "call-glob");
+    assert_eq!(
+        converted.body["messages"][2]["tool_call_id"],
+        "call-explore"
+    );
     assert_eq!(converted.body["messages"][4]["tool_call_id"], "call-js");
     assert!(converted.body.get("tools").is_none());
     assert_eq!(
@@ -7844,7 +7847,7 @@ fn undeclared_namespace_history_calls_rebuild_flat_function_names() {
             .unwrap()
             .namespace_string()
             .as_deref(),
-        Some("mcp__codey_fastctx")
+        Some("mcp__olem")
     );
 }
 

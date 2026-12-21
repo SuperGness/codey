@@ -1,0 +1,149 @@
+import { useState } from "react";
+import { toast } from "@heroui/react";
+import { IconBrandGithub, IconChartBar, IconChevronDown, IconRefresh } from "@tabler/icons-react";
+import { invoke } from "./api";
+import { errorText } from "./appUtils";
+import {
+  Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Tooltip,
+} from "./components/ui";
+import { formatBytes } from "./formatters";
+import {
+  bytesPerToken, countOlemCalls, estimateOlemGain, olemCallTypes, type OlemGain, usdPerMillionTokens,
+} from "./olemGain";
+
+const counts = new Intl.NumberFormat("zh-CN");
+
+function GainSummary({ gain }: { gain: OlemGain }) {
+  const { reads, logs, total, cost } = estimateOlemGain(gain);
+  return (
+    <div className="olem-summary">
+      <dl className="olem-metrics">
+        <div>
+          <dt>预计节省 Token</dt>
+          <dd>{counts.format(total)}</dd>
+        </div>
+        <div>
+          <dt>预计节省费用</dt>
+          <dd>{cost}</dd>
+        </div>
+      </dl>
+      <div className="olem-meter" aria-hidden="true">
+        <span className="olem-read" style={{ flexGrow: reads }} />
+        <span className="olem-log" style={{ flexGrow: logs }} />
+      </div>
+      <dl className="olem-breakdown">
+        <div>
+          <dt><i className="olem-read" />避免重复读取</dt>
+          <dd>{counts.format(reads)} Token</dd>
+        </div>
+        <div>
+          <dt><i className="olem-log" />折叠日志</dt>
+          <dd>{counts.format(logs)} Token</dd>
+        </div>
+      </dl>
+      <p className="olem-note">
+        共减少 {formatBytes(gain.duplicateReadSavedBytes + gain.logSavedBytes)} 文本。按每 {bytesPerToken} 字节约 1 个 Token、每百万输入 Token {usdPerMillionTokens} 美元估算，实际费用以账单为准。
+      </p>
+    </div>
+  );
+}
+
+function ToolCallSummary({ gain }: { gain: OlemGain }) {
+  const calls = gain.toolCalls;
+  return (
+    <details className="olem-calls">
+      <summary>
+        <span>预计替代原生工具</span>
+        <strong>{calls ? `${counts.format(countOlemCalls(calls))} 次` : "暂不可用"}</strong>
+        <IconChevronDown size={16} aria-hidden="true" />
+      </summary>
+      {calls && (
+        <dl className="olem-call-types">
+          {olemCallTypes.map(([key, label]) => (
+            <div key={key}>
+              <dt>{label}</dt>
+              <dd>{counts.format(calls[key])} 次</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      <p className="olem-note">
+        {calls
+          ? "每次已完成的 Olem 调用按替代 1 次估算。只统计 Codex 本地索引中能匹配到已信任项目的调用，按调用 ID 去重。"
+          : gain.toolCallError || "未找到 Codex 本地工具调用索引，暂时无法估算替代次数。"}
+      </p>
+    </details>
+  );
+}
+
+export function OlemActions({ popupContainer }: { popupContainer: HTMLElement | null }) {
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [gain, setGain] = useState<OlemGain | null>(null);
+  const [error, setError] = useState("");
+
+  async function loadGain() {
+    if (loading) return;
+    setLoading(true);
+    setError("");
+    try {
+      setGain(await invoke<OlemGain>("query_olem_gain"));
+    } catch (reason) {
+      setGain(null);
+      setError(errorText(reason));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const hasSavings = Boolean(gain?.eventCount);
+  const failed = error || (gain?.incomplete && !hasSavings && "未能读取 Olem 收益记录，请稍后重试。");
+  return (
+    <>
+      <span className="olem-actions">
+        <Tooltip content="打开 Olem GitHub 仓库" position="top">
+          <Button
+            variant="ghost" size="icon-sm" aria-label="打开 Olem GitHub 仓库"
+            onClick={() => void invoke("open_olem_repository").catch(reason => toast.warning(errorText(reason)))}
+          >
+            <IconBrandGithub aria-hidden="true" />
+          </Button>
+        </Tooltip>
+        <Button
+          variant="link" size="xs" aria-haspopup="dialog"
+          onClick={() => { setOpen(true); void loadGain(); }}
+        >
+          <IconChartBar aria-hidden="true" />收益总览
+        </Button>
+      </span>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent container={popupContainer} className="olem-gain-dialog">
+          <DialogHeader>
+            <DialogTitle>Olem 收益总览</DialogTitle>
+            <DialogDescription>汇总 Codex 已信任项目中保留的本地记录。</DialogDescription>
+          </DialogHeader>
+          <div className="olem-gain-body" aria-live="polite" aria-busy={loading}>
+            {failed ? (
+              <p role="alert">{failed}</p>
+            ) : gain && hasSavings ? (
+              <>
+                <GainSummary gain={gain} />
+                {gain.incomplete && <p className="olem-warning">部分记录无法读取，未计入总览。</p>}
+              </>
+            ) : (
+              <p className="olem-empty">{loading ? "正在读取本地记录…" : "暂无可用于估算 Token 和费用的收益记录。"}</p>
+            )}
+            {gain && <ToolCallSummary gain={gain} />}
+          </div>
+          <div className="olem-gain-footer">
+            {gain && hasSavings && <span>{counts.format(gain.projectCount)} 个项目 · {counts.format(gain.eventCount)} 条收益记录</span>}
+            <Button size="xs" variant="secondary" isPending={loading} onClick={loadGain}>
+              <IconRefresh aria-hidden="true" className={loading ? "animate-spin" : undefined} />
+              {failed ? "重试" : "刷新"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

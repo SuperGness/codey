@@ -1260,7 +1260,7 @@ fn every_role_can_read_in_the_same_workspace() {
         let task = format!("task_{index}");
         spawn(temp.path(), &session, &task, role, "/repo");
         for name in [
-            "mcp__codey_fastctx__grep",
+            "mcp__olem__olem_explore",
             "functions.view_image",
             "web.run",
             "read_mcp_resource",
@@ -1296,8 +1296,8 @@ fn review_and_writer_run_concurrently_in_the_same_workspace() {
         "/repo/src",
     );
     for name in [
-        "mcp__codey_fastctx__inspect_local_file",
-        "mcp__codey_fastctx__glob",
+        "mcp__olem__olem_explore",
+        "mcp__olem__olem_impact",
         "view_image",
         "functions.exec",
         "functions.exec_command",
@@ -1329,12 +1329,12 @@ fn explorer_and_reviewer_share_full_tool_capabilities_when_bound() {
         "exec_command",
         "functions.exec",
         "apply_patch",
-        "mcp__codey_fastctx__replace",
+        "mcp__olem__olem_apply",
         "mcp__cua_repl__js",
         "mcp__cua_repl__js_reset",
         "mcp__codex_app__open_in_codex",
         "mcp__unknown__query",
-        "inspect_local_file",
+        "mcp__olem__olem_explore",
         "grep",
         "glob",
         "view_image",
@@ -1374,7 +1374,7 @@ fn explorer_and_reviewer_share_full_tool_capabilities_when_bound() {
         "exec_command",
         "functions.exec_command",
         "apply_patch",
-        "mcp__codey_fastctx__replace",
+        "mcp__olem__olem_apply",
     ] {
         assert_eq!(
             tool(temp.path(), "review-session", "review", name).unwrap(),
@@ -1431,7 +1431,7 @@ fn writers_in_different_sessions_share_the_workspace_without_exclusion() {
             "apply_patch",
             "functions.exec",
             "exec_command",
-            "mcp__codey_fastctx__replace",
+            "mcp__olem__olem_apply",
         ] {
             assert_eq!(
                 tool(temp.path(), session, task, name).unwrap(),

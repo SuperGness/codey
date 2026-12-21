@@ -111,6 +111,7 @@ fn repair_at(home: &Path, marker: &Path, runtime_active: bool) -> RepairResult<C
         }
     }
 
+    let removed_retired_tools = retired_tools::remove_from(&mut document);
     // Resolve only the exact Codey-owned catalog name. A custom relative path
     // depends on Codex's working directory and must not be guessed or rewritten.
     let mut corrected_catalog = false;
@@ -198,14 +199,14 @@ fn repair_at(home: &Path, marker: &Path, runtime_active: bool) -> RepairResult<C
             "配置已被其他程序修改，请重新点击修复",
         ));
     }
-    let config_changed = original.is_none() || corrected_catalog;
+    let config_changed = original.is_none() || corrected_catalog || removed_retired_tools;
     let mut backup_path = None;
     if config_changed {
         manager
             .replace_document(
                 Some(snapshot.revision()),
                 document,
-                "repair missing Codex config or Codey-owned catalog path",
+                "repair Codex config and Codey-owned settings",
                 "repair_codex_config",
             )
             .map_err(|error| {
@@ -296,6 +297,9 @@ fn repair_at(home: &Path, marker: &Path, runtime_active: bool) -> RepairResult<C
     }
     if corrected_catalog {
         actions.push("已备份配置并修正 Codey 模型目录路径");
+    }
+    if removed_retired_tools {
+        actions.push("已备份配置并移除旧版 Codey 文件工具设置");
     }
     if roles_repaired {
         actions.push("已修复 Codey 子代理运行时文件");
@@ -542,6 +546,38 @@ mod tests {
     }
 
     #[test]
+    fn config_repair_retires_owned_tools_once_and_keeps_the_original_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, marker) = paths(temp.path());
+        fs::create_dir_all(&home).unwrap();
+        let content = r#"# Keep this service
+[mcp_servers.user]
+command = "fastctx"
+[mcp_servers.codey_fastctx]
+command = "/previous/codey-fastctx"
+args = ["--codey-fastctx-mcp"]
+[features.code_mode]
+direct_only_tool_namespaces = ["mcp__user", "mcp__codey_fastctx"]
+"#;
+        let path = home.join("config.toml");
+        fs::write(&path, content).unwrap();
+        let report = repair_at(&home, &marker, false).unwrap();
+        assert!(report.repaired);
+        let cleaned = fs::read_to_string(path).unwrap();
+        assert!(!cleaned.contains("codey_fastctx"));
+        assert!(cleaned.contains("Keep this service") && cleaned.contains("mcp__user"));
+        assert_eq!(
+            cleaned.parse::<DocumentMut>().unwrap()["mcp_servers"]["user"]["command"].as_str(),
+            Some("fastctx")
+        );
+        assert!(!repair_at(&home, &marker, false).unwrap().repaired);
+        assert_eq!(
+            fs::read_to_string(report.backup_path.unwrap()).unwrap(),
+            content
+        );
+    }
+
+    #[test]
     fn config_repair_preserves_user_content_and_path_commands() {
         let temp = tempfile::tempdir().unwrap();
         let (home, marker) = paths(temp.path());
@@ -756,7 +792,7 @@ mod tests {
                 local_router,
                 use_official_catalog: false,
                 default_model: None,
-                fastctx_command: None,
+                olem_command: None,
                 subagent_optimization: true,
                 subagent_model: DEFAULT_SUBAGENT_MODEL,
                 subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,

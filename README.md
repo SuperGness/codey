@@ -56,7 +56,7 @@
 | **模型分工** | 按需将检索、开发和复核交给专用子代理，并调整各角色的模型与思考深度。 |
 | **提示词优化** | 一键优化输入内容，结果可继续编辑。 |
 | **编程规则** | 通过可选提示规则，减少不必要的兼容层、兜底代码和重复检查。 |
-| **文件工具** | 可选启用 FastCtx，读取、搜索文件并批量替换内容。 |
+| **代码工具** | 可选启用 Olem 检索和编辑代码、分析影响、运行检查，并查看预计替代原生工具的次数及节省的 Token 和费用。 |
 | **桌面操作** | 解锁 Codex 内置 Computer Use 插件，支持官方与第三方模型操作本地桌面。 |
 
 <details>
@@ -109,21 +109,7 @@ macOS 首次打开时若出现安全提示，请先核对下载来源，确认�
 
 Codey 使用 [AGPL-3.0-only](LICENSE) 许可证，完整的第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-<details>
-<summary><strong>FastCtx 第三方声明</strong></summary>
-
-    This product includes FastCtx
-    (https://github.com/yc-duan/fastctx), Copyright (c) 2026 yc-duan,
-    used under the Apache License 2.0.
-
-    FastCtx is redistributed and/or modified here by the maintainer of
-    this distribution. Any such change is that maintainer's own work
-    and their sole responsibility. It is not endorsed by, not
-    supported by, and not attributable to the author of FastCtx, who
-    accepts no liability of any kind arising from this distribution or
-    from anything built on top of it.
-
-</details>
+内置的 [Olem](https://github.com/SuperGness/olem) 采用 AGPL-3.0-only 许可证，安装包附有其许可证和第三方声明。
 
 ## 致谢
 

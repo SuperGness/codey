@@ -1,8 +1,5 @@
 use super::*;
-use crate::codex_config_guidance::{
-    CODEY_FASTCTX_GUIDANCE, codey_fastctx_guidance_for_namespace, remove_codey_fastctx_guidance,
-    root_agent_collaboration_usage_hint,
-};
+use crate::codex_config_guidance::root_agent_collaboration_usage_hint;
 const LEGACY_GLOBAL_PROVIDER_ID: &str = "codey_global";
 
 fn assert_resume_shim(document: &DocumentMut, base_url: &str, requires_openai_auth: bool) {
@@ -435,7 +432,7 @@ fn isolated_runtime_restores_live_disk_provider_to_resume_shim() {
             local_router: Some(&endpoint),
             use_official_catalog: false,
             default_model: Some("route-a/hy3"),
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -549,7 +546,7 @@ fn local_router_accepts_a_codey_owned_resume_shim() {
             local_router: Some(&endpoint),
             use_official_catalog: true,
             default_model: Some("openai/gpt-5.6-sol"),
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -603,7 +600,7 @@ fn isolated_runtime_config_creates_empty_codex_config_when_missing() {
             local_router: Some(&endpoint),
             use_official_catalog: true,
             default_model: Some("openai/gpt-5.6-sol"),
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -916,7 +913,7 @@ fn isolated_prompt_sources_preserve_user_guidance_idempotently() {
     let mut sources: Vec<String> = Vec::new();
     let collaboration_source = root_agent_collaboration_usage_hint();
     for (name, current) in [
-        ("fastctx.md", CODEY_FASTCTX_GUIDANCE.to_string()),
+        ("olem.md", CODEY_OLEM_GUIDANCE.to_string()),
         ("collaboration.md", collaboration_source),
     ] {
         let path = temp.path().join(name);
@@ -931,7 +928,7 @@ enabled = true
     )
     .unwrap();
     document["developer_instructions"] =
-        value(format!("User root guidance.\n\n{CODEY_FASTCTX_GUIDANCE}"));
+        value(format!("User root guidance.\n\n{CODEY_OLEM_GUIDANCE}"));
     document["features"]["multi_agent_v2"]["subagent_developer_instructions"] =
         value("User child guidance.");
     document["features"]["multi_agent_v2"]["root_agent_usage_hint_text"] =
@@ -940,13 +937,13 @@ enabled = true
     let first = document_string(&document).unwrap();
     let root = document["developer_instructions"].as_str().unwrap();
     assert!(root.contains("User root guidance."));
-    assert_eq!(root.matches(CODEY_FASTCTX_GUIDANCE).count(), 1);
+    assert_eq!(root.matches(CODEY_OLEM_GUIDANCE).count(), 1);
     let child = document["features"]["multi_agent_v2"]["subagent_developer_instructions"]
         .as_str()
         .unwrap();
     assert_eq!(
         child,
-        format!("User child guidance.\n\n{CODEY_FASTCTX_GUIDANCE}")
+        format!("User child guidance.\n\n{CODEY_OLEM_GUIDANCE}")
     );
     let collaboration = document["features"]["multi_agent_v2"]["root_agent_usage_hint_text"]
         .as_str()
@@ -954,7 +951,7 @@ enabled = true
     assert_eq!(
         collaboration,
         format!(
-            "User collaboration policy.\n\n{}",
+            "User collaboration policy.\n\n{}\n\n{CODEY_OLEM_GUIDANCE}",
             root_agent_collaboration_usage_hint()
         )
     );
@@ -967,9 +964,8 @@ fn runtime_agents_keep_role_sandboxes_and_task_boundaries() {
     let temp = tempfile::tempdir().unwrap();
     let constraints_dir = temp.path().join("codex-constraints");
     let roles = crate::config::default_subagent_roles();
-    let plans =
-        plan_runtime_agent_files(&constraints_dir, &roles, Some(CODEY_FASTCTX_GUIDANCE), None)
-            .unwrap();
+    let plans = plan_runtime_agent_files(&constraints_dir, &roles, Some(CODEY_OLEM_GUIDANCE), None)
+        .unwrap();
 
     for plan in &plans {
         let config = parse_document(std::str::from_utf8(&plan.contents).unwrap()).unwrap();
@@ -1136,13 +1132,13 @@ model_catalog_json = "/user/catalog.json"
 base_url = "https://relay.example/v1"
 wire_api = "responses"
 "#;
-    let result = patch_config_with_fastctx_mode(
+    let result = patch_config_with_olem_mode(
         existing,
         RouterPatchOptions {
             config_path: Path::new("config.toml"),
             model_catalog_path: None,
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1189,7 +1185,7 @@ fn native_runtime_forwards_user_catalog_with_the_same_resolved_path() {
             local_router: None,
             use_official_catalog: false,
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1236,7 +1232,7 @@ fn native_isolated_runtime_does_not_create_a_missing_codex_config() {
             local_router: None,
             use_official_catalog: false,
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1354,7 +1350,7 @@ fn runtime_context_overlay_uses_user_catalog_and_reset_restores_its_path() {
                 required_catalog_models: &Default::default(),
                 stream_max_retries: 5,
                 default_model: None,
-                fastctx_command: None,
+                olem_command: None,
                 subagent_optimization: false,
                 subagent_model: DEFAULT_SUBAGENT_MODEL,
                 subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1429,7 +1425,7 @@ fn runtime_context_overlay_required_models_respect_router_and_catalog_selection(
                 required_catalog_models: &required,
                 stream_max_retries: 5,
                 default_model: None,
-                fastctx_command: None,
+                olem_command: None,
                 subagent_optimization: false,
                 subagent_model: DEFAULT_SUBAGENT_MODEL,
                 subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1507,7 +1503,7 @@ fn context_budget_startup_applies_and_recovers_global_conflicts() {
             required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1585,7 +1581,7 @@ fn isolated_runtime_skips_retry_overrides_for_builtin_providers() {
                 local_router: None,
                 use_official_catalog: false,
                 default_model: None,
-                fastctx_command: None,
+                olem_command: None,
                 subagent_optimization: false,
                 subagent_model: DEFAULT_SUBAGENT_MODEL,
                 subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1634,7 +1630,7 @@ fn isolated_runtime_keeps_retry_overrides_for_custom_providers() {
             local_router: None,
             use_official_catalog: false,
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1693,7 +1689,7 @@ fn isolated_runtime_preserves_computer_use_without_adding_an_mcp() {
                     local_router,
                     use_official_catalog: false,
                     default_model: None,
-                    fastctx_command: None,
+                    olem_command: None,
                     subagent_optimization: false,
                     subagent_model: DEFAULT_SUBAGENT_MODEL,
                     subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1748,7 +1744,7 @@ wire_api = "responses"
             local_router: None,
             use_official_catalog: false,
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -1974,7 +1970,7 @@ service_tier = "flex"
                     local_router,
                     use_official_catalog: false,
                     default_model: None,
-                    fastctx_command: None,
+                    olem_command: None,
                     subagent_optimization: false,
                     subagent_model: DEFAULT_SUBAGENT_MODEL,
                     subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -2013,7 +2009,7 @@ service_tier = "flex"
 
 #[test]
 fn router_patch_sets_the_requested_default_model() {
-    let result = patch_config_with_fastctx(
+    let result = patch_config_with_olem(
         "model = \"old-model\"\n\n[profiles.work]\nmodel = \"profile-model\"\n",
         relative_model_catalog_path(),
         Some("gpt-5.6-sol"),
@@ -2029,741 +2025,6 @@ fn router_patch_sets_the_requested_default_model() {
     let document = result.parse::<DocumentMut>().unwrap();
     let work_profile = document["profiles"]["work"].as_table().unwrap();
     assert!(work_profile.get("model").is_none());
-}
-
-#[test]
-fn fast_context_tools_status_reports_only_user_configured_servers() {
-    let document = parse_document(
-        r#"
-[mcp_servers.codey_fastctx]
-command = "/Applications/Codey.app/Contents/MacOS/codey-fastctx"
-args = ["--codey-fastctx-mcp"]
-
-[mcp_servers.context_tools]
-command = "uvx"
-args = ["fastctx", "--stdio"]
-"#,
-    )
-    .unwrap();
-
-    assert_eq!(
-        fast_context_tools_status_from_document(&document),
-        FastContextToolsStatus {
-            user_configured: true,
-            detection_failed: false,
-            server_id: Some("context_tools".to_string()),
-        }
-    );
-
-    let owned_only = parse_document(
-        r#"
-[mcp_servers.codey_fastctx]
-command = "/Applications/Codey.app/Contents/MacOS/codey-fastctx"
-args = ["--codey-fastctx-mcp"]
-"#,
-    )
-    .unwrap();
-    assert_eq!(
-        fast_context_tools_status_from_document(&owned_only),
-        FastContextToolsStatus::default()
-    );
-}
-
-#[test]
-fn fast_context_tools_status_reads_the_current_codex_config() {
-    let temp = tempfile::tempdir().unwrap();
-    assert_eq!(
-        fast_context_tools_status(temp.path()).unwrap(),
-        FastContextToolsStatus::default()
-    );
-
-    fs::write(
-        temp.path().join("config.toml"),
-        r#"[mcp_servers.fastctx]
-command = "/custom/fastctx"
-args = ["serve"]
-"#,
-    )
-    .unwrap();
-
-    assert_eq!(
-        fast_context_tools_status(temp.path()).unwrap(),
-        FastContextToolsStatus {
-            user_configured: true,
-            detection_failed: false,
-            server_id: Some("fastctx".to_string()),
-        }
-    );
-}
-
-#[test]
-fn fast_context_tools_detect_root_inline_user_servers() {
-    let existing = r#"
-mcp_servers = { context_tools = { command = "uvx", args = ["fastctx", "--stdio"] } }
-"#;
-    let document = parse_document(existing).unwrap();
-
-    assert_eq!(
-        fast_context_tools_status_from_document(&document),
-        FastContextToolsStatus {
-            user_configured: true,
-            detection_failed: false,
-            server_id: Some("context_tools".to_string()),
-        }
-    );
-
-    let result = patch_config_with_fastctx(
-        existing,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey-fastctx")),
-        false,
-    )
-    .unwrap();
-    let document = parse_document(&result).unwrap();
-    assert!(!mcp_server_exists(&document, CODEY_FASTCTX_SERVER_ID));
-    assert_eq!(
-        configured_user_fastctx_server_id(&document).as_deref(),
-        Some("context_tools")
-    );
-}
-
-#[test]
-fn disabling_fast_context_tools_removes_inline_owned_servers() {
-    for existing in [
-        r#"
-[mcp_servers]
-codey_fastctx = { command = "/tmp/codey-fastctx", args = ["--codey-fastctx-mcp"] }
-
-[features.code_mode]
-direct_only_tool_namespaces = ["mcp__codey_fastctx"]
-"#,
-        r#"
-mcp_servers = { codey_fastctx = { command = "/tmp/codey-fastctx", args = ["--codey-fastctx-mcp"] } }
-
-[features.code_mode]
-direct_only_tool_namespaces = ["mcp__codey_fastctx"]
-"#,
-    ] {
-        let result =
-            patch_config_with_fastctx(existing, relative_model_catalog_path(), None, None, false)
-                .unwrap();
-        let document = parse_document(&result).unwrap();
-
-        assert!(!mcp_server_exists(&document, CODEY_FASTCTX_SERVER_ID));
-        assert!(
-            document["features"]["code_mode"]["direct_only_tool_namespaces"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-    }
-}
-
-#[test]
-fn enabling_fast_context_tools_normalizes_inline_owned_servers() {
-    let existing = r#"
-mcp_servers = { codey_fastctx = { command = "/old/codey", args = ["--codey-fastctx-mcp"], env = { CUSTOM = "preserve" } } }
-"#;
-    let result = patch_config_with_fastctx(
-        existing,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/new/codey-fastctx")),
-        false,
-    )
-    .unwrap();
-    let document = parse_document(&result).unwrap();
-    let server = document["mcp_servers"][CODEY_FASTCTX_SERVER_ID]
-        .as_table()
-        .unwrap();
-
-    assert_eq!(server["command"].as_str(), Some("/new/codey-fastctx"));
-    assert_eq!(server["env"]["CUSTOM"].as_str(), Some("preserve"));
-    assert_eq!(
-        server["env"]["FASTCTX_TOKEN_BUDGET"]
-            .as_str()
-            .unwrap()
-            .parse::<usize>()
-            .unwrap(),
-        CODEY_FASTCTX_TOKEN_BUDGET
-    );
-    assert_eq!(
-        server["env"]["FASTCTX_GREP_TOKEN_BUDGET"]
-            .as_str()
-            .unwrap()
-            .parse::<usize>()
-            .unwrap(),
-        CODEY_FASTCTX_GREP_TOKEN_BUDGET
-    );
-    assert_eq!(
-        server["env"]["FASTCTX_GLOB_TOKEN_BUDGET"]
-            .as_str()
-            .unwrap()
-            .parse::<usize>()
-            .unwrap(),
-        CODEY_FASTCTX_GLOB_TOKEN_BUDGET
-    );
-    assert_eq!(
-        fast_context_tools_status_from_document(&document),
-        FastContextToolsStatus::default()
-    );
-}
-
-#[test]
-fn user_fastctx_blocks_the_embedded_server_without_injecting_codey_guidance() {
-    let existing = r#"
-developer_instructions = "Keep my guidance."
-tool_output_token_limit = 16000
-
-[mcp_servers.fastctx]
-command = "/custom/fastctx"
-args = ["serve", "--enable-shell"]
-
-[features.code_mode]
-direct_only_tool_namespaces = ["mcp__existing", "mcp__fastctx"]
-"#;
-    let result = patch_config_with_fastctx(
-        existing,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/Applications/Codey.app/Contents/MacOS/codey")),
-        false,
-    )
-    .unwrap();
-    let document = result.parse::<DocumentMut>().unwrap();
-
-    assert_eq!(
-        document["mcp_servers"]["fastctx"]["command"].as_str(),
-        Some("/custom/fastctx")
-    );
-    assert!(
-        document["mcp_servers"]
-            .as_table()
-            .unwrap()
-            .get(CODEY_FASTCTX_SERVER_ID)
-            .is_none()
-    );
-    assert_eq!(
-        document["tool_output_token_limit"].as_integer(),
-        Some(16_000)
-    );
-    let namespaces = document["features"]["code_mode"]["direct_only_tool_namespaces"]
-        .as_array()
-        .unwrap();
-    assert!(
-        namespaces
-            .iter()
-            .any(|entry| entry.as_str() == Some("mcp__fastctx"))
-    );
-    assert!(
-        namespaces
-            .iter()
-            .all(|entry| entry.as_str() != Some(CODEY_FASTCTX_NAMESPACE))
-    );
-    let guidance = document["developer_instructions"].as_str().unwrap();
-    assert_eq!(guidance, "Keep my guidance.");
-    assert!(!guidance.contains("Codey FastCtx context tools are enabled"));
-    assert!(!guidance.contains("mcp__codey_fastctx"));
-}
-
-#[test]
-fn fast_context_tools_migrate_the_owned_main_executable_proxy_to_the_sidecar() {
-    let existing = r#"
-[mcp_servers.codey_fastctx]
-command = "/Applications/Codey.app/Contents/MacOS/codey"
-args = ["--codey-fastctx-mcp"]
-startup_timeout_sec = 15
-runtime_note = "preserve"
-
-[mcp_servers.codey_fastctx.env]
-CONCURRENT = "preserve"
-"#;
-    let result = patch_config_with_fastctx(
-        existing,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new(
-            "/Applications/Codey.app/Contents/MacOS/codey-fastctx",
-        )),
-        false,
-    )
-    .unwrap();
-    let document = result.parse::<DocumentMut>().unwrap();
-    let server = document["mcp_servers"][CODEY_FASTCTX_SERVER_ID]
-        .as_table()
-        .unwrap();
-
-    assert_eq!(
-        server["command"].as_str(),
-        Some("/Applications/Codey.app/Contents/MacOS/codey-fastctx")
-    );
-    assert_eq!(
-        server["args"]
-            .as_array()
-            .and_then(|arguments| arguments.get(0))
-            .and_then(Value::as_str),
-        Some("--codey-fastctx-mcp")
-    );
-    assert_eq!(
-        server["startup_timeout_sec"].as_integer(),
-        Some(CODEY_FASTCTX_STARTUP_TIMEOUT_SECONDS)
-    );
-    assert_eq!(
-        server["tool_timeout_sec"].as_integer(),
-        Some(CODEY_FASTCTX_TOOL_TIMEOUT_SECONDS)
-    );
-    assert_eq!(server["runtime_note"].as_str(), Some("preserve"));
-    assert_eq!(server["env"]["CONCURRENT"].as_str(), Some("preserve"));
-    assert_eq!(
-        server["env"]["FASTCTX_TOKEN_BUDGET"]
-            .as_str()
-            .unwrap()
-            .parse::<usize>()
-            .unwrap(),
-        CODEY_FASTCTX_TOKEN_BUDGET
-    );
-}
-
-#[test]
-fn fast_context_tools_scale_budgets_down_for_a_smaller_user_host_limit() {
-    let result = patch_config_with_fastctx(
-        "tool_output_token_limit = 16000\n",
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey-fastctx")),
-        false,
-    )
-    .unwrap();
-    let document = parse_document(&result).unwrap();
-    let server = document["mcp_servers"][CODEY_FASTCTX_SERVER_ID]
-        .as_table()
-        .unwrap();
-
-    assert_eq!(
-        document["tool_output_token_limit"].as_integer(),
-        Some(16_000)
-    );
-    assert_eq!(
-        server["env"]["FASTCTX_TOKEN_BUDGET"].as_str(),
-        Some("14400")
-    );
-    assert_eq!(
-        server["env"]["FASTCTX_GREP_TOKEN_BUDGET"].as_str(),
-        Some("10800")
-    );
-    assert_eq!(
-        server["env"]["FASTCTX_GLOB_TOKEN_BUDGET"].as_str(),
-        Some("5400")
-    );
-}
-
-#[test]
-fn fast_context_tools_keep_an_explicit_zero_host_output_limit() {
-    let result = patch_config_with_fastctx(
-        "tool_output_token_limit = 0\n",
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey-fastctx")),
-        false,
-    )
-    .unwrap();
-    let document = parse_document(&result).unwrap();
-    let server = document["mcp_servers"][CODEY_FASTCTX_SERVER_ID]
-        .as_table()
-        .unwrap();
-
-    assert_eq!(document["tool_output_token_limit"].as_integer(), Some(0));
-    assert!(
-        server.get("env").is_none(),
-        "显式 0 且此前无 env 时不应派生预算环境变量"
-    );
-}
-
-#[test]
-fn fast_context_tools_drop_stale_budget_keys_under_an_explicit_zero_limit() {
-    let existing = r#"tool_output_token_limit = 0
-
-[mcp_servers.codey_fastctx]
-command = "/old/codey-fastctx"
-args = ["--codey-fastctx-mcp"]
-
-[mcp_servers.codey_fastctx.env]
-FASTCTX_TOKEN_BUDGET = "54000"
-FASTCTX_GREP_TOKEN_BUDGET = "10800"
-FASTCTX_GLOB_TOKEN_BUDGET = "5400"
-USER_KEY = "preserve"
-"#;
-    let result = patch_config_with_fastctx(
-        existing,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey-fastctx")),
-        false,
-    )
-    .unwrap();
-    let document = parse_document(&result).unwrap();
-    let server = document["mcp_servers"][CODEY_FASTCTX_SERVER_ID]
-        .as_table()
-        .unwrap();
-
-    assert_eq!(document["tool_output_token_limit"].as_integer(), Some(0));
-    let env = server
-        .get("env")
-        .and_then(|env| env.as_table())
-        .expect("已有 env 中的用户键应保留");
-    assert_eq!(env["USER_KEY"].as_str(), Some("preserve"));
-    for key in [
-        "FASTCTX_TOKEN_BUDGET",
-        "FASTCTX_GREP_TOKEN_BUDGET",
-        "FASTCTX_GLOB_TOKEN_BUDGET",
-    ] {
-        assert!(env.get(key).is_none(), "应清掉残留的 {key}");
-    }
-}
-
-#[test]
-fn fast_context_tools_detect_fastctx_invoked_by_another_server_id() {
-    let existing = r#"
-[mcp_servers.context_tools]
-command = "uvx"
-args = ["fastctx", "--stdio"]
-"#;
-    let result = patch_config_with_fastctx(
-        existing,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey")),
-        false,
-    )
-    .unwrap();
-    let document = result.parse::<DocumentMut>().unwrap();
-
-    assert!(
-        document["mcp_servers"]
-            .as_table()
-            .unwrap()
-            .get(CODEY_FASTCTX_SERVER_ID)
-            .is_none()
-    );
-    assert!(document.get("developer_instructions").is_none());
-    assert!(document.get("tool_output_token_limit").is_none());
-}
-
-#[test]
-fn fast_context_tools_detect_fastctx_in_the_command_case_insensitively() {
-    let existing = r#"
-[mcp_servers]
-context_tools = { command = "/opt/tools/FASTCTX.exe", args = ["--stdio"] }
-"#;
-    let result = patch_config_with_fastctx(
-        existing,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey")),
-        false,
-    )
-    .unwrap();
-    let document = result.parse::<DocumentMut>().unwrap();
-
-    assert!(
-        document["mcp_servers"]
-            .as_table()
-            .unwrap()
-            .get(CODEY_FASTCTX_SERVER_ID)
-            .is_none()
-    );
-}
-
-#[test]
-fn fast_context_tools_do_not_confuse_fastctx_substrings_with_the_server() {
-    let existing = r#"
-[mcp_servers.breakfastctx]
-command = "/custom/breakfastctx"
-"#;
-    let result = patch_config_with_fastctx(
-        existing,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey")),
-        false,
-    )
-    .unwrap();
-    let document = result.parse::<DocumentMut>().unwrap();
-
-    assert_eq!(
-        document["mcp_servers"][CODEY_FASTCTX_SERVER_ID]["command"].as_str(),
-        Some("/tmp/codey")
-    );
-}
-
-#[test]
-fn disabling_fast_context_tools_removes_only_codey_owned_artifacts() {
-    let original = r#"
-developer_instructions = "User guidance."
-tool_output_token_limit = 16000
-
-[mcp_servers.user_tools]
-command = "/custom/context-server"
-
-[features.code_mode]
-direct_only_tool_namespaces = ["mcp__existing"]
-"#;
-    let enabled = patch_config_with_fastctx(
-        original,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey")),
-        false,
-    )
-    .unwrap();
-    let mut stale = enabled.parse::<DocumentMut>().unwrap();
-    let guidance = stale["developer_instructions"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    stale["developer_instructions"] = value(format!("{guidance}\n\nConcurrent guidance."));
-    let features = ensure_root_table(&mut stale, "features").unwrap();
-    let multi_agent = ensure_child_table(features, "multi_agent_v2").unwrap();
-    multi_agent["subagent_developer_instructions"] =
-        value(format!("Subagent guidance.\n\n{guidance}"));
-
-    let disabled = patch_config_with_fastctx(
-        &document_string(&stale).unwrap(),
-        relative_model_catalog_path(),
-        None,
-        None,
-        false,
-    )
-    .unwrap();
-    let document = disabled.parse::<DocumentMut>().unwrap();
-
-    let mcp_servers = document["mcp_servers"].as_table().unwrap();
-    assert!(mcp_servers.get(CODEY_FASTCTX_SERVER_ID).is_none());
-    assert_eq!(
-        mcp_servers["user_tools"]["command"].as_str(),
-        Some("/custom/context-server")
-    );
-    assert_eq!(
-        document["developer_instructions"].as_str(),
-        Some("User guidance.\n\nConcurrent guidance.")
-    );
-    assert_eq!(
-        document["features"]["multi_agent_v2"]["subagent_developer_instructions"].as_str(),
-        Some("Subagent guidance.\n\nUser guidance.")
-    );
-    assert_eq!(
-        document["tool_output_token_limit"].as_integer(),
-        Some(16_000)
-    );
-    let namespaces = document["features"]["code_mode"]["direct_only_tool_namespaces"]
-        .as_array()
-        .unwrap();
-    assert_eq!(
-        namespaces
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>(),
-        vec!["mcp__existing"]
-    );
-}
-
-#[test]
-fn disabling_fast_context_tools_removes_user_fastctx_guidance_only() {
-    let user_fastctx_guidance = codey_fastctx_guidance_for_namespace("mcp__fastctx");
-    let existing = format!(
-        r#"
-developer_instructions = "User guidance.\n\n{user_fastctx_guidance}"
-
-[mcp_servers.fastctx]
-command = "/custom/fastctx"
-args = ["serve"]
-
-[features.code_mode]
-direct_only_tool_namespaces = ["mcp__fastctx"]
-"#
-    );
-
-    let result =
-        patch_config_with_fastctx(&existing, relative_model_catalog_path(), None, None, false)
-            .unwrap();
-    let document = result.parse::<DocumentMut>().unwrap();
-
-    assert_eq!(
-        document["mcp_servers"]["fastctx"]["command"].as_str(),
-        Some("/custom/fastctx")
-    );
-    assert_eq!(
-        document["developer_instructions"].as_str(),
-        Some("User guidance.")
-    );
-    let namespaces = document["features"]["code_mode"]["direct_only_tool_namespaces"]
-        .as_array()
-        .unwrap();
-    assert!(
-        namespaces
-            .iter()
-            .any(|entry| entry.as_str() == Some("mcp__fastctx"))
-    );
-}
-
-#[test]
-fn disabling_fast_context_tools_preserves_a_user_replacement_under_the_reserved_id() {
-    let existing = format!(
-        r#"developer_instructions = "{CODEY_FASTCTX_GUIDANCE}"
-
-[mcp_servers.codey_fastctx]
-command = "/user/server"
-args = ["serve"]
-
-[features.code_mode]
-direct_only_tool_namespaces = ["mcp__codey_fastctx"]
-"#
-    );
-    let disabled =
-        patch_config_with_fastctx(&existing, relative_model_catalog_path(), None, None, false)
-            .unwrap();
-    let document = disabled.parse::<DocumentMut>().unwrap();
-
-    assert_eq!(
-        document["mcp_servers"][CODEY_FASTCTX_SERVER_ID]["command"].as_str(),
-        Some("/user/server")
-    );
-    assert!(document.get("developer_instructions").is_none());
-    assert!(
-        document["features"]["code_mode"]["direct_only_tool_namespaces"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry.as_str() == Some(CODEY_FASTCTX_NAMESPACE))
-    );
-}
-
-#[test]
-fn disabling_fast_context_tools_cleans_an_orphan_reserved_namespace() {
-    let existing = r#"
-[features.code_mode]
-direct_only_tool_namespaces = ["mcp__codey_fastctx", "mcp__user"]
-"#;
-    let disabled =
-        patch_config_with_fastctx(existing, relative_model_catalog_path(), None, None, false)
-            .unwrap();
-    let document = disabled.parse::<DocumentMut>().unwrap();
-    let namespaces = document["features"]["code_mode"]["direct_only_tool_namespaces"]
-        .as_array()
-        .unwrap();
-
-    assert_eq!(
-        namespaces
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>(),
-        vec!["mcp__user"]
-    );
-}
-
-#[test]
-fn fastctx_guidance_cleanup_requires_complete_paragraph_boundaries() {
-    let embedded = format!("User prefix {CODEY_FASTCTX_GUIDANCE} user suffix");
-
-    assert_eq!(remove_codey_fastctx_guidance(&embedded), None);
-}
-
-#[test]
-fn fast_context_tools_are_idempotent_and_default_the_host_output_limit() {
-    let existing = r#"
-[features.code_mode]
-direct_only_tool_namespaces = ["mcp__existing", "mcp__codey_fastctx", "mcp__codey_fastctx"]
-"#;
-    let first = patch_config_with_fastctx(
-        existing,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey")),
-        false,
-    )
-    .unwrap();
-    let second = patch_config_with_fastctx(
-        &first,
-        relative_model_catalog_path(),
-        None,
-        Some(Path::new("/tmp/codey")),
-        false,
-    )
-    .unwrap();
-    assert_eq!(first, second);
-    assert_eq!(first.matches(CODEY_FASTCTX_GUIDANCE).count(), 1);
-    let document = first.parse::<DocumentMut>().unwrap();
-    let guidance = document["developer_instructions"].as_str().unwrap();
-    assert!(guidance.contains("`mcp__codey_fastctx__inspect_local_file`"));
-    assert!(guidance.contains("`mcp__codey_fastctx__grep`"));
-    assert!(guidance.contains("`mcp__codey_fastctx__glob`"));
-    assert!(guidance.contains("`mcp__codey_fastctx__replace`"));
-    assert!(guidance.contains("Use CodeGraph only for semantic symbols"));
-    assert!(guidance.contains("Batch 2-32 known text files or ranges"));
-    assert!(guidance.contains("Start broad grep with `files_with_matches`"));
-    assert!(guidance.contains("FastCtx is a direct-only tool namespace"));
-    assert!(guidance.contains("never transparently retry a write"));
-    assert!(guidance.contains("use `tool_search` when deferred"));
-    assert!(!guidance.contains("list_mcp_resources"));
-    assert!(!guidance.contains("read_mcp_resource"));
-    assert!(!guidance.contains("Write-Output"));
-    assert_eq!(
-        document["features"]["code_mode"]["direct_only_tool_namespaces"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>(),
-        vec!["mcp__existing", "mcp__codey_fastctx"]
-    );
-    assert_eq!(
-        document["tool_output_token_limit"].as_integer(),
-        Some(CODEY_FASTCTX_HOST_TOKEN_LIMIT)
-    );
-    assert_eq!(document["features"]["hooks"].as_bool(), Some(true));
-    // The FastCtx route hook itself is delivered via the runtime hooks.json,
-    // never through the TOML document.
-    assert!(document.get("hooks").is_none());
-    assert!(!first.contains(crate::fastctx_route_gate::HOOK_ARGUMENT));
-}
-
-#[test]
-fn fast_context_tools_normalize_and_keep_direct_only_namespace_in_inline_tables() {
-    for existing in [
-        r#"
-features = { code_mode = { direct_only_tool_namespaces = ["mcp__existing", "mcp__codey_fastctx"] }, user_flag = true }
-"#,
-        r#"
-[features]
-code_mode = { direct_only_tool_namespaces = ["mcp__existing", "mcp__codey_fastctx"] }
-user_flag = true
-"#,
-    ] {
-        let result = patch_config_with_fastctx(
-            existing,
-            relative_model_catalog_path(),
-            None,
-            Some(Path::new("/tmp/codey")),
-            false,
-        )
-        .unwrap();
-        let document = result.parse::<DocumentMut>().unwrap();
-        let namespaces = direct_only_tool_namespaces(&document).unwrap();
-
-        assert_eq!(
-            namespaces
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>(),
-            vec!["mcp__existing", "mcp__codey_fastctx"]
-        );
-        assert_eq!(
-            document["features"]["user_flag"].as_bool(),
-            Some(true),
-            "inline feature fields must be preserved"
-        );
-    }
 }
 
 #[test]
@@ -2792,13 +2053,13 @@ matcher = "Bash"
 type = "command"
 command = "echo preserve-user-hook"
 "#;
-    let result = patch_config_with_fastctx_mode(
+    let result = patch_config_with_olem_mode(
         existing,
         RouterPatchOptions {
             config_path: Path::new("/tmp/codey-codex/config.toml"),
             model_catalog_path: relative_model_catalog_path(),
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: true,
             subagent_model: "gpt-5.6-sol",
             subagent_reasoning_effort: "high",
@@ -2897,13 +2158,13 @@ max_concurrent_threads_per_session = 2
 default_subagent_model = "legacy-v2-model"
 default_subagent_reasoning_effort = "low"
 "#;
-    let result = patch_config_with_fastctx_mode(
+    let result = patch_config_with_olem_mode(
         existing,
         RouterPatchOptions {
             config_path: Path::new("/tmp/codey-codex/config.toml"),
             model_catalog_path: relative_model_catalog_path(),
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: true,
             subagent_model: "gpt-5.6-sol",
             subagent_reasoning_effort: "high",
@@ -2922,13 +2183,13 @@ default_subagent_reasoning_effort = "low"
 
 #[test]
 fn subagent_optimization_keeps_a_standalone_explicit_lower_concurrency() {
-    let result = patch_config_with_fastctx_mode(
+    let result = patch_config_with_olem_mode(
         "[agents]\nmax_concurrent_threads_per_session = 1\n",
         RouterPatchOptions {
             config_path: Path::new("/tmp/codey-codex/config.toml"),
             model_catalog_path: relative_model_catalog_path(),
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: true,
             subagent_model: "gpt-5.6-sol",
             subagent_reasoning_effort: "high",
@@ -2954,13 +2215,13 @@ fn subagent_optimization_defaults_concurrency_for_new_or_invalid_configs() {
         "[agents]\nmax_concurrent_threads_per_session = \"invalid\"\n",
         "[agents]\nmax_concurrent_threads_per_session = 0\n",
     ] {
-        let result = patch_config_with_fastctx_mode(
+        let result = patch_config_with_olem_mode(
             existing,
             RouterPatchOptions {
                 config_path: Path::new("/tmp/codey-codex/config.toml"),
                 model_catalog_path: relative_model_catalog_path(),
                 default_model: None,
-                fastctx_command: None,
+                olem_command: None,
                 subagent_optimization: true,
                 subagent_model: "gpt-5.6-sol",
                 subagent_reasoning_effort: "high",
@@ -2980,13 +2241,13 @@ fn subagent_optimization_defaults_concurrency_for_new_or_invalid_configs() {
 
 #[test]
 fn subagent_optimization_accepts_dynamic_model_ids_and_rejects_empty_values() {
-    let patched = patch_config_with_fastctx_mode(
+    let patched = patch_config_with_olem_mode(
         "",
         RouterPatchOptions {
             config_path: Path::new("/tmp/codey-codex/config.toml"),
             model_catalog_path: relative_model_catalog_path(),
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: true,
             subagent_model: "gpt-5.6-luna",
             subagent_reasoning_effort: "high",
@@ -3001,13 +2262,13 @@ fn subagent_optimization_accepts_dynamic_model_ids_and_rejects_empty_values() {
         Some("gpt-5.6-luna")
     );
 
-    let error = patch_config_with_fastctx_mode(
+    let error = patch_config_with_olem_mode(
         "",
         RouterPatchOptions {
             config_path: Path::new("/tmp/codey-codex/config.toml"),
             model_catalog_path: relative_model_catalog_path(),
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: true,
             subagent_model: "   ",
             subagent_reasoning_effort: "high",
@@ -3208,7 +2469,7 @@ experimental_bearer_token = "upstream-secret-token"
             local_router: Some(&endpoint),
             use_official_catalog: true,
             default_model: Some("route-a/provider-model"),
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -3346,7 +2607,7 @@ fn official_login_uses_the_websocket_router_without_overriding_builtin_openai() 
             local_router: Some(&endpoint),
             use_official_catalog: true,
             default_model: Some("openai/gpt-5.6-sol"),
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: false,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -3400,7 +2661,7 @@ fn builtin_catalog_roles_keep_the_selected_routes_compaction_mode() {
             model_contexts: None,
             required_catalog_models: &Default::default(),
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: true,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -3458,7 +2719,7 @@ wire_api = "responses"
                 local_router: Some(&endpoint),
                 use_official_catalog: true,
                 default_model: Some("relay/provider-model"),
-                fastctx_command: None,
+                olem_command: None,
                 subagent_optimization: false,
                 subagent_model: DEFAULT_SUBAGENT_MODEL,
                 subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -3516,7 +2777,7 @@ fn runtime_hook_trust_override_keeps_paths_in_toml_values() {
 }
 
 #[test]
-fn isolated_fastctx_installs_route_hook_without_subagent_optimization() {
+fn isolated_olem_installs_session_hooks_without_subagent_optimization() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("codex-home");
     let state_dir = temp.path().join("codey-state");
@@ -3535,7 +2796,7 @@ wire_api = "responses"
     let applied = apply_isolated_test_runtime_config(
         &home,
         false,
-        Some(Path::new("/opt/codey/codey-fastctx")),
+        Some(Path::new("/opt/codey/olem")),
         false,
         DEFAULT_SUBAGENT_MODEL,
         DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -3568,7 +2829,7 @@ wire_api = "responses"
         .unwrap();
     assert_eq!(
         hook_states.as_inline_table().unwrap().len(),
-        FASTCTX_ROUTE_HOOKS.len()
+        olem::HOOK_COUNT
     );
     assert!(
         !applied
@@ -3578,18 +2839,25 @@ wire_api = "responses"
     );
     let hooks: serde_json::Value =
         serde_json::from_slice(&fs::read(home.join("hooks.json")).unwrap()).unwrap();
-    let groups = hooks["hooks"]["PreToolUse"].as_array().unwrap();
-    assert_eq!(groups.len(), 1);
-    assert_eq!(
-        groups[0]["matcher"].as_str(),
-        Some(crate::fastctx_route_gate::HOOK_MATCHER)
-    );
-    assert!(
-        groups[0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains(crate::fastctx_route_gate::HOOK_ARGUMENT)
-    );
+    assert!(applied.olem_active);
+    assert!(hooks["hooks"].get("PreToolUse").is_none());
+    for (event, args) in [
+        ("SessionStart", "session-start"),
+        ("PreCompact", "pre-compact"),
+    ] {
+        let groups = hooks["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].get("matcher").is_none());
+        let handler = &groups[0]["hooks"][0];
+        for field in ["command", "commandWindows"] {
+            assert!(
+                handler[field]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(" hook {args} --host codex"))
+            );
+        }
+    }
 
     assert!(restore_runtime_config_at(&home, &marker, true).unwrap());
     assert_eq!(fs::read(home.join("config.toml")).unwrap(), original_config);
@@ -3617,7 +2885,7 @@ fn isolated_scope_guard_adds_start_hooks_beside_the_subagent_gate() {
             model_contexts: None,
             required_catalog_models: &Default::default(),
             default_model: None,
-            fastctx_command: None,
+            olem_command: None,
             subagent_optimization: true,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -3707,8 +2975,8 @@ wire_api = "responses"
     )
     .unwrap();
     fs::write(
-        seeded_constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE),
-        CODEY_FASTCTX_GUIDANCE,
+        seeded_constraints_dir.join("fastctx-instructions.md"),
+        "retired",
     )
     .unwrap();
     fs::write(
@@ -3719,7 +2987,7 @@ wire_api = "responses"
     let applied = apply_isolated_test_runtime_config(
         &home,
         true,
-        Some(Path::new("/opt/codey/codey-fastctx")),
+        Some(Path::new("/opt/codey/olem")),
         true,
         "gpt-5.6-mini",
         "high",
@@ -3802,9 +3070,7 @@ wire_api = "responses"
         .parse::<Value>()
         .unwrap();
     let hook_states = hook_states.as_inline_table().unwrap();
-    let hook_commands =
-        crate::subagent_gate::hook_commands_for(crate::subagent_gate::COMBINED_HOOK_ARGUMENT)
-            .unwrap();
+    let hook_commands = crate::subagent_gate::hook_commands().unwrap();
     let selected_command = if cfg!(windows) {
         hook_commands.command_windows.as_str()
     } else {
@@ -3820,12 +3086,15 @@ wire_api = "responses"
         hook_states[&pre_tool_state_key].as_inline_table().unwrap()["trusted_hash"].as_str(),
         Some(expected_pre_tool_hash.as_str())
     );
-    assert_eq!(hook_states.len(), SUBAGENT_GATE_HOOKS.len());
+    assert_eq!(
+        hook_states.len(),
+        SUBAGENT_GATE_HOOKS.len() + olem::HOOK_COUNT
+    );
     assert!(
         applied
             .runtime_config_overrides
             .iter()
-            .any(|entry| entry.starts_with("mcp_servers.codey_fastctx.command="))
+            .any(|entry| entry.starts_with("mcp_servers.olem.command="))
     );
     for required_key in [
         "model_catalog_json",
@@ -3833,14 +3102,10 @@ wire_api = "responses"
         "model_reasoning_effort",
         "service_tier",
         "developer_instructions",
-        "mcp_servers.codey_fastctx.command",
-        "mcp_servers.codey_fastctx.args",
-        "mcp_servers.codey_fastctx.startup_timeout_sec",
-        "mcp_servers.codey_fastctx.tool_timeout_sec",
-        "mcp_servers.codey_fastctx.env.FASTCTX_TOKEN_BUDGET",
-        "mcp_servers.codey_fastctx.env.FASTCTX_GREP_TOKEN_BUDGET",
-        "mcp_servers.codey_fastctx.env.FASTCTX_GLOB_TOKEN_BUDGET",
-        "tool_output_token_limit",
+        "mcp_servers.olem.command",
+        "mcp_servers.olem.args",
+        "mcp_servers.olem.startup_timeout_sec",
+        "mcp_servers.olem.tool_timeout_sec",
         "agents.enabled",
         "agents.max_concurrent_threads_per_session",
         "agents.default_subagent_model",
@@ -3900,13 +3165,13 @@ wire_api = "responses"
         hooks["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
             .as_str()
             .unwrap()
-            .contains(crate::subagent_gate::COMBINED_HOOK_ARGUMENT)
+            .contains(crate::subagent_gate::HOOK_ARGUMENT)
     );
     let windows_command = hooks["hooks"]["PreToolUse"][1]["hooks"][0]["commandWindows"]
         .as_str()
         .unwrap();
     assert!(windows_command.starts_with("& '"), "{windows_command}");
-    assert!(windows_command.contains(crate::subagent_gate::COMBINED_HOOK_ARGUMENT));
+    assert!(windows_command.contains(crate::subagent_gate::HOOK_ARGUMENT));
     for event in [
         "PostToolUse",
         "UserPromptSubmit",
@@ -3931,14 +3196,11 @@ wire_api = "responses"
             .join(CODEY_RETIRED_ROOT_INSTRUCTIONS_FILE)
             .exists()
     );
-    assert!(
-        constraints_dir
-            .join(CODEY_FASTCTX_INSTRUCTIONS_FILE)
-            .exists()
-    );
+    assert!(!constraints_dir.join("fastctx-instructions.md").exists());
+    assert!(constraints_dir.join(CODEY_OLEM_INSTRUCTIONS_FILE).exists());
     assert_eq!(
-        fs::read_to_string(constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE)).unwrap(),
-        CODEY_FASTCTX_GUIDANCE
+        fs::read_to_string(constraints_dir.join(CODEY_OLEM_INSTRUCTIONS_FILE)).unwrap(),
+        CODEY_OLEM_GUIDANCE
     );
     assert_eq!(
         fs::read_to_string(constraints_dir.join(CODEY_COLLABORATION_HINT_FILE)).unwrap(),
@@ -3994,8 +3256,8 @@ wire_api = "responses"
     )
     .unwrap();
     fs::write(
-        constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE),
-        "CUSTOM FASTCTX CONSTRAINT",
+        constraints_dir.join(CODEY_OLEM_INSTRUCTIONS_FILE),
+        "CUSTOM OLEM CONSTRAINT",
     )
     .unwrap();
     fs::write(
@@ -4012,7 +3274,7 @@ wire_api = "responses"
     let reapplied = apply_isolated_test_runtime_config(
         &home,
         true,
-        Some(Path::new("/opt/codey/codey-fastctx")),
+        Some(Path::new("/opt/codey/olem")),
         true,
         "gpt-5.6-mini",
         "high",
@@ -4042,7 +3304,7 @@ wire_api = "responses"
         .unwrap();
     // Injected text is trimmed, so compare against the trimmed guidance.
     assert!(!developer_instructions.contains("## 子代理使用"));
-    assert!(developer_instructions.contains(CODEY_FASTCTX_GUIDANCE));
+    assert!(developer_instructions.contains(CODEY_OLEM_GUIDANCE));
     assert!(!developer_instructions.contains("CUSTOM ROOT CONSTRAINT"));
     let collaboration_override = reapplied
         .runtime_config_overrides
@@ -4053,12 +3315,18 @@ wire_api = "responses"
         .unwrap();
     assert_eq!(
         collaboration_override["features"]["multi_agent_v2"]["root_agent_usage_hint_text"].as_str(),
-        Some(root_agent_collaboration_usage_hint().as_str())
+        Some(
+            format!(
+                "{}\n\n{CODEY_OLEM_GUIDANCE}",
+                root_agent_collaboration_usage_hint()
+            )
+            .as_str()
+        )
     );
     let runtime_agent =
         fs::read_to_string(constraints_dir.join(CODEY_RUNTIME_DEFAULT_AGENT_FILE)).unwrap();
     assert!(runtime_agent.contains("通用子代理"));
-    assert!(runtime_agent.contains(CODEY_FASTCTX_GUIDANCE));
+    assert!(runtime_agent.contains(CODEY_OLEM_GUIDANCE));
     assert!(!runtime_agent.contains("CUSTOM SUBAGENT CONSTRAINT"));
     assert!(restore_runtime_config_at(&home, &marker, true).unwrap());
 }

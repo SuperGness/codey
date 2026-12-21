@@ -78,14 +78,8 @@ async fn build_roots_from_state(state: &AppState) -> Result<StorageCleanupRoots,
             .any(|existing| crate::fs_util::managed_paths_overlap(&candidate, existing));
         (!overlaps).then_some(candidate)
     };
-    let (legacy_codey_dir, fastctx_dir) = crate::directories::BaseDirs::new()
-        .map(|base| {
-            (
-                distinct_real_dir(base.home_dir().join(".codey")),
-                distinct_real_dir(base.home_dir().join(".fastctx")),
-            )
-        })
-        .unwrap_or((None, None));
+    let legacy_codey_dir = crate::directories::BaseDirs::new()
+        .and_then(|base| distinct_real_dir(base.home_dir().join(".codey")));
     Ok(StorageCleanupRoots {
         codex_home: codex_home_dir,
         codex_app_data_dir: app_dirs.data_dir,
@@ -93,7 +87,6 @@ async fn build_roots_from_state(state: &AppState) -> Result<StorageCleanupRoots,
         codex_bundle_cache_dir: app_dirs.bundle_cache_dir,
         codex_app_logs_dir: app_dirs.logs_dir,
         legacy_codey_dir,
-        fastctx_dir,
         codey_config_dir,
         codey_state_dir,
         current_version: env!("CARGO_PKG_VERSION").to_string(),

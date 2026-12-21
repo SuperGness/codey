@@ -54,7 +54,7 @@ fn live_route_edits_preserve_subagent_hot_reload_support() {
         assert!(runtime.supports_subagent_config_hot_reload(&latest));
         latest.active_profile_id = latest.profiles.last().unwrap().id.clone();
         assert!(runtime.supports_subagent_config_hot_reload(&latest));
-        latest.fast_context_tools = !initial.fast_context_tools;
+        latest.olem_enabled = !initial.olem_enabled;
         assert!(!runtime.supports_subagent_config_hot_reload(&latest));
     }
 }
@@ -93,9 +93,9 @@ async fn switching_live_route_preserves_role_hot_reload() {
         let mut latest = initial.clone();
         latest.active_profile_id = latest.profiles.last().unwrap().id.clone();
         assert!(runtime.supports_subagent_config_hot_reload(&latest));
-        latest.fast_context_tools = !initial.fast_context_tools;
+        latest.olem_enabled = !initial.olem_enabled;
         assert!(!runtime.supports_subagent_config_hot_reload(&latest));
-        latest.fast_context_tools = initial.fast_context_tools;
+        latest.olem_enabled = initial.olem_enabled;
         latest
             .subagent_roles
             .get_mut("codey_worker")
@@ -109,7 +109,7 @@ async fn switching_live_route_preserves_role_hot_reload() {
             local_router::model_alias(latest.profiles.last().unwrap().provider_id(), "gpt-6-astra");
         assert!(!runtime.applied_subagent_config().await.matches(&latest));
         assert!(runtime.supports_subagent_config_hot_reload(&latest));
-        latest.fast_context_tools = !initial.fast_context_tools;
+        latest.olem_enabled = !initial.olem_enabled;
         assert!(!runtime.supports_subagent_config_hot_reload(&latest));
     }
 }
@@ -655,6 +655,7 @@ async fn subagent_catalog_fallback_keeps_live_routes_and_roles_until_restart() {
         applied_subagent_config: RwLock::new(std::sync::Arc::new(
             RuntimeSubagentConfig::from_config(&config),
         )),
+        olem_active: config.olem_enabled,
         applied_config: config.clone(),
         subagent_route_catalog_installed: false,
         subagent_restart_config: RwLock::new(None),

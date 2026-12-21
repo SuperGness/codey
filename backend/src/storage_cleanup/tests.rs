@@ -60,7 +60,6 @@ impl TestSandbox {
                 codex_bundle_cache_dir: None,
                 codex_app_logs_dir: None,
                 legacy_codey_dir: None,
-                fastctx_dir: None,
                 current_version: current_version.to_string(),
                 available_update_version: None,
                 shutting_down_for_update: false,
@@ -1789,7 +1788,7 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     let bundle_cache = sb._temp.path().join("codex-bundle-cache");
     let app_logs = sb._temp.path().join("codex-app-logs");
     let legacy_codey = sb._temp.path().join("legacy-codey");
-    let fastctx = sb._temp.path().join("fastctx-home");
+    let external = sb._temp.path().join("external-tools");
 
     fs::create_dir_all(&app_data).unwrap();
     fs::write(app_data.join("Local State"), b"{}").unwrap();
@@ -1842,9 +1841,9 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
         .join("message-delete-backups/recent.json");
     write_aged(&recent_msg_bak, b"recent-backup", Duration::from_secs(60));
 
-    let fastctx_job = fastctx.join("jobs/job-1.log");
+    let external_job = external.join("jobs/job-1.log");
     write_aged(
-        &fastctx_job,
+        &external_job,
         b"finished-job-output",
         Duration::from_secs(3 * 86400),
     );
@@ -1907,7 +1906,6 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     sb.roots.codex_bundle_cache_dir = Some(bundle_cache.clone());
     sb.roots.codex_app_logs_dir = Some(app_logs.clone());
     sb.roots.legacy_codey_dir = Some(legacy_codey.clone());
-    sb.roots.fastctx_dir = Some(fastctx.clone());
 
     let (report, snapshot) = scan_storage_cleanup(
         "scan-extended".to_string(),
@@ -1923,7 +1921,6 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
         &bundle_cache,
         &app_logs,
         &legacy_codey,
-        &fastctx,
     ] {
         assert!(
             snapshot.revealable_paths.contains_key(expected_root),
@@ -1939,7 +1936,7 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     assert!(report.overview.iter().any(|r| r.id == "codex-app-cache"));
     assert!(report.overview.iter().any(|r| r.id == "codex-bundle-cache"));
     assert!(report.overview.iter().any(|r| r.id == "codey-legacy"));
-    assert!(report.overview.iter().any(|r| r.id == "fastctx"));
+    assert!(!snapshot.revealable_paths.contains_key(&external));
 
     // 推荐与手动条目均准确扫描
     let legacy = report
@@ -2004,7 +2001,6 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     );
 
     assert!(report.manual.iter().any(|i| i.id == "active-logs"));
-    assert!(report.manual.iter().any(|i| i.id == "fastctx-jobs"));
     assert!(report.manual.iter().any(|i| i.id == "codex-config-backups"));
     assert!(
         report
@@ -2035,7 +2031,6 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
             "codex-app-cache".to_string(),
             "codex-caches".to_string(),
             "active-logs".to_string(),
-            "fastctx-jobs".to_string(),
             "codex-config-backups".to_string(),
             "uninstalled-plugin-data".to_string(),
             "protected:legacy-residues".to_string(),
@@ -2059,7 +2054,7 @@ fn app_caches_revealable_paths_active_logs_and_extended_legacy_scopes() {
     assert!(!codex_bak.exists());
     assert!(!stale_gate_session.exists());
     assert!(!plugin_trash.exists());
-    assert!(!fastctx_job.exists());
+    assert!(external_job.exists());
     assert!(!uninstalled_data.exists());
     assert!(plugins_root.join("installed/kept/data").exists());
 

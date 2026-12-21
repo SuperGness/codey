@@ -261,7 +261,7 @@ fn unavailable_status_tools_recover_after_short_grace_and_reject_late_child_work
     let mut child = root_command(session);
     child.agent_id = Some("/root/reader".into());
     child.agent_type = Some("codey_explorer".into());
-    child.tool_name = Some("mcp__codey_fastctx__inspect_local_file".into());
+    child.tool_name = Some("mcp__olem__olem_explore".into());
     attest_test_child(&child, root, "runtime-a");
     assert_eq!(
         handle_hook_for_runtime_at(&child, root, "runtime-a", 32_000).unwrap()["hookSpecificOutput"]
@@ -520,7 +520,7 @@ fn reader_tool(session: &str, event: &str) -> HookInput {
     child.agent_id = Some("/root/reader".into());
     child.agent_type = Some("codey_explorer".into());
     child.turn_id = Some("child-turn-a".into());
-    child.tool_name = Some("mcp__codey_fastctx__inspect_local_file".into());
+    child.tool_name = Some("mcp__olem__olem_explore".into());
     child
 }
 

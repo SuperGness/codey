@@ -143,7 +143,7 @@ fn child_tools_require_turn_context_model_attestation_and_cache_success() {
         child.agent_type = Some(role.to_string());
         child.turn_id = Some(turn_id.to_string());
         child.transcript_path = Some(transcript.to_string_lossy().into_owned());
-        child.tool_name = Some("mcp__codey_fastctx__glob".to_string());
+        child.tool_name = Some("mcp__olem__olem_explore".to_string());
         child
     };
 
@@ -259,7 +259,7 @@ fn missing_runtime_policy_denies_new_work_but_allows_child_reporting() {
     let mut child = input("PreToolUse", session_id);
     child.agent_id = Some("child-a".to_string());
     child.agent_type = Some("codey_explorer".to_string());
-    child.tool_name = Some("mcp__codey_fastctx__grep".to_string());
+    child.tool_name = Some("mcp__olem__olem_explore".to_string());
     for request in [&spawn, &child] {
         let denied = handle_hook_for_runtime_at(request, root, runtime_id, 20).unwrap();
         assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
@@ -1041,7 +1041,7 @@ fn spawn_task_receipt_binds_child_while_codex_controls_read_paths() {
     first_read.agent_type = Some("codey_explorer".to_string());
     first_read.transcript_path = Some(transcript.to_string_lossy().into_owned());
     first_read.cwd = Some(workspace);
-    first_read.tool_name = Some("mcp__codey_fastctx__glob".to_string());
+    first_read.tool_name = Some("mcp__olem__olem_explore".to_string());
     first_read.turn_id = Some("child-turn-a".to_string());
     first_read.tool_input = Some(json!({ "path": "scope", "pattern": ["**/*.rs"] }));
     let mut read_transcript = fs::read_to_string(&transcript).unwrap();
@@ -1150,7 +1150,7 @@ fn transcript_identity_correlation_rejects_a_wrong_parent_session() {
     first_read.agent_id = Some(agent_id.to_string());
     first_read.agent_type = Some("codey_explorer".to_string());
     first_read.transcript_path = Some(transcript.to_string_lossy().into_owned());
-    first_read.tool_name = Some("mcp__codey_fastctx__glob".to_string());
+    first_read.tool_name = Some("mcp__olem__olem_explore".to_string());
     first_read.tool_input = Some(json!({ "path": workspace, "pattern": ["**/*.rs"] }));
     first_read.turn_id = Some("child-turn-a".to_string());
     let denied = handle_hook(&first_read, &state_root).unwrap();
@@ -1763,13 +1763,7 @@ fn late_list_snapshot_cannot_revive_an_interrupted_target_while_a_sibling_runs()
     let denial_reason = denied["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
         .unwrap();
-    for tool in [
-        "read_file",
-        "inspect_local_file",
-        "grep",
-        "glob",
-        "view_image",
-    ] {
+    for tool in ["read_file", "grep", "glob", "view_image"] {
         assert!(denial_reason.contains(tool), "{tool}: {denial_reason}");
     }
     assert!(!denial_reason.contains("tool_search"));
@@ -2267,7 +2261,7 @@ fn anonymous_actor_with_active_subagent_is_limited_to_reconciliation() {
     );
 
     let mut root_read = input("PreToolUse", "session-a");
-    root_read.tool_name = Some("mcp__codey_fastctx__grep".to_string());
+    root_read.tool_name = Some("mcp__olem__olem_explore".to_string());
     assert_eq!(
         handle_hook(&root_read, root).unwrap()["hookSpecificOutput"]["permissionDecision"].as_str(),
         Some("deny")
@@ -2600,44 +2594,6 @@ fn user_prompt_submit_rebinds_the_trusted_root_turn_without_blanket_cancellation
 }
 
 #[test]
-fn combined_hook_keeps_fastctx_active_and_prioritizes_the_subagent_gate() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let runtime_id = "runtime-a";
-    let mut root_bash = input("PreToolUse", "session-a");
-    root_bash.tool_name = Some("Bash".to_string());
-    root_bash.tool_input = Some(json!({ "command": "rg -n needle src" }));
-
-    let routed = combined_hook_output_for_runtime(&root_bash, root, runtime_id, false).unwrap();
-    assert!(
-        routed["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("Codey FastCtx"))
-    );
-
-    let mut start = input("SubagentStart", "session-a");
-    start.agent_id = Some("agent-a".to_string());
-    handle_hook_for_runtime(&start, root, runtime_id).unwrap();
-    let gated = combined_hook_output_for_runtime(&root_bash, root, runtime_id, true).unwrap();
-    assert!(
-        gated["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("子代理门禁"))
-    );
-
-    let mut child_bash = root_bash;
-    child_bash.agent_id = Some("agent-a".to_string());
-    attest_test_child(&child_bash, root, runtime_id);
-    let child_routed =
-        combined_hook_output_for_runtime(&child_bash, root, runtime_id, true).unwrap();
-    assert!(
-        child_routed["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("有效 attempt"))
-    );
-}
-
-#[test]
 fn child_cannot_spawn_nested_subagents_through_any_supported_alias() {
     let temp = tempfile::tempdir().unwrap();
     for tool in [
@@ -2743,7 +2699,7 @@ fn typed_missing_id_context_keeps_all_anonymous_dispatch_fail_closed() {
 
     let mut child_read = input("PreToolUse", session_id);
     child_read.agent_type = Some("codey_explorer".to_string());
-    child_read.tool_name = Some("mcp__codey_fastctx__grep".to_string());
+    child_read.tool_name = Some("mcp__olem__olem_explore".to_string());
     assert_eq!(
         handle_hook_for_runtime_at(&child_read, root, runtime_id, 1_700).unwrap()
             ["hookSpecificOutput"]["permissionDecision"]
@@ -3124,14 +3080,24 @@ fn root_keeps_writing_while_only_explorers_run() {
         Some("deny")
     );
     assert_eq!(
-        root_decision(root_turn, "mcp__codey_fastctx__grep", base + 41),
+        root_decision(root_turn, "mcp__olem__olem_explore", base + 41),
         None
     );
     let reason = handle_hook_for_runtime_at(&wait, root, runtime_id, base + 42).unwrap()["reason"]
         .as_str()
         .unwrap()
         .to_string();
-    assert!(reason.contains("五项只读工具"), "{reason}");
+    for allowed in [
+        "read_file",
+        "view_image",
+        "olem_explore",
+        "未执行检查的 olem_impact",
+    ] {
+        assert!(reason.contains(allowed), "{reason}");
+    }
+    for blocked in ["olem_apply", "olem_code_mode", "olem_verify"] {
+        assert!(!reason.contains(blocked), "{reason}");
+    }
 }
 
 #[test]
@@ -3223,9 +3189,9 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
     );
 
     for tool_name in [
-        "mcp__codey_fastctx__inspect_local_file",
-        "mcp__codey_fastctx__grep",
-        "mcp__codey_fastctx__glob",
+        "mcp__olem__olem_explore",
+        "read_file",
+        "grep",
         "functions.view_image",
     ] {
         assert_eq!(
@@ -3242,6 +3208,40 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
             "{tool_name}"
         );
     }
+    let mut impact_read = root_tool(read_session, root_turn, "mcp__olem__olem_impact");
+    impact_read.tool_input = Some(json!({"symbols": ["checkout"], "run_checks": false}));
+    assert_eq!(
+        permission(&handle_hook_for_runtime_at(&impact_read, root, runtime_id, base + 30).unwrap()),
+        None
+    );
+    let mut impact_checks = root_tool(read_session, root_turn, "mcp__olem__olem_impact");
+    impact_checks.tool_input = Some(json!({"symbols": ["checkout"], "run_checks": true}));
+    assert_eq!(
+        permission(
+            &handle_hook_for_runtime_at(&impact_checks, root, runtime_id, base + 31).unwrap()
+        )
+        .as_deref(),
+        Some("deny")
+    );
+    for tool_name in [
+        "mcp__olem__olem_verify",
+        "mcp__olem__olem_code_mode",
+        "mcp__olem__olem_apply",
+    ] {
+        let mut command = root_tool(read_session, root_turn, tool_name);
+        if tool_name.ends_with("olem_apply") {
+            command.tool_input = Some(json!({
+                "edits": [{"path": "src/lib.rs", "target": "old", "replacement": "new"}],
+                "verify": "affected"
+            }));
+        }
+        assert_eq!(
+            permission(&handle_hook_for_runtime_at(&command, root, runtime_id, base + 31).unwrap())
+                .as_deref(),
+            Some("deny"),
+            "{tool_name}"
+        );
+    }
     for tool_name in [
         "tool_search",
         "web.run",
@@ -3249,6 +3249,10 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
         "functions.list_mcp_resources",
         "functions.list_mcp_resource_templates",
         "mcp__cms_database__describe_table",
+        "inspect_local_file",
+        "mcp__external__olem_explore",
+        "olem_explore",
+        "functions.exec",
     ] {
         assert_eq!(
             permission(
@@ -3275,7 +3279,7 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
         Some("deny")
     );
     for tool_name in [
-        "mcp__codey_fastctx__replace",
+        "mcp__olem__olem_apply",
         "functions.apply_patch",
         "functions.exec",
         "mcp__cms_database__drop_table",
@@ -3306,7 +3310,7 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
         assert_eq!(permission(&denied).as_deref(), Some("deny"), "{sql}");
     }
     let untrusted = handle_hook_for_runtime_at(
-        &root_tool(read_session, "different-turn", "mcp__codey_fastctx__grep"),
+        &root_tool(read_session, "different-turn", "mcp__olem__olem_explore"),
         root,
         runtime_id,
         base + 32,
@@ -3355,7 +3359,7 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
     assert_eq!(
         permission(
             &handle_hook_for_runtime_at(
-                &root_tool(read_session, root_turn, "mcp__codey_fastctx__grep"),
+                &root_tool(read_session, root_turn, "mcp__olem__olem_explore"),
                 root,
                 runtime_id,
                 base + 41,
@@ -3368,7 +3372,7 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
     remove_active_marker(root, runtime_id, read_session, "agent-reader-b").unwrap();
     create_active_marker(root, runtime_id, read_session, "untracked-agent").unwrap();
     let marker_mismatch = handle_hook_for_runtime_at(
-        &root_tool(read_session, root_turn, "mcp__codey_fastctx__grep"),
+        &root_tool(read_session, root_turn, "mcp__olem__olem_explore"),
         root,
         runtime_id,
         base + 42,
@@ -3400,7 +3404,7 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
         base + 50,
     );
     let native_readonly = handle_hook_for_runtime_at(
-        &root_tool(command_session, root_turn, "mcp__codey_fastctx__grep"),
+        &root_tool(command_session, root_turn, "mcp__olem__olem_explore"),
         root,
         runtime_id,
         base + 53,
@@ -3431,7 +3435,7 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
         base + 60,
     );
     let writer_active = handle_hook_for_runtime_at(
-        &root_tool(write_session, root_turn, "mcp__codey_fastctx__grep"),
+        &root_tool(write_session, root_turn, "mcp__olem__olem_explore"),
         root,
         runtime_id,
         base + 63,
@@ -4143,7 +4147,7 @@ fn healthy_active_state_clears_a_stale_corruption_observation() {
 fn fail_closed_denies_child_data_and_orchestration_but_allows_root_reporting() {
     let error = anyhow::anyhow!("账本损坏");
 
-    for tool in ["apply_patch", "mcp__codey_fastctx__replace", "Bash"] {
+    for tool in ["apply_patch", "mcp__olem__olem_apply", "Bash"] {
         let mut child_write = input("PreToolUse", "session-a");
         child_write.agent_id = Some("agent-a".to_string());
         child_write.tool_name = Some(tool.to_string());
@@ -4155,7 +4159,7 @@ fn fail_closed_denies_child_data_and_orchestration_but_allows_root_reporting() {
         );
     }
 
-    for tool in ["read_file", "mcp__codey_fastctx__inspect_local_file"] {
+    for tool in ["read_file", "mcp__olem__olem_explore"] {
         let mut child_read = input("PreToolUse", "session-a");
         child_read.agent_id = Some("agent-a".to_string());
         child_read.tool_name = Some(tool.to_string());
@@ -5174,4 +5178,11 @@ fn nested_thread_spawn_rollout_and_null_completed_status_settle_provisional_chil
         handle_hook_for_runtime_at(&input("Stop", session_id), &root, runtime_id, 15).unwrap(),
         json!({})
     );
+}
+
+#[test]
+fn root_read_guidance_only_lists_embedded_queries_when_enabled() {
+    assert!(!allowed_root_reads(false).contains("olem"));
+    assert!(allowed_root_reads(true).contains("olem_explore"));
+    assert!(allowed_root_reads(true).contains("olem_impact"));
 }

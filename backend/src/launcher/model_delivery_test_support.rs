@@ -70,6 +70,7 @@ impl CodeyRuntime {
             applied_subagent_config: RwLock::new(Arc::new(RuntimeSubagentConfig::from_config(
                 &config,
             ))),
+            olem_active: config.olem_enabled,
             applied_config: config,
             subagent_restart_config: RwLock::new(None),
             subagent_route_catalog_installed: true,

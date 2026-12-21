@@ -333,3 +333,33 @@ async fn wrapper_confirms_spawn_and_allows_later_launches_after_listener_closes(
     .unwrap();
     assert_eq!(output.status.code(), Some(17), "{output:?}");
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn gate_trusts_the_olem_namespace_only_for_this_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("fake-codex");
+    std::fs::write(
+        &target,
+        "#!/bin/sh\necho $CODEY_SUBAGENT_GATE_ACTIVE:$CODEY_SUBAGENT_GATE_OLEM\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (overrides, expected) in [
+        (r#"["mcp_servers.olem.command=\"/Codey app/olem\""]"#, "1:1"),
+        (r#"["mcp_servers.other.command=\"/external/olem\""]"#, "1:0"),
+        ("[]", "1:0"),
+    ] {
+        let output = wrapper_command(temp.path(), &target, 0, overrides)
+            .env("CODEY_CODEX_CLI_WRAPPER_SUBAGENT", "1")
+            .env("CODEY_SUBAGENT_GATE_OLEM", "1")
+            .arg("app-server")
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+}

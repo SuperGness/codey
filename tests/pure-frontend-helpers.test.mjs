@@ -136,20 +136,48 @@ test("summarizeInjectionScripts flags failed internal scripts without counting t
   assert.equal(failedSummary.failedInjectionScriptCount, 0);
 });
 
-test("buildEnabledOptimizationFeatures reports active embedded FastCtx tools", () => {
-  const [fastctxFeature] = runtimeStatusPresentation.buildEnabledOptimizationFeatures(
-    { running: true, fastContextToolsActive: true },
-    { userConfigured: false, detectionFailed: false },
+test("buildEnabledOptimizationFeatures reports active embedded Olem tools", () => {
+  const [olemFeature] = runtimeStatusPresentation.buildEnabledOptimizationFeatures(
+    { running: true, olemActive: true },
+    { userConfigured: false, detectionFailed: false, available: true },
   );
-  assert.equal(fastctxFeature.id, "fastctx-context-tools");
-  assert.equal(fastctxFeature.name, "FastCtx 上下文加速");
+  assert.equal(olemFeature.id, "olem-file-tools");
+  assert.equal(olemFeature.name, "Olem 文件工具");
   assert.equal(
-    fastctxFeature.detail,
-    "Codey 内置 FastCtx 已随当前运行实例加载",
+    olemFeature.detail,
+    "Codey 内置 Olem 已随当前运行实例加载",
   );
 });
 
 test("settings overlay z-index constants use the maximum 32-bit signed integer", () => {
   assert.equal(overlayConstants.SETTINGS_OVERLAY_Z_INDEX, 2_147_483_647);
   assert.equal(overlayConstants.SETTINGS_OVERLAY_Z_INDEX_CSS, "2147483647");
+});
+
+test("a conflicting name, disabled server or Olem hook cannot claim a running tool", () => {
+  const show = runtimeStatusPresentation.buildEnabledOptimizationFeatures;
+  const external = { userConfigured: true, externalServerEnabled: true, serverId: "my-olem", detectionFailed: false, available: true };
+  for (const changes of [{ externalServerEnabled: false }, { externalServerEnabled: false, serverId: undefined }, { detectionFailed: true }]) {
+    assert.deepEqual(show({ running: true }, { ...external, ...changes }), []);
+  }
+  assert.deepEqual(show({ running: false, olemActive: true }, external), []);
+  assert.deepEqual(show({ running: true }, { ...external, projectName: "demo" }), []);
+  assert.equal(show({ running: true, olemActive: true }, external)[0].sourceLabel, "Codey");
+  assert.equal(show({ running: true, olemActive: false }, external)[0].sourceLabel, "外部配置");
+});
+
+test("Olem setting distinguishes pending enable, pending disable and a blocked launch", () => {
+  const details = runtimeStatusPresentation.olemSettingDetails;
+  const ok = { available: true, detectionFailed: false, userConfigured: false, externalServerEnabled: false };
+  assert.match(details(ok, true, false).description, /下次启动 Codex 时加载/);
+  assert.match(details(ok, true, true).description, /本次已加载/);
+  assert.match(details(ok, false, true).description, /下次启动 Codex 时关闭/);
+  assert.equal(details(ok, false, false).blockedReason, "");
+  assert.match(details({ ...ok, available: false }, true, false).description, /未找到/);
+  assert.match(details({ ...ok, userConfigured: true }, false, false).description, /会话钩子/);
+  assert.match(details({ ...ok, detectionFailed: true }, false, false).blockedReason, /无法读取/);
+  const project = { ...ok, projectName: "demo", userConfigured: true };
+  assert.match(details(project, false, false).blockedReason, /项目 demo 已配置 Olem 会话钩子/);
+  assert.match(details({ ...project, serverId: "olem" }, true, true).description, /本次已加载.*项目 demo 已配置服务 olem/);
+  assert.match(details({ ...project, detectionFailed: true }, true, false).blockedReason, /无法读取.*项目 demo/);
 });

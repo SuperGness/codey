@@ -10,6 +10,8 @@ export const CODEY_API_COMMANDS = [
   "save_default_model",
   "save_official_route_models",
   "runtime_status",
+  "query_olem_gain",
+  "open_olem_repository",
   "open_route_request_logs",
   "query_route_request_logs",
   "query_route_request_log_stats",

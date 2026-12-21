@@ -18,12 +18,19 @@ test("native restart restores confirmed choices and turn models without overridi
   const native = resolve(process.env.CODEY_TEST_NATIVE_CLI);
   const binary = resolve(process.env.CODEY_TEST_BINARY);
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, CODEX_HOME: home };
-  const server = createServer((_request, response) => {
+  const requests = [];
+  const server = createServer((request, response) => {
+    requests.push(request.url);
     response.writeHead(400, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: { message: "Synthetic model persistence test" } }));
   });
+  server.on("upgrade", (request, socket) => {
+    requests.push(request.url);
+    socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
+  const loopback = `http://127.0.0.1:${server.address().port}`;
   const clients = [];
   try {
     const dump = spawnSync(native, ["debug", "models", "--bundled"], {
@@ -36,8 +43,10 @@ test("native restart restores confirmed choices and turn models without overridi
     assert.ok(source, "native bundled catalog must provide a runtime model template");
     const defaultModel = "probe/model-a";
     const selectedModel = "probe/model-b";
+    const officialModel = `codey-official-account-default/${source.slug}`;
     const catalogPath = join(home, "catalog.json");
-    await writeFile(catalogPath, JSON.stringify({ models: [defaultModel, selectedModel].map((slug) => ({
+    const models = [defaultModel, selectedModel, `third/${source.slug}`, officialModel, `codey-official-account-other/${source.slug}`];
+    await writeFile(catalogPath, JSON.stringify({ models: models.map((slug) => ({
       ...source, slug, display_name: slug, prefer_websockets: false,
     })) }));
     const overrides = [
@@ -51,7 +60,8 @@ test("native restart restores confirmed choices and turn models without overridi
       const child = spawn(wrapped ? binary : native, wrapped ? ["app-server"]
         : ["app-server", ...overrides.flatMap((value) => ["-c", value])], {
         env: wrapped ? { ...env, CODEY_CODEX_CLI_WRAPPER_TARGET: native,
-          CODEY_CODEX_CLI_WRAPPER_OVERRIDES: JSON.stringify(overrides) } : env,
+          CODEY_CODEX_CLI_WRAPPER_OVERRIDES: JSON.stringify(overrides),
+          CODEY_CODEX_CLI_NATIVE_RESUME_URL: `${loopback}/v1/native/test` } : env,
         stdio: ["pipe", "pipe", "pipe"],
       });
       const messages = [];
@@ -145,6 +155,17 @@ test("native restart restores confirmed choices and turn models without overridi
     });
     assert.equal(reset.thread.model, defaultModel);
     assert.equal(reset.reasoningEffort, "medium");
+    // 在未经过 Codey 的 CLI 里创建一条真正绑定内置 openai 的对话。
+    const original = await unwrapped.call("thread/start", {
+      model: source.slug, modelProvider: "openai", cwd: home, approvalPolicy: "never", sandbox: "read-only",
+      config: { openai_base_url: `${loopback}/original` },
+    });
+    const threadId = original.thread.id;
+    assert.equal(original.thread.modelProvider, "openai");
+    await unwrapped.call("thread/inject_items", {
+      threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text: "test" }] }],
+    });
+    await unwrapped.call("thread/settings/update", { threadId, model: source.slug, effort: "high" });
     await unwrapped.stop();
 
     // 仅修改临时索引，保留真实 CLI 写入的会话记录。
@@ -158,6 +179,32 @@ test("native restart restores confirmed choices and turn models without overridi
     }
 
     const restarted = await start(true);
+    const { thread: saved } = await restarted.call("thread/read", { threadId, includeTurns: false });
+    assert.ok(saved.path);
+    const restored = await restarted.call("thread/resume", {
+      threadId, history: null, path: saved.path, model: null, modelProvider: null, excludeTurns: true,
+      config: { model: defaultModel, model_reasoning_effort: "medium" },
+    });
+    assert.equal(restored.thread.modelProvider, "openai");
+    assert.equal(restored.model, officialModel);
+    assert.equal(restored.thread.model, officialModel);
+    assert.equal(restored.reasoningEffort, "high");
+    const { data: available } = await restarted.call("model/list", { modelProvider: restored.thread.modelProvider });
+    for (const model of [officialModel, selectedModel]) {
+      assert.ok(available.some((entry) => entry.model === model && !entry.hidden), `${model} must be selectable`);
+    }
+    await restarted.call("thread/settings/update", { threadId, model: selectedModel });
+    const switched = await restarted.call("thread/read", { threadId });
+    assert.equal(switched.thread.model, selectedModel);
+    requests.length = 0;
+    const { turn } = await restarted.call("turn/start", { threadId, input: [{ type: "text", text: "continue" }] });
+    await restarted.waitFor(() => requests.includes("/v1/native/test/responses"));
+    await restarted.call("turn/interrupt", { threadId, turnId: turn.id });
+    await restarted.waitFor((event) => event.method === "turn/completed" && event.params.turn.id === turn.id);
+    await restarted.call("thread/unsubscribe", { threadId });
+    const switchedAgain = await restarted.call("thread/resume", { threadId, path: saved.path, model: null });
+    assert.equal(switchedAgain.thread.model, selectedModel);
+    assert.equal(switchedAgain.thread.modelProvider, "openai");
     for (const threadId of [selectedThread, historyThread]) {
       const result = await restarted.call("thread/resume", { threadId, model: null,
         config: { model: defaultModel, model_reasoning_effort: "medium" } });

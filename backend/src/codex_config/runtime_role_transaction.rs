@@ -16,6 +16,24 @@ pub(super) fn refresh_runtime_subagent_roles_at(
     marker: &Path,
     remote_compaction_models: Option<&HashSet<String>>,
 ) -> Result<()> {
+    refresh_with_commit(
+        config,
+        marker,
+        remote_compaction_models,
+        crate::subagent_gate::commit_runtime_subagent_policy,
+    )
+}
+
+pub(super) fn refresh_with_commit(
+    config: &CodeyConfig,
+    marker: &Path,
+    remote_compaction_models: Option<&HashSet<String>>,
+    commit: impl FnOnce(
+        &Path,
+        &BTreeMap<String, SubagentRoleConfig>,
+        &BTreeMap<String, String>,
+    ) -> Result<()>,
+) -> Result<()> {
     anyhow::ensure!(
         config.subagent_optimization,
         "当前 Codey 配置未启用子代理协作优化"
@@ -43,11 +61,12 @@ pub(super) fn refresh_runtime_subagent_roles_at(
         &config.subagent_model,
         &config.subagent_reasoning_effort,
     )?;
-    let fastctx_instructions = runtime_fastctx_instructions(&constraints_dir, &state)?;
+    let olem_instructions =
+        runtime_olem_instructions(&constraints_dir, state.olem_command.is_some())?;
     let plans = plan_runtime_agent_files(
         &constraints_dir,
         &registration_roles,
-        fastctx_instructions.as_deref(),
+        olem_instructions,
         remote_compaction_models,
     )
     .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
@@ -74,7 +93,7 @@ pub(super) fn refresh_runtime_subagent_roles_at(
         let registrations = prepare_runtime_agent_files(
             &constraints_dir,
             &registration_roles,
-            fastctx_instructions.as_deref(),
+            olem_instructions,
             remote_compaction_models,
         )?;
         verify_runtime_agent_files(&registrations, registration_roles.len())?;
@@ -91,11 +110,7 @@ pub(super) fn refresh_runtime_subagent_roles_at(
         state.runtime_agent_hashes.clone_from(&expected_hashes);
         state.remote_compaction_models = remote_compaction_models.cloned().unwrap_or_default();
         write_lease(marker, &state)?;
-        crate::subagent_gate::commit_runtime_subagent_policy(
-            &runtime_home,
-            &runtime_roles,
-            &expected_hashes,
-        )
+        commit(&runtime_home, &runtime_roles, &expected_hashes)
     })();
 
     if let Err(error) = update {

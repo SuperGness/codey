@@ -56,7 +56,6 @@ test("development preview follows the current runtime-status contract", () => {
     source,
     /id: "renderer-controls"[\s\S]*?visibility: "internal"/,
   );
-  assert.match(source, /fastContextToolsActive: previewConfig\.fastContextTools/);
   assert.match(
     source,
     /subagentOptimizationActive: previewConfig\.subagentOptimization/,
@@ -83,11 +82,38 @@ function previewApi(context, search = "", log = () => {}) {
   globalThis.window = previewWindow;
   context.after(() => { globalThis.window = previous; });
   new Function("require", "exports", "window", "console", "setTimeout", compiled)(
-    (specifier) => createModuleGraph(new URL(specifier + ".ts", sourceUrl)).exports,
+    (specifier) => specifier.endsWith(".json")
+      ? JSON.parse(fs.readFileSync(new URL(specifier, sourceUrl), "utf8"))
+      : createModuleGraph(new URL(specifier + ".ts", sourceUrl)).exports,
     {}, previewWindow, { log }, (callback) => callback(),
   );
   return previewWindow.__codeyInvokeApi;
 }
+
+test("Olem preview reports local gains and supports empty, partial and failed reads", async context => {
+  const { countOlemCalls, estimateOlemGain } = await loadTypeScriptModule(new URL("../src/olemGain.ts", import.meta.url));
+  const invoke = previewApi(context);
+  const gain = await invoke("query_olem_gain", {});
+  assert.deepEqual(estimateOlemGain(gain), { reads: 374909, logs: 871696, total: 1246605, cost: "$3.7398" });
+  assert.equal(estimateOlemGain({ duplicateReadSavedBytes: 1, logSavedBytes: 1 }).cost, "< $0.0001");
+  const query = mode => {
+    window.location.search = `?olemGain=${mode}`;
+    return invoke("query_olem_gain", {});
+  };
+  const empty = await query("empty");
+  assert.equal(empty.eventCount, 0);
+  assert.equal(estimateOlemGain(empty).cost, "$0.00");
+  assert.equal(countOlemCalls(empty.toolCalls), 0);
+  assert.equal(countOlemCalls(gain.toolCalls), 550);
+  const callsOnly = await query("calls-only");
+  assert.equal(callsOnly.eventCount, 0);
+  assert.equal(countOlemCalls(callsOnly.toolCalls), 550);
+  const noHistory = await query("no-history");
+  assert.equal(noHistory.toolCalls, null);
+  assert.equal(estimateOlemGain(noHistory).total, 1246605);
+  assert.equal((await query("partial")).incomplete, true);
+  await assert.rejects(query("error"), /统计暂时不可用/);
+});
 
 test("preview plugin saves reject a second writer using the same revision", async context => {
   const logs = [];
@@ -179,4 +205,21 @@ test("preview saving blank official long names survives derivation and missing s
   assert.equal(configSaved.config.profiles.find((profile) => profile.shortName === "自").name, "");
   const invalidProfiles = profiles.map((profile) => profile.shortName === "自" ? { ...profile, shortName: "" } : profile);
   assert.equal((await invoke("save_codey_config", { config: { ...saved.config, profiles: invalidProfiles } })).message, "请输入短名称");
+});
+
+test("the Olem switch takes effect only at the next launch", async (context) => {
+  const invoke = previewApi(context);
+  const loaded = await invoke("load_codey_config", {});
+  assert.equal(loaded.config.olemEnabled, false);
+  let config = loaded.config;
+  for (const enabled of [true, false]) {
+    const saved = await invoke("save_codey_config", { config: { ...config, olemEnabled: enabled } });
+    assert.equal(saved.restartRequired, true);
+    assert.equal((await invoke("runtime_status", {})).olemActive, !enabled);
+    await invoke("restart_codey", {});
+    const status = await invoke("runtime_status", {});
+    assert.equal(status.olemActive, enabled);
+    assert.equal(status.restartRequired, false);
+    config = saved.config;
+  }
 });

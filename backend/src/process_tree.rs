@@ -96,6 +96,19 @@ pub fn process_ids_with_descendants(
     // 单趟构建 ppid -> children 邻接表后做队列 BFS，将 O(D * P) 固定点循环降为 O(P)。
     let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::with_capacity(processes.len());
     for process in processes {
+        // Olem 另建进程组供多个宿主共享，保留后台进程及其启动的项目检查。
+        if process.process_group_id == process.process_id
+            && process
+                .command
+                .split_once(" daemon --root ")
+                .is_some_and(|(path, _)| {
+                    Path::new(path)
+                        .file_name()
+                        .is_some_and(|name| name == "olem")
+                })
+        {
+            continue;
+        }
         if process.process_id > 1 && process.process_id != excluded_process_id {
             children_by_ppid
                 .entry(process.parent_process_id)
@@ -182,7 +195,7 @@ impl CanonicalPathMatcher {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub fn command_uses_path(command: &str, path: &Path) -> bool {
     CanonicalPathMatcher::new(path).matches_command(command)
 }

@@ -24,9 +24,6 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    if codey_lib::run_fastctx_route_hook_if_requested()? {
-        return Ok(());
-    }
     if codey_lib::run_subagent_gate_hook_if_requested()? {
         return Ok(());
     }

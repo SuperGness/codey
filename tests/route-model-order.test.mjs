@@ -121,7 +121,7 @@ function modelSectionProps(overrides = {}) {
       codexAppPath: "",
       declaredOfficialModelsByProvider: {},
       defaultModel: "route-a/k3",
-      fastContextTools: false,
+      olemEnabled: false,
       gpuLaunchMode: "off",
       hideFullAccessWarning: false,
       initialRouteImportCompleted: true,

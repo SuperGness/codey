@@ -1381,7 +1381,7 @@ fn misc_model_hot_reloads_when_input_relay_was_installed_at_launch() {
 
     let mut direct_no_relay = applied;
     direct_no_relay.local_router_enabled = false;
-    direct_no_relay.fast_context_tools = false;
+    direct_no_relay.olem_enabled = false;
     direct_no_relay.misc_model.clear();
     let mut direct_set = direct_no_relay.clone();
     direct_set.misc_model = format!("{provider_id}/m1");
@@ -1803,4 +1803,33 @@ async fn plugin_transport_spec_change_defers_router_sync_for_rollback_when_worke
         Ok("https://plugin-v1.example/v1/responses"),
         "渲染器刷新失败后必须回滚到变更前的 v1 路由快照"
     );
+}
+
+#[test]
+fn unavailable_olem_does_not_request_repeated_restarts_or_assume_an_input_relay() {
+    let requested = CodeyConfig {
+        local_router_enabled: false,
+        olem_enabled: true,
+        misc_model: String::new(),
+        ..Default::default()
+    };
+    let mut current = requested.clone();
+    assert!(!config_requires_restart_with_catalog_status(
+        false, &requested, &current, false, true
+    ));
+    current.misc_model = "other".into();
+    assert!(config_requires_restart_with_catalog_status(
+        false, &requested, &current, false, true
+    ));
+    assert!(!config_requires_restart_with_catalog_status(
+        false, &requested, &current, true, true
+    ));
+    current.misc_model.clear();
+    current.olem_enabled = false;
+    assert!(config_requires_restart_with_catalog_status(
+        false, &requested, &current, true, true
+    ));
+    assert!(config_requires_restart_with_catalog_status(
+        false, &current, &requested, false, true
+    ));
 }

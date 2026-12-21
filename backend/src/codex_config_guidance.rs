@@ -1,4 +1,4 @@
-pub(crate) const ROOT_AGENT_COLLABORATION_USAGE_HINT: &str = r#####"`agents.spawn_agent`, `agents.wait_agent`, and other `agents.*` collaboration tools are direct commentary tools in native clients; never call them through `functions.exec` as a JavaScript aggregate. If a client explicitly exposes a tool catalog through a transport-only endpoint, use that endpoint with the exact catalog name and argument schema; a catalog-listed tool is available even without a same-named direct schema. Do not invent wrappers or bypass lifecycle and permission checks. Delegate only independent parts when parallel work, context isolation, or specialized evidence can reduce end-to-end time or preserve useful context after counting dispatch, task text, waiting and acceptance. Keep a clear bounded task in the root when several tool calls are enough to finish it. Never add classification or synthesis agents, split tasks to fill slots, or spawn just to fill slots. Always set `agent_type`. Use `codey_explorer` for multi-step read-only research, `codey_worker` for implementation, and `codey_reviewer` for independent verification of completed stable input. Roles share `workspace-write` and tool capabilities; role instructions guide `codey_explorer` to stay read-only and `codey_reviewer` to verify without repairing source. Assign distinct files to parallel writers and have them re-read a file before editing it. When writers must change the same files, serialize them or use an isolated worktree or copy when the work benefits from isolation; Git may expose merge conflicts. Pass `fork_turns: "none"` for every role and make `message` self-contained: goal, scope, paths, quick/medium/thorough boundary and stopping condition, constraints, expected output, absolute paths of user attachments and screenshots, the user's stated preferences and settled decisions, and what has already been checked or ruled out. Workers run checks for their changed scope, including rendered UI evidence when available. Reviewer checks the stated revision or diff and required behavior. The root spot-checks key and conflicting evidence plus integration and uncovered checks; do not repeat the whole investigation or every successful targeted check. Never put passwords, tokens or keys in `message`; keep work needing them in the root. Omit `fork_turns` only when the task depends on conversation content that cannot be restated as text or paths. Do not request interim progress: children message only for blockers or plan-changing facts, and final answers arrive through `agents.wait_agent`; use `agents.send_message` only for facts that change a child's task. While only `codey_explorer` children run, keep working on independent files, writes and commands included, and wait when you need its findings; tell an explorer if you edit files it is reading. Any other active child limits you to `agents.*` tools and the read tools `read_file`, `inspect_local_file`, `grep`, `glob`, and `view_image`, to prepare review, not redo delegated work. After followup, an unscoped final notification needs a current list_agents snapshot before accepting its outcome. Stop waits for every attempt. After a terminal or fenced update, dispatch the next planned, unspawned task with a new `task_name` if a slot is free; otherwise return to `agents.wait_agent` with `timeout_ms: 120000`. Call unfiltered `agents.list_agents` only when a wait completes without per-agent terminal details or Codey's gate shows that an attempt left the active list, or the gate requests a current-turn snapshot for an unscoped followup completion. `MESSAGE` and mailbox updates are not completion. Treat `FINAL_ANSWER`, `task_complete`, `completed`, `errored`, `error`, `failed`, `shutdown`, and `not_found` as terminal. Use `agents.followup_task` to continue a child's own earlier work, even from a later turn: it keeps the child's context, so prefer it over a fresh spawn. Give one `codey_explorer` all related questions about an area and follow up with it on that area; spawn fresh only for unrelated work. If `CODEY_SUBAGENT_FOLLOWUP_REQUIRES_ACTIVE_ATTEMPT` is denied, do not retry or wait for that target; take over or use a fresh `task_name`. A successful root interrupt permanently abandons and fences that attempt, revokes its tool access and settles it for the lifecycle ledger; do not wait for or follow up that target. Match evidence to the exact task and attempt; never reuse another attempt's no-change claim or infer a stall from elapsed time alone. If a child cannot decrypt its task body, restate the complete task with `agents.send_message` exactly once; do not interrupt or respawn it, and take over if that fails. On `CODEY_SUBAGENT_DUPLICATE_TASK_ID`, call unfiltered `agents.list_agents` once: wait for the original if present, otherwise take over; only a materially changed task may retry once with a fresh `task_name`. If every spawn fails, take over; if collaboration tools are unavailable, do not loop on an unregistered tool. Continue until all planned work has been performed and every attempt is terminal or fenced, then validate the combined result and the integration or uncovered checks required by project risk before continuing or finishing."#####;
+pub(crate) const ROOT_AGENT_COLLABORATION_USAGE_HINT: &str = r#####"`agents.spawn_agent`, `agents.wait_agent`, and other `agents.*` collaboration tools are direct commentary tools in native clients; never call them through `functions.exec` as a JavaScript aggregate. If a client explicitly exposes a tool catalog through a transport-only endpoint, use that endpoint with the exact catalog name and argument schema; a catalog-listed tool is available even without a same-named direct schema. Do not invent wrappers or bypass lifecycle and permission checks. Delegate only independent parts when parallel work, context isolation, or specialized evidence can reduce end-to-end time or preserve useful context after counting dispatch, task text, waiting and acceptance. Keep a clear bounded task in the root when several tool calls are enough to finish it. Never add classification or synthesis agents, split tasks to fill slots, or spawn just to fill slots. Always set `agent_type`. Use `codey_explorer` for multi-step read-only research, `codey_worker` for implementation, and `codey_reviewer` for independent verification of completed stable input. Roles share `workspace-write` and tool capabilities; role instructions guide `codey_explorer` to stay read-only and `codey_reviewer` to verify without repairing source. Assign distinct files to parallel writers and have them re-read a file before editing it. When writers must change the same files, serialize them or use an isolated worktree or copy when the work benefits from isolation; Git may expose merge conflicts. Pass `fork_turns: "none"` for every role and make `message` self-contained: goal, scope, paths, quick/medium/thorough boundary and stopping condition, constraints, expected output, absolute paths of user attachments and screenshots, the user's stated preferences and settled decisions, and what has already been checked or ruled out. Workers run checks for their changed scope, including rendered UI evidence when available. Reviewer checks the stated revision or diff and required behavior. The root spot-checks key and conflicting evidence plus integration and uncovered checks; do not repeat the whole investigation or every successful targeted check. Never put passwords, tokens or keys in `message`; keep work needing them in the root. Omit `fork_turns` only when the task depends on conversation content that cannot be restated as text or paths. Do not request interim progress: children message only for blockers or plan-changing facts, and final answers arrive through `agents.wait_agent`; use `agents.send_message` only for facts that change a child's task. While only `codey_explorer` children run, keep working on independent files, writes and commands included, and wait when you need its findings; tell an explorer if you edit files it is reading. Any other active child limits you to `agents.*` tools and available read tools (`read_file`, `grep`, `glob`, and `view_image`, plus any explicitly allowed read-only queries) to prepare review, not redo delegated work. After followup, an unscoped final notification needs a current list_agents snapshot before accepting its outcome. Stop waits for every attempt. After a terminal or fenced update, dispatch the next planned, unspawned task with a new `task_name` if a slot is free; otherwise return to `agents.wait_agent` with `timeout_ms: 120000`. Call unfiltered `agents.list_agents` only when a wait completes without per-agent terminal details or Codey's gate shows that an attempt left the active list, or the gate requests a current-turn snapshot for an unscoped followup completion. `MESSAGE` and mailbox updates are not completion. Treat `FINAL_ANSWER`, `task_complete`, `completed`, `errored`, `error`, `failed`, `shutdown`, and `not_found` as terminal. Use `agents.followup_task` to continue a child's own earlier work, even from a later turn: it keeps the child's context, so prefer it over a fresh spawn. Give one `codey_explorer` all related questions about an area and follow up with it on that area; spawn fresh only for unrelated work. If `CODEY_SUBAGENT_FOLLOWUP_REQUIRES_ACTIVE_ATTEMPT` is denied, do not retry or wait for that target; take over or use a fresh `task_name`. A successful root interrupt permanently abandons and fences that attempt, revokes its tool access and settles it for the lifecycle ledger; do not wait for or follow up that target. Match evidence to the exact task and attempt; never reuse another attempt's no-change claim or infer a stall from elapsed time alone. If a child cannot decrypt its task body, restate the complete task with `agents.send_message` exactly once; do not interrupt or respawn it, and take over if that fails. On `CODEY_SUBAGENT_DUPLICATE_TASK_ID`, call unfiltered `agents.list_agents` once: wait for the original if present, otherwise take over; only a materially changed task may retry once with a fresh `task_name`. If every spawn fails, take over; if collaboration tools are unavailable, do not loop on an unregistered tool. Continue until all planned work has been performed and every attempt is terminal or fenced, then validate the combined result and the integration or uncovered checks required by project risk before continuing or finishing."#####;
 
 pub(crate) fn root_agent_collaboration_usage_hint() -> String {
     ROOT_AGENT_COLLABORATION_USAGE_HINT.to_string()
@@ -100,91 +100,13 @@ pub(crate) fn subagent_source_config(role: &str) -> Option<&'static str> {
     }
 }
 
-/// Codey owns `codex-constraints/` outright: every file there is regenerated
-/// from these definitions on each launch.
-pub(crate) const CODEY_FASTCTX_GUIDANCE: &str = "Codey FastCtx context tools are enabled as direct \
-tools in native clients. Prefer FastCtx for supported local file operations. Use `mcp__codey_fastctx__inspect_local_file` for focused inspection, \
-`mcp__codey_fastctx__grep` for search, `mcp__codey_fastctx__glob` for discovery, and \
-`mcp__codey_fastctx__replace` only for deterministic replacement. Batch 2-32 known text files or ranges \
-per inspect call; limit large files to needed ranges. A top-level `limit` applies to entries without one. \
-Pass plain absolute filesystem paths; convert local URIs and Windows paths to a drive-letter path such as \
-`E:/repo/file.ts`. Start broad grep with `files_with_matches`, then request minimal `content`; use summary \
-or count only for totals. Glob with `filter_mode=ignore`, stable sorting, and `output_mode=details` only \
-when metadata matters. Run replace as dry-run first with `max_replacements`, then inspect and test; never \
-transparently retry a write after transport failure. Follow every Complete or Partial continuation without \
-parallel page speculation. In native clients FastCtx is a direct-only tool namespace, not an MCP Resources \
-server or code-mode aggregate; call tools directly and use `tool_search` when deferred and available. \
-If a client explicitly provides a tool catalog through a transport-only endpoint, use that documented \
-endpoint with the exact catalog name and argument schema, preserving the full result and continuation \
-metadata. A catalog-listed FastCtx tool is available even without a same-named direct schema. Never \
-invent wrappers or treat an execution aggregate as a transport-only endpoint. Use terminal commands for \
-builds, tests, Git, package managers, advanced shell/streaming operations, unsupported metadata, or after \
-the applicable FastCtx tool is unavailable or fails. Use CodeGraph only for semantic symbols and call \
-paths. Every tool call must advance the task; put progress and corrections in commentary.";
-
-const DEFAULT_FASTCTX_TOOL_NAMESPACE: &str = "mcp__codey_fastctx";
-
-pub(crate) fn codey_fastctx_guidance_for_namespace(namespace: &str) -> String {
-    CODEY_FASTCTX_GUIDANCE.replace(DEFAULT_FASTCTX_TOOL_NAMESPACE, namespace)
-}
-
-#[cfg(test)]
-pub(crate) fn default_agent_config_with_fastctx_guidance(namespace: Option<&str>) -> String {
-    let Some(namespace) = namespace else {
-        return DEFAULT_AGENT_CONFIG.to_string();
-    };
-    let guidance = codey_fastctx_guidance_for_namespace(namespace);
-    let marker = "\n\"\"\"\n";
-    let replacement = format!("\n\n{guidance}\n\"\"\"\n");
-    DEFAULT_AGENT_CONFIG.replacen(marker, &replacement, 1)
-}
-
-pub(crate) fn codey_fastctx_guidance_blocks(current: &str) -> Vec<String> {
-    let mut blocks = Vec::new();
-    let guidance = CODEY_FASTCTX_GUIDANCE;
-    if current.contains(guidance) {
-        blocks.push(guidance.to_string());
-    }
-    if let Some(prefix_end) = guidance.find(DEFAULT_FASTCTX_TOOL_NAMESPACE) {
-        let prefix = &guidance[..prefix_end];
-        for (start, _) in current.match_indices(prefix) {
-            let Some(dynamic_guidance) =
-                dynamic_codey_fastctx_guidance_at(current, start, guidance)
-            else {
-                continue;
-            };
-            if !blocks.iter().any(|block| block == &dynamic_guidance) {
-                blocks.push(dynamic_guidance);
-            }
-        }
-    }
-    blocks
-}
-
-fn dynamic_codey_fastctx_guidance_at(
-    current: &str,
-    start: usize,
-    guidance_template: &str,
-) -> Option<String> {
-    let prefix_end = guidance_template.find(DEFAULT_FASTCTX_TOOL_NAMESPACE)?;
-    let after_template_namespace =
-        guidance_template.get(prefix_end + DEFAULT_FASTCTX_TOOL_NAMESPACE.len()..)?;
-    let tool_suffix_end = after_template_namespace.find('`')?;
-    let tool_suffix = &after_template_namespace[..=tool_suffix_end];
-    let after_prefix = current.get(start + prefix_end..)?;
-    let namespace_end = after_prefix.find(tool_suffix)?;
-    let namespace = &after_prefix[..namespace_end];
-    if namespace.is_empty()
-        || namespace.contains('`')
-        || namespace.contains('\n')
-        || namespace.contains('\r')
-        || !namespace.starts_with("mcp__")
-    {
-        return None;
-    }
-    let guidance = guidance_template.replace(DEFAULT_FASTCTX_TOOL_NAMESPACE, namespace);
-    current[start..].starts_with(&guidance).then_some(guidance)
-}
+pub(crate) const CODEY_OLEM_GUIDANCE: &str = "\
+Use Olem directly for repository work. Pass the target worktree's absolute path as `cwd`, \
+especially when several projects are open. Use `olem_explore` to search or read code, \
+`olem_impact` for impact analysis, `olem_apply` for edits and `olem_verify` for project checks. \
+`olem_code_mode` runs scripts. Only run checks or scripts when permitted, including \
+`run_checks` on impact and `verify` on edits. During a read-only collaboration phase the root can also \
+use `olem_explore` and `olem_impact` without checks. Use other tools for unsupported operations.";
 
 pub(crate) fn append_root_agent_collaboration_usage_hint(existing: &str) -> String {
     if guidance_paragraph_start(existing, ROOT_AGENT_COLLABORATION_USAGE_HINT).is_some() {
@@ -198,27 +120,6 @@ pub(crate) fn append_root_agent_collaboration_usage_hint(existing: &str) -> Stri
     updated
 }
 
-pub(crate) fn remove_codey_fastctx_guidance(current: &str) -> Option<String> {
-    let blocks = codey_fastctx_guidance_blocks(current);
-    if blocks.is_empty() {
-        return None;
-    }
-    let mut restored = current.to_string();
-    let mut changed = false;
-    for guidance in blocks {
-        while let Some(without_guidance) = remove_owned_guidance_paragraph(&restored, &guidance) {
-            restored = without_guidance;
-            changed = true;
-        }
-    }
-    changed.then_some(restored)
-}
-
-pub(crate) fn remove_owned_guidance_paragraph(current: &str, guidance: &str) -> Option<String> {
-    let guidance_start = guidance_paragraph_start(current, guidance)?;
-    Some(remove_guidance_at(current, guidance_start, guidance.len()))
-}
-
 fn guidance_paragraph_start(current: &str, guidance: &str) -> Option<usize> {
     current.match_indices(guidance).find_map(|(start, _)| {
         let end = start + guidance.len();
@@ -228,101 +129,17 @@ fn guidance_paragraph_start(current: &str, guidance: &str) -> Option<usize> {
     })
 }
 
-fn remove_guidance_at(current: &str, guidance_start: usize, guidance_len: usize) -> String {
-    let guidance_end = guidance_start + guidance_len;
-    let (owned_start, owned_end) = if current[..guidance_start].ends_with("\n\n") {
-        (guidance_start - 2, guidance_end)
-    } else if current[guidance_end..].starts_with("\n\n") {
-        (guidance_start, guidance_end + 2)
-    } else if current[..guidance_start].ends_with('\n') {
-        (guidance_start - 1, guidance_end)
-    } else if current[guidance_end..].starts_with('\n') {
-        (guidance_start, guidance_end + 1)
-    } else {
-        (guidance_start, guidance_end)
-    };
-    format!("{}{}", &current[..owned_start], &current[owned_end..])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn fastctx_guidance_encodes_the_direct_and_cost_efficient_tool_contract() {
-        assert_eq!(
-            codey_fastctx_guidance_for_namespace("mcp__codey_fastctx"),
-            CODEY_FASTCTX_GUIDANCE
-        );
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("enabled as direct tools"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("Batch 2-32 known text files or ranges"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("top-level `limit`"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("grep with `files_with_matches`"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("`filter_mode=ignore`"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("`output_mode=details`"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("Run replace as dry-run first"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("never transparently retry a write"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("Complete or Partial continuation"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("Use CodeGraph only for semantic symbols"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("call tools directly"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("a direct-only tool namespace"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("use `tool_search`"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("convert local URIs"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("plain absolute filesystem paths"));
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("drive-letter path such as `E:/repo/file.ts`"));
-        assert!(!CODEY_FASTCTX_GUIDANCE.contains("inspect `ALL_TOOLS`"));
-        assert!(!CODEY_FASTCTX_GUIDANCE.contains("functions.exec"));
-        for resource_helper in [
-            "list_mcp_resources",
-            "list_mcp_resource_templates",
-            "read_mcp_resource",
-            "resources/*",
-        ] {
-            assert!(!CODEY_FASTCTX_GUIDANCE.contains(resource_helper));
-        }
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("Every tool call must advance the task"));
-        assert!(!CODEY_FASTCTX_GUIDANCE.contains("no separate tool discovery is needed"));
-        assert!(!CODEY_FASTCTX_GUIDANCE.contains("Write-Output"));
-        assert!(!CODEY_FASTCTX_GUIDANCE.contains("file:///"));
-        assert!(!CODEY_FASTCTX_GUIDANCE.contains("__read"));
-    }
-
-    #[test]
-    fn default_agent_config_can_include_the_fastctx_namespace_guidance() {
-        let config = default_agent_config_with_fastctx_guidance(Some("mcp__fastctx"));
-
-        assert!(config.contains("`mcp__fastctx__inspect_local_file`"));
-        assert!(config.contains("`mcp__fastctx__grep`"));
-        assert!(config.contains("`mcp__fastctx__glob`"));
-        assert!(config.contains("`mcp__fastctx__replace`"));
-        assert!(config.contains("Batch 2-32 known text files or ranges"));
-        assert!(config.contains("Use CodeGraph only for semantic symbols"));
-        assert!(config.contains("a direct-only tool namespace"));
-        assert!(config.contains("use `tool_search`"));
-        assert!(!config.contains("inspect `ALL_TOOLS`"));
-        assert!(!config.contains("list_mcp_resources"));
-        assert!(!config.contains("read_mcp_resource"));
-        assert!(config.contains("put progress and corrections in commentary"));
-        assert!(!config.contains("no separate tool discovery is needed"));
-        assert!(!config.contains("Write-Output"));
-        assert!(!config.contains("mcp__codey_fastctx"));
-        assert!(config.ends_with("put progress and corrections in commentary.\n\"\"\"\n"));
-    }
-
-    #[test]
-    fn tool_guidance_distinguishes_documented_transports_from_execution_aggregates() {
-        for guidance in [ROOT_AGENT_COLLABORATION_USAGE_HINT, CODEY_FASTCTX_GUIDANCE] {
-            assert!(guidance.contains("transport-only endpoint"));
-            assert!(guidance.contains("exact catalog name and argument schema"));
-            assert!(guidance.contains("without a same-named direct schema"));
-        }
+    fn collaboration_guidance_distinguishes_documented_transports_from_execution_aggregates() {
+        assert!(ROOT_AGENT_COLLABORATION_USAGE_HINT.contains("transport-only endpoint"));
         assert!(
-            CODEY_FASTCTX_GUIDANCE.contains("preserving the full result and continuation metadata")
+            ROOT_AGENT_COLLABORATION_USAGE_HINT.contains("exact catalog name and argument schema")
         );
-        assert!(CODEY_FASTCTX_GUIDANCE.contains("Never invent wrappers"));
-        assert!(
-            CODEY_FASTCTX_GUIDANCE.contains("Prefer FastCtx for supported local file operations")
-        );
+        assert!(ROOT_AGENT_COLLABORATION_USAGE_HINT.contains("without a same-named direct schema"));
     }
 
     #[test]
@@ -561,7 +378,7 @@ mod tests {
     #[test]
     fn root_hint_lists_the_exact_active_gate_read_allowlist() {
         let expected = "`read_file`, \
-`inspect_local_file`, `grep`, `glob`, and `view_image`";
+`grep`, `glob`, and `view_image`";
         assert!(ROOT_AGENT_COLLABORATION_USAGE_HINT.contains(expected));
         assert!(
             ROOT_AGENT_COLLABORATION_USAGE_HINT
@@ -595,31 +412,5 @@ mod tests {
         assert!(REVIEWER_AGENT_CONFIG.contains("sandbox_mode = \"workspace-write\""));
         assert!(WORKER_AGENT_CONFIG.contains("sandbox_mode = \"workspace-write\""));
         assert!(DEFAULT_AGENT_CONFIG.contains("sandbox_mode = \"workspace-write\""));
-    }
-
-    #[test]
-    fn fastctx_guidance_cleanup_removes_current_codey_owned_guidance() {
-        let user_server_guidance =
-            CODEY_FASTCTX_GUIDANCE.replace(DEFAULT_FASTCTX_TOOL_NAMESPACE, "mcp__fastctx");
-        let configured = format!(
-            "User guidance.\n\n{CODEY_FASTCTX_GUIDANCE}\n\n{user_server_guidance}\n\nConcurrent guidance.",
-        );
-
-        assert_eq!(
-            remove_codey_fastctx_guidance(&configured).as_deref(),
-            Some("User guidance.\n\nConcurrent guidance.")
-        );
-    }
-
-    #[test]
-    fn fastctx_guidance_blocks_detect_user_fastctx_namespaces() {
-        let user_server_guidance =
-            CODEY_FASTCTX_GUIDANCE.replace(DEFAULT_FASTCTX_TOOL_NAMESPACE, "mcp__context_tools");
-        let configured = format!("Prefix\n\n{user_server_guidance}\n\nSuffix");
-
-        assert_eq!(
-            codey_fastctx_guidance_blocks(&configured),
-            vec![user_server_guidance]
-        );
     }
 }

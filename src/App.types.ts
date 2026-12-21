@@ -139,7 +139,8 @@ export type Config = {
   slimCodexPet: boolean;
   gpuLaunchMode: "off" | "disableGpu" | "disableGpuRasterization";
   codexLaunchProxy: string;
-  fastContextTools: boolean;
+  /** 下次启动时加载 Codey 内置 Olem 文件工具。 */
+  olemEnabled: boolean;
   subagentOptimization: boolean;
   scopeGuard: boolean;
   subagentModel: string;
@@ -177,10 +178,14 @@ export type ModelState = {
   defaultModel: string;
 };
 
-export type FastContextToolsStatus = {
+export type OlemStatus = {
   userConfigured: boolean;
+  externalServerEnabled: boolean;
   detectionFailed: boolean;
   serverId?: string;
+  projectName?: string;
+  available: boolean;
+  version?: string;
 };
 
 export type Maintenance = {
@@ -269,7 +274,8 @@ export type RuntimeStatus = {
   codexAppPath?: string;
   maintenance?: Maintenance;
   injectionScripts?: InjectionScriptStatus[];
-  fastContextToolsActive?: boolean;
+  /** 本次启动是否已注册 Codey 内置 Olem 工具。 */
+  olemActive?: boolean;
   subagentOptimizationActive?: boolean;
   notificationChannelsActive?: boolean;
   activeNotificationChannelCount?: number;
