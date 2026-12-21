@@ -1029,10 +1029,7 @@ impl AdaptedResponsesHistory {
         !self.pending_output.is_empty()
     }
 
-    /// Merge the streamed items into the terminal array. Streamed items fill
-    /// positions the terminal event dropped; items the terminal event already
-    /// carries win. Items still missing their arguments are skipped, because a
-    /// replayed call without arguments is worse than a missing call.
+    /// 流式输出补齐终态缺失的条目和空推理，跳过缺少参数的工具调用。
     fn take_streamed_output(&mut self, terminal: &[Value]) -> Vec<Value> {
         let mut streamed = std::mem::take(&mut self.pending_output);
         if streamed.is_empty() {
@@ -1046,11 +1043,21 @@ impl AdaptedResponsesHistory {
             }
             // 匿名输出也可能同时出现在流式事件和终态中；仅按位置去重，
             // 保留不同位置上内容相同的合法消息。
-            if merged.get(index) == Some(&item)
-                || merged
-                    .iter()
-                    .any(|existing| same_history_item(existing, &item))
+            if merged.get(index) == Some(&item) {
+                continue;
+            }
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|existing| same_history_item(existing, &item))
             {
+                // 终态有时只带推理 ID，保留同一条流式输出中可恢复的内容。
+                if existing["type"] == "reasoning"
+                    && item["type"] == "reasoning"
+                    && !replayable_reasoning_item(existing)
+                    && replayable_reasoning_item(&item)
+                {
+                    *existing = item;
+                }
                 continue;
             }
             if index < merged.len() {

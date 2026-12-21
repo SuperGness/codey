@@ -659,7 +659,9 @@ fn validate_native_tool_history_for_restore(
                 anyhow::bail!("压缩历史缺少完整加密内容，请重新发送完整上下文");
             }
             Some("reasoning") if !replayable_reasoning_item(item) => {
-                anyhow::bail!("推理历史缺少可恢复内容，请重新发送完整上下文");
+                // 快照无法完整展开，通知客户端从本地历史重发，不能跳过推理项。
+                return Err(anyhow::Error::new(MissingResponseHistory)
+                    .context("推理历史缺少可恢复内容，请重新发送完整上下文"));
             }
             _ => {}
         }
@@ -692,7 +694,7 @@ fn replayable_native_history(input: &[Arc<Value>]) -> Vec<Value> {
         .collect()
 }
 
-fn replayable_reasoning_item(item: &Value) -> bool {
+pub(super) fn replayable_reasoning_item(item: &Value) -> bool {
     item.get("encrypted_content")
         .and_then(Value::as_str)
         .is_some_and(|content| !content.is_empty())
@@ -1688,7 +1690,10 @@ mod tests {
             write_json_response(
                 &mut http,
                 200,
-                &completed("resp-continued", vec![])["response"],
+                &completed(
+                    "resp-continued",
+                    vec![json!({"type":"reasoning","id":"rs-empty","summary":[]})],
+                )["response"],
             )
             .await
             .unwrap();
@@ -1739,21 +1744,31 @@ mod tests {
         assert_eq!(continuation["type"], "response.completed", "{continuation}");
         assert_eq!(continuation["response"]["id"], "resp-continued");
         upstream.await.unwrap();
-        client
-            .send(WebSocketMessage::Text(
-                json!({
-                    "type":"response.create","model":model,
-                    "previous_response_id":"resp-missing",
-                    "input":[{"type":"compaction_trigger"}]
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        let failure = terminal(&mut client).await;
-        assert_eq!(failure["type"], "error");
-        assert_eq!(failure["error"]["code"], "previous_response_not_found");
+        for previous in ["resp-continued", "resp-missing"] {
+            client
+                .send(WebSocketMessage::Text(
+                    json!({
+                        "type":"response.create","model":model,
+                        "previous_response_id":previous,
+                        "input":[{"type":"compaction_trigger"}]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let failure = terminal(&mut client).await;
+            assert_eq!(failure["type"], "error", "{failure}");
+            assert_eq!(failure["error"]["code"], "previous_response_not_found");
+            if previous == "resp-continued" {
+                assert!(
+                    failure["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("推理历史")
+                );
+            }
+        }
         client.close(None).await.unwrap();
         router.stop().await.unwrap();
     }
@@ -2296,6 +2311,38 @@ mod tests {
             let error = error.to_string();
             assert!(error.contains("工具结果缺少对应的完整调用历史"), "{error}");
             assert!(error.contains("call_id=missing-call"), "{error}");
+        }
+    }
+
+    #[test]
+    fn compact_restores_streamed_reasoning_or_requests_full_history() {
+        let owner = [1; 32];
+        let empty = json!({"type":"reasoning","id":"rs-1","summary":[]});
+        let full =
+            json!({"encrypted_content":"opaque","type":"reasoning","id":"rs-1","summary":[]});
+        for streamed in [true, false] {
+            let mut history = NativeResponsesHistory::default();
+            history.prepare(owner, &mut json!({"input":"task"}));
+            if streamed {
+                history.observe(&json!({
+                    "type":"response.output_item.done","output_index":0,"item":full
+                }));
+            }
+            history.observe(&completed("resp", vec![empty.clone()]));
+            let mut next =
+                json!({"previous_response_id":"resp","input":[{"type":"compaction_trigger"}]});
+            history.prepare(owner, &mut next);
+            let result = history.restore_for_http(owner, &mut next, true);
+            if streamed {
+                assert!(result.unwrap());
+                assert_eq!(
+                    next["input"],
+                    json!([{"role":"user","content":"task"},full,{"type":"compaction_trigger"}])
+                );
+            } else {
+                assert!(result.unwrap_err().is::<MissingResponseHistory>());
+                assert_eq!(next["previous_response_id"], "resp");
+            }
         }
     }
 
