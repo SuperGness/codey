@@ -1,11 +1,11 @@
 // Keep Codex's native model allowlist aligned with the current Codey channel.
 (() => {
-  const patchVersion = "89";
+  const patchVersion = "90";
   const nativeSelectionOnly = window.__codeyNativeModelSelectionOnly === true;
   const officialProviderId = "openai";
   const localRouterProviderId = "codey_router";
   const legacyRemoteCompactionProviderId = "codey_router_remote";
-  const routerProviderIds = new Set([localRouterProviderId, legacyRemoteCompactionProviderId]);
+  // 本地路由模式下，原生 openai 会话保留提供方，由输入中继为恢复请求指定本地地址。
   const gatewayProviderIds = new Set([
     officialProviderId,
     localRouterProviderId,
@@ -163,7 +163,6 @@
   const boundThreadProvider = (params) => (
     requestProviderId(threadPersistedProviders.get(threadIdFromParams(params)))
   );
-  const usesCodeyRouter = (providerId) => routerProviderIds.has(modelKey(providerId));
   const isCodeySelector = (model) => {
     const key = modelKey(model);
     const route = routeForModel(model);
@@ -2594,7 +2593,7 @@
     const status = thread?.status;
     if (status !== "idle" && status?.type !== "idle") return;
     const threadProvider = providerFromThread(thread);
-    if (threadProvider && !usesCodeyRouter(threadProvider)) return;
+    if (threadProvider && !isGatewayProviderId(threadProvider)) return;
     if (
       thread?.ephemeral
       || thread?.parentThreadId
@@ -2780,19 +2779,26 @@
     let model = requestedModel;
     let provider = "";
     const binding = boundThreadProvider({ threadId });
-    if (binding && !usesCodeyRouter(binding)) return null;
-    if (!model) {
-      // 未改模型时沿用会话最近确认的设置，宿主每次更新设置都会写入这份记录。
+    if (binding && !isGatewayProviderId(binding)) return null;
+    // 多个官方账号提供同名模型时，裸模型名也需要按会话创建账号选择线路。
+    const needsAccount = model && !routeForModel(model) && !routeForProviderAlias(model)
+      && catalog.routesBySourceKey.get(modelKey(model))?.filter(isOfficialRoute).length > 1;
+    if (!model || needsAccount) {
       const bridge = window.__codexSessionDeleteBridge;
       if (typeof bridge !== "function") return null;
       const saved = await bridge("/session/model", { threadId }, { timeoutMs: 20_000 });
       if (saved?.status !== "ok" || saved.threadId !== threadId || typeof saved.model !== "string") return null;
-      if (saved.indexedModelProvider && !usesCodeyRouter(saved.indexedModelProvider)) return null;
-      model = saved.model.trim();
-      provider = typeof saved.modelProvider === "string" ? saved.modelProvider : "";
+      if (saved.indexedModelProvider && !isGatewayProviderId(saved.indexedModelProvider)) return null;
+      provider = requestProviderId(saved.nativeRouteProviderId);
+      if (!model) {
+        model = saved.model.trim();
+        provider ||= requestProviderId(saved.modelProvider);
+      }
     }
     const route = model && (routeForModel(model) || routeForProviderAlias(model)
-      || (provider && uniqueRouteForProviderModel(provider, model)) || uniqueRouteForRawModel(model));
+      || (provider && uniqueRouteForProviderModel(provider, model))
+      || catalog.routesBySourceKey.get(modelKey(model))?.find(isOfficialRoute)
+      || uniqueRouteForRawModel(model));
     return route?.routeProviderId && route.sourceModel
       ? {
         target: {
@@ -2829,7 +2835,7 @@
         if (!binding) throw portableFailure("无法确认当前对话的提供方，请重新打开对话后再试。");
         rememberBoundedThreadPersistedProvider(threadId, binding);
       }
-      if (!usesCodeyRouter(binding)) {
+      if (!isGatewayProviderId(binding)) {
         throw portableFailure("此任务不能原地切到 Codey 线路。请从原对话创建分支后切换线路。");
       }
     }

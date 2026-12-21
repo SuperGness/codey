@@ -644,6 +644,18 @@ pub(super) fn forward_app_server_input_with_catalog_file(
     let mut line = Vec::new();
     let mut live_threads = HashSet::<String>::new();
     let base_router_providers = router_providers_from_runtime_overrides(runtime_overrides);
+    let native_resume_url = std::env::var(super::CLI_WRAPPER_NATIVE_RESUME_URL_ENV).ok();
+    if local_router_enabled
+        && let Some(url) = native_resume_url.as_deref()
+        && !reqwest::Url::parse(url).is_ok_and(|url| {
+            url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some()
+        })
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Codey 原生会话恢复地址必须指向本机路由",
+        ));
+    }
     loop {
         clear_and_shrink_line(&mut line);
         if input.read_until(b'\n', &mut line)? == 0 {
@@ -736,6 +748,7 @@ pub(super) fn forward_app_server_input_with_catalog_file(
                                         &mut live_threads,
                                         force_catalog_refresh,
                                         catalog_pointer.path.as_deref(),
+                                        native_resume_url.as_deref(),
                                     );
                                     if (force_catalog_refresh
                                         || (catalog_pointer.hot_reloaded
@@ -875,6 +888,7 @@ fn rewrite_resume_params(
     live_threads: &mut HashSet<String>,
     force_catalog_refresh: bool,
     effective_catalog_path: Option<&str>,
+    native_resume_url: Option<&str>,
 ) -> bool {
     use serde_json::Value;
 
@@ -884,18 +898,41 @@ fn rewrite_resume_params(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    // 使用 path 或 history 恢复时，threadId 不一定指向实际载入的会话。
-    let by_id = !thread_id.is_empty()
-        && ["path", "history"]
-            .iter()
-            .all(|key| params.get(*key).is_none_or(Value::is_null));
-    let session = home.filter(|_| by_id).and_then(|home| {
-        crate::session_model::SessionModelReader::open(home, &thread_id)
+    // 桌面端通常同时传入 ID 和历史文件。Codex 优先加载 history 或非空 path，
+    // 只有路径与该 ID 的索引一致，才能沿用这条对话的模型、账号和推理强度。
+    let session = home.and_then(|home| {
+        if thread_id.is_empty() || params.get("history").is_some_and(|value| !value.is_null()) {
+            return None;
+        }
+        let session = crate::session_model::SessionModelReader::open(home, &thread_id)
             .map_err(|error| eprintln!("Codey 读取会话索引失败：{error:#}"))
-            .ok()
+            .ok()?;
+        if let Some(path) = params.get("path").filter(|value| !value.is_null()) {
+            let path = path.as_str()?;
+            if !path.is_empty()
+                && !session
+                    .matches_rollout_path(Path::new(path))
+                    .map_err(|error| eprintln!("Codey 核对会话路径失败：{error:#}"))
+                    .ok()?
+            {
+                return None;
+            }
+        }
+        Some(session)
     });
     let provider = session.as_ref().and_then(|session| session.provider());
-    let routed = provider.is_some_and(crate::local_router::is_router_provider);
+    // Codex 禁止恢复时更换提供方。仅覆盖本次恢复的内置 OpenAI 地址，
+    // 即使 path 或 history 无法确认会话 ID，后续手动选择也不会把线路别名发往官方端点。
+    if matches!(provider, Some("openai") | None)
+        && let Some(url) = native_resume_url
+    {
+        let config = params.entry("config").or_insert(Value::Null);
+        if config.is_null() || config.is_object() {
+            config["openai_base_url"] = url.into();
+        }
+    }
+    let native_routed = provider == Some("openai") && native_resume_url.is_some();
+    let routed = native_routed || provider.is_some_and(crate::local_router::is_router_provider);
     // 桌面恢复请求的顶层 model 为 null 时，config 可能只复制了启动默认值。
     // 顶层显式选择（包括用户选回默认模型）和目录热刷新仍优先。
     let launcher_model = (!routed || params.get("model").is_some_and(Value::is_null))
@@ -926,6 +963,29 @@ fn rewrite_resume_params(
         config.remove("model");
     }
 
+    if routed && let Some(path) = effective_catalog_path {
+        // 桌面端也会在恢复请求里直接传入未带线路的模型名。
+        let selection = if params.get("model").is_some_and(Value::is_string) {
+            params.get_mut("model")
+        } else {
+            params
+                .get_mut("config")
+                .and_then(|config| config.get_mut("model"))
+        };
+        if let Some(Value::String(model)) = selection {
+            match cached_catalog_models(path) {
+                Ok(models) => {
+                    let route = session.as_ref().and_then(|s| s.native_route_provider_id());
+                    if let Some(slug) =
+                        catalog_resume_slug(&models, model, provider, route.as_deref())
+                    {
+                        *model = slug.to_owned();
+                    }
+                }
+                Err(error) => eprintln!("Codey 读取恢复模型目录失败：{error:#}"),
+            }
+        }
+    }
     let config = params.get("config").and_then(Value::as_object);
     let explicit_model = params.get("model").is_some_and(|value| !value.is_null())
         || config.is_some_and(|config| config.get("model").is_some_and(|value| !value.is_null()));
@@ -936,7 +996,7 @@ fn rewrite_resume_params(
         (Some(session), Some(provider))
             if !explicit_model && cold && (routed || explicit_effort) =>
         {
-            read_resume_settings(session, provider, overrides, effective_catalog_path)
+            read_resume_settings(session, provider, routed, overrides, effective_catalog_path)
                 .map_err(|error| eprintln!("Codey 恢复会话模型失败：{error:#}"))
                 .ok()
                 .flatten()
@@ -971,7 +1031,7 @@ fn rewrite_resume_params(
         if let (Some(session), Some(provider), Some(requested)) =
             (&session, provider, requested_model)
             && let Some((saved_model, Some(saved_effort))) =
-                read_resume_settings(session, provider, overrides, effective_catalog_path)
+                read_resume_settings(session, provider, routed, overrides, effective_catalog_path)
                     .map_err(|error| eprintln!("Codey 恢复会话模型失败：{error:#}"))
                     .ok()
                     .flatten()
@@ -1019,11 +1079,12 @@ fn rewrite_resume_params(
 fn read_resume_settings(
     session: &crate::session_model::SessionModelReader<'_>,
     provider: &str,
+    routed: bool,
     overrides: &[String],
     effective_catalog_path: Option<&str>,
 ) -> Result<Option<(String, Option<serde_json::Value>)>> {
     let saved = session.read_model()?;
-    if crate::local_router::is_router_provider(provider) {
+    if routed {
         let Some((model, catalog_models)) =
             resolve_resume_model_with_entries(&saved, overrides, effective_catalog_path)?
         else {
@@ -1037,7 +1098,7 @@ fn read_resume_settings(
         });
         return Ok(Some((model, effort)));
     }
-    // 原生对话只在请求明确指定推理强度时补齐同一提供方的历史模型。
+    // 未接入路由的对话只在请求明确指定推理强度时补齐同一提供方的历史模型。
     if saved["modelProvider"].as_str() != Some(provider) {
         return Ok(None);
     }
@@ -1162,44 +1223,170 @@ fn resolve_resume_model_with_entries(
         return Ok(None);
     };
     let models = cached_catalog_models(&catalog_path)?;
-    // 当前稳定 ID 优先，不把包含斜杠的上游型号误解为失效的线路 ID。
-    if let Some(entry) = models
-        .iter()
-        .find(|entry| crate::model_id::equal(&entry.slug, model))
-    {
-        return Ok(Some((entry.slug.clone(), models)));
-    }
     let provider = saved
         .get("modelProvider")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|provider| !provider.is_empty());
-    if let Some(provider) =
-        provider.filter(|provider| !crate::local_router::is_router_provider(provider))
-    {
-        let alias = crate::model_id::model_alias(provider, model);
-        return Ok(models
+        .and_then(serde_json::Value::as_str);
+    let route = saved
+        .get("nativeRouteProviderId")
+        .and_then(serde_json::Value::as_str);
+    let slug = catalog_resume_slug(&models, model, provider, route).map(str::to_owned);
+    Ok(slug.map(|slug| (slug, models)))
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn catalog_resume_slug<'a>(
+    models: &'a [CachedCatalogModel],
+    model: &str,
+    provider: Option<&str>,
+    native_route: Option<&str>,
+) -> Option<&'a str> {
+    use crate::model_id::{equal, model_alias, parse_alias};
+    let exact = |name: &str| {
+        models
             .iter()
-            .find(|entry| crate::model_id::equal(&entry.slug, &alias))
-            .map(|entry| entry.slug.clone())
-            .map(|slug| (slug, models)));
+            .find(|entry| equal(&entry.slug, name))
+            .map(|entry| entry.slug.as_str())
+    };
+    if let Some(slug) = exact(model) {
+        return Some(slug);
     }
-    let mut matches = models.iter().filter(|entry| {
-        crate::model_id::parse_alias(&entry.slug)
-            .is_some_and(|alias| crate::model_id::equal(alias.upstream_model, model))
-    });
-    let first = matches.next().map(|entry| entry.slug.clone());
-    Ok(if matches.next().is_none() {
-        first.map(|slug| (slug, models))
-    } else {
-        None
-    })
+    if let Some(provider) = provider.map(str::trim).filter(|id| {
+        !id.is_empty() && *id != "openai" && !crate::local_router::is_router_provider(id)
+    }) {
+        return exact(&model_alias(provider, model));
+    }
+    // 原生会话只记录了模型名时优先沿用创建账号。其余按目录中的官方账号顺序匹配。
+    if let Some(route) = native_route
+        && let Some(slug) = exact(&model_alias(route, model))
+    {
+        return Some(slug);
+    }
+    let mut unique = None;
+    let mut ambiguous = false;
+    for entry in models {
+        let Some(alias) =
+            parse_alias(&entry.slug).filter(|alias| equal(alias.upstream_model, model))
+        else {
+            continue;
+        };
+        if crate::config::is_official_profile_id(alias.provider_key)
+            || alias.provider_key == "openai"
+        {
+            return Some(&entry.slug);
+        }
+        ambiguous |= unique.replace(entry.slug.as_str()).is_some();
+    }
+    unique.filter(|_| !ambiguous)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn native_resume_keeps_openai_and_maps_only_available_models() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT, model TEXT, model_provider TEXT, creator_account_id TEXT);
+             INSERT INTO threads VALUES ('native', 'SHARED', 'openai', NULL),
+                ('account', 'shared', 'openai', 'other'), ('manual', 'second/shared', 'openai', 'other'),
+                ('other', 'shared', 'vendor', NULL), ('old', 'shared', 'codey_router', NULL),
+                ('unknown', 'ambiguous', 'openai', NULL);",
+        ).unwrap();
+        let path = home.path().join("models.json");
+        let first = "codey-official-account-first/shared";
+        std::fs::write(&path, json!({"models":[
+            {"slug":"third/shared"}, {"slug":first}, {"slug":"codey-official-account-other/shared"},
+            {"slug":"second/shared"}, {"slug":"a/ambiguous"}, {"slug":"b/ambiguous"}
+        ]}).to_string()).unwrap();
+        let url = "http://127.0.0.1:1234/v1/native/test";
+        let resume = |mut params: serde_json::Value| {
+            rewrite_resume_params(
+                params.as_object_mut().unwrap(),
+                &["model=\"third/shared\"".into()],
+                Some(home.path()),
+                &mut HashSet::new(),
+                false,
+                path.to_str(),
+                Some(url),
+            );
+            params
+        };
+        let native = resume(json!({"threadId":"native", "model":null,
+            "config":{"model":"third/shared", "service_tier":"priority"}}));
+        let rollout = home.path().join("account.jsonl");
+        std::fs::write(
+            &rollout,
+            r#"{"type":"session_meta","payload":{"id":"account","model_provider":"openai"}}"#,
+        )
+        .unwrap();
+        db.execute_batch(
+            "ALTER TABLE threads ADD COLUMN rollout_path TEXT;
+            UPDATE threads SET rollout_path='account.jsonl' WHERE id='account';",
+        )
+        .unwrap();
+        let other = home.path().join("other.jsonl");
+        std::fs::write(
+            &other,
+            r#"{"type":"session_meta","payload":{"id":"other"}}"#,
+        )
+        .unwrap();
+        for input in [
+            json!({"threadId":"account", "path":other}),
+            json!({"threadId":"account", "path":rollout, "history":[]}),
+        ] {
+            let result = resume(input);
+            assert!(result.get("model").is_none());
+            assert!(result.get("modelProvider").is_none());
+        }
+        assert_eq!(native["modelProvider"], "openai");
+        assert_eq!(native["model"], first);
+        assert_eq!(
+            native["config"],
+            json!({"openai_base_url":url,"service_tier":"priority"})
+        );
+        assert_eq!(
+            resume(json!({"threadId":"native","model":"shared"}))["model"],
+            first
+        );
+        assert_eq!(
+            resume(json!({"threadId":"native","config":{"model":"shared"}}))["config"]["model"],
+            first
+        );
+        assert_eq!(
+            resume(json!({"threadId":"native","model":"third/shared"}))["model"],
+            "third/shared"
+        );
+        for params in [
+            json!({"threadId":"account", "path":rollout, "history":null}),
+            json!({"threadId":"account", "path":""}),
+            json!({"threadId":"account","model":"SHARED"}),
+        ] {
+            assert_eq!(
+                resume(params)["model"],
+                "codey-official-account-other/shared"
+            );
+        }
+        assert_eq!(
+            resume(json!({"threadId":"manual"}))["model"],
+            "second/shared"
+        );
+        assert_eq!(
+            resume(json!({"threadId":"other"})),
+            json!({"threadId":"other"})
+        );
+        assert_eq!(
+            resume(json!({"threadId":"old"})),
+            json!({"threadId":"old","modelProvider":"codey_router","model":first})
+        );
+        assert_eq!(
+            resume(json!({"threadId":"unknown"})),
+            json!({"threadId":"unknown","config":{"openai_base_url":url}})
+        );
+    }
 
     #[test]
     fn resume_distinguishes_copied_launch_defaults_from_an_explicit_model() {
@@ -1240,6 +1427,7 @@ mod tests {
                 Some(home.path()),
                 &mut HashSet::new(),
                 refresh,
+                None,
                 None,
             );
             params

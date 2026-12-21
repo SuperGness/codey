@@ -51,6 +51,70 @@ async fn start_ephemeral_router(config: &CodeyConfig) -> LocalRouter {
     .unwrap()
 }
 
+#[tokio::test]
+async fn native_resume_url_only_authorizes_inference_on_its_own_router() {
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (config, provider, model) =
+        router_config(format!("http://{}/v1", upstream.local_addr().unwrap()));
+    let router = start_ephemeral_router(&config).await;
+    let base = &router.native_resume_url;
+    let client = test_http_client();
+    let wrong = format!("{}/native/wrong/responses", router.endpoint.base_url);
+    for url in [&wrong, &format!("{base}/codey/api/load_codey_config")] {
+        let response = client.post(url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let error = connect_async_with_config(wrong.replace("http://", "ws://"), None, false)
+        .await
+        .unwrap_err();
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        panic!("expected a handshake rejection");
+    };
+    assert_eq!(response.status(), WebSocketStatusCode::UNAUTHORIZED);
+
+    let serve = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await.unwrap();
+            assert_eq!(request.path, "/v1/responses");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap()["model"],
+                "provider-model"
+            );
+            assert_ne!(
+                incoming_header(&request, "authorization"),
+                Some("Bearer native-login")
+            );
+            socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await.unwrap();
+            socket.write_all(TERMINAL).await.unwrap();
+        }
+    });
+    let selector = model_alias(&provider, &model);
+    let url = format!("{base}/responses");
+    let response = client
+        .post(&url)
+        .bearer_auth("native-login")
+        .json(&json!({"model":selector, "input":"http", "stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("response.completed")
+    );
+    let (mut socket, _) = connect_async_with_config(url.replace("http://", "ws://"), None, false)
+        .await
+        .unwrap();
+    let events = super::tests::send_router_websocket_request(&mut socket, &selector, "ws").await;
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    serve.await.unwrap();
+    router.stop().await.unwrap();
+}
+
 fn listener_worker(router: &LocalRouter) -> tokio::task::AbortHandle {
     router.listener_worker.lock().unwrap().clone().unwrap()
 }

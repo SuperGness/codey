@@ -10,6 +10,7 @@ use crate::session_sources::{
     visit_files,
 };
 use crate::sha2::{Digest, Sha256};
+use crate::sqlite_util::THREAD_HISTORY_DB;
 use anyhow::{Context, Result};
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -19,7 +20,6 @@ use serde_json::Value;
 const TOMBSTONE_VERSION: u32 = 1;
 const TOMBSTONE_DIR: &str = ".codey-message-delete-tombstones-v1";
 const TOMBSTONE_LOCK_FILE: &str = ".codey-message-delete-tombstones-v1.lock";
-const THREAD_HISTORY_DB: &str = "thread_history_1.sqlite";
 // Codex keeps these databases open while a conversation is loaded. A short
 // wait avoids turning the normal handoff between the renderer and the writer
 // into an intermittent delete failure.

@@ -33,6 +33,8 @@ pub(crate) const CLI_WRAPPER_MISC_MODEL_ENV: &str = "CODEY_CODEX_CLI_WRAPPER_MIS
 pub(crate) const CLI_WRAPPER_MISC_MODEL_FILE_ENV: &str = "CODEY_CODEX_CLI_MISC_MODEL_FILE";
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) const CLI_WRAPPER_MODEL_CATALOG_FILE_ENV: &str = "CODEY_CODEX_CLI_MODEL_CATALOG_FILE";
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) const CLI_WRAPPER_NATIVE_RESUME_URL_ENV: &str = "CODEY_CODEX_CLI_NATIVE_RESUME_URL";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RuntimeModelCatalogPointer {
@@ -443,6 +445,7 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             CLI_WRAPPER_MISC_MODEL_ENV,
             CLI_WRAPPER_MISC_MODEL_FILE_ENV,
             CLI_WRAPPER_MODEL_CATALOG_FILE_ENV,
+            CLI_WRAPPER_NATIVE_RESUME_URL_ENV,
             CLI_WRAPPER_STDIN_RELAY_ENV,
             CLI_WRAPPER_SUBAGENT_ENV,
             CLI_WRAPPER_PORT_ENV,

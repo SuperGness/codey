@@ -77,7 +77,7 @@ pub(crate) async fn probe_responses_websocket(
             let method = parts.next().unwrap_or_default();
             let raw_path = parts.next().unwrap_or_default();
             let path = raw_path.split('?').next().unwrap_or(raw_path);
-            if method != "GET" || !RESPONSES_WEBSOCKET_PATHS.contains(&path) {
+            if method != "GET" || !responses_websocket_path(path) {
                 return Ok(Some(false));
             }
             if let Some(header_end) = find_header_end(bytes) {

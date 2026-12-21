@@ -835,7 +835,7 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
   }, [client], { queryClient });
   const { patch } = runtime;
 
-  assert.equal(patch.version, "89");
+  assert.equal(patch.version, "90");
   assert.equal(await patch.setCatalog({
     status: "ok",
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
@@ -3696,18 +3696,53 @@ test("hosted turn starts use the saved thread model when the composer keeps it",
   runtime.patch.dispose();
 });
 
-test("hosted native threads never prepare a Codey handoff", async () => {
+test("hosted OpenAI threads restore the official route and honor a subsequent manual switch", async () => {
+  const bridgeCalls = [];
+  let savedModel = "shared";
+  const official = ["codey-official-account-default", "codey-official-account-other"].map((id) => ({
+    model: `${id}/shared`, source_model: "shared", route_provider_id: id,
+    provider_id: "codey_router", official_account: true,
+  }));
+  const runtime = await loadPatch({
+    ...mixedCompactionCatalog,
+    models: [...mixedCompactionCatalog.models, ...official.map(({ model }) => model)],
+    model_metadata: [...mixedCompactionCatalog.model_metadata, ...official],
+  }, [statsigClient()], {
+    portableBridge: hostedPortableBridge(bridgeCalls, { status: "ok", required: false }),
+    sessionModelBridge: ({ threadId }) => ({ status: "ok", threadId, model: savedModel,
+      modelProvider: "openai", indexedModelProvider: "openai", nativeRouteProviderId: "codey-official-account-other" }),
+  });
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  const rpc = hostedRpc({ provider: "openai" });
+  await runtime.patch.hostedTurnCall(rpc, "startTurn", "native", { request: { input: ["go"] } });
+  savedModel = "gpt-6-astra";
+  await runtime.patch.hostedTurnCall(rpc, "startTurn", "native", {
+    request: { model: "shared", input: ["again"] },
+  });
+  assert.equal(await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "native", {
+    model: "remote/shared", prompt: "continue",
+  }), "turn-1");
+  assert.deepEqual(bridgeCalls, [
+    ["prepare", { threadId: "native", targetProviderId: "codey-official-account-other", targetModel: "shared" }],
+    ["prepare", { threadId: "native", targetProviderId: "codey-official-account-other", targetModel: "shared" }],
+    ["prepare", { threadId: "native", targetProviderId: "remote", targetModel: "shared" }],
+  ]);
+  assert.deepEqual(rpc.calls.at(-1), ["sendFollowUpMessage", "native", "continue"]);
+  runtime.patch.dispose();
+});
+
+test("hosted threads on unrelated custom providers never prepare a Codey handoff", async () => {
   const bridgeCalls = [];
   const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
     portableBridge: hostedPortableBridge(bridgeCalls),
     sessionModelBridge: ({ threadId }) => ({ status: "ok", threadId, model: "local/shared",
-      modelProvider: "codey_router", indexedModelProvider: "openai" }),
+      modelProvider: "codey_router", indexedModelProvider: "custom-provider" }),
   });
   runtime.setWindowValue("__codeyAppServerManagerHosted", true);
   const rpc = hostedRpc();
   assert.deepEqual(await runtime.patch.hostedTurnCall(rpc, "startTurn", "native", { request: { input: ["go"] } }),
     { turn: { id: "turn-2" } });
-  const native = hostedRpc({ provider: "openai" });
+  const native = hostedRpc({ provider: "custom-provider" });
   const switchRoute = () => runtime.patch.hostedTurnCall(native, "sendFollowUpMessage", "native", { model: "remote/shared" });
   await assert.rejects(switchRoute(), /创建分支/);
   await assert.rejects(switchRoute(), /创建分支/);
@@ -3941,7 +3976,7 @@ test("hot-reloading catalog clears prewarmed threads and transparently reloads i
 
   // 已有已落盘空闲会话切到新同步模型时，先 unsubscribe 再带 codeyRefreshModelCatalog resume。
   const rpcCalls = [];
-  const makePersistedRpc = (preview = "first turn") => ({
+  const makePersistedRpc = (preview = "first turn", provider = "codey_router") => ({
     getThreadExecutionState(threadId) {
       rpcCalls.push(["state", threadId]);
       return Promise.resolve({ inProgress: false });
@@ -3953,7 +3988,7 @@ test("hot-reloading catalog clears prewarmed threads and transparently reloads i
           thread: {
             id: params.threadId,
             status: { type: "idle" },
-            modelProvider: "codey_router",
+            modelProvider: provider,
             preview,
             path: `/tmp/${params.threadId}.jsonl`,
             ephemeral: false,
@@ -4015,6 +4050,14 @@ test("hot-reloading catalog clears prewarmed threads and transparently reloads i
     rpcCalls.map(([name]) => name),
     ["state", "sendFollowUpMessage"],
   );
+
+  const nativeRpc = makePersistedRpc("original history", "openai");
+  await runtime.patch.hostedTurnCall(nativeRpc, "sendFollowUpMessage", "t-native", {
+    prompt: "switch", model: "local/gpt-6.3-astra",
+  });
+  assert.deepEqual(rpcCalls.find(([method]) => method === "thread/resume"), ["thread/resume", {
+    threadId: "t-native", model: "local/gpt-6.3-astra", codeyRefreshModelCatalog: true,
+  }]);
 
   // 尚未落盘的 0 轮次新线程（preview 为空）不能执行 unsubscribe/resume。
   rpcCalls.length = 0;

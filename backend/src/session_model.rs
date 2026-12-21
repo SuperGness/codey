@@ -267,6 +267,7 @@ fn remember_settings_with_lock_timeout(
 struct IndexedSessionModel {
     provider: Option<String>,
     conflicting_providers: bool,
+    creator_account_id: Option<String>,
     model: Option<(String, Option<String>)>,
     rollout: Option<PathBuf>,
 }
@@ -286,10 +287,11 @@ fn read_index(home: &Path, thread_id: &str) -> Result<IndexedSessionModel> {
         }
         let column = |name: &'static str| if columns.contains(name) { name } else { "NULL" };
         let sql = format!(
-            "SELECT {}, {}, {} FROM threads WHERE id=?1 LIMIT 1",
+            "SELECT {}, {}, {}, {} FROM threads WHERE id=?1 LIMIT 1",
             column("model"),
             column("model_provider"),
-            column("rollout_path")
+            column("rollout_path"),
+            column("creator_account_id")
         );
         let row = db
             .query_row(&sql, [thread_id], |row| {
@@ -297,15 +299,17 @@ fn read_index(home: &Path, thread_id: &str) -> Result<IndexedSessionModel> {
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .optional()?;
-        if let Some((model, saved_provider, saved_rollout)) = row {
+        if let Some((model, saved_provider, saved_rollout, creator)) = row {
             if let Some(provider) = saved_provider.as_ref().filter(|p| !p.trim().is_empty()) {
                 if let Some(indexed) = &index.provider {
                     index.conflicting_providers |= indexed != provider;
                 } else {
                     index.provider = Some(provider.clone());
+                    index.creator_account_id = creator.filter(|id| !id.trim().is_empty());
                 }
             }
             if index.model.is_none() {
@@ -344,13 +348,33 @@ impl<'a> SessionModelReader<'a> {
             .filter(|_| !self.index.conflicting_providers)
     }
 
+    pub(crate) fn matches_rollout_path(&self, path: &Path) -> Result<bool> {
+        let Some(indexed) = &self.index.rollout else {
+            return Ok(false);
+        };
+        Ok(path.is_absolute()
+            && checked_path(&self.home, indexed)? == checked_path(&self.home, path)?)
+    }
+
+    pub(crate) fn native_route_provider_id(&self) -> Option<String> {
+        self.index
+            .creator_account_id
+            .as_deref()
+            .filter(|_| self.provider() == Some("openai"))
+            .map(crate::config::official_profile_id)
+    }
+
     pub(crate) fn read_model(&self) -> Result<Value> {
-        read_saved_model(
+        let mut saved = read_saved_model(
             &self.home,
             self.thread_id,
             self.index.model.clone(),
             self.index.rollout.clone(),
-        )
+        )?;
+        if let Some(id) = self.native_route_provider_id() {
+            saved["nativeRouteProviderId"] = id.into();
+        }
+        Ok(saved)
     }
 }
 
@@ -671,39 +695,13 @@ impl RolloutIdentity {
     }
 }
 
-// 压缩后的 turn_context 可能已记录失败的目标模型，源身份只取压缩记录自身。
+// 压缩后的 turn_context 可能已记录失败的目标模型，只按压缩时的设置确认来源。
 pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<Option<String>> {
-    validate_thread_id(thread_id)?;
-    let home = home.canonicalize().context("找不到 Codex 数据目录")?;
-    let mut rollout = None;
-    for path in codex_session_db_paths_from_home(&home) {
-        if !path.is_file() {
-            continue;
-        }
-        let db = Connection::open_with_flags(
-            checked_path(&home, &path)?,
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        db.busy_timeout(std::time::Duration::from_secs(2))?;
-        let columns = crate::sqlite_util::table_columns(&db, "threads")?;
-        if !columns.contains("id") || !columns.contains("rollout_path") {
-            continue;
-        }
-        let saved: Option<Option<String>> = db
-            .query_row(
-                "SELECT rollout_path FROM threads WHERE id=?1 LIMIT 1",
-                [thread_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(Some(path)) = saved {
-            rollout = Some(home.join(path));
-            break;
-        }
-    }
-    let rollout = match rollout {
+    let session = SessionModelReader::open(home, thread_id)?;
+    let home = &session.home;
+    let rollout = match session.index.rollout.clone() {
         Some(path) if path.try_exists()? => path,
-        _ => match crate::message_delete::find_rollout_file_by_session_id(&home, thread_id)? {
+        _ => match crate::message_delete::find_rollout_file_by_session_id(home, thread_id)? {
             Some(path) => path,
             None => return Ok(None),
         },
@@ -711,9 +709,11 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
     let mut identity = RolloutIdentity::default();
     let mut source = None;
     let mut native_history = false;
+    let mut scoped_route = None;
+    let mut applied_openai_model = None;
     let mut reader = BufReader::with_capacity(
         ROLLOUT_READ_BUFFER_BYTES,
-        File::open(checked_path(&home, &rollout)?)?,
+        File::open(checked_path(home, &rollout)?)?,
     );
     let mut line = String::new();
     loop {
@@ -725,8 +725,23 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
             identity.require_owner()?;
             continue;
         };
-        identity.observe(&record, thread_id)?;
+        let first = identity.observe(&record, thread_id)?;
         let payload = &record["payload"];
+        // 只有绑定账号的原生对话才能用创建账号补全线路，不能用当前默认账号推断密文来源。
+        if first
+            && payload["account_scoped"] == true
+            && payload["model_provider"] == "openai"
+            && payload["creator_account_id"].as_str() == session.index.creator_account_id.as_deref()
+        {
+            scoped_route = session.native_route_provider_id();
+        }
+        if own_settings(&record, thread_id) {
+            let settings = &payload["thread_settings"];
+            applied_openai_model = settings["model"]
+                .as_str()
+                .filter(|_| settings["model_provider_id"] == "openai")
+                .map(str::to_owned);
+        }
         if let Some("compacted") = record["type"].as_str() {
             source = None;
             let has_native = payload["replacement_history"]
@@ -743,12 +758,20 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
             if has_native {
                 source = payload["resume_metadata"]["previous_turn_settings"]["model"]
                     .as_str()
-                    .filter(|model| {
-                        model.split_once('/').is_some_and(|(provider, model)| {
-                            !provider.is_empty() && !model.is_empty()
-                        })
-                    })
-                    .map(str::to_owned);
+                    .filter(|model| !model.trim().is_empty())
+                    .and_then(|model| {
+                        if crate::model_id::parse_alias(model).is_some() {
+                            return Some(model.to_owned());
+                        }
+                        if !identity.current_session
+                            || applied_openai_model.as_deref() != Some(model)
+                        {
+                            return None;
+                        }
+                        scoped_route
+                            .as_deref()
+                            .map(|route| crate::model_id::model_alias(route, model))
+                    });
             }
         }
     }
@@ -1478,6 +1501,54 @@ mod tests {
             }
         });
         assert_eq!(read(home.path(), "saved").unwrap()["model"], "model-3");
+    }
+
+    #[test]
+    fn native_compaction_requires_matching_account_and_settings_for_bare_models() {
+        let home = tempfile::tempdir().unwrap();
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT, rollout_path TEXT, model_provider TEXT, creator_account_id TEXT);
+            INSERT INTO threads VALUES ('saved','session.jsonl','openai','original');").unwrap();
+        let owner = json!({"type":"session_meta","payload":{"id":"saved", "model_provider":"openai",
+            "account_scoped":true,"creator_account_id":"original"}});
+        let settings = json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"saved",
+            "thread_settings":{"model_provider_id":"openai","model":"shared"}}});
+        let compacted = json!({"type":"compacted","payload":{
+            "replacement_history":[{"type":"compaction","encrypted_content":"opaque"}],
+            "resume_metadata":{"previous_turn_settings":{"model":"shared"}}
+        }});
+        let records = [
+            owner,
+            settings,
+            compacted,
+            json!({"type":"turn_context","payload":{"model":"target/new"}}),
+        ];
+        write_rollout(home.path(), &records);
+        assert_eq!(
+            native_compaction_source(home.path(), "saved")
+                .unwrap()
+                .as_deref(),
+            Some("codey-official-account-original/shared")
+        );
+        for (index, key, value) in [
+            (0, "/payload/account_scoped", json!(false)),
+            (0, "/payload/creator_account_id", json!("different")),
+            (1, "/payload/thread_id", json!("parent")),
+            (1, "/payload/thread_settings/model", json!("different")),
+            (
+                1,
+                "/payload/thread_settings/model_provider_id",
+                json!("codey_router"),
+            ),
+        ] {
+            let mut changed = records.clone();
+            *changed[index].pointer_mut(key).unwrap() = value;
+            write_rollout(home.path(), &changed);
+            assert!(
+                native_compaction_source(home.path(), "saved").is_err(),
+                "{key}"
+            );
+        }
     }
 
     #[test]

@@ -567,7 +567,7 @@ pub(super) async fn local_websocket_pair() -> (
     tokio::join!(server, client)
 }
 
-async fn send_router_websocket_request(
+pub(super) async fn send_router_websocket_request(
     socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     model: &str,
     input: &str,

@@ -201,6 +201,7 @@ pub(crate) struct LocalRouter {
     #[cfg(test)]
     pub(super) listener_worker: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     pub(crate) endpoint: RuntimeRouterEndpoint,
+    pub(crate) native_resume_url: String,
     pub(crate) bindings: Arc<Mutex<RouteBindings>>,
     pub(crate) snapshot: Arc<RwLock<Arc<RouterSnapshot>>>,
     pub(crate) official_concurrency: Arc<OfficialConcurrency>,
@@ -289,8 +290,12 @@ impl LocalRouter {
             );
         }
         let bindings = Arc::new(Mutex::new(RouteBindings::default()));
+        // 内置 openai 仅支持覆盖地址，不能配置路由认证头。临时凭据只授权本次启动的推理请求。
+        let native_resume_token = crate::uuid::Uuid::new_v4().to_string();
+        let native_resume_url = format!("{}/native/{native_resume_token}", endpoint.base_url);
         let server = RouterServer {
             endpoint: endpoint.clone(),
+            native_resume_token,
             token: endpoint.token.clone(),
             bearer_token: format!("Bearer {}", endpoint.token),
             snapshot: Arc::clone(&snapshot),
@@ -335,6 +340,7 @@ impl LocalRouter {
             #[cfg(test)]
             listener_worker,
             endpoint,
+            native_resume_url,
             bindings,
             snapshot,
             official_concurrency,
@@ -990,6 +996,7 @@ pub(crate) struct RouterServer {
     pub(crate) endpoint: RuntimeRouterEndpoint,
     pub(crate) token: String,
     pub(crate) bearer_token: String,
+    pub(crate) native_resume_token: String,
     pub(crate) snapshot: Arc<RwLock<Arc<RouterSnapshot>>>,
     pub(crate) official_concurrency: Arc<OfficialConcurrency>,
     pub(crate) admitted_connections: Arc<Semaphore>,

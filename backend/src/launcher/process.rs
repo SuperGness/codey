@@ -285,6 +285,8 @@ pub(super) struct CodexLaunchOptions<'a> {
     pub local_router_enabled: bool,
     pub gpu_launch_mode: GpuLaunchMode,
     pub launch_proxy: Option<&'a crate::launch_proxy::CodexLaunchProxy>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub native_resume_url: Option<&'a str>,
 }
 
 #[cfg_attr(
@@ -339,6 +341,7 @@ pub(super) async fn spawn_codex(
                 subagent_gate_active,
                 runtime_config_overrides,
                 misc_model.as_deref(),
+                options.native_resume_url,
             )
             .await
             {
@@ -576,6 +579,7 @@ pub(super) async fn spawn_codex(
             subagent_gate_active,
             runtime_config_overrides,
             misc_model.as_deref(),
+            options.native_resume_url,
         )
         .await
         .map_err(recovery::recoverable)?;
@@ -1221,6 +1225,7 @@ async fn prepare_cli_wrapper(
     subagent_gate_active: bool,
     runtime_config_overrides: &[String],
     misc_model: Option<&str>,
+    native_resume_url: Option<&str>,
 ) -> Result<CliWrapperLaunch> {
     let codey = std::env::current_exe().context("定位 Codey 兼容执行器失败")?;
     let source =
@@ -1285,6 +1290,12 @@ async fn prepare_cli_wrapper(
             marker_path.to_string_lossy().to_string(),
         ),
     ];
+    if let Some(url) = native_resume_url {
+        environment.push((
+            crate::codex_startup_patch::CLI_WRAPPER_NATIVE_RESUME_URL_ENV.to_string(),
+            url.to_string(),
+        ));
+    }
     let misc_model_owned = misc_model.map(str::to_owned);
     let startup_catalog = crate::codex_startup_patch::runtime_override_string(
         runtime_config_overrides,

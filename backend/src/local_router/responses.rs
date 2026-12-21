@@ -25,7 +25,7 @@ impl RouterServer {
             }
         }
         let header_budget = REQUEST_READ_TIMEOUT.saturating_sub(header_started.elapsed());
-        let pending =
+        let mut pending =
             match tokio::time::timeout(header_budget, read_http_request_head(&mut stream)).await {
                 Ok(Ok(request)) => request,
                 Ok(Err(error)) if error.is::<RequestBodyTooLarge>() => {
@@ -130,7 +130,15 @@ impl RouterServer {
             write_static_response(&mut stream, "image/png", REQUEST_LOG_ICON).await?;
             return Ok(());
         }
-        if !self.authorized(&pending.request) {
+        let authorized = if let Some((token, path)) = native_inference_path(&pending.request.path) {
+            let valid = pending.request.method == "POST"
+                && constant_time_eq(token.as_bytes(), self.native_resume_token.as_bytes());
+            pending.request.path = path.into();
+            valid
+        } else {
+            self.authorized(&pending.request)
+        };
+        if !authorized {
             self.record_rejected_request(
                 &pending.request,
                 "http_rejected",
@@ -1133,6 +1141,7 @@ impl RouterServer {
         let captured_context = Arc::clone(&handshake_context);
         let token = self.token.clone();
         let bearer_token = self.bearer_token.clone();
+        let native_resume_token = self.native_resume_token.clone();
         let request_id = current_router_request_id();
         let websocket_config = downstream_websocket_config();
         let socket = tokio::time::timeout(
@@ -1140,13 +1149,20 @@ impl RouterServer {
             accept_hdr_async_with_config(
                 WebSocketIngress::new(stream, Arc::clone(&self.request_body_budget)),
                 move |request: &WebSocketRequest, mut response: WebSocketResponse| {
-                    if !RESPONSES_WEBSOCKET_PATHS.contains(&request.uri().path()) {
+                    let path = request.uri().path();
+                    if !responses_websocket_path(path) {
                         return Err(websocket_handshake_error(
                             WebSocketStatusCode::NOT_FOUND,
                             "Codey 本地路由不支持该 WebSocket 路径",
                         ));
                     }
-                    if !websocket_request_authorized(request, &token, &bearer_token) {
+                    let authorized = match native_inference_path(path) {
+                        Some((provided, _)) => {
+                            constant_time_eq(provided.as_bytes(), native_resume_token.as_bytes())
+                        }
+                        None => websocket_request_authorized(request, &token, &bearer_token),
+                    };
+                    if !authorized {
                         return Err(websocket_handshake_error(
                             WebSocketStatusCode::UNAUTHORIZED,
                             "Codey 本地路由 WebSocket 认证失败",

@@ -160,6 +160,24 @@ const UPSTREAM_WEBSOCKET_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_WEBSOCKET_MAX_REUSE_AGE: Duration = Duration::from_secs(55 * 60);
 const RESPONSES_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
 const RESPONSES_WEBSOCKET_PATHS: [&str; 2] = ["/v1/responses", "/responses"];
+
+// 原生会话的临时地址不能用于控制台、账号或日志接口。
+fn native_inference_path(path: &str) -> Option<(&str, &'static str)> {
+    let (token, endpoint) = path.strip_prefix("/v1/native/")?.split_once('/')?;
+    let path = match endpoint {
+        "responses" => "/v1/responses",
+        "responses/compact" => "/v1/responses/compact",
+        "images/generations" => "/v1/images/generations",
+        "images/edits" => "/v1/images/edits",
+        _ => return None,
+    };
+    Some((token, path))
+}
+
+fn responses_websocket_path(path: &str) -> bool {
+    RESPONSES_WEBSOCKET_PATHS.contains(&path)
+        || matches!(native_inference_path(path), Some((_, "/v1/responses")))
+}
 const REQUEST_LOG_PAGE_PATH: &str = "/codey/request-logs";
 const REQUEST_LOG_SCRIPT_PATH: &str = "/codey/request-logs.js";
 const REQUEST_LOG_ICON_PATH: &str = "/codey/request-logs-icon.png";

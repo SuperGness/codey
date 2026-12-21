@@ -118,6 +118,7 @@ pub(super) fn test_server(config: &CodeyConfig) -> RouterServer {
     let official_concurrency = Arc::new(OfficialConcurrency::default());
     official_concurrency.update(&RouterSnapshot::from_config(config));
     RouterServer {
+        native_resume_token: crate::uuid::Uuid::new_v4().to_string(),
         endpoint: RuntimeRouterEndpoint {
             base_url: "http://127.0.0.1:9/v1".into(),
             token: "test-router".into(),

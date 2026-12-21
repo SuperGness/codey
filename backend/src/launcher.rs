@@ -1643,6 +1643,7 @@ struct StartupStorageState {
 
 struct StartupPatchState {
     debug_port: u16,
+    native_resume_url: Option<String>,
 }
 
 struct SpawnedRenderer {
@@ -1954,7 +1955,10 @@ fn select_startup_debug_port_with(
 ) -> Result<StartupPatchState> {
     let debug_port = select_debug_port().context("无法为 Codex 分配本地调试端口")?;
     anyhow::ensure!(debug_port != 0, "无法为 Codex 分配有效的本地调试端口");
-    Ok(StartupPatchState { debug_port })
+    Ok(StartupPatchState {
+        debug_port,
+        native_resume_url: None,
+    })
 }
 
 async fn spawn_and_inject_runtime(
@@ -1995,6 +1999,8 @@ async fn spawn_and_inject_runtime(
             local_router_enabled: config.local_router_enabled,
             gpu_launch_mode: config.gpu_launch_mode,
             launch_proxy: launch_proxy.as_ref(),
+            #[cfg(any(windows, target_os = "macos"))]
+            native_resume_url: patch.native_resume_url.as_deref(),
         },
         runtime_config_overrides,
     )
@@ -2710,7 +2716,7 @@ impl CodeyRuntime {
             }
         };
         stage_timings.mark("providerStateMs");
-        let patch = match select_startup_debug_port() {
+        let mut patch = match select_startup_debug_port() {
             Ok(patch) => patch,
             Err(error) => {
                 stop_local_router_after_failed_start(local_router.as_ref()).await;
@@ -2723,6 +2729,9 @@ impl CodeyRuntime {
                 .await);
             }
         };
+        patch.native_resume_url = local_router
+            .as_ref()
+            .map(|router| router.native_resume_url.clone());
         stage_timings.mark("startupPatchesMs");
         let recovery_app_dir = storage.app_dir.clone();
         let SpawnedRenderer {
