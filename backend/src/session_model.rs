@@ -348,6 +348,7 @@ impl<'a> SessionModelReader<'a> {
             .filter(|_| !self.index.conflicting_providers)
     }
 
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn matches_rollout_path(&self, path: &Path) -> Result<bool> {
         let Some(indexed) = &self.index.rollout else {
             return Ok(false);

@@ -352,8 +352,16 @@ fn malformed_olem_inputs_leave_original_files_unmodified() {
 #[test]
 fn status_distinguishes_external_servers_from_conflicts_and_unrelated_paths() {
     let f = Fixture::new();
+    let modified = std::time::SystemTime::now();
     let status = |config: &str| {
-        fs::write(f.home.join("config.toml"), config).unwrap();
+        let path = f.home.join("config.toml");
+        fs::write(&path, config).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
         f.status().unwrap()
     };
     let other = status(

@@ -56,7 +56,8 @@ pub(crate) fn olem_status(home: &Path) -> Result<OlemStatus> {
 }
 
 pub(super) fn status_at(home: &Path, binary: &Path, marker: &Path) -> Result<OlemStatus> {
-    let doc = read_codex_config_document(&home.join("config.toml"))?;
+    // Windows 上连续写入等长配置时，文件时间可能不变。
+    let snapshot = ConfigManager::for_home(home).reload()?;
     let hooks = read_hook_file(&home.join("hooks.json"))?;
     // 用户也可能主动配置同一路径。只有当前租约记录的两个钩子才归 Codey 管理。
     let running = read_optional(marker)?
@@ -69,7 +70,12 @@ pub(super) fn status_at(home: &Path, binary: &Path, marker: &Path) -> Result<Ole
     Ok(OlemStatus {
         available,
         version: option_env!("CODEY_OLEM_VERSION").filter(|_| available),
-        ..configuration_status(home, &doc, hooks.as_deref(), running.as_deref())?
+        ..configuration_status(
+            home,
+            snapshot.document(),
+            hooks.as_deref(),
+            running.as_deref(),
+        )?
     })
 }
 
