@@ -19,6 +19,26 @@ test("disabled routes do not contribute subagent options while legacy routes sta
   assert.deepEqual(options.map((option) => option.value), ["enabled/model"]);
 });
 
+test("failed official sync keeps only the requested account's saved catalog and selection", async () => {
+  const { savedOfficialModelState, enabledModelsForRoute } = await import(await moduleUrl("modelRoutes"));
+  const config = {
+    upstreamModelsByProvider: { first: ["other"], second: ["shared", "gpt-6.3-astra"] },
+    selectedModelsByProvider: { first: ["other"], second: ["GPT-6.3-Astra"] },
+  };
+  const active = {
+    officialModelIds: ["other", "shared"],
+    officialModels: [{ slug: "other", supported: true }, { slug: "shared", supported: true }],
+    thirdPartyModels: ["unrelated"],
+  };
+  const cached = savedOfficialModelState(config, "second", active);
+  assert.deepEqual(cached.officialModelIds, ["shared", "gpt-6.3-astra"]);
+  assert.deepEqual(cached.officialModels.filter(model => model.supported).map(model => model.slug), ["gpt-6.3-astra"]);
+  assert.deepEqual(cached.thirdPartyModels, []);
+  assert.deepEqual(savedOfficialModelState(config, "never-synced", active).officialModelIds, []);
+  delete config.selectedModelsByProvider.second;
+  assert.deepEqual(enabledModelsForRoute(config, { id: "second", authMode: "officialAccount" }, active.officialModelIds), cached.officialModelIds);
+});
+
 test("route ordering puts enabled routes first and preserves each group's saved order", async () => {
   const { sortRoutesByEnabled } = await import(await moduleUrl("modelRoutes"));
   const profiles = [

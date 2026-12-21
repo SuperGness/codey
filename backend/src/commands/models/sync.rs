@@ -53,18 +53,17 @@ pub async fn sync_current_provider_command(state: &Arc<AppState>) -> Result<Valu
         return sync_native_current_provider_models(state, None).await;
     }
     let provider_status = sync_current_third_party_provider_state(state).await?;
-    let config = sync_provider_models_for_launch(state, true).await;
-    let model_state = current_model_state_async(&config).await?;
-    let hot_reload = hot_reload_runtime_models(state).await;
-    let restart_required = runtime_config_requires_restart(state, &config).await;
-    let public_config = redacted_config(&config);
-    Ok(hot_reload.add_to_response(json!({
-        "status":"ok",
-        "config":public_config,
-        "providerStatus":provider_status,
-        "modelState":model_state,
-        "restartRequired":restart_required,
-    })))
+    // 手动同步需要报告请求或保存失败，只有启动流程可以沿用旧目录继续运行。
+    let (route_id, revision) = {
+        let config = state.config.read().await;
+        if config.current_provider_id() != Some(&provider_status.provider.id) {
+            return Err("同步模型期间当前 Codex 线路已变化，请重试".to_string());
+        }
+        (config.active_profile_id.clone(), config.settings_revision)
+    };
+    let mut response = fetch_route_models(state, route_id, revision).await?;
+    response["providerStatus"] = json!(provider_status);
+    Ok(response)
 }
 
 pub(crate) struct NativeProviderContext {
@@ -118,57 +117,30 @@ pub(crate) async fn sync_native_current_provider_models(
     {
         return Err("只能同步当前 Codex 线路的模型".to_string());
     }
-    let default_account_id = if context.provider.official {
-        super::super::header_official_account_id(state).await
-    } else {
-        None
-    };
-    let official_profile = if context.provider.official {
-        previous
-            .profiles
-            .iter()
-            .find(|profile| {
-                profile.official_account
-                    && profile.enabled
-                    && profile.official_account_id.as_deref() == default_account_id.as_deref()
-            })
-            .cloned()
-    } else {
-        None
-    };
-    let official_account_models = match official_profile.as_ref() {
-        Some(profile) => Some(fetch_official_route_models(state, profile).await?),
-        None => None,
-    };
     let catalog_context = model_catalog::CatalogContext::new(&previous.codex_app_path);
-    if let Some(entries) = official_account_models.as_deref() {
-        model_catalog::merge_account_runtime_models_in_context(
-            codex_home(),
-            entries,
-            &catalog_context,
-        )
-        .map_err(|error| format!("保存官方模型目录快照失败：{error:#}"))?;
-    }
-    let fetched_catalog = if let Some(entries) = official_account_models.as_ref() {
-        Some(provider_models::ProviderModelCatalog::from_official_models(
-            entries,
-        ))
-    } else if let Some(fetch_profile) = context.fetch_profile.clone() {
-        fetch_profile.validate()?;
-        Some(
-            fetch_provider_model_catalog(fetch_profile)
-                .await
-                .map_err(|error| error.to_string())?,
-        )
+    let (catalog, official_account) = if let Some(profile) = context.fetch_profile {
+        profile.validate()?;
+        let catalog = fetch_provider_model_catalog(profile)
+            .await
+            .map_err(|error| error.to_string())?;
+        (catalog, None)
     } else {
-        None
+        let default_account_id = super::super::header_official_account_id(state).await;
+        let profile = previous.profiles.iter().find(|profile| {
+            profile.official_account
+                && profile.enabled
+                && profile.official_account_id == default_account_id
+        });
+        let entries = match profile {
+            Some(profile) => fetch_official_route_models(state, profile).await?,
+            None => model_catalog::fetch_account_runtime_models(codex_home(), &catalog_context)
+                .await
+                .map_err(|error| format!("读取当前 Codex 账号模型失败：{error:#}"))?,
+        };
+        let catalog = provider_models::ProviderModelCatalog::from_official_models(&entries)?;
+        (catalog, Some((profile, entries)))
     };
-    let visible_fetched_models = regular_route_models(
-        fetched_catalog
-            .as_ref()
-            .map(|catalog| catalog.models.clone())
-            .unwrap_or_default(),
-    );
+    let visible_fetched_models = regular_route_models(catalog.models);
 
     let current_provider = current_codex_provider().await?;
     if current_provider != context.provider {
@@ -182,37 +154,32 @@ pub(crate) async fn sync_native_current_provider_models(
     if let Some((_, expected_revision)) = expected_route.as_ref() {
         ensure_route_revision(&latest, *expected_revision)?;
     }
-    let catalog_context = if latest.codex_app_path == previous.codex_app_path {
-        catalog_context
-    } else {
-        model_catalog::CatalogContext::new(&latest.codex_app_path)
-    };
-
-    if context.provider.official && official_account_models.is_none() {
-        let _ = model_catalog::refresh_account_runtime_snapshot_in_context(
-            codex_home(),
-            &catalog_context,
-        );
-    }
-
     let mut next = latest.clone();
-    if let Some(catalog) = fetched_catalog {
-        next.upstream_speed_tiers_by_provider
-            .insert(context.provider.id.clone(), catalog.speed_tiers.clone());
-        if let Some(profile) = official_profile.as_ref() {
-            next.upstream_speed_tiers_by_provider
-                .insert(profile.provider_id().to_string(), catalog.speed_tiers);
+    if let Some((profile, entries)) = official_account {
+        model_catalog::merge_account_runtime_models_in_context(
+            codex_home(),
+            &entries,
+            &catalog_context,
+        )
+        .map_err(|error| format!("保存官方模型目录快照失败：{error:#}"))?;
+        if let Some(profile) = profile.filter(|p| p.provider_id() != context.provider.id) {
+            next.upstream_speed_tiers_by_provider.insert(
+                profile.provider_id().to_string(),
+                catalog.speed_tiers.clone(),
+            );
             next.upstream_models_by_provider.insert(
                 profile.provider_id().to_string(),
                 visible_fetched_models.clone(),
             );
         }
-    }
-    if context.provider.official && !visible_fetched_models.is_empty() {
-        next.upstream_models_by_provider
-            .insert(context.provider.id.clone(), visible_fetched_models.clone());
-    }
-    if !context.provider.official {
+        // 先更新账号可用范围，再按已勾选的模型生成状态，避免旧列表排除新模型。
+        update_official_model_list(
+            &mut next,
+            &context.provider.id,
+            visible_fetched_models.clone(),
+        );
+        next = next.normalize();
+    } else {
         let mut cached_models = visible_fetched_models.clone();
         if let Some(manual_models) = next
             .manual_third_party_models_by_provider
@@ -232,38 +199,14 @@ pub(crate) async fn sync_native_current_provider_models(
             .insert(context.provider.id.clone(), cached_models.clone());
         next.retain_model_contexts(&context.provider.id, &cached_models);
     }
-    let mut model_state = native_model_state_for_provider_in_context(
+    next.upstream_speed_tiers_by_provider
+        .insert(context.provider.id.clone(), catalog.speed_tiers);
+    let model_state = native_model_state_for_provider_in_context(
         &next,
         &context.provider,
         codex_home(),
         &catalog_context,
     )?;
-    if context.provider.official {
-        // Persist the account-backed catalog on the route so configuration
-        // normalization can recognize newly released official model IDs.
-        let account_models = if official_account_models.is_some() {
-            visible_fetched_models.clone()
-        } else {
-            model_state.official_model_ids.clone()
-        };
-        if !account_models.is_empty() {
-            next.upstream_models_by_provider
-                .insert(context.provider.id.clone(), account_models.clone());
-            let fallback_models = model_catalog::default_official_model_slugs();
-            let selected = next.selected_models_by_provider.get(&context.provider.id);
-            if selected.is_none_or(|models| models == &fallback_models) {
-                next.selected_models_by_provider
-                    .insert(context.provider.id.clone(), account_models);
-            }
-            next = next.normalize();
-            model_state = native_model_state_for_provider_in_context(
-                &next,
-                &context.provider,
-                codex_home(),
-                &catalog_context,
-            )?;
-        }
-    }
     let visible_models = if context.provider.official {
         let supported = model_state
             .official_models
@@ -407,6 +350,26 @@ pub(crate) fn selected_models_not_in_upstream(
         })
         .map(ToString::to_string)
         .collect()
+}
+
+pub(crate) fn update_official_model_list(
+    config: &mut CodeyConfig,
+    provider_id: &str,
+    models: Vec<String>,
+) {
+    let selected = config.selected_models_by_provider.get(provider_id);
+    let use_defaults = selected.is_none_or(|selected| {
+        !config.upstream_models_by_provider.contains_key(provider_id)
+            && selected == &model_catalog::default_official_model_slugs()
+    });
+    if use_defaults {
+        config
+            .selected_models_by_provider
+            .insert(provider_id.to_string(), models.clone());
+    }
+    config
+        .upstream_models_by_provider
+        .insert(provider_id.to_string(), models);
 }
 
 pub(crate) fn models_support_auto_review(models: &[String]) -> bool {

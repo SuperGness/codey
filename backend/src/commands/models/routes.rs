@@ -501,17 +501,12 @@ pub async fn fetch_route_models(
     }
     profile.validate()?;
     let provider_id = profile.provider_id().to_string();
-    let fetched_account_entries = if profile.official_account {
-        Some(fetch_official_route_models(state, &profile).await?)
-    } else {
-        None
-    };
-    if let Some(entries) = fetched_account_entries.as_deref() {
-        model_catalog::merge_account_runtime_models(codex_home(), entries, &config.codex_app_path)
+    let fetched_catalog = if profile.official_account {
+        let entries = fetch_official_route_models(state, &profile).await?;
+        let catalog = provider_models::ProviderModelCatalog::from_official_models(&entries)?;
+        model_catalog::merge_account_runtime_models(codex_home(), &entries, &config.codex_app_path)
             .map_err(|error| format!("保存官方模型目录快照失败：{error:#}"))?;
-    }
-    let fetched_catalog = if let Some(entries) = fetched_account_entries.as_ref() {
-        provider_models::ProviderModelCatalog::from_official_models(entries)
+        catalog
     } else {
         fetch_provider_model_catalog(profile.clone())
             .await
@@ -607,14 +602,7 @@ fn config_with_route_catalog_sync(
     let provider_id = profile.provider_id();
     let mut next = if profile.official_account {
         let mut next = config.clone();
-        let selected = config.selected_models_by_provider.get(provider_id);
-        next.upstream_models_by_provider
-            .insert(provider_id.to_string(), catalog.models.clone());
-        let fallback = model_catalog::default_official_model_slugs();
-        if selected.is_none_or(|models| models == &fallback) {
-            next.selected_models_by_provider
-                .insert(provider_id.to_string(), catalog.models);
-        }
+        update_official_model_list(&mut next, provider_id, catalog.models);
         next.normalize()
     } else {
         config_with_provider_model_sync(config, provider_id, catalog.models, home)
@@ -671,6 +659,35 @@ pub(crate) fn config_with_provider_model_sync(
 mod tests {
     use super::*;
     use crate::config::{AUTH_MODE_OFFICIAL_ACCOUNT, ProviderProfile, official_profile_id};
+
+    #[test]
+    fn syncing_one_account_cannot_hide_a_model_on_another_route() {
+        let home = tempfile::tempdir().unwrap();
+        let shared =
+            json!({"slug":"shared", "description":"Shared", "base_instructions":"template"});
+        let hidden = json!({"slug":"gpt-6.3-astra", "visibility":"hide"});
+        let visible = json!({"slug":"gpt-6.3-astra"});
+        let review = json!({"slug":"codex-auto-review"});
+        let limited = [shared.clone(), hidden, review];
+        let full = [shared, visible];
+        let limited_catalog =
+            provider_models::ProviderModelCatalog::from_official_models(&limited).unwrap();
+        assert_eq!(limited_catalog.models, ["shared"]);
+        assert!(
+            provider_models::ProviderModelCatalog::from_official_models(&limited[1..]).is_err()
+        );
+        let full_catalog =
+            provider_models::ProviderModelCatalog::from_official_models(&full).unwrap();
+        for entries in [&limited[..], &full[..], &limited[..]] {
+            model_catalog::merge_account_runtime_models(home.path(), entries, "").unwrap();
+        }
+        for catalog in [limited_catalog, full_catalog] {
+            let state =
+                model_catalog::selection_state(home.path(), true, Some(&catalog.models), &[], None)
+                    .unwrap();
+            assert_eq!(state.official_model_ids, catalog.models);
+        }
+    }
 
     #[test]
     fn route_catalog_sync_updates_tiers_and_respects_each_providers_model_list() {

@@ -590,6 +590,146 @@ fn native_model_selection_updates_current_provider_models_without_route_edits() 
 }
 
 #[test]
+fn official_sync_replaces_availability_without_reselecting_unchecked_models() {
+    let home = tempfile::tempdir().unwrap();
+    let provider = codex_provider::CurrentProvider {
+        id: "openai".into(),
+        name: "OpenAI".into(),
+        official: true,
+        supports_remote_compaction: true,
+        base_url: String::new(),
+    };
+    let mut config = CodeyConfig {
+        local_router_enabled: false,
+        ..CodeyConfig::default()
+    };
+    let initial = model_catalog::default_official_model_slugs();
+    let new_model = "gpt-6.3-astra".to_string();
+    let mut available = initial.clone();
+    available.push(new_model.clone());
+    let entries = available
+        .iter()
+        .map(|slug| {
+            json!({
+                "slug": slug, "description": slug, "base_instructions": "fixture"
+            })
+        })
+        .collect::<Vec<_>>();
+    model_catalog::merge_account_runtime_models(home.path(), &entries, "").unwrap();
+    update_official_model_list(&mut config, "openai", initial.clone());
+    update_official_model_list(&mut config, "openai", available.clone());
+    let state = native_model_state_for_provider(&config, &provider, home.path()).unwrap();
+    assert_eq!(state.official_model_ids, available);
+    assert_eq!(config.selected_models_by_provider["openai"], initial);
+    assert!(
+        !state
+            .official_models
+            .iter()
+            .find(|m| m.slug == new_model)
+            .unwrap()
+            .supported
+    );
+    let mut saved = config_with_native_selected_models(
+        &config,
+        &provider,
+        std::slice::from_ref(&new_model),
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+    update_official_model_list(&mut saved, "openai", vec![new_model.clone()]);
+    let state = native_model_state_for_provider(&saved, &provider, home.path()).unwrap();
+    assert_eq!(state.official_model_ids, [new_model]);
+    assert_eq!(
+        renderer_model_catalog_value(&saved, &state)["models"],
+        json!(["gpt-6.3-astra"])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_official_sync_reads_the_current_login_on_every_request() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::{fs, process::Command};
+
+    // codex_home 在进程内只初始化一次，子进程隔离测试目录和模拟的 CLI。
+    const CHILD: &str = "CODEY_NATIVE_SYNC_TEST_HOME";
+    let Some(test_home) = std::env::var_os(CHILD) else {
+        let home = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::models::tests::native_official_sync_reads_the_current_login_on_every_request",
+                "--nocapture",
+            ])
+            .env(CHILD, home.path())
+            .env("CODEX_HOME", home.path())
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(home.path().join("codey.json").is_file());
+        return;
+    };
+    let home = codex_home();
+    assert_eq!(home, std::path::Path::new(&test_home));
+    fs::write(
+        home.join("config.toml"),
+        "cli_auth_credentials_store = 'file'\n",
+    )
+    .unwrap();
+    let cli = home.join("codex");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+case "$*" in
+  'debug models') cat "$CODEX_HOME/current.json" ;;
+  'debug models --bundled') cat "$CODEX_HOME/bundled.json" ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = crate::config::ConfigStore::new(home.join("codey.json"));
+    let state = Arc::new(AppState::with_store(store.clone()));
+    {
+        let mut config = state.config.write().await;
+        config.local_router_enabled = false;
+        config.codex_app_path = cli.to_string_lossy().into_owned();
+    }
+    let catalog = |ids: &[&str]| {
+        let models = ids
+            .iter()
+            .map(|slug| json!({"slug": slug, "description": slug, "base_instructions": "test"}))
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&json!({"models": models})).unwrap()
+    };
+    let current = home.join("current.json");
+    fs::write(home.join("bundled.json"), catalog(&["bundled-only"])).unwrap();
+    fs::write(&current, catalog(&["gpt-6.2-astra"])).unwrap();
+    sync_current_provider_command(&state).await.unwrap();
+    let expanded = ["gpt-6.2-astra", "gpt-6.3-astra"];
+    fs::write(&current, catalog(&expanded)).unwrap();
+    let response = sync_current_provider_command(&state).await.unwrap();
+    assert_eq!(response["modelState"]["officialModelIds"], json!(expanded));
+    let saved = store.load().unwrap();
+    assert_eq!(saved.upstream_models_by_provider["openai"], expanded);
+    assert_eq!(
+        saved.selected_models_by_provider["openai"],
+        ["gpt-6.2-astra"]
+    );
+    fs::remove_file(current).unwrap();
+    let error = sync_current_provider_command(&state).await.unwrap_err();
+    assert!(error.contains("读取当前 Codex 账号模型失败"), "{error}");
+    assert_eq!(store.load().unwrap(), saved);
+}
+
+#[test]
 fn native_official_model_selection_keeps_selection_official_only() {
     let provider = codex_provider::CurrentProvider {
         id: "openai".into(),

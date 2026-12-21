@@ -29,7 +29,7 @@ pub(crate) struct ProviderModelCatalog {
 }
 
 impl ProviderModelCatalog {
-    pub(crate) fn from_official_models(entries: &[Value]) -> Self {
+    pub(crate) fn from_official_models(entries: &[Value]) -> Result<Self, String> {
         let mut catalog = Self::default();
         for entry in entries {
             let Some(id) = entry
@@ -39,12 +39,20 @@ impl ProviderModelCatalog {
             else {
                 continue;
             };
+            if entry["visibility"] == "hide"
+                || model_id::equal(id, crate::local_router::CODEX_AUTO_REVIEW_MODEL)
+            {
+                continue;
+            }
             catalog.models.push(id.to_string());
             if let Some(tiers) = ModelSpeedTiers::from_model(entry) {
                 catalog.speed_tiers.insert(model_id::key(id), tiers);
             }
         }
-        catalog
+        if catalog.models.is_empty() {
+            return Err("官方模型目录中没有可选的模型".to_string());
+        }
+        Ok(catalog)
     }
 }
 

@@ -84,23 +84,15 @@ pub(super) fn runtime_snapshot_is_stale_at(
     snapshot_mtime.is_none_or(|snapshot_mtime| cli_stamp > snapshot_mtime)
 }
 
-#[cfg(not(test))]
-pub(super) fn debug_model_entries(home: &Path, candidates: &[PathBuf]) -> Option<Vec<Value>> {
-    for cli in candidates {
-        for bundled in [false, true] {
-            let Some(output) = run_codex_debug_models(cli, home, bundled) else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_slice::<Value>(&output) else {
-                continue;
-            };
-            let models = official_models_from_value(&value);
-            if snapshot_has_runtime_models(&models) {
-                return Some(models);
-            }
-        }
-    }
-    None
+pub(super) fn debug_model_entries(home: &Path, cli: &Path, bundled: bool) -> Result<Vec<Value>> {
+    let output = run_codex_debug_models(cli, home, bundled)?;
+    let value = serde_json::from_slice(&output).context("Codex 命令行返回的模型目录格式无效")?;
+    let models = official_models_from_value(&value);
+    anyhow::ensure!(
+        snapshot_has_runtime_models(&models),
+        "Codex 命令行未返回可用的模型目录"
+    );
+    Ok(models)
 }
 
 /// Resolve the desktop application once and use the same runtime preparation as
@@ -275,11 +267,9 @@ mod selection_tests {
     }
 }
 
-#[cfg(not(test))]
 const DEBUG_MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-#[cfg(not(test))]
-fn run_codex_debug_models(cli: &Path, home: &Path, bundled: bool) -> Option<Vec<u8>> {
+fn run_codex_debug_models(cli: &Path, home: &Path, bundled: bool) -> Result<Vec<u8>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
@@ -298,29 +288,35 @@ fn run_codex_debug_models(cli: &Path, home: &Path, bundled: bool) -> Option<Vec<
         use std::os::windows::process::CommandExt;
         command.creation_flags(codey_runtime_core::windows_create_no_window());
     }
-    let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut child = command
+        .spawn()
+        .context("无法启动 Codex 命令行读取模型目录")?;
+    let mut stdout = child.stdout.take().expect("已为 Codex 命令行配置输出管道");
     // The catalog is larger than the pipe buffer, so it must be drained while
     // the deadline is being polled.
     let reader = std::thread::spawn(move || {
         let mut buffer = Vec::new();
-        stdout.read_to_end(&mut buffer).ok().map(|_| buffer)
+        stdout.read_to_end(&mut buffer).map(|_| buffer)
     });
     let deadline = std::time::Instant::now() + DEBUG_MODELS_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = reader.join().ok().flatten();
-                return status.success().then_some(()).and(output);
+                let output = reader
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("读取模型目录的线程异常退出"))?;
+                anyhow::ensure!(status.success(), "Codex 命令行读取模型目录失败（{status}）");
+                return output.context("读取 Codex 模型目录输出失败");
             }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            _ => {
+            result => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                return None;
+                result.context("等待 Codex 命令行退出失败")?;
+                bail!("读取 Codex 模型目录超时");
             }
         }
     }

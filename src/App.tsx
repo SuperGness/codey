@@ -30,7 +30,7 @@ import {
 import type { NotificationChannel } from "./notifications";
 import { errorText, withTimeout } from "./appUtils";
 import { includesModelId, modelSetting, uniqueModelIds } from "./modelIds";
-import { enabledModelsForRoute, globalDefaultForRoute, routeProviderId } from "./modelRoutes";
+import { enabledModelsForRoute, globalDefaultForRoute, routeProviderId, savedOfficialModelState } from "./modelRoutes";
 import { prefixedRouteName } from "./routeShortNames";
 import { customContextRestoredNote, subagentUpdateNote, type ModelRuntimeUpdate } from "./modelSelectionNotice";
 import { PromptOptimizationCard } from "./PromptOptimizationCard";
@@ -635,7 +635,9 @@ export function App({
         if (nativeMode) {
           completeModelPickerLoad(
             session,
-            provider?.official ? modelState : { ...modelState, officialModels: [], officialModelIds: [] },
+            provider?.official
+              ? savedOfficialModelState(config, provider.id, modelState)
+              : { ...modelState, officialModels: [], officialModelIds: [] },
             `自动同步失败：${errorText(error)}。请重试以读取当前账号可用模型。`,
             provider?.official ? null : provider?.id ?? null,
           );
@@ -900,7 +902,7 @@ export function App({
               tiers.default_service_tier === "ultrafast").map(([model]) => model)
             : savedRoute.id === savedConfig.activeProfileId ? modelState.syncedUltrafastModels : undefined;
         const fallback = savedRoute.authMode === "officialAccount"
-          ? modelState
+          ? savedOfficialModelState(savedConfig, providerId, modelState)
           : thirdPartyRouteModelState(savedConfig, savedRoute, modelState);
         completeModelPickerLoad(
           session,
@@ -911,7 +913,7 @@ export function App({
         );
         setNotice({
           tone: "error",
-          text: "模型同步失败，已打开手动配置",
+          text: savedRoute.authMode === "officialAccount" ? "官方模型同步失败" : "模型同步失败，已打开手动配置",
         });
       }
     });

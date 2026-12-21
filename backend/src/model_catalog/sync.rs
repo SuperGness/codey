@@ -53,12 +53,11 @@ pub(super) fn sync_runtime_catalog_snapshot(
     if !claim_snapshot_sync_slot(&RUNTIME_SNAPSHOT_SYNC_ATTEMPTED, Some(source.clone())) {
         return Ok(false);
     }
-    let Some(models) = debug_model_entries(home, context.candidates()) else {
-        eprintln!("本机 Codex 命令行未产出可用的模型清单快照");
-        // Nothing was captured, so a later launch in this process may retry.
-        release_snapshot_sync_slot(&RUNTIME_SNAPSHOT_SYNC_ATTEMPTED, Some(source.clone()));
-        return Ok(false);
-    };
+    let models = debug_model_entries(home, &source.path, false)
+        .or_else(|_| debug_model_entries(home, &source.path, true))
+        .inspect_err(|_| {
+            release_snapshot_sync_slot(&RUNTIME_SNAPSHOT_SYNC_ATTEMPTED, Some(source.clone()));
+        })?;
     let catalog = serde_json::to_vec_pretty(&json!({
         "models": models,
         "codey_account_snapshot": true,
@@ -70,19 +69,20 @@ pub(super) fn sync_runtime_catalog_snapshot(
     Ok(true)
 }
 
-/// Explicit model synchronization must be allowed to observe account changes
-/// even when the installed Codex binary has not changed since the last launch.
-pub(crate) fn refresh_account_runtime_snapshot_in_context(
+/// 手动同步只接受本次登录返回的目录。内置目录可补全启动模板，不能证明账号权限。
+pub(crate) async fn fetch_account_runtime_models(
     home: &Path,
     context: &CatalogContext<'_>,
-) -> Result<bool> {
-    #[cfg(not(test))]
-    {
-        if let Ok(mut attempted) = RUNTIME_SNAPSHOT_SYNC_ATTEMPTED.lock() {
-            *attempted = None;
-        }
-    }
-    sync_runtime_catalog_snapshot(home, context)
+) -> Result<Vec<Value>> {
+    let cli = context
+        .source()
+        .context("无法确认所选 Codex 的命令行来源")?
+        .path
+        .clone();
+    let home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || debug_model_entries(&home, &cli, false))
+        .await
+        .context("读取 Codex 账号模型的任务异常退出")?
 }
 
 /// Merges the account-specific model response into the Codey-owned runtime
@@ -138,7 +138,18 @@ pub(crate) fn merge_account_runtime_models_in_context(
             .get(&key)
             .copied()
             .map(|index| entries[index].clone());
-        let merged = merge_account_model(existing.as_ref(), model, &templates);
+        // 快照由多个账号共用。一个账号隐藏模型时，不覆盖其他账号仍在使用的条目。
+        if model["visibility"] == "hide"
+            && existing
+                .as_ref()
+                .is_some_and(|entry| entry["visibility"] != "hide")
+        {
+            continue;
+        }
+        let mut merged = merge_account_model(existing.as_ref(), model, &templates);
+        if merged["visibility"] == "hide" && model["visibility"] != "hide" {
+            merged["visibility"] = json!("list");
+        }
         if model_instruction_source(&merged).is_some() {
             templates.push(merged.clone());
         }

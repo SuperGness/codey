@@ -71,6 +71,14 @@ test("third-party Astra and Sol switches show each model's synced or overridden 
   assert.equal(renderFields(renderPicker()[sol]).control.checked, false);
 });
 
+test("an empty account list never exposes models from the shared catalog", () => {
+  const fields = renderPicker({
+    officialOnly: true, thirdPartyModelOptions: [],
+    modelState: { ...modelState, officialModels: [{ slug: sol, displayName: sol }], officialModelIds: [], thirdPartyModels: [] },
+  });
+  assert.deepEqual(fields, {});
+});
+
 test("official model switches are read-only and follow the synced account catalog", () => {
   const fields = renderPicker({
     officialOnly: true,
