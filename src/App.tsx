@@ -59,6 +59,7 @@ import type {
   AppProps,
   ProviderStatus,
   Config,
+  LocalOlem,
   OlemStatus,
   ModelState,
   PluginMarketplaceStatus,
@@ -161,6 +162,10 @@ export function App({
   const [olemStatus, setOlemStatus] =
     useState<OlemStatus>(UNKNOWN_OLEM_STATUS);
   const olemOperationRef = useRef(false);
+  const olemDraftGeneration = useRef(0);
+  useEffect(() => {
+    if (!overlayActive) olemDraftGeneration.current += 1;
+  }, [overlayActive]);
   const [usageAnalysisOpen, setUsageAnalysisOpen] = useState(false);
   const loadGenerationRef = useRef(0);
   const settingsScroll = useRef<HTMLDivElement>(null);
@@ -281,6 +286,7 @@ export function App({
       maintenance: status.maintenance,
       injectionScripts: status.injectionScripts,
       olemActive: status.olemActive,
+      olemLocalActive: status.olemLocalActive,
       subagentOptimizationActive: status.subagentOptimizationActive,
       notificationChannelsActive: status.notificationChannelsActive,
       activeNotificationChannelCount: status.activeNotificationChannelCount,
@@ -294,6 +300,7 @@ export function App({
       status.maintenance,
       status.injectionScripts,
       status.olemActive,
+      status.olemLocalActive,
       status.subagentOptimizationActive,
       status.notificationChannelsActive,
       status.activeNotificationChannelCount,
@@ -1101,9 +1108,14 @@ export function App({
     }
   }
 
+  function discardSettings() {
+    olemDraftGeneration.current += 1;
+    discardDraft();
+  }
+
   function closeSettings() {
     if (isBusy) return;
-    discardDraft();
+    discardSettings();
     setModelPickerVisible(false);
     setUsageAnalysisOpen(false);
     usageReturn.current = null;
@@ -1247,7 +1259,7 @@ export function App({
 
   const handleCloseSettings = useStableEvent(requestCloseSettings);
   const handleSaveCurrent = useStableEvent(() => void saveCurrent());
-  const handleDiscardChanges = useStableEvent(discardDraft);
+  const handleDiscardChanges = useStableEvent(discardSettings);
   // 仅响应设置页内的快捷键；弹窗各自管理保存动作。
   const handleSaveShortcut = useStableEvent((event: React.KeyboardEvent<HTMLElement>) => {
     if (event.key.toLowerCase() !== "s" || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
@@ -1327,16 +1339,22 @@ export function App({
     }
   }
 
-  const handleToggleOlem = useStableEvent(async (checked: boolean) => {
-    if (!checked) {
-      updateDraft((current) => ({ ...current, olemEnabled: false }));
-      return;
+  const handleToggleOlem = useStableEvent(async (checked: boolean, source?: { localPath: string | null }) => {
+    const generation = olemDraftGeneration.current;
+    let local = config?.olemLocal ?? null;
+    if (source) {
+      local = source.localPath
+        ? await invoke<LocalOlem>("verify_local_olem", { path: source.localPath })
+        : null;
     }
-    if (!olemStatus.available) {
+    if (checked && !local && !olemStatus.available) {
       const installed = await runOlemOperation("install_olem");
-      if (!installed) return;
+      if (!installed) return false;
     }
-    updateDraft((current) => ({ ...current, olemEnabled: true }));
+    // 下载可以继续完成，但不能重新启用用户已经放弃的设置。
+    if (generation !== olemDraftGeneration.current || !activeRef.current) return false;
+    updateDraft((current) => ({ ...current, olemEnabled: checked, olemLocal: local }));
+    return true;
   });
   const handleCheckOlemUpdate = useStableEvent(async () =>
     runOlemOperation("check_olem_update"));
@@ -1737,8 +1755,10 @@ export function App({
                 config={config}
                 olemStatus={olemStatus}
                 olemActive={status.running && status.olemActive === true}
+                olemLocalActive={status.olemLocalActive}
+                savedOlemLocal={persistedConfigRef.current?.olemLocal}
                 isWindowsClient={status.clientPlatform === "windows"}
-                active={active}
+                active={active && overlayActive}
                 popupContainer={popupContainer}
                 isBusy={isBusy}
                 configEditingDisabled={isBusy && busy !== "save"}

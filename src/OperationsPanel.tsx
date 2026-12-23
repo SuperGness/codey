@@ -61,6 +61,7 @@ type OperationsRuntimeStatus = Pick<
   | "maintenance"
   | "injectionScripts"
   | "olemActive"
+  | "olemLocalActive"
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
@@ -159,6 +160,7 @@ function OperationsPanelComponent({
       olemStatus.available,
       status.activeNotificationChannelCount,
       status.olemActive,
+      status.olemLocalActive,
       status.notificationChannelsActive,
       status.running,
       status.subagentOptimizationActive,

@@ -50,6 +50,11 @@ export function reconcileConfigDraft(base: Config | null, draft: Config | null, 
   if (base && incoming.settingsRevision < base.settingsRevision) return null;
   if (!base || !draft) return { config: incoming, dirty: false };
   const config = { ...mergeValue(base, draft, incoming) as Config };
+  // 程序路径、版本和校验值来自同一次验证，刷新配置时不能逐字段拼接。
+  if (!equal(base.olemLocal, draft.olemLocal)) {
+    config.olemLocal = draft.olemLocal;
+    config.olemEnabled = draft.olemEnabled;
+  }
   const baseProfiles = new Map(base.profiles.map((profile) => [profile.id, profile]));
   const draftProfiles = new Map(draft.profiles.map((profile) => [profile.id, profile]));
   config.profiles = incoming.profiles.flatMap((profile) => {

@@ -13,8 +13,8 @@ license text is also preserved at `vendor/CodeyRuntime/LICENSE`.
 
 ## Optional code tools
 
-Codey downloads [Olem](https://github.com/SuperGness/olem) on first enablement.
-Olem is licensed under AGPL-3.0-only. Each installed version includes its own
+Codey can use a local [Olem](https://github.com/SuperGness/olem) installation or download it on first enablement.
+Olem is licensed under AGPL-3.0-only. Each Codey-managed version includes its own
 `LICENSE` and `THIRD_PARTY_NOTICES.md` alongside the executable.
 
 Names and trademarks belong to their respective owners. Their inclusion does

@@ -214,6 +214,187 @@
   row-gap: 3px;
 }
 
+.codey-dialog-container .olem-source-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(528px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  border-radius: 20px;
+  background: var(--codey-surface);
+  color: var(--codey-text);
+  box-shadow: var(--codey-popover-shadow);
+  container-type: inline-size;
+  overflow: hidden;
+}
+
+.olem-source-dialog .olem-source-header {
+  flex: none;
+  padding: 22px 48px 18px 24px;
+  gap: 5px;
+}
+
+.olem-source-header [id^="codey-dialog-title-"] { font-size: 17px; line-height: 1.35; }
+.olem-source-header p { color: var(--codey-muted); font-size: 13px; }
+.olem-sources {
+  min-height: 0;
+  padding: 2px 24px 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  font-size: 13px;
+}
+
+.olem-choice {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border: 1px solid var(--codey-border);
+  border-radius: 13px;
+  background: var(--codey-surface);
+  transition: background .15s, border-color .15s, box-shadow .15s;
+}
+
+.olem-managed-choice, .olem-local-choice {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+  padding: 14px;
+}
+
+.olem-choice:hover { background: var(--codey-surface-muted); border-color: var(--codey-border-strong); }
+.olem-choice:has(input:checked) {
+  border-color: var(--codey-accent);
+  box-shadow: inset 0 0 0 .5px var(--codey-accent);
+  background: color-mix(in srgb, var(--codey-accent) 5%, var(--codey-surface));
+}
+.olem-choice:has(input:focus-visible) { outline: 2px solid var(--codey-blue-border); outline-offset: 2px; }
+.olem-choice:has(input:disabled) label, .olem-managed-choice:has(input:disabled) { cursor: default; }
+.olem-choice input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.olem-source-icon, .olem-choice-indicator {
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+.olem-source-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--codey-surface-sunken);
+  color: var(--codey-text-soft);
+}
+.olem-source-icon svg { width: 20px; height: 20px; stroke-width: 1.7; }
+.olem-choice:has(input:checked) .olem-source-icon { background: var(--codey-blue-soft); color: var(--codey-blue); }
+.olem-choice-indicator {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--codey-border-strong);
+  color: transparent;
+}
+.olem-choice-indicator svg { width: 13px; height: 13px; stroke-width: 3; }
+.olem-choice input:checked ~ .olem-choice-indicator {
+  background: var(--codey-accent);
+  border-color: var(--codey-accent);
+  color: #fff;
+}
+.olem-source-info { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.olem-source-name, .olem-version-state, .olem-source-heading, .olem-source-buttons, .olem-source-tip {
+  display: flex;
+  align-items: center;
+}
+.olem-source-name { flex-wrap: wrap; gap: 4px 8px; line-height: 20px; }
+.olem-source-name strong { font-weight: 600; font-size: 14px; }
+.olem-source-version, .olem-source-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.olem-source-version { font-size: 13px; font-weight: 500; color: var(--codey-text); }
+.olem-source-detail, .olem-version-unknown, .olem-source-empty, .olem-source-error {
+  color: var(--codey-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.olem-source-path { font-size: 12px; line-height: 1.45; }
+.olem-local-choice:not(:has(input:checked)) .olem-source-path {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.olem-version-state {
+  display: inline-flex;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 17px;
+}
+.olem-version-state svg { width: 13px; height: 13px; stroke-width: 2.3; }
+.olem-version-state.compatible { color: var(--codey-green); background: var(--codey-green-soft); }
+.olem-version-state.incompatible { color: var(--codey-red); background: var(--codey-red-soft); }
+.olem-source-heading { margin: 20px 0 9px; gap: 4px; }
+.olem-source-heading strong { font-weight: 600; margin-right: auto; font-size: 13px; }
+.olem-source-heading button { padding-inline: 7px; color: var(--codey-muted); }
+.olem-source-heading button:last-child, .olem-choice .olem-check-version { color: var(--codey-blue); }
+.olem-candidates { display: grid; gap: 9px; }
+.olem-candidate { min-width: 0; }
+.olem-choice:has(.olem-check-version) .olem-local-choice { padding-right: 104px; }
+.olem-choice:has(.olem-check-version) .olem-choice-indicator { position: absolute; right: 14px; }
+.olem-choice .olem-check-version { position: absolute; right: 36px; padding-inline: 7px; }
+.olem-source-empty {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  padding: 20px 12px;
+  background: var(--codey-surface-muted);
+  border: 1px dashed var(--codey-border-strong);
+  border-radius: 12px;
+}
+.olem-source-empty svg, .olem-source-tip svg { flex: none; width: 16px; height: 16px; }
+.olem-source-error { margin: 8px 0 0; color: var(--codey-red); }
+.olem-source-dialog .olem-download-progress { margin-top: 10px; }
+.olem-source-footer { flex: none; }
+.olem-source-tip { margin: 11px 24px 18px; gap: 7px; color: var(--codey-muted); font-size: 12px; line-height: 1.55; }
+.olem-source-buttons {
+  border-top: 1px solid var(--codey-border-subtle);
+  padding: 15px 24px 17px;
+  justify-content: flex-end;
+  gap: 9px;
+}
+.olem-source-buttons button { min-width: 72px; height: 33px; border-radius: 10px; padding-inline: 15px; font-size: 13px; }
+
+@container (max-width: 445px) {
+  .olem-source-dialog .olem-source-header { padding: 18px 44px 14px 16px; }
+  .olem-sources { padding-inline: 16px; }
+  .olem-source-heading { margin-top: 14px; gap: 0; flex-wrap: wrap; }
+  .olem-source-buttons { padding: 12px 16px 14px; }
+  .olem-source-tip { margin: 10px 16px 14px; align-items: flex-start; }
+  .olem-source-tip svg { margin-top: 1px; }
+  .olem-managed-choice, .olem-local-choice { padding: 12px 10px; gap: 9px; }
+  .olem-source-icon { width: 30px; height: 30px; border-radius: 8px; }
+  .olem-source-icon svg { width: 17px; height: 17px; }
+  .olem-source-name { gap: 4px 6px; }
+  .olem-source-name strong { font-size: 13px; }
+  .olem-choice:has(.olem-check-version) { display: block; }
+  .olem-choice:has(.olem-check-version) .olem-local-choice { padding: 12px 10px 4px; }
+  .olem-choice:has(.olem-check-version) .olem-choice-indicator { position: static; }
+  .olem-choice .olem-check-version { position: static; margin: 0 0 7px 42px; }
+}
+@media (max-height: 480px) {
+  .olem-source-dialog .olem-source-header { padding-block: 12px; }
+  .olem-source-buttons { padding-block: 10px; }
+  .olem-source-tip { margin-block: 8px; }
+}
+
 .feature-card-body.olem-management {
   padding-right: 0;
 }

@@ -211,6 +211,7 @@ pub(crate) struct RuntimeRouterConfigOptions<'a> {
     pub required_catalog_models: &'a crate::model_catalog::RequiredCatalogModels,
     pub default_model: Option<&'a str>,
     pub olem_enabled: bool,
+    pub olem_local: Option<&'a crate::config::LocalOlem>,
     pub subagent_optimization: bool,
     pub subagent_model: &'a str,
     pub subagent_reasoning_effort: &'a str,
@@ -276,8 +277,8 @@ pub(crate) fn apply_runtime_router_config(
     let _runtime_config_lock = RuntimeConfigLock::acquire(&marker)?;
     let backup_root = marker.with_file_name("codex-backups");
     let olem_command = if options.olem_enabled {
-        match crate::olem_manager::current(&crate::olem_manager::root()) {
-            Ok(installed) => installed.map(|item| item.path),
+        match crate::olem_manager::launch_path(options.olem_local) {
+            Ok(path) => path,
             Err(error) => {
                 crate::error_log::record_failure(
                     "olem_binary_invalid",

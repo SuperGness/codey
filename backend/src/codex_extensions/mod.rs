@@ -1,6 +1,6 @@
 //! 宿主适配：系统路径由调用方注入，配置核心、凭证和协议检查分别维护。
 mod probe;
-pub(crate) use probe::verify_managed_stdio;
+pub(crate) use probe::{checked_stdio_version, verify_managed_stdio};
 
 use anyhow::{Context, Result, ensure};
 use codey_codex_extensions::{ExtensionService, Scope};

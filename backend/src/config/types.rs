@@ -616,6 +616,15 @@ impl CodeyUpdatePolicy {
     }
 }
 
+/// 用户明确选中并通过 MCP 检查的本地程序。文件变化后须重新验证。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalOlem {
+    pub path: std::path::PathBuf,
+    pub version: String,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodeyConfig {
@@ -703,9 +712,11 @@ pub struct CodeyConfig {
     /// relay so Chromium never receives credentials.
     #[serde(default)]
     pub codex_launch_proxy: String,
-    /// Olem 组件按需安装，下次启动时加载。
+    /// 下次启动时加载 Olem。未选择本地程序时由 Codey 独立管理。
     #[serde(default)]
     pub olem_enabled: bool,
+    #[serde(default)]
+    pub olem_local: Option<LocalOlem>,
     /// Temporarily enables Codey's opinionated Codex multi-agent V2 setup for
     /// the next runtime. Disabled by default and restored on shutdown.
     #[serde(default)]
@@ -831,6 +842,17 @@ pub struct ModelReasoningEffort {
     pub value: String,
 }
 
+impl CodeyConfig {
+    pub(crate) fn managed_olem_enabled(&self) -> bool {
+        self.olem_enabled && self.olem_local.is_none()
+    }
+
+    pub(crate) fn same_olem_runtime(&self, other: &Self) -> bool {
+        self.olem_enabled == other.olem_enabled
+            && (!self.olem_enabled || self.olem_local == other.olem_local)
+    }
+}
+
 impl Default for CodeyConfig {
     fn default() -> Self {
         let profile = ProviderProfile::new("默认配置");
@@ -860,6 +882,7 @@ impl Default for CodeyConfig {
             gpu_launch_mode: GpuLaunchMode::Off,
             codex_launch_proxy: String::new(),
             olem_enabled: false,
+            olem_local: None,
             subagent_optimization: false,
             scope_guard: false,
             subagent_model: default_subagent_model(),

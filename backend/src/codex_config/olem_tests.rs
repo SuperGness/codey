@@ -158,6 +158,59 @@ features = { code_mode = { direct_only_tool_namespaces = ["mcp__other"] } }
 }
 
 #[test]
+fn switching_olem_sources_preserves_calls_and_savings() -> Result<()> {
+    use rusqlite::Connection;
+    let mut f = Fixture::new();
+    let project = f.home.with_file_name("项目");
+    let data = project.join(".git/olem");
+    fs::create_dir_all(&data)?;
+    fs::write(
+        f.home.join("config.toml"),
+        format!(
+            "[projects.'{}']\ntrust_level='trusted'\n",
+            project.display()
+        ),
+    )?;
+    let history = Connection::open(f.home.join(crate::sqlite_util::THREAD_HISTORY_DB))?;
+    history.execute_batch(
+        "CREATE TABLE thread_items(thread_id TEXT, item_type TEXT, item_id TEXT, item_json TEXT);",
+    )?;
+    let events = Connection::open(data.join("olem.db"))?;
+    events.execute_batch(
+        "CREATE TABLE telemetry_events(saved_read_bytes INTEGER, raw_bytes INTEGER, folded_bytes INTEGER);",
+    )?;
+    let managed = f
+        .marker
+        .with_file_name("olem/v0.1.14-abc")
+        .join(f.binary.file_name().unwrap());
+    let local = f.binary.clone();
+    for (index, binary) in [managed.clone(), local, managed].into_iter().enumerate() {
+        f.binary = binary;
+        let applied = f.apply(index == 1, true, false)?;
+        assert_eq!(
+            override_value(&applied, "mcp_servers.olem.command").as_str(),
+            f.binary.to_str()
+        );
+        assert!(!f.status()?.user_configured);
+        let call = json!({"server":"olem", "tool":"olem_explore", "status":"completed", "arguments":{"cwd":project}});
+        history.execute(
+            "INSERT INTO thread_items VALUES ('thread', 'mcpToolCall', ?1, ?2)",
+            [index.to_string(), call.to_string()],
+        )?;
+        events.execute_batch("INSERT INTO telemetry_events VALUES (10, 100, 40);")?;
+        let count = index + 1;
+        let gain = serde_json::to_value(query_olem_gain(&f.home)?)?;
+        assert_eq!(gain["toolCalls"]["explore"], count);
+        assert_eq!(gain["eventCount"], count);
+        assert_eq!(gain["duplicateReadSavedBytes"], 10 * count);
+        assert_eq!(gain["logSavedBytes"], 60 * count);
+        f.restore();
+        assert_eq!(serde_json::to_value(query_olem_gain(&f.home)?)?, gain);
+    }
+    Ok(())
+}
+
+#[test]
 fn existing_olem_or_a_reserved_server_name_blocks_all_embedded_registration() {
     for (config, id) in [
         (

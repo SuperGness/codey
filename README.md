@@ -109,7 +109,7 @@ macOS 首次打开时若出现安全提示，请先核对下载来源，确认�
 
 Codey 使用 [AGPL-3.0-only](LICENSE) 许可证，完整的第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-[Olem](https://github.com/SuperGness/olem) 首次启用时从 GitHub 下载最新兼容正式版，可单独检查和安装更新，重启 Codex 后生效。Olem 采用 AGPL-3.0-only 许可证，许可证和第三方声明随组件安装。
+[Olem](https://github.com/SuperGness/olem) 默认由 Codey 下载并管理，也可查看本地版本和兼容性，选择复用已有程序。无法自动识别时可手动检查版本。切换来源后重启 Codex 生效，本地版本由原渠道更新，文件变化后需重新验证。Olem 采用 AGPL-3.0-only 许可证，Codey 下载的版本附带许可证和第三方声明。
 
 ## 致谢
 

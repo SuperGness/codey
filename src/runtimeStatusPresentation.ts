@@ -23,6 +23,7 @@ type OptimizationRuntimeStatus = Pick<
   | "running"
   | "injectionScripts"
   | "olemActive"
+  | "olemLocalActive"
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
@@ -119,8 +120,8 @@ export function buildEnabledOptimizationFeatures(
               ? `（${olemStatus.serverId}）`
               : ""
           }`
-        : "Codey 已加载独立安装的 Olem",
-      sourceLabel: externalOlem ? "外部配置" : "Codey",
+        : status.olemLocalActive ? `本次已加载本地 Olem v${status.olemLocalActive.version}` : "Codey 已加载独立安装的 Olem",
+      sourceLabel: externalOlem ? "外部配置" : status.olemLocalActive ? "本地" : "Codey",
     },
     ...appliedFeatures,
   ];

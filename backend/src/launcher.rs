@@ -1087,6 +1087,7 @@ async fn prepare_codex_startup_state(
                 required_catalog_models: &required_catalog_models,
                 default_model: runtime_default_model.as_deref(),
                 olem_enabled,
+                olem_local: runtime_subagent_config.olem_local.as_ref(),
                 subagent_optimization,
                 subagent_model: &subagent_model,
                 subagent_reasoning_effort: &subagent_reasoning_effort,
@@ -1875,6 +1876,7 @@ async fn prepare_native_runtime_state(
                 required_catalog_models: &Default::default(),
                 default_model: None,
                 olem_enabled,
+                olem_local: native_subagent_config.olem_local.as_ref(),
                 subagent_optimization,
                 subagent_model: &native_subagent_config.subagent_model,
                 subagent_reasoning_effort: &native_subagent_config.subagent_reasoning_effort,
@@ -2581,7 +2583,7 @@ impl CodeyRuntime {
         self.applied_config.subagent_optimization
             && config.subagent_optimization
             && self.applied_config.local_router_enabled == config.local_router_enabled
-            && self.applied_config.olem_enabled == config.olem_enabled
+            && self.applied_config.same_olem_runtime(config)
     }
 
     pub(crate) fn subagent_reconcile_config(&self, config: &CodeyConfig) -> Result<CodeyConfig> {

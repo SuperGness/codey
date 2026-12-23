@@ -1,5 +1,6 @@
 //! Codey 管理的可选 Olem 组件。安装和检查均独立于主程序的更新与运行配置事务。
 mod install;
+pub(crate) mod local;
 mod release;
 
 use crate::codex_config::{OlemStatus, codex_home, olem_status};
@@ -15,7 +16,14 @@ use std::sync::{
 };
 use std::time::Duration;
 
-pub(crate) use install::{current, version_from_path};
+use install::{current, version_from_path};
+
+pub(crate) fn launch_path(selected: Option<&crate::config::LocalOlem>) -> Result<Option<PathBuf>> {
+    match selected {
+        Some(local) => local::validated_path(local).map(Some),
+        None => Ok(current(&root())?.map(|installed| installed.path)),
+    }
+}
 pub(crate) const MCP_ARGS: [&str; 6] = ["mcp", "--global", "--host", "codex", "--mode", "full"];
 const CHECK_INTERVAL: u64 = 24 * 60 * 60;
 
@@ -108,6 +116,8 @@ struct Activity {
 pub(crate) struct Manager {
     activity: Mutex<Activity>,
     pending_restart: AtomicBool,
+    local: Mutex<local::Selection>,
+    local_probe: tokio::sync::Mutex<()>,
 }
 
 pub(crate) enum Action {
@@ -157,6 +167,13 @@ pub(crate) async fn status(state: &AppState) -> Result<OlemStatus> {
 }
 
 pub(crate) async fn start(state: &Arc<AppState>, action: Action) -> Result<OlemStatus> {
+    // 手动切回 Codey 管理时允许首次下载，不能用独立更新流程更新本地程序。
+    if !matches!(action, Action::Install(None)) {
+        ensure!(
+            state.config.read().await.olem_local.is_none(),
+            "本地 Olem 请通过原安装渠道更新"
+        );
+    }
     let status = inspect().await?;
     begin(state, status, action, false)
 }
@@ -302,7 +319,7 @@ pub(crate) fn after_launch(state: &Arc<AppState>, enabled: bool, generation: u64
         loop {
             let Some(state) = weak.upgrade() else { return };
             if state.runtime_generation.load(Ordering::Acquire) != generation
-                || !state.config.read().await.olem_enabled
+                || !state.config.read().await.managed_olem_enabled()
             {
                 return;
             }

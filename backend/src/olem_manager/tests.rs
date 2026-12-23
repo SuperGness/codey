@@ -168,35 +168,75 @@ fn check_test_home() -> Result<()> {
     Ok(())
 }
 
+async fn operation(
+    state: &Arc<AppState>,
+    command: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value> {
+    use crate::commands::invoke_api;
+    let pending = if command == "install_olem" {
+        "installing"
+    } else {
+        "checking"
+    };
+    let initial = invoke_api(state, command, args).await;
+    assert_eq!(initial[pending], true, "{initial}");
+    let result = tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            let status = invoke_api(state, "get_olem_status", json!({})).await;
+            if status[pending] != true {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    println!("{command} {result}");
+    Ok(result)
+}
+
+#[tokio::test]
+#[ignore = "在隔离目录预装旧版 Olem，提供 CODEY_TEST_OLEM 后实测来源切换和升级"]
+async fn upgrade_after_local_reuse() -> Result<()> {
+    use crate::commands::{invoke_api, save_codey_config};
+    check_test_home()?;
+    let old = current(&root())?.context("需要已安装的旧版 Olem")?;
+    let source = PathBuf::from(std::env::var_os("CODEY_TEST_OLEM").context("缺少本地程序")?);
+    let hash = install::executable_hash(&source)?;
+    let state = Arc::new(AppState::default());
+    let list = invoke_api(&state, "discover_local_olem", json!({})).await;
+    assert!(list["paths"].as_array().unwrap().contains(&json!(source)));
+    let selected = local::verify(&state, source.clone()).await?;
+    let mut config = state.config.read().await.clone();
+    config.olem_enabled = true;
+    config.olem_local = Some(selected.clone());
+    save_codey_config(&state, config)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(start(&state, Action::Check).await.is_err());
+    assert_eq!(current(&root())?.unwrap().path, old.path);
+    let mut managed = state.config.read().await.clone();
+    managed.olem_local = None;
+    save_codey_config(&state, managed)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let check = operation(&state, "check_olem_update", json!({})).await?;
+    assert_eq!(check["version"], old.version);
+    let latest = check["latestVersion"].as_str().context("未发现更新")?;
+    let updated = operation(&state, "install_olem", json!({"version": latest})).await?;
+    assert_eq!(updated["version"], latest);
+    assert!(updated["installError"].is_null());
+    assert!(state.olem.pending_restart());
+    assert_ne!(launch_path(None)?.unwrap(), old.path);
+    assert!(old.path.is_file());
+    assert_eq!(launch_path(Some(&selected))?, Some(source.canonicalize()?));
+    assert_eq!(install::executable_hash(&source)?, hash);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "真实 GitHub 下载，需使用独立的 CODEY_APP_STATE_DIR 与 CODEX_HOME"]
 async fn github_install_and_check() -> Result<()> {
-    use crate::commands::invoke_api;
-    async fn operation(
-        state: &Arc<AppState>,
-        command: &str,
-        args: serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        let pending = if command == "install_olem" {
-            "installing"
-        } else {
-            "checking"
-        };
-        let initial = invoke_api(state, command, args).await;
-        assert_eq!(initial[pending], true, "{initial}");
-        let result = tokio::time::timeout(Duration::from_secs(180), async {
-            loop {
-                let status = invoke_api(state, "get_olem_status", json!({})).await;
-                if status[pending] != true {
-                    break status;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await?;
-        println!("{command} {result}");
-        Ok(result)
-    }
     check_test_home()?;
     assert!(!root().exists());
     let state = Arc::new(AppState::default());

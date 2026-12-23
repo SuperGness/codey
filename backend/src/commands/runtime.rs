@@ -116,7 +116,7 @@ pub(super) async fn runtime_status_with_options(
         .map(|runtime| runtime.codex_app_path.clone());
     let apply_status = super::config_apply::status(state);
     let restart_required = runtime.as_ref().is_some_and(|runtime| {
-        (config.olem_enabled && state.olem.pending_restart())
+        (config.managed_olem_enabled() && state.olem.pending_restart())
             || runtime_requires_restart(runtime, subagent_restart_config.as_ref(), &config)
     });
     let olem_active = runtime.as_ref().is_some_and(|runtime| runtime.olem_active);
@@ -153,6 +153,7 @@ pub(super) async fn runtime_status_with_options(
         "officialAccountAvailable": official_account_available,
         "officialAccountStatus": official_account_status,
         "restartRequired": restart_required,
+        "olemLocalActive": runtime.as_ref().filter(|r| r.olem_active).and_then(|r| r.applied_config.olem_local.as_ref()),
         "remoteCompaction": remote_compaction,
         "restartInProgress": state.restart_in_progress.load(Ordering::Acquire),
     });
@@ -548,7 +549,7 @@ async fn launch_codey_inner_locked_for_intent(
     }
     *state.runtime.lock().await = Some(Arc::new(runtime));
     let runtime_generation = state.runtime_generation.fetch_add(1, Ordering::AcqRel) + 1;
-    crate::olem_manager::after_launch(state, config.olem_enabled, runtime_generation);
+    crate::olem_manager::after_launch(state, config.managed_olem_enabled(), runtime_generation);
     super::sync_wechat_claw_service(state).await;
     if let Some(initial_scan_task) = initial_scan_task {
         start_waiting_webhook_watcher(state, initial_scan_task).await;

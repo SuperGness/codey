@@ -1,7 +1,7 @@
 // Development-only preview data and a mock Codey bridge API. Loaded from
 // main.tsx via a dynamic import that only exists in Vite dev builds, so this
 // module never ships in the production overlay.
-import type { ProviderStatus, Config, ModelState, OfficialAccount, Profile, OlemStatus } from "../App.types";
+import type { ProviderStatus, Config, ModelState, OfficialAccount, Profile, LocalOlemVersion, OlemStatus } from "../App.types";
 import { pluginConfigBusinessValuesEqual, type CodeyPlugin } from "../codeyPlugins";
 import { parsePluginConfigDocument } from "../pluginConfigDocument";
 import { createCodexExtensionsPreview } from "./codexExtensionsMock";
@@ -218,7 +218,16 @@ if (import.meta.env.DEV) {
       latestVersion: previewOlem === "outdated" ? "1.2.3" : undefined,
     };
     let previewOlemOperation: { kind: "install" | "check"; version?: string; pollsRemaining: number } | null = null;
-    let previewOlemActive = previewOlem === "outdated";
+    const localPath = previewClientPlatform === "windows" ? "C:\\Users\\Demo\\AppData\\Local\\olem\\bin\\olem.exe" : "/Users/demo/.local/bin/olem";
+    const exampleLocal = { path: localPath, version: "0.1.16", sha256: "a".repeat(64) };
+    const localPreview = new URLSearchParams(window.location.search).get("localOlem");
+    const manualPath = previewClientPlatform === "windows" ? "C:\\Program Files\\Olem\\olem.exe" : "/opt/homebrew/bin/olem";
+    const olderPath = "/usr/local/bin/olem";
+    const unknownPath = "/Users/demo/Tools/olem";
+    const checkedVersions: Record<string, LocalOlemVersion> = {};
+    let pickedLocal = false;
+    let previewLocalActive: Config["olemLocal"] = previewOlem === "local" ? exampleLocal : null;
+    let previewOlemActive = previewOlem === "outdated" || Boolean(previewLocalActive);
     let previewInjectionMode = new URLSearchParams(window.location.search).get("injection") === "none"
       ? "" : "cli";
     const configRepairPreview = new URLSearchParams(window.location.search).get("configRepair");
@@ -415,7 +424,8 @@ if (import.meta.env.DEV) {
       slimCodexPet: true,
       gpuLaunchMode: "off" as const,
       codexLaunchProxy: "",
-      olemEnabled: previewOlemActive,
+      olemEnabled: previewOlemActive || previewOlem === "local-changed",
+      olemLocal: previewOlem === "local-changed" ? exampleLocal : previewLocalActive,
       subagentOptimization: false,
       scopeGuard: false,
       subagentModel: "gpt-5.6-terra",
@@ -937,6 +947,42 @@ if (import.meta.env.DEV) {
         window.open("https://github.com/SuperGness/olem", "_blank", "noopener,noreferrer");
         return { status: "ok" };
       }
+      if (command === "discover_local_olem") {
+        const selected = (args?.selected as Config["olemLocal"]) ?? previewConfig.olemLocal ?? null;
+        const changed = previewOlem === "local-changed" && selected?.sha256 === exampleLocal.sha256;
+        const paths = localPreview === "multiple" ? [localPath, olderPath, unknownPath]
+          : localPreview !== null || previewOlem?.startsWith("local") ? [localPath] : [];
+        const versions: Record<string, LocalOlemVersion> = {};
+        if (paths.includes(localPath) && localPreview !== "unknown" && localPreview !== "check-error") {
+          const old = localPreview === "old";
+          versions[localPath] = { version: old ? "0.1.13" : changed ? "0.1.17" : "0.1.16", compatible: !old, source: "binary" };
+        }
+        if (paths.includes(olderPath)) versions[olderPath] = { version: "0.1.13", compatible: false, source: "binary" };
+        if (pickedLocal) versions[manualPath] = { version: "0.1.16", compatible: true, source: "binary" };
+        Object.assign(versions, checkedVersions);
+        if (selected && !changed) versions[selected.path] = { version: selected.version, compatible: true, source: "verified" };
+        return {
+          paths, versions, minimum: "0.1.14", before: "0.2.0", selected,
+          selectedError: changed ? "本地 Olem 文件已更改，请重新验证后使用" : null,
+        };
+      }
+      if (command === "pick_local_olem") {
+        pickedLocal = true;
+        return manualPath;
+      }
+      if (command === "check_local_olem_version") {
+        if (localPreview === "check-error") throw new Error("检查 Olem 版本超时，请重试");
+        const path = String(args.path);
+        const compatible = path !== olderPath && localPreview !== "old";
+        const result: LocalOlemVersion = { version: compatible ? "0.1.16" : "0.1.13", compatible, source: "checked" };
+        checkedVersions[path] = result;
+        return result;
+      }
+      if (command === "verify_local_olem") {
+        if (previewOlem === "local-error") throw new Error("本地 Olem 兼容性检查失败：缺少所需工具 olem_verify");
+        if (previewOlem === "local-changed") return { path: args?.path, version: "0.1.17", sha256: "b".repeat(64) };
+        return { ...exampleLocal, path: args?.path };
+      }
       if (command === "get_olem_status") {
         if (!previewOlemOperation) return { ...previewOlemStatus };
         const operation = previewOlemOperation;
@@ -966,6 +1012,9 @@ if (import.meta.env.DEV) {
           };
         }
         return { ...previewOlemStatus, installing: false, checking: false };
+      }
+      if (previewConfig.olemLocal && (command === "check_olem_update" || (command === "install_olem" && args?.version))) {
+        throw new Error("本地 Olem 请通过原安装渠道更新");
       }
       if (command === "check_olem_update") {
         if (previewOlem === "check-error") throw new Error("预览：Olem 更新检查失败");
@@ -1033,7 +1082,7 @@ if (import.meta.env.DEV) {
           officialAccountAvailable: previewOfficialAccounts.some(
             (account) => account.isDefault,
           ),
-          restartRequired: previewConfig.olemEnabled !== previewOlemActive,
+          restartRequired: previewConfig.olemEnabled !== previewOlemActive || (previewOlemActive && (previewConfig.olemLocal?.path !== previewLocalActive?.path || previewConfig.olemLocal?.sha256 !== previewLocalActive?.sha256)),
           restartInProgress: false,
           activeProfileId: previewConfig.activeProfileId,
           activeProfileName:
@@ -1101,6 +1150,7 @@ if (import.meta.env.DEV) {
             },
           ],
           olemActive: previewOlemActive,
+          olemLocalActive: previewLocalActive,
           subagentOptimizationActive: previewConfig.subagentOptimization,
           notificationChannelsActive: activeNotificationChannelCount > 0,
           activeNotificationChannelCount,
@@ -1401,7 +1451,7 @@ if (import.meta.env.DEV) {
           modelState: previewModelState,
           providerStatus: previewProviderStatus(),
           olemStatus: previewOlemStatus,
-          restartRequired: previewConfig.olemEnabled !== previewOlemActive,
+          restartRequired: previewConfig.olemEnabled !== previewOlemActive || (previewOlemActive && (previewConfig.olemLocal?.path !== previewLocalActive?.path || previewConfig.olemLocal?.sha256 !== previewLocalActive?.sha256)),
         };
       }
       if (command === "sync_current_provider") {
@@ -1775,9 +1825,10 @@ if (import.meta.env.DEV) {
       }
       if (command === "restart_codey") {
         previewLaunchId = `preview-${Date.now()}`;
-        previewOlemActive = previewConfig.olemEnabled && previewOlemStatus.available &&
+        previewOlemActive = previewConfig.olemEnabled && (Boolean(previewConfig.olemLocal) || previewOlemStatus.available) &&
           !previewOlemStatus.userConfigured && !previewOlemStatus.detectionFailed;
-        previewOlemStatus.runningVersion = previewOlemActive ? previewOlemStatus.version : undefined;
+        previewLocalActive = previewOlemActive ? previewConfig.olemLocal : null;
+        previewOlemStatus.runningVersion = previewOlemActive && !previewLocalActive ? previewOlemStatus.version : undefined;
         return { status: "restarting" };
       }
       if (command === "repair_codex_config") {

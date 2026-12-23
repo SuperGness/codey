@@ -149,6 +149,15 @@ test("buildEnabledOptimizationFeatures reports active Codey-managed Olem tools",
   );
 });
 
+test("active local Olem reports the running version, independently of managed updates", () => {
+  const [feature] = runtimeStatusPresentation.buildEnabledOptimizationFeatures(
+    { running: true, olemActive: true, olemLocalActive: { version: "0.1.16" } },
+    { available: true, version: "0.1.14" },
+  );
+  assert.equal(feature.sourceLabel, "本地");
+  assert.match(feature.detail, /本地 Olem v0\.1\.16/);
+});
+
 test("settings overlay z-index constants use the maximum 32-bit signed integer", () => {
   assert.equal(overlayConstants.SETTINGS_OVERLAY_Z_INDEX, 2_147_483_647);
   assert.equal(overlayConstants.SETTINGS_OVERLAY_Z_INDEX_CSS, "2147483647");

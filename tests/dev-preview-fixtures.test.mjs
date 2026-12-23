@@ -105,6 +105,70 @@ test("Olem mock supports first install, update checks and failures without relea
   assert.equal(status.installing, false);
 });
 
+test("local Olem can be selected without a managed install and reused after restart", async context => {
+  const invoke = previewApi(context, "?olem=missing&localOlem=1");
+  const { config } = await invoke("load_codey_config", {});
+  assert.equal(config.olemLocal, null);
+  const { paths } = await invoke("discover_local_olem", {});
+  assert.equal(paths.length, 1);
+  const local = await invoke("verify_local_olem", { path: paths[0] });
+  assert.equal(local.path, paths[0]);
+  const saved = await invoke("save_codey_config", { config: { ...config, olemEnabled: true, olemLocal: local } });
+  assert.equal(saved.restartRequired, true);
+  assert.equal(saved.olemStatus.available, false);
+  await invoke("restart_codey", {});
+  const active = await invoke("runtime_status", {});
+  assert.equal(active.olemActive, true);
+  assert.deepEqual(active.olemLocalActive, local);
+  const file = await invoke("pick_local_olem", {});
+  assert.notEqual(file, local.path);
+  const picked = await invoke("verify_local_olem", { path: file });
+  const changed = await invoke("save_codey_config", { config: { ...saved.config, olemLocal: picked } });
+  assert.equal(changed.restartRequired, true);
+  assert.deepEqual((await invoke("runtime_status", {})).olemLocalActive, local);
+});
+
+test("local version hints include compatibility and checks do not select or install Olem", async context => {
+  const invoke = previewApi(context, "?olem=missing&localOlem=multiple");
+  const { paths, versions } = await invoke("discover_local_olem", {});
+  assert.equal(versions[paths[0]].compatible, true);
+  assert.equal(versions[paths[1]].compatible, false);
+  assert.equal(versions[paths[2]], undefined);
+  const checked = await invoke("check_local_olem_version", { path: paths[2] });
+  assert.equal(checked.source, "checked");
+  assert.equal(checked.compatible, true);
+  assert.deepEqual((await invoke("discover_local_olem", {})).versions[paths[2]], checked);
+  const { config, olemStatus } = await invoke("load_codey_config", {});
+  assert.equal(config.olemLocal, null);
+  assert.equal(config.olemEnabled, false);
+  assert.equal(olemStatus.available, false);
+});
+
+test("Olem rescans follow the verified draft and reverting restores the original warning", async context => {
+  const invoke = previewApi(context, "?olem=local-changed");
+  const original = await invoke("discover_local_olem", {});
+  assert.match(original.selectedError, /已更改/);
+  const selected = await invoke("verify_local_olem", { path: original.selected.path });
+  const draft = await invoke("discover_local_olem", { selected });
+  assert.equal(draft.selectedError, null);
+  assert.deepEqual(draft.selected, selected);
+  assert.deepEqual(await invoke("discover_local_olem", {}), original);
+});
+
+test("managed updates resume after saving the source change without losing Olem gains", async context => {
+  const invoke = previewApi(context, "?olem=local");
+  const { config } = await invoke("load_codey_config", {});
+  const gain = await invoke("query_olem_gain", {});
+  await assert.rejects(invoke("check_olem_update", {}), /原安装渠道/);
+  await assert.rejects(invoke("install_olem", { version: "1.2.3" }), /原安装渠道/);
+  await invoke("save_codey_config", { config: { ...config, olemLocal: null } });
+  assert.equal((await invoke("check_olem_update", {})).checking, true);
+  assert.deepEqual((await invoke("runtime_status", {})).olemLocalActive, config.olemLocal);
+  await invoke("restart_codey", {});
+  assert.equal((await invoke("runtime_status", {})).olemLocalActive, null);
+  assert.deepEqual(await invoke("query_olem_gain", {}), gain);
+});
+
 test("Olem mock reports an update and allows explicit version installation", async context => {
   const invoke = previewApi(context, "?olem=outdated");
   const check = await invoke("check_olem_update", {});

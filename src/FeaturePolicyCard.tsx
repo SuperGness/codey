@@ -3,9 +3,6 @@ import {
   IconAdjustments,
   IconBellOff,
   IconCpu2,
-  IconFileSearch,
-  IconRefresh,
-  IconDownload,
   IconHelpCircle,
   IconInfoCircle,
   IconNetwork,
@@ -32,8 +29,7 @@ import {
   Tooltip,
 } from "./components/ui";
 import { ModelCombobox } from "./components/ModelCombobox";
-import { OlemActions } from "./OlemActions";
-import { olemSettingDetails } from "./runtimeStatusPresentation";
+import { OlemFileTools } from "./OlemFileTools";
 import { routeProviderId } from "./modelRoutes";
 import {
   resolveSubagentModelOption,
@@ -432,12 +428,14 @@ type FeaturePolicyCardProps = {
   config: Config;
   olemStatus: OlemStatus;
   olemActive: boolean;
+  olemLocalActive?: Config["olemLocal"];
+  savedOlemLocal?: Config["olemLocal"];
   isWindowsClient: boolean;
   popupContainer: HTMLElement | null;
   isBusy: boolean;
   configEditingDisabled: boolean;
   onConfigChange: (config: Config) => void;
-  onToggleOlem: (checked: boolean) => void;
+  onToggleOlem: (checked: boolean, source?: { localPath: string | null }) => Promise<boolean>;
   onCheckOlemUpdate: () => void;
   onUpdateOlem: () => void;
   onAddChannel?: (channel: NotificationChannel) => Promise<boolean>;
@@ -475,6 +473,9 @@ function FeaturePolicyCardComponent({
   config,
   olemStatus,
   olemActive,
+  olemLocalActive,
+  savedOlemLocal,
+  active = true,
   isWindowsClient,
   popupContainer,
   isBusy,
@@ -497,20 +498,6 @@ function FeaturePolicyCardComponent({
   const gpuLaunchModeStyle = {
     "--gpu-mode-offset": `${gpuLaunchModeIndex * 100}%`,
   } as CSSProperties;
-  const { blockedReason: olemBlockedReason, description: olemDescription } =
-    olemSettingDetails(olemStatus, config.olemEnabled, olemActive);
-  const olemBlocked = Boolean(olemBlockedReason);
-  const olemBusy = Boolean(olemStatus.installing || olemStatus.checking);
-  const pendingVersion = olemActive && olemStatus.available && olemStatus.runningVersion &&
-    olemStatus.runningVersion !== olemStatus.version;
-  const olemSwitch = (
-    <Switch
-      checked={config.olemEnabled}
-      disabled={configEditingDisabled || olemBusy || (olemBlocked && !config.olemEnabled)}
-      onCheckedChange={onToggleOlem}
-      aria-label="启用 Olem 文件工具"
-    />
-  );
 
   return (
     <>
@@ -689,75 +676,21 @@ function FeaturePolicyCardComponent({
               </div>
             </div>
 
-            <div
-              className={`feature-card ${config.olemEnabled && !olemBlocked ? "active" : ""}`}
-            >
-              <span className="feature-card-icon" aria-hidden="true">
-                <IconFileSearch size={15} />
-              </span>
-              <div className="feature-card-header olem-header">
-                <div className="feature-card-title">
-                  <strong>Olem 文件工具</strong>
-                  {olemStatus.version ? (
-                    <Badge variant="secondary" className="font-mono">v{olemStatus.version}</Badge>
-                  ) : !olemBlocked && <Badge variant="secondary">未安装</Badge>}
-                  <OlemActions popupContainer={popupContainer} />
-                  {!olemBlocked && olemStatus.available && !olemStatus.installing && (
-                    <Button size="xs" variant="ghost" disabled={isBusy} isPending={olemStatus.checking} onClick={onCheckOlemUpdate}>
-                      <IconRefresh aria-hidden="true" className={olemStatus.checking ? "animate-spin" : undefined} />
-                      {olemStatus.checking ? "正在检查…" : "检查更新"}
-                    </Button>
-                  )}
-                  {!olemBlocked && !olemBusy && olemStatus.available && olemStatus.latestVersion && (
-                    <Button size="xs" variant="secondary" disabled={isBusy} onClick={onUpdateOlem}>
-                      <IconDownload aria-hidden="true" />更新至 v{olemStatus.latestVersion}
-                    </Button>
-                  )}
-                </div>
-                {olemBlocked ? (
-                  <Tooltip
-                    content={olemBlockedReason}
-                    position="top"
-                  >
-                    <span
-                      className="olem-disabled-switch-tooltip"
-                      tabIndex={0}
-                      aria-label={olemBlockedReason}
-                    >
-                      {olemSwitch}
-                    </span>
-                  </Tooltip>
-                ) : (
-                  olemSwitch
-                )}
-              </div>
-              <div className="feature-card-body olem-management">
-                {olemStatus.installing ? (
-                  <div className="olem-download-progress" role="status">
-                    <span>{olemStatus.totalBytes && olemStatus.downloadedBytes === olemStatus.totalBytes
-                      ? "正在验证 Olem 兼容性…"
-                      : olemStatus.totalBytes
-                        ? `正在下载 Olem · ${Math.floor((olemStatus.downloadedBytes ?? 0) * 100 / olemStatus.totalBytes)}%`
-                        : olemStatus.downloadedBytes ? "正在下载 Olem…" : "正在查找最新兼容版本…"}</span>
-                    <progress max={olemStatus.totalBytes} value={olemStatus.totalBytes ? olemStatus.downloadedBytes : undefined} aria-label="Olem 下载进度" />
-                  </div>
-                ) : (
-                  <small>{pendingVersion && config.olemEnabled && !olemBlocked
-                    ? `当前运行 v${olemStatus.runningVersion}，重启 Codex 后使用 v${olemStatus.version}`
-                    : olemDescription}</small>
-                )}
-                {!olemBlocked && !olemBusy && (olemStatus.installError || (!olemStatus.available && config.olemEnabled)) && (
-                  <div className="olem-install-error">
-                    {olemStatus.installError && <span role="alert">{olemStatus.installError}</span>}
-                    {!olemStatus.available && (
-                      <Button size="xs" variant="secondary" disabled={isBusy} onClick={() => onToggleOlem(true)}>
-                        {config.olemEnabled ? "重新安装" : "重试并启用"}
-                      </Button>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
+            <OlemFileTools
+              active={active}
+              status={olemStatus}
+              enabled={config.olemEnabled}
+              local={config.olemLocal ?? null}
+              savedLocal={savedOlemLocal ?? null}
+              running={olemActive}
+              runningLocal={olemLocalActive ?? null}
+              container={popupContainer}
+              busy={isBusy}
+              editingDisabled={configEditingDisabled}
+              onToggle={onToggleOlem}
+              onCheck={onCheckOlemUpdate}
+              onUpdate={onUpdateOlem}
+            />
 
             <div
               className={`feature-card ${config.scopeGuard ? "active" : ""}`}
@@ -838,6 +771,8 @@ export const FeaturePolicyCard = memo(FeaturePolicyCardComponent, (prev, next) =
     prev.config === next.config &&
     prev.olemStatus === next.olemStatus &&
     prev.olemActive === next.olemActive &&
+    prev.olemLocalActive === next.olemLocalActive &&
+    prev.savedOlemLocal === next.savedOlemLocal &&
     prev.onToggleOlem === next.onToggleOlem &&
     prev.onCheckOlemUpdate === next.onCheckOlemUpdate &&
     prev.onUpdateOlem === next.onUpdateOlem &&

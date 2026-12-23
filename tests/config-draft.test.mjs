@@ -33,6 +33,19 @@ test("account refresh preserves the current draft and updates its saved baseline
   assert.equal(incoming.profiles[0].name, "old");
 });
 
+test("an Olem source draft keeps its verified version and hash together during refresh", () => {
+  const local = { path: "/a/olem", version: "0.1.16", sha256: "old" };
+  const base = { ...baseline(), olemEnabled: true, olemLocal: local };
+  const draft = { ...base, olemLocal: { ...local, path: "/b/olem" } };
+  const incoming = { ...base, settingsRevision: 2, olemEnabled: false,
+    olemLocal: { ...local, version: "0.1.17", sha256: "updated" } };
+  const result = reconcileConfigDraft(base, draft, incoming);
+  assert.deepEqual(result.config.olemLocal, draft.olemLocal);
+  assert.equal(result.config.olemEnabled, true);
+  assert.equal(result.dirty, true);
+  assert.deepEqual(reconcileConfigDraft(base, base, incoming).config, incoming);
+});
+
 test("unchanged drafts accept refreshes without becoming dirty and stale revisions are ignored", () => {
   const base = baseline();
   const incoming = { ...baseline(), settingsRevision: 2, streamMaxRetries: 4 };

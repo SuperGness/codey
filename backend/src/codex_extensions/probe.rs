@@ -368,13 +368,21 @@ pub(crate) async fn verify_managed_stdio(
     expected_version: &str,
     required_tools: &[&str],
 ) -> Result<()> {
-    let result = tokio::time::timeout(TIMEOUT, probe_stdio(config, Some(cwd), required_tools))
-        .await
-        .map_err(|_| anyhow!("MCP 兼容性检查超时"))??;
-    if result.server_info["version"] != expected_version {
+    if checked_stdio_version(config, cwd, required_tools).await? != expected_version {
         bail!("MCP 服务版本与下载版本不一致");
     }
     Ok(())
+}
+
+pub(crate) async fn checked_stdio_version(
+    config: &Value,
+    cwd: PathBuf,
+    required_tools: &[&str],
+) -> Result<String> {
+    let result = tokio::time::timeout(TIMEOUT, probe_stdio(config, Some(cwd), required_tools))
+        .await
+        .map_err(|_| anyhow!("MCP 兼容性检查超时"))??;
+    Ok(required_string(&result.server_info, "version")?.to_owned())
 }
 
 async fn probe_stdio(

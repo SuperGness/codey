@@ -1806,6 +1806,38 @@ async fn plugin_transport_spec_change_defers_router_sync_for_rollback_when_worke
 }
 
 #[test]
+fn changing_olem_source_only_requires_restart_when_enabled() {
+    let mut managed = CodeyConfig::default();
+    let mut local = CodeyConfig {
+        olem_local: Some(crate::config::LocalOlem {
+            path: "test/olem".into(),
+            version: "0.1.14".into(),
+            sha256: "sample".into(),
+        }),
+        ..managed.clone()
+    };
+    assert!(!config_requires_restart_with_route_status(
+        false, &managed, &local
+    ));
+    local.olem_enabled = true;
+    managed.olem_enabled = true;
+    assert!(config_requires_restart_with_route_status(
+        false, &managed, &local
+    ));
+    assert!(config_requires_restart_with_route_status(
+        false, &local, &managed
+    ));
+    let mut replaced = local.clone();
+    replaced.olem_local.as_mut().unwrap().sha256 = "updated".into();
+    assert!(config_requires_restart_with_route_status(
+        false, &local, &replaced
+    ));
+    assert!(!config_requires_restart_with_route_status(
+        false, &local, &local
+    ));
+}
+
+#[test]
 fn unavailable_olem_does_not_request_repeated_restarts_or_assume_an_input_relay() {
     let requested = CodeyConfig {
         local_router_enabled: false,

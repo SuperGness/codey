@@ -11,7 +11,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-const MAX_PROGRAM: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_PROGRAM: u64 = 64 * 1024 * 1024;
 const MAX_NOTICE: u64 = 2 * 1024 * 1024;
 const CURRENT: &str = "current.json";
 pub(super) const BINARY: &str = if cfg!(windows) { "olem.exe" } else { "olem" };
@@ -52,7 +52,7 @@ fn hex(value: digest::Digest) -> String {
     result
 }
 
-fn executable_hash(path: &Path) -> Result<String> {
+pub(super) fn executable_hash(path: &Path) -> Result<String> {
     let mut hash = digest::Context::new(&SHA256);
     let mut file = File::open(path)?.take(MAX_PROGRAM + 1);
     let mut buf = [0; 65536];

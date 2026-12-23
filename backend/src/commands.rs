@@ -1201,6 +1201,26 @@ async fn invoke_command(
     match command {
         "load_codey_config" => load_codey_config(state).await,
         "get_olem_status" => component_result(olem_manager::status(state).await),
+        "discover_local_olem" => {
+            olem_manager::local::discover(state, optional_argument(&args, "selected")?)
+                .await
+                .map(|v| json!(v))
+                .map_err(|e| format!("{e:#}"))
+        }
+        "pick_local_olem" => olem_manager::local::pick(state)
+            .await
+            .map(|v| json!(v))
+            .map_err(|e| format!("{e:#}")),
+        "check_local_olem_version" => {
+            olem_manager::local::check_version(state, argument(&args, "path")?)
+                .await
+                .map(|v| json!(v))
+                .map_err(|e| format!("{e:#}"))
+        }
+        "verify_local_olem" => olem_manager::local::verify(state, argument(&args, "path")?)
+            .await
+            .map(|v| json!(v))
+            .map_err(|e| format!("{e:#}")),
         "check_olem_update" => component_result(olem_manager::start(state, Action::Check).await),
         "install_olem" => {
             let version = optional_argument(&args, "version")?;
@@ -1797,6 +1817,7 @@ pub async fn save_codey_config(
 struct CodeyConfigSaveInput {
     config: CodeyConfig,
     codey_update_policy_present: bool,
+    olem_local_present: bool,
     model_reasoning_efforts_present: bool,
     model_context_present: bool,
     local_router_enabled_present: bool,
@@ -1814,6 +1835,7 @@ impl CodeyConfigSaveInput {
         Self {
             config,
             codey_update_policy_present: true,
+            olem_local_present: true,
             model_reasoning_efforts_present: true,
             model_context_present: true,
             local_router_enabled_present: true,
@@ -1848,6 +1870,7 @@ fn codey_config_save_input(args: &Value) -> Result<CodeyConfigSaveInput, String>
         .map_err(|error| format!("参数 config 无效：{error}"))?;
     Ok(CodeyConfigSaveInput {
         config,
+        olem_local_present: fields.contains_key("olemLocal"),
         codey_update_policy_present,
         model_reasoning_efforts_present,
         model_context_present,
@@ -1887,6 +1910,7 @@ async fn save_codey_config_locked(
 ) -> Result<SavedCodeyConfig, String> {
     let CodeyConfigSaveInput {
         config: mut config_input,
+        olem_local_present,
         codey_update_policy_present,
         model_reasoning_efforts_present,
         model_context_present,
@@ -2037,9 +2061,15 @@ async fn save_codey_config_locked(
     }
     config.codex_launch_proxy = codex_launch_proxy.to_string();
     let olem_status = current_olem_status(state);
-    // 程序暂时不可用或用户后来配置了 Olem 时，保存其他设置不应丢失已有选择。
-    config.olem_enabled =
-        config_input.olem_enabled && (previous.olem_enabled || olem_status.can_enable());
+    if olem_local_present {
+        config.olem_local = config_input.olem_local;
+    }
+    config.olem_enabled = config_input.olem_enabled;
+    state
+        .olem
+        .validate_choice(&previous, &config, &olem_status)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
     config.subagent_optimization = config_input.subagent_optimization;
     let mut explicitly_configured_subagent_models = Vec::new();
     let default_role_supplied = subagent_roles_present
@@ -2720,7 +2750,7 @@ async fn hot_reload_runtime_subagent_config_locked(
     let current_config = state.config.read().await.clone();
     let config_matches = current_config.subagent_optimization
         && RuntimeSubagentConfig::from_config(&current_config) == desired_config
-        && current_config.olem_enabled == config.olem_enabled;
+        && current_config.same_olem_runtime(config);
     if !config_matches {
         return SubagentHotReloadOutcome::superseded(
             "Codey 设置在子代理配置热更新前已被更新；已跳过过期配置",
@@ -2778,7 +2808,7 @@ async fn hot_reload_runtime_subagent_config_locked(
             let latest_config = state.config.read().await.clone();
             let config_matches = latest_config.subagent_optimization
                 && RuntimeSubagentConfig::from_config(&latest_config) == desired_config
-                && latest_config.olem_enabled == config.olem_enabled;
+                && latest_config.same_olem_runtime(config);
             let current_runtime = state.runtime.lock().await.clone();
             let same_runtime = current_runtime
                 .as_ref()
@@ -3222,7 +3252,7 @@ fn config_requires_restart_with_catalog_status(
         || applied.slim_codex_pet != current.slim_codex_pet
         || applied.gpu_launch_mode != current.gpu_launch_mode
         || applied.codex_launch_proxy != current.codex_launch_proxy
-        || applied.olem_enabled != current.olem_enabled
+        || !applied.same_olem_runtime(current)
         || applied.subagent_optimization != current.subagent_optimization
         || applied.scope_guard != current.scope_guard
         || route_speed_change_requires_restart(applied, current)
@@ -3269,7 +3299,7 @@ async fn runtime_config_requires_restart(state: &Arc<AppState>, current: &CodeyC
         return false;
     };
     let pending_subagent = runtime.subagent_restart_config().await;
-    (current.olem_enabled && state.olem.pending_restart())
+    (current.managed_olem_enabled() && state.olem.pending_restart())
         || runtime_requires_restart(&runtime, pending_subagent.as_ref(), current)
 }
 
