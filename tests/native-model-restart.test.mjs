@@ -19,8 +19,16 @@ test("native restart restores confirmed choices and turn models without overridi
   const binary = resolve(process.env.CODEY_TEST_BINARY);
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, CODEX_HOME: home };
   const requests = [];
+  let interruptTarget = null;
   const server = createServer((request, response) => {
     requests.push(request.url);
+    // 保持待中断的请求处于运行状态，避免模拟错误先结束这一轮对话。
+    if (request.url === interruptTarget) {
+      request.resume();
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(": waiting for interrupt\n\n");
+      return;
+    }
     response.writeHead(400, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: { message: "Synthetic model persistence test" } }));
   });
@@ -197,10 +205,13 @@ test("native restart restores confirmed choices and turn models without overridi
     const switched = await restarted.call("thread/read", { threadId });
     assert.equal(switched.thread.model, selectedModel);
     requests.length = 0;
+    interruptTarget = "/v1/native/test/responses";
     const { turn } = await restarted.call("turn/start", { threadId, input: [{ type: "text", text: "continue" }] });
-    await restarted.waitFor(() => requests.includes("/v1/native/test/responses"));
+    await restarted.waitFor(() => requests.includes(interruptTarget));
     await restarted.call("turn/interrupt", { threadId, turnId: turn.id });
-    await restarted.waitFor((event) => event.method === "turn/completed" && event.params.turn.id === turn.id);
+    const completed = await restarted.waitFor((event) => event.method === "turn/completed" && event.params.turn.id === turn.id);
+    assert.equal(completed.params.turn.status, "interrupted");
+    interruptTarget = null;
     await restarted.call("thread/unsubscribe", { threadId });
     const switchedAgain = await restarted.call("thread/resume", { threadId, path: saved.path, model: null });
     assert.equal(switchedAgain.thread.model, selectedModel);
