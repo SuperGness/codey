@@ -184,6 +184,7 @@ fn npm_cli(entry: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 fn picked_binary(path: PathBuf) -> Result<PathBuf> {
     ensure!(local_path(&path), "请选择本机 Olem 的绝对路径");
     if let Some(cli) = npm_cli(&path) {
