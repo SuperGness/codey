@@ -285,9 +285,9 @@
     if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) wakeSessionWatcher();
   };
 
-  // #11026 / #20767: CJK 输入法组合态及 compositionend 后 60ms 保护窗内，阻止候选确认
-  // Enter 穿透提交回答、阻止取消拼音/假名 Escape 冒泡触发全局打断生成。
-  // #59463: 语音听写控制条激活时，将全局未组合 Enter 接管为“转录并发送”快捷提交（保留“停止听写”按钮与弹窗自身回车行为）。
+  // Codex 已在提问卡和中断快捷键中识别 isComposing 和 229（#11026、#20767）。
+  // 仅补充缺少组合标记的按键，以及组合结束后紧随的第一次确认或取消。
+  // #59463：听写时回车转录并发送，保留停止听写按钮和弹窗的原生行为。
   const imePostCompositionGuardMs = 60;
   const editableKeyTargetSelector = [
     "input",
@@ -316,7 +316,7 @@
   ]);
   let imeComposingTarget = null;
   let imeCompositionEndedTarget = null;
-  let imeCompositionEndedAt = -Infinity;
+  let imeCompositionEndedAt = 0;
 
   const resolveEditableKeyTarget = (target) => {
     const candidate = target instanceof HTMLElement
@@ -336,7 +336,6 @@
   const handleWindowCompositionStart = (event) => {
     imeComposingTarget = resolveEditableKeyTarget(event?.target);
     imeCompositionEndedTarget = null;
-    imeCompositionEndedAt = -Infinity;
   };
 
   const handleWindowCompositionEnd = (event) => {
@@ -346,29 +345,12 @@
     imeCompositionEndedAt = Date.now();
   };
 
-  const collectMatchingElements = (selector) => {
-    const seen = new Set();
-    const result = [];
-    const addAll = (list) => {
-      for (const item of list || []) {
-        if (item && !seen.has(item)) {
-          seen.add(item);
-          result.push(item);
-        }
-      }
-    };
-    addAll(document.querySelectorAll?.(selector));
-    if (!result.length) {
-      addAll(document.body?.querySelectorAll?.(selector));
-      addAll(document.documentElement?.querySelectorAll?.(selector));
-    }
-    return result;
-  };
+  const collectMatchingElements = (selector) => Array.from(document.querySelectorAll(selector));
 
   const isVisibleDictationElement = (element) => (
     element instanceof HTMLElement
     && element.isConnected !== false
-    && !element.closest?.("[hidden], [aria-hidden='true']")
+    && !element.closest?.("[hidden], [inert], [aria-hidden='true']")
   );
 
   const normalizedAriaLabel = (element) => String(
@@ -437,12 +419,12 @@
     )
   );
 
-  const recordingBarHasSendButtonProp = (bar) => {
+  const recordingBarProps = (bar) => {
     let fiber = reactFiberFromElement(bar);
     for (let depth = 0; fiber && depth < 4; depth += 1, fiber = fiber.return) {
       const props = fiber.memoizedProps;
       if (props && typeof props === "object" && "sendButton" in props) {
-        return Boolean(props.sendButton);
+        return props;
       }
     }
     return null;
@@ -452,72 +434,48 @@
     const recordingBars = collectMatchingElements(dictationRecordingControlsSelector)
       .filter((bar) => isVisibleDictationElement(bar));
     for (const bar of recordingBars) {
+      // 评论编辑器提供 onSubmitRecording，交给原生回车处理，避免误点保存或提交。
+      const props = recordingBarProps(bar);
+      if (typeof props?.onSubmitRecording === "function" || (props && !props.sendButton)) continue;
       const buttons = queryWithin(bar, "button, [role=button]")
         .filter((candidate) => isVisibleDictationElement(candidate));
       const directMatch = buttons.find((candidate) => isDictationSubmitButton(candidate));
       if (directMatch) return directMatch;
 
-      const hasSendProp = recordingBarHasSendButtonProp(bar);
-      if (hasSendProp === false) continue;
       const stopIndex = buttons.findIndex((candidate) => isDictationStopInsertButton(candidate));
       if (stopIndex >= 0) {
         for (let index = buttons.length - 1; index > stopIndex; index -= 1) {
           if (!isNonSubmitDictationControl(buttons[index])) return buttons[index];
         }
-      } else if (hasSendProp === true && buttons.length >= 2) {
+      } else if (props?.sendButton && buttons.length >= 2) {
         const trailing = buttons[buttons.length - 1];
         if (!isNonSubmitDictationControl(trailing)) return trailing;
       }
     }
-    for (const candidate of collectMatchingElements("button[aria-label], [role=button]")) {
-      if (isDictationSubmitButton(candidate)) return candidate;
+    // 独立听写条的提交按钮始终带 aria-busy。普通回车无需逐个检查侧栏和对话按钮的 React 属性。
+    for (const candidate of document.querySelectorAll("button[aria-label][aria-busy]")) {
+      if (!candidate.closest(dictationRecordingControlsSelector) && isDictationSubmitButton(candidate)) return candidate;
     }
     return null;
   };
 
   const handleWindowCaptureKeyDown = (event) => {
-    if (!event || disposed) return;
-    const key = String(event.key || "");
-    const code = String(event.code || "");
-    const keyCode = Number(event.keyCode ?? event.which ?? 0);
-    const isModifierOnly = key === "Shift" || key === "Control" || key === "Alt" || key === "Meta";
-    const isEnter = key === "Enter" || (
-      (key === "Process" || key === "Unidentified")
-      && (code === "Enter" || code === "NumpadEnter")
-    );
-    const isEscape = key === "Escape" || key === "Esc" || (
-      (key === "Process" || key === "Unidentified")
-      && code === "Escape"
-    );
-    const editable = resolveEditableKeyTarget(event.target);
-    const inActiveComposition = (
-      event.isComposing === true
-      || keyCode === 229
-      || (imeComposingTarget !== null && editable === imeComposingTarget)
-    );
-    let inPostCompositionWindow = false;
-    if (!inActiveComposition && imeCompositionEndedAt !== -Infinity) {
+    if (disposed || event.isComposing || event.keyCode === 229) return;
+    const { key, code } = event;
+    if (key === "Shift" || key === "Control" || key === "Alt" || key === "Meta") return;
+    const ended = imeCompositionEndedTarget;
+    imeCompositionEndedTarget = null;
+    if (imeComposingTarget || ended) {
+      const action = key === "Process" || key === "Unidentified" ? code : key;
+      if (action !== "Enter" && action !== "NumpadEnter" && action !== "Escape" && action !== "Esc") return;
+      const target = resolveEditableKeyTarget(event.target);
       const elapsed = Date.now() - imeCompositionEndedAt;
-      if (
-        editable !== null
-        && editable === imeCompositionEndedTarget
-        && elapsed >= 0
-        && elapsed <= imePostCompositionGuardMs
-      ) {
-        inPostCompositionWindow = true;
+      if (target && (target === imeComposingTarget
+        || (target === ended && elapsed >= 0 && elapsed <= imePostCompositionGuardMs))) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
       }
-      if (!isModifierOnly) {
-        imeCompositionEndedAt = -Infinity;
-        imeCompositionEndedTarget = null;
-      }
-    }
-    if ((inActiveComposition || inPostCompositionWindow) && editable !== null) {
-      if (isEnter || isEscape) {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        event.stopImmediatePropagation?.();
-      }
-      return;
     }
 
     if (
@@ -4530,10 +4488,10 @@
     // root. Sidebar controls can never live inside a turn, so running their
     // installers there is a guaranteed-miss walk of the whole turn subtree.
     if (root instanceof HTMLElement) {
-      const directConversationRoot = root.matches?.(conversationTurnSelector)
-        && !root.matches?.(sidebarScanRootSelector);
+      const sidebarRoot = root.matches(sidebarScanRootSelector);
+      const directConversationRoot = !sidebarRoot && root.matches(conversationTurnSelector);
       const conversationOnlyWrapper = (
-        !root.matches?.(sidebarScanRootSelector)
+        !sidebarRoot && !directConversationRoot
         && !root.querySelector?.(sidebarScanRootSelector)
         && Boolean(root.querySelector?.(conversationTurnSelector))
       );
@@ -4632,50 +4590,26 @@
       ? globalThis.performance.now()
       : Date.now()
   );
-  const sessionMutationTelemetryKey = "codey-inject.sessionToolMutations";
-  const sessionMutationTelemetry = () => (
-    (window.__codeyObserverStats ||= {})[sessionMutationTelemetryKey]
-    || ((window.__codeyObserverStats[sessionMutationTelemetryKey] = {}))
-  );
-  const nextSessionMutationStats = () => {
-    const existing = sessionMutationTelemetry();
-    const codeyTiming = existing.__codeyTiming || {};
-    return {
-      ...existing,
-      calls: Number(codeyTiming.calls) || 0,
-      items: Number(codeyTiming.items) || 0,
-      totalMs: Number(codeyTiming.totalMs) || 0,
-      maxMs: Number(codeyTiming.maxMs) || 0,
-      mutations: Number(existing.mutations) || 0,
-      nodes: Number(existing.nodes) || 0,
-      processedNodes: Number(existing.processedNodes) || 0,
-      pending: deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount(),
-      pendingNodes: deferredMutationNodeCount + deferredMutationInputNodeCount,
-      skipped: Number(existing.skipped) || 0,
-      timing: {
-        handleMs: Number(existing.timing?.handleMs) || 0,
-        flushMs: Number(existing.timing?.flushMs) || 0,
-        scanMs: Number(existing.timing?.scanMs) || 0,
-      },
-    };
-  };
-  const recordSessionMutationStats = (changes = {}) => {
-    const stats = nextSessionMutationStats();
-    const timing = changes.timing || {};
-    Object.assign(stats, changes);
-    stats.timing = {
-      handleMs: (stats.timing.handleMs || 0) + (Number(timing.handleMs) || 0),
-      flushMs: (stats.timing.flushMs || 0) + (Number(timing.flushMs) || 0),
-      scanMs: (stats.timing.scanMs || 0) + (Number(timing.scanMs) || 0),
-    };
-    if (changes.timing) stats.__codeyTiming = { ...stats.timing };
-    stats.pending = deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount();
-    stats.pendingNodes = deferredMutationNodeCount + deferredMutationInputNodeCount;
-    (window.__codeyObserverStats ||= {})["codey-inject.sessionToolMutations"] = stats;
-    return stats;
+  // 每个回调只更新一份计数。分批处理时，原始变更和节点不重复计入。
+  const sessionStats = (window.__codeyObserverStats ||= {})["codey-inject.sessionToolMutations"] ??= {
+    calls: 0, items: 0, totalMs: 0, maxMs: 0,
+    mutations: 0, nodes: 0, processedNodes: 0, scannedRoots: 0,
+    pending: 0, pendingNodes: 0, skipped: 0,
+    timing: { handleMs: 0, flushMs: 0, scanMs: 0 },
   };
   const updateSessionMutationPending = () => {
-    recordSessionMutationStats();
+    sessionStats.pending = deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount();
+    sessionStats.pendingNodes = deferredMutationNodeCount + deferredMutationInputNodeCount;
+  };
+  const finishMutationBatch = (startedAt, count, deferred) => {
+    const elapsed = nowMs() - startedAt;
+    sessionStats.calls += 1;
+    sessionStats.items += count;
+    sessionStats.totalMs += elapsed;
+    sessionStats.maxMs = Math.max(sessionStats.maxMs, elapsed);
+    sessionStats.timing[deferred ? "flushMs" : "handleMs"] += elapsed;
+    updateSessionMutationPending();
+    if (!deferred) scheduleDeferredMutationFlush();
   };
 
   const isCodeyOwned = (element) => (
@@ -4840,11 +4774,8 @@
       scan(root, true);
       scannedRoots += 1;
     }
-    const stats = nextSessionMutationStats();
-    recordSessionMutationStats({
-      scannedRoots: (Number(stats.scannedRoots) || 0) + scannedRoots,
-      timing: { scanMs: nowMs() - startedAt },
-    });
+    sessionStats.scannedRoots += scannedRoots;
+    sessionStats.timing.scanMs += nowMs() - startedAt;
     if (pendingScanCount()) scheduleIncrementalScan(null);
   };
   const scheduleIncrementalScan = (root) => {
@@ -4888,47 +4819,6 @@
     }
   };
 
-  // Lightweight observer telemetry: per-handler call count, mutation count and
-  // wall time, exposed on window.__codeyObserverStats for performance triage.
-  // No behavior change; timing falls back to Date.now() where performance is
-  // unavailable (test sandboxes).
-  const codeyTimed = (name, count, run) => {
-    const observerStats = (window.__codeyObserverStats ||= {});
-    const entry = (observerStats[name] ||= { calls: 0, items: 0, totalMs: 0, maxMs: 0 });
-    const startedAt = nowMs();
-    try {
-      return run();
-    } finally {
-      const elapsed = nowMs() - startedAt;
-      const isSessionTelemetry = name === sessionMutationTelemetryKey;
-      const current = isSessionTelemetry ? sessionMutationTelemetry() : entry;
-      const previous = isSessionTelemetry ? current.__codeyTiming || {} : current;
-      const next = {
-        calls: (Number(previous.calls) || 0) + 1,
-        items: (Number(previous.items) || 0) + count,
-        totalMs: (Number(previous.totalMs) || 0) + elapsed,
-        maxMs: Math.max(Number(previous.maxMs) || 0, elapsed),
-      };
-      if (isSessionTelemetry) {
-        observerStats[name] = {
-          ...next,
-          mutations: Number(current.mutations) || 0,
-          nodes: Number(current.nodes) || 0,
-          processedNodes: Number(current.processedNodes) || 0,
-          pending: deferredMutationTaskCount + pendingScanCount(),
-          pendingNodes: deferredMutationNodeCount,
-          skipped: Number(current.skipped) || 0,
-          timing: {
-            ...(current.timing || {}),
-            handleMs: (Number(current.timing?.handleMs) || 0) + elapsed,
-          },
-          __codeyTiming: next,
-        };
-      } else {
-        Object.assign(entry, next);
-      }
-    }
-  };
   const mutationNodeCount = (mutation) => (
     (mutation.addedNodes?.length || 0) + (mutation.removedNodes?.length || 0)
   );
@@ -5040,11 +4930,11 @@
     const removedEnd = Math.min(task.removedNodes?.length || 0, removedStart + 16);
     for (let index = addedStart; index < addedEnd && !nodeIdentity; index += 1) {
       const node = task.addedNodes[index];
-      nodeIdentity = scanRootIdentity(node instanceof HTMLElement ? node : null);
+      if (node instanceof HTMLElement) nodeIdentity = scanRootIdentity(node);
     }
     for (let index = removedStart; index < removedEnd && !nodeIdentity; index += 1) {
       const node = task.removedNodes[index];
-      nodeIdentity = scanRootIdentity(node instanceof HTMLElement ? node : null);
+      if (node instanceof HTMLElement) nodeIdentity = scanRootIdentity(node);
     }
     task.deferredIdentity = nodeIdentity || "";
     return task.deferredIdentity;
@@ -5254,8 +5144,7 @@
     }
     if (split.tail) enqueueMutationSourceTask(split.tail, sourceIdentity);
     trimDeferredMutationQueue();
-    const stats = nextSessionMutationStats();
-    recordSessionMutationStats({ skipped: stats.skipped + 1 });
+    sessionStats.skipped += 1;
   };
   const queueDeferredMutationInputs = (mutations, start) => {
     let records = 0;
@@ -5339,11 +5228,7 @@
     }
     rebuildDeferredMutationIdentityIndex();
     updateSessionMutationPending();
-    const startedAt = nowMs();
-    handleSessionToolMutations(mutations, {
-      deferred: true,
-      countTotals: false,
-    });
+    handleSessionToolMutations(mutations, { deferred: true });
     if (
       deferredMutationBatches.length
       || deferredMutationSourceQueue.length
@@ -5380,19 +5265,9 @@
     cache.set(target, conversationTurn);
     return Boolean(conversationTurn);
   };
-  const handleSessionToolMutations = (
-    mutations,
-    { deferred = false, countTotals = !deferred } = {},
-  ) => {
+  const handleSessionToolMutations = (mutations, { deferred = false } = {}) => {
     if (!mutations?.length) {
-      if (
-        !deferred
-        && (
-          deferredMutationBatches.length
-          || deferredMutationSourceQueue.length
-          || deferredMutationInputQueue.length
-        )
-      ) scheduleDeferredMutationFlush();
+      if (!deferred) scheduleDeferredMutationFlush();
       return;
     }
     const startedAt = nowMs();
@@ -5402,37 +5277,18 @@
     let totalNodes = 0;
     for (let index = 0; index < inputCount; index += 1) {
       const mutation = mutations[index];
-      if (countTotals) totalNodes += mutationNodeCount(mutation);
+      if (!deferred) totalNodes += mutationNodeCount(mutation);
       // Fast-skip streaming childList churn inside a mounted turn before
       // boundary probing, array slicing, or deferred queue bookkeeping.
       if (isTurnInternalChildListMutation(mutation, turnTargetCache)) continue;
       relevantMutations.push(mutation);
     }
-    if (countTotals) {
-      const initialStats = nextSessionMutationStats();
-      recordSessionMutationStats({
-        mutations: initialStats.mutations + inputCount,
-        nodes: initialStats.nodes + totalNodes,
-      });
+    if (!deferred) {
+      sessionStats.mutations += inputCount;
+      sessionStats.nodes += totalNodes;
     }
     if (!relevantMutations.length) {
-      try {
-        codeyTimed("codey-inject.sessionToolMutations", inputCount, () => 0);
-      } finally {
-        recordSessionMutationStats({
-          timing: countTotals
-            ? { handleMs: nowMs() - startedAt }
-            : { flushMs: nowMs() - startedAt },
-        });
-        if (
-          !deferred
-          && (
-            deferredMutationBatches.length
-            || deferredMutationSourceQueue.length
-            || deferredMutationInputQueue.length
-          )
-        ) scheduleDeferredMutationFlush();
-      }
+      finishMutationBatch(startedAt, inputCount, deferred);
       return;
     }
     const relevantCount = relevantMutations.length;
@@ -5501,32 +5357,12 @@
         }
       }
       for (const task of deferredTasks) enqueueMutationTask(task);
-      const processedNodes = codeyTimed(
-        "codey-inject.sessionToolMutations",
-        taskCount,
-        () => handleSessionToolMutationsImpl(
-          accepted.map((task) => task.mutation),
-          turnTargetCache,
-        ),
+      sessionStats.processedNodes += handleSessionToolMutationsImpl(
+        accepted.map((task) => task.mutation),
+        turnTargetCache,
       );
-      const stats = nextSessionMutationStats();
-      recordSessionMutationStats({
-        processedNodes: stats.processedNodes + processedNodes,
-      });
     } finally {
-      recordSessionMutationStats({
-        timing: countTotals
-          ? { handleMs: nowMs() - startedAt }
-          : { flushMs: nowMs() - startedAt },
-      });
-      if (
-        !deferred
-        && (
-          deferredMutationBatches.length
-          || deferredMutationSourceQueue.length
-          || deferredMutationInputQueue.length
-        )
-      ) scheduleDeferredMutationFlush();
+      finishMutationBatch(startedAt, taskCount, deferred);
     }
   };
   const handleSessionToolMutationsImpl = (mutations, turnTargetCache = null) => {
@@ -5708,20 +5544,17 @@
   let observedSidebarRoots = new WeakSet();
   const resolveSidebarClassTarget = (node) => {
     if (!(node instanceof HTMLElement)) return null;
-    const shell = node.closest?.("aside, nav");
-    if (shell && !shell.closest?.("[data-turn-key]") && !shell.querySelector?.("[data-turn-key]")) {
+    const shell = node.closest("aside, nav");
+    // 项目组展开后数百行共用一个导航栏。已经订阅的容器无需为每一行重查整棵子树。
+    if (shell && observedSidebarRoots.has(shell)) return shell;
+    if (shell && !shell.closest(conversationTurnSelector) && !shell.querySelector(conversationTurnSelector)) {
       return shell;
     }
     return node.closest?.(`${sidebarProjectListSelector}, [data-app-action-sidebar-section]`) || node;
   };
   function syncSidebarClassObserver(root = document) {
     if (!usingMutationDispatcher || disposed || typeof MutationObserver !== "function") return;
-    const matches = queryWithin(root, sidebarClassContainerSelector);
-    if (root instanceof HTMLElement && root.matches?.(sidebarClassContainerSelector)) {
-      matches.unshift(root);
-    }
-    if (!matches.length) return;
-    for (const node of matches) {
+    for (const node of queryWithin(root, sidebarClassContainerSelector)) {
       const target = resolveSidebarClassTarget(node);
       if (!target || observedSidebarRoots.has(target)) continue;
       observedSidebarRoots.add(target);
@@ -5782,7 +5615,7 @@
     threadUpdatedAtRows.clear();
     imeComposingTarget = null;
     imeCompositionEndedTarget = null;
-    imeCompositionEndedAt = -Infinity;
+    imeCompositionEndedAt = 0;
     pendingSessionDeleteDialog = null;
     confirmedSessionDeletes = null;
     // Native-operation timeout promises must still settle after disposal.

@@ -57,7 +57,7 @@ function withSessionMutationTestHooks(runtimeSource) {
     },`);
 }
 
-function fixture({ replacements = {}, sourceTransform = null } = {}) {
+function fixture({ replacements = {}, sourceTransform = null, now = () => 1_000 } = {}) {
   let sequence = 0;
   const timeouts = new Map();
   const intervals = new Map();
@@ -151,7 +151,7 @@ function fixture({ replacements = {}, sourceTransform = null } = {}) {
       }
     },
     Node: { TEXT_NODE: 3 },
-    performance: { now: () => 1_000 },
+    performance: { now },
     TextEncoder,
     URL,
     URLSearchParams,
@@ -212,6 +212,28 @@ function orderedTarget(label, events) {
   };
   return target;
 }
+
+test("many project rows share one navigation subtree check for class observation", () => {
+  const runtime = fixture();
+  runtime.window.__codeyMutationDispatcher = {
+    subscribe: () => () => {}, snapshot: () => ({ observerInstalled: true }),
+  };
+  const nav = runtime.document.body.appendChild(new FakeElement("nav"));
+  for (let i = 0; i < 300; i += 1) {
+    nav.appendChild(new FakeElement("div", { "data-app-action-sidebar-thread-row": "" }));
+  }
+  let subtreeChecks = 0;
+  const query = nav.querySelector.bind(nav);
+  nav.querySelector = (selector) => {
+    if (selector === "[data-turn-key]") subtreeChecks += 1;
+    return query(selector);
+  };
+  runtime.load();
+  assert.equal(subtreeChecks, 1);
+  assert.equal(runtime.observers.length, 1);
+  assert.deepEqual([...runtime.observers[0].options.attributeFilter], ["class"]);
+  runtime.window.__codeySessionToolsInstall.dispose();
+});
 
 test("incremental scans retain overflow beyond the root budget", () => {
   const runtime = fixture({
@@ -278,6 +300,23 @@ test("a mutation larger than the node budget is split without losing deferred no
   stats = runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
   assert.equal(stats.pending, 0);
   assert.equal(stats.pendingNodes, 0);
+  runtime.window.__codeySessionToolsInstall.dispose();
+});
+
+test("deferred text and comment nodes do not interrupt a later sidebar update", () => {
+  const runtime = fixture();
+  runtime.load();
+  const row = new FakeElement("div", { "data-app-action-sidebar-thread-row": "" });
+  runtime.document.body.appendChild(row);
+  const addedNodes = Array.from({ length: 256 }, () => new FakeElement());
+  addedNodes.push({ nodeType: 3 }, { nodeType: 8 }, row);
+  runtime.emit([mutation(runtime.document.body, { addedNodes })]);
+  drainDeferredMutations(runtime);
+  runtime.runTimeout(60);
+  const stats = runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
+  assert.equal(stats.scannedRoots, 1);
+  assert.equal(stats.pendingNodes, 0);
+  assert.equal(stats.nodes, 259);
   runtime.window.__codeySessionToolsInstall.dispose();
 });
 
@@ -732,12 +771,13 @@ test("the mutation observer watches identity attributes and excludes display-onl
 });
 
 test("telemetry cumulatively counts immediate and deferred flush work", () => {
+  let time = 0;
   const runtime = fixture({
-    replacements: { maxIncrementalNodesPerBatch: 2 },
+    replacements: { maxIncrementalNodesPerBatch: 2 }, now: () => time++,
   });
   runtime.load();
   runtime.emit([mutation(runtime.document.body)]);
-  const first = runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
+  const first = { ...runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"] };
   assert.equal(first.mutations, 1);
   assert.equal(first.calls, 1);
   assert.equal(first.items, 1);
@@ -750,20 +790,22 @@ test("telemetry cumulatively counts immediate and deferred flush work", () => {
   assert.equal(stats.nodes, 5);
   assert.equal(stats.skipped, 1);
   assert.ok(stats.pendingNodes > 0);
-  assert.equal(stats.calls, 1);
-  assert.equal(stats.items, 1);
+  assert.equal(stats.calls, 2);
+  assert.equal(stats.items, 2);
 
   drainDeferredMutations(runtime);
   stats = runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
   assert.equal(stats.mutations, 2);
   assert.equal(stats.nodes, 5);
-  assert.equal(stats.calls, 1);
-  assert.equal(stats.items, 1);
-  assert.ok(stats.totalMs >= first.totalMs);
+  // Two original deliveries and two deferred slices of the second record.
+  assert.equal(stats.calls, 4);
+  assert.equal(stats.items, 4);
+  assert.ok(stats.totalMs > first.totalMs);
   assert.ok(stats.maxMs >= first.maxMs);
-  assert.ok(stats.timing.handleMs >= 0);
-  assert.ok(stats.timing.flushMs >= 0);
-  assert.ok(stats.timing.scanMs >= 0);
+  assert.ok(stats.timing.handleMs > 0);
+  assert.ok(stats.timing.flushMs > 0);
+  assert.equal(stats.totalMs, stats.timing.handleMs + stats.timing.flushMs);
+  assert.equal(stats.timing.scanMs, 0);
   assert.equal(stats.pending, 0);
   assert.equal(stats.pendingNodes, 0);
   runtime.window.__codeySessionToolsInstall.dispose();

@@ -1126,7 +1126,7 @@ test("cleanupDeletedSessionWebviews purges internal browser sidebar state for no
   ]);
 });
 
-test("blocks CJK IME Enter submit and Escape turn-interrupt during composition and 60ms post-compositionend window", () => {
+test("native CJK handling receives marked keys and Codey protects only unmarked composition events", () => {
   const runtime = loadInjection();
   const composer = new FakeElement("div", {
     class: "ProseMirror",
@@ -1135,7 +1135,7 @@ test("blocks CJK IME Enter submit and Escape turn-interrupt during composition a
   });
   runtime.document.body.appendChild(composer);
 
-  // 1. Active composition (isComposing: true) blocks Enter and Escape in composer.
+  // Codex handles marked composition events in the editor and question panel.
   runtime.dispatchWindowEvent("compositionstart", { target: composer });
   const composingEnter = runtime.dispatchWindowEvent("keydown", {
     isComposing: true,
@@ -1143,8 +1143,8 @@ test("blocks CJK IME Enter submit and Escape turn-interrupt during composition a
     keyCode: 13,
     target: composer,
   });
-  assert.equal(composingEnter.defaultPrevented, true);
-  assert.equal(composingEnter.immediateStopped, true);
+  assert.equal(composingEnter.defaultPrevented, false);
+  assert.equal(composingEnter.propagationStopped, false);
 
   const composingEscape = runtime.dispatchWindowEvent("keydown", {
     isComposing: true,
@@ -1152,10 +1152,10 @@ test("blocks CJK IME Enter submit and Escape turn-interrupt during composition a
     keyCode: 27,
     target: composer,
   });
-  assert.equal(composingEscape.defaultPrevented, true);
-  assert.equal(composingEscape.immediateStopped, true);
+  assert.equal(composingEscape.defaultPrevented, false);
+  assert.equal(composingEscape.propagationStopped, false);
 
-  // 2. Chromium/macOS keyCode 229 with isComposing: false is also guarded.
+  // Chromium can report only keyCode 229.
   const key229Enter = runtime.dispatchWindowEvent("keydown", {
     code: "Enter",
     isComposing: false,
@@ -1163,8 +1163,14 @@ test("blocks CJK IME Enter submit and Escape turn-interrupt during composition a
     keyCode: 229,
     target: composer,
   });
-  assert.equal(key229Enter.defaultPrevented, true);
-  assert.equal(key229Enter.immediateStopped, true);
+  assert.equal(key229Enter.defaultPrevented, false);
+  assert.equal(key229Enter.propagationStopped, false);
+
+  for (const key of ["Enter", "Escape"]) {
+    const unmarked = runtime.dispatchWindowEvent("keydown", { key, target: composer });
+    assert.equal(unmarked.defaultPrevented, true);
+    assert.equal(unmarked.immediateStopped, true);
+  }
 
   // 3. Within 60ms after compositionend, trailing Enter is blocked once; subsequent Enter passes through.
   runtime.dispatchWindowEvent("compositionend", { target: composer });
@@ -1187,7 +1193,13 @@ test("blocks CJK IME Enter submit and Escape turn-interrupt during composition a
   assert.equal(secondNormalEnter.defaultPrevented, false);
   assert.equal(secondNormalEnter.propagationStopped, false);
 
-  // 4. After >60ms post-compositionend, normal Escape and Enter pass through untouched.
+  runtime.dispatchWindowEvent("compositionend", { target: composer });
+  runtime.dispatchWindowEvent("keydown", { key: "Shift", target: composer });
+  const postEndEscape = runtime.dispatchWindowEvent("keydown", { key: "Escape", target: composer });
+  assert.equal(postEndEscape.defaultPrevented, true);
+  assert.equal(postEndEscape.immediateStopped, true);
+
+  // After 60 ms normal keys pass through untouched.
   runtime.dispatchWindowEvent("compositionstart", { target: composer });
   runtime.dispatchWindowEvent("compositionend", { target: composer });
   runtime.advanceNow(85);
@@ -1199,6 +1211,32 @@ test("blocks CJK IME Enter submit and Escape turn-interrupt during composition a
   });
   assert.equal(lateEscape.defaultPrevented, false);
   assert.equal(lateEscape.propagationStopped, false);
+});
+
+test("ordinary Enter skips unrelated buttons and leaves native recording handlers in charge", () => {
+  const runtime = loadInjection();
+  const { body } = runtime.document;
+  let inspections = 0;
+  for (let i = 0; i < 300; i += 1) {
+    const button = body.appendChild(new FakeElement("button", { "aria-label": `action ${i}` }));
+    Object.defineProperty(button, "__reactFiber$test", {
+      enumerable: true, get() { inspections += 1; return null; },
+    });
+  }
+  const composer = body.appendChild(new FakeElement("textarea"));
+  const enter = (target) => runtime.dispatchWindowEvent("keydown", { key: "Enter", target });
+  assert.equal(enter(composer).defaultPrevented, false);
+  assert.equal(inspections, 0);
+
+  const bar = body.appendChild(new FakeElement("div", { "data-dictation-recording-controls": "" }));
+  bar.__reactFiber$test = { memoizedProps: {}, return: { memoizedProps: { sendButton: {}, onSubmitRecording() {} } } };
+  bar.appendChild(new FakeElement("button", { "data-dictation-button": "dictating" }));
+  const send = bar.appendChild(new FakeElement("button", { "aria-busy": "false", "aria-label": "Transcribe and send" }));
+  let clicks = 0;
+  send.addEventListener("click", () => { clicks += 1; });
+  assert.equal(enter(bar).defaultPrevented, false);
+  assert.equal(enter(composer).defaultPrevented, false);
+  assert.equal(clicks, 0);
 });
 
 test("prevents Enter on focused dictation Cancel button from discarding voice and triggers Transcribe and send when ready", () => {
