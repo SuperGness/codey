@@ -336,20 +336,20 @@ for (const [lineEndingName, lineEnding] of [["LF", "\n"], ["CRLF", "\r\n"]]) {
     assert.doesNotMatch(notes, /RELEASE_ADMIN_CALLBACK_SECRET|CLOUDFLARE_API_TOKEN|contents: write/);
     assert.match(notes, /persist-credentials: false/);
     const managedPublish = workflow.slice(workflow.indexOf("\n  managed-publish:"), workflow.indexOf("\n  report-failure:"));
-    for (const gate of ["prepare", "frontend", "frontend-check", "notes", "macos", "macos-check", "windows", "windows-check"]) assert.match(managedPublish, new RegExp(`- ${gate}\\r?\\n`));
+    for (const gate of ["prepare", "frontend", "frontend-check", "notes", "macos", "windows", "windows-check"]) assert.match(managedPublish, new RegExp(`- ${gate}\\r?\\n`));
     assert.match(managedPublish, /needs.frontend-check.result == 'success' \|\| \(\(inputs.artifact_run_id != '' \|\| needs.prepare.outputs.ci_passed == 'true'\) && needs.frontend-check.result == 'skipped'\)/);
     assert.match(managedPublish, /needs.windows-check.result == 'success' \|\| \(\(inputs.artifact_run_id != '' \|\| needs.prepare.outputs.ci_passed == 'true'\) && needs.windows-check.result == 'skipped'\)/);
-    assert.match(managedPublish, /needs.macos-check.result == 'success' \|\| \(inputs.artifact_run_id != '' && needs.macos-check.result == 'skipped'\)/);
+    assert.match(managedPublish, /needs.macos.result == 'success' \|\| \(inputs.artifact_run_id != '' && needs.macos.result == 'skipped'\)/);
     const failure = workflow.slice(workflow.indexOf("\n  report-failure:"));
     assert.match(failure, /needs.prepare.outputs.claimed == 'true'/);
     assert.match(failure, /needs.managed-publish.result != 'success'/);
-    for (const gate of ["prepare", "frontend", "frontend-check", "notes", "macos", "macos-check", "windows", "windows-check", "managed-publish"]) assert.match(failure, new RegExp(`- ${gate}\\r?\\n`));
+    for (const gate of ["prepare", "frontend", "frontend-check", "notes", "macos", "windows", "windows-check", "managed-publish"]) assert.match(failure, new RegExp(`- ${gate}\\r?\\n`));
   });
 }
 
 test("managed platform builds inject claimed versions before Rust caches without changing legacy or artifact-reuse paths", async () => {
   const workflow = await readFile(new URL("../.github/workflows/build-desktop.yml", import.meta.url), "utf8");
-  for (const [job, nextJob] of [["macos", "macos-check"], ["macos-check", "windows"], ["windows", "windows-check"], ["windows-check", "publish"]]) {
+  for (const [job, nextJob] of [["macos", "windows"], ["windows", "windows-check"], ["windows-check", "publish"]]) {
     const steps = workflow.slice(workflow.indexOf(`\n  ${job}:`), workflow.indexOf(`\n  ${nextJob}:`));
     assert.match(steps, /if: inputs.artifact_run_id == ''/);
     assert.match(steps, /ref: \$\{\{ inputs.source_sha \|\| github.ref \}\}/);

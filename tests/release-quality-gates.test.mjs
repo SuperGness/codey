@@ -66,10 +66,10 @@ test("tag-triggered desktop releases independently enforce Rust quality gates", 
   assert.match(workflow, /^\s*RUSTFLAGS: -D warnings$/m);
   const frontend = workflowJob("frontend", "frontend-check");
   const frontendCheck = workflowJob("frontend-check", "notes");
-  const macosCheck = workflowJob("macos-check", "windows");
+  const macos = workflowJob("macos", "windows");
   const windowsCheck = workflowJob("windows-check", "publish");
   const publish = workflow.slice(workflow.indexOf("\n  publish:"));
-  assertRustQualityGates(macosCheck);
+  assertRustQualityGates(macos);
   assert.match(frontendCheck, /pnpm run check/);
   assert.match(frontendCheck, /pnpm run test:js/);
   assert.match(frontendCheck, /needs: prepare\n/);
@@ -77,7 +77,7 @@ test("tag-triggered desktop releases independently enforce Rust quality gates", 
   // 只有托管打包能命中 ci.yml 结论；标签发布不读取该输出，始终自带检查。
   assert.match(frontendCheck, /if: inputs.artifact_run_id == '' && needs.prepare.outputs.ci_passed != 'true'/);
   assert.match(windowsCheck, /if: inputs.artifact_run_id == '' && needs.prepare.outputs.ci_passed != 'true'/);
-  assert.doesNotMatch(macosCheck, /ci_passed/);
+  assert.doesNotMatch(macos, /ci_passed/);
   const prepare = workflowJob("prepare", "frontend");
   assert.match(prepare, /id: ci\s+if: inputs.build_id != ''\s+continue-on-error: true/);
   assert.match(prepare, /workflows\/ci.yml\/runs\?head_sha=\$\{RELEASE_SOURCE_SHA\}&event=push&status=success/);
@@ -89,7 +89,9 @@ test("tag-triggered desktop releases independently enforce Rust quality gates", 
     /cargo clippy --workspace --all-targets --locked -- -D warnings/,
   );
   assert.match(publish, /- frontend/);
-  assert.match(publish, /- macos-check/);
+  assert.match(workflowJob("publish", "managed-publish"), /- macos$/m);
+  assert.doesNotMatch(workflow, /macos-check/);
+  assert.match(macos, /cargo fmt[\s\S]*cargo test[\s\S]*cargo clippy[\s\S]*run: node scripts\/build\.mjs[\s\S]*Upload macOS package/);
   assert.match(publish, /- windows-check/);
   assert.doesNotMatch(workflowJob("windows", "windows-check"), /cargo test --workspace/);
 });
@@ -99,8 +101,7 @@ test("desktop release jobs reuse the prebuilt frontend overlay", () => {
   assert.match(frontend, /- name: Build embedded frontend assets\s+run: pnpm run vite:build/);
   assert.match(frontend, /name: frontend-overlay-assets\s+path: dist-overlay/);
   for (const job of [
-    workflowJob("macos", "macos-check"),
-    workflowJob("macos-check", "windows"),
+    workflowJob("macos", "windows"),
     workflowJob("windows", "windows-check"),
     workflowJob("windows-check", "publish"),
   ]) {
@@ -109,7 +110,7 @@ test("desktop release jobs reuse the prebuilt frontend overlay", () => {
     assert.match(job, /CODEY_SKIP_OVERLAY_BUILD: "1"/);
   }
   for (const job of [
-    workflowJob("macos-check", "windows"),
+    workflowJob("macos", "windows"),
     workflowJob("windows-check", "publish"),
   ]) {
     assert.match(job, /cargo test --workspace --locked\s+env:\s+CODEY_SKIP_OVERLAY_BUILD: "1"/);

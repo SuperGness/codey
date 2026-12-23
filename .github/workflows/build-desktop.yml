@@ -227,7 +227,7 @@ jobs:
     needs:
       - prepare
       - frontend
-    name: macOS ${{ matrix.arch }} unsigned
+    name: macOS ${{ matrix.arch }} checks and unsigned build
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_PROFILE_RELEASE_LTO: thin
@@ -253,6 +253,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Download claimed platform build
         if: inputs.build_id != ''
@@ -286,6 +288,19 @@ jobs:
             https://*) ;;
             *) echo "CODEY_RELEASE_ADMIN_URL must be configured as an HTTPS URL." >&2; exit 1 ;;
           esac
+
+      - name: Rust format
+        run: cargo fmt --all -- --check
+
+      - name: Rust tests
+        run: cargo test --workspace --locked
+        env:
+          CODEY_SKIP_OVERLAY_BUILD: "1"
+
+      - name: Rust clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        env:
+          CODEY_SKIP_OVERLAY_BUILD: "1"
 
       - name: Build unsigned macOS app
         env:
@@ -336,70 +351,8 @@ jobs:
         with:
           name: codey-macos-${{ matrix.arch }}-unsigned
           path: ${{ steps.package.outputs.archive }}
+          compression-level: 0
           if-no-files-found: error
-
-  macos-check:
-    if: inputs.artifact_run_id == ''
-    needs:
-      - prepare
-      - frontend
-    name: macOS ${{ matrix.arch }} checks
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-
-    steps:
-      - name: Checkout Codey
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_sha || github.ref }}
-          persist-credentials: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Download claimed platform build
-        if: inputs.build_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: release-build-context
-
-      - name: Inject validated platform release version
-        if: inputs.build_id != ''
-        run: node scripts/release-automation.mjs prepare-version
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-
-      - name: Download prebuilt frontend overlay
-        uses: actions/download-artifact@v4
-        with:
-          name: frontend-overlay-assets
-          path: dist-overlay
-
-      - name: Rust format
-        run: cargo fmt --all -- --check
-
-      - name: Rust tests
-        run: cargo test --workspace --locked
-        env:
-          CODEY_SKIP_OVERLAY_BUILD: "1"
-
-      - name: Rust clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-        env:
-          CODEY_SKIP_OVERLAY_BUILD: "1"
 
   windows:
     if: inputs.artifact_run_id == ''
@@ -662,7 +615,6 @@ jobs:
       - frontend
       - frontend-check
       - macos
-      - macos-check
       - windows
       - windows-check
     runs-on: ubuntu-latest
@@ -801,7 +753,6 @@ jobs:
       (needs.frontend.result == 'success' || (inputs.artifact_run_id != '' && needs.frontend.result == 'skipped')) &&
       (needs.frontend-check.result == 'success' || ((inputs.artifact_run_id != '' || needs.prepare.outputs.ci_passed == 'true') && needs.frontend-check.result == 'skipped')) &&
       (needs.macos.result == 'success' || (inputs.artifact_run_id != '' && needs.macos.result == 'skipped')) &&
-      (needs.macos-check.result == 'success' || (inputs.artifact_run_id != '' && needs.macos-check.result == 'skipped')) &&
       (needs.windows.result == 'success' || (inputs.artifact_run_id != '' && needs.windows.result == 'skipped')) &&
       (needs.windows-check.result == 'success' || ((inputs.artifact_run_id != '' || needs.prepare.outputs.ci_passed == 'true') && needs.windows-check.result == 'skipped'))
     needs:
@@ -810,7 +761,6 @@ jobs:
       - frontend-check
       - notes
       - macos
-      - macos-check
       - windows
       - windows-check
     runs-on: ubuntu-latest
@@ -861,7 +811,6 @@ jobs:
       - frontend-check
       - notes
       - macos
-      - macos-check
       - windows
       - windows-check
       - managed-publish
