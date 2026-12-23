@@ -352,6 +352,10 @@ pub fn prepare_injection_scripts(
               if (window.__codeyRendererCoreLoaded !== true
                 || typeof window.__codeyRendererScan !== "function"
                 || typeof window.__codeyLoadSessionTools !== "function") return "";
+              if (window.__codeyAppServerManagerHosted !== true)
+                return { effective: false, detail: "渲染器控制已加载，等待 Codex 桌面宿主就绪" };
+              if (!window.__codeySharedRuntime?.appServerRequestClient?.())
+                return { effective: false, detail: "渲染器控制已加载，等待本机 RPC 连接" };
               return "渲染器控制与按需加载 API 可用";
             })()"#
                 .to_string(),
@@ -394,9 +398,11 @@ pub fn prepare_injection_scripts(
               if (!status) return "";
               if (typeof helper.allowsLocalSend !== "function")
                 return { effective: false, detail: "本机第三方模型发送额度判断未就绪" };
-              return status.enabled === true
+              if (!status.enabled)
+                return { effective: false, inactive: true, detail: "额度状态兼容已关闭" };
+              return window.__codeyComposerQuotaReady === true
                 ? { effective: true, detail: "本机第三方模型发送额度判断已启用" }
-                : { effective: false, inactive: true, detail: "额度状态兼容已关闭" };
+                : { effective: false, detail: "等待输入框执行发送额度判断" };
             })()"#
                 .to_string(),
             Feature,
@@ -1883,6 +1889,8 @@ fn injection_status_snapshot_script(descriptors: &[InjectionScriptDescriptor]) -
           entry.status = "effective";
         }} else if (inactive) {{
           entry.status = "inactive";
+        }} else if (structured) {{
+          entry.status = "executed";
         }}
         if (detail) entry.detail = String(detail);
       }} catch (error) {{
@@ -3468,6 +3476,54 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
                 .descriptors
                 .iter()
                 .any(|descriptor| descriptor.id == "quota-unlock")
+        );
+    }
+
+    #[test]
+    fn injection_status_requires_live_rpc_and_an_executed_composer_gate() {
+        let prepared = prepare_injection_scripts(true, false, false, &[]);
+        let script = injection_status_snapshot_script(&prepared.descriptors);
+        let harness = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const controls = { status: 'executed' }, quota = { status: 'executed' };
+let client = null, enabled = true;
+const window = {
+  __codeyInjectionStatus: { 'renderer-controls': controls, 'quota-unlock': quota },
+  __codeyRendererCoreLoaded: true, __codeyRendererScan() {}, __codeyLoadSessionTools() {},
+  __codeySharedRuntime: { appServerRequestClient: () => client },
+  __codeyQuotaUnlock: { status: () => ({ enabled }), allowsLocalSend() {} },
+};
+const check = () => vm.runInNewContext(process.argv[1], { window, setTimeout: fn => fn() });
+(async () => {
+  await check();
+  assert.equal(controls.status, 'executed');
+  assert.match(controls.detail, /桌面宿主/);
+  window.__codeyAppServerManagerHosted = true;
+  await check();
+  assert.equal(controls.status, 'executed');
+  assert.match(controls.detail, /RPC/);
+  assert.equal(quota.status, 'executed');
+  client = { sendRequest() {} };
+  window.__codeyComposerQuotaReady = true;
+  await check();
+  assert.equal(controls.status, 'effective');
+  assert.equal(quota.status, 'effective');
+  client = null;
+  enabled = false;
+  await check();
+  assert.equal(controls.status, 'executed');
+  assert.equal(quota.status, 'inactive');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"#;
+        let output = std::process::Command::new("node")
+            .args(["-e", harness, &script])
+            .output()
+            .expect("Node should run the status probes");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 

@@ -10,12 +10,12 @@ const patchSource = await readFile(
 const assetUrl = "app://-/assets/async/76344.88a5c21495.js";
 const quotaFixture = [
   "function render(model,host,quotaReason){",
-  "let nK=host,ty=false,nQ=quotaReason;",
+  "let nK=host,ty=false,nQ=quotaReason,extension=null;",
   "const{activeMode:n8,modelSettings:n9}={activeMode:{settings:{model}},modelSettings:null};",
   "let{agentMode:ov}={agentMode:\"default\"};",
   "const submission={activeCollaborationMode:n8,agentMode:ov,resolvedHostId:nK,useAsbDirect:false};",
-  "let oF=void 0!==ty&&ty&&\"caller-disabled\";",
-  "let e2=[oF,nQ].filter(Boolean);let oJ=e2.join(\",\");",
+  "let rn=ty||extension?.pending,oF=ty&&\"caller-disabled\",rb=extension?.disabledReason,oW=ty&&\"read-only-ssh-chat\";",
+  "let e2=[oF,rb,oW,nQ].filter(Boolean);let oJ=e2.join(\",\");",
   "const view={submitDisabledReasons:oJ,onSubmitLocal:null};",
   "return view.submitDisabledReasons;",
   "}",

@@ -40,16 +40,19 @@ async function mountBanner(announcement, initialLaunchId) {
 const closeButton = (tree) =>
   collectElements(tree, (element) => elementProps(element)["aria-label"] === "关闭公告，本次启动内不再提示")[0];
 
-test("低于 26.1215 的 Codex 显示升级公告，达到或高于该版本及版本未知时不显示", () => {
+test("低于 26.1218 的 Codex 显示升级公告，达到或高于该版本及版本未知时不显示", () => {
   const { pinnedAnnouncementFor } = announcements;
   const notice = pinnedAnnouncementFor("26.601.21317");
-  assert.equal(notice.id, "codex-upgrade-26.1215");
+  assert.equal(notice.id, "codex-upgrade-26.1218");
   assert.equal(notice.title, "建议升级 Codex");
   assert.match(notice.text, /当前版本 v26\.601\.21317 较旧/);
-  assert.match(notice.text, /v26\.1215 或更高版本/);
+  assert.match(notice.text, /v26\.1218 或更高版本/);
   assert.match(pinnedAnnouncementFor(" v26.1214.99999 ").text, /当前版本 v26\.1214\.99999 较旧/);
   assert.ok(pinnedAnnouncementFor("0.4.0"));
-  for (const version of ["26.1215", "26.1215.40051", "26.1216.1", "27.101.0", "v30.0.0-beta.1"]) {
+  for (const version of ["26.1215.40051", "26.1217.99999"]) {
+    assert.equal(pinnedAnnouncementFor(version).id, notice.id);
+  }
+  for (const version of ["26.1218", "26.1218.42203", "26.1219.1", "27.101.0", "v30.0.0-beta.1"]) {
     assert.equal(pinnedAnnouncementFor(version), null, version);
   }
   for (const version of [undefined, "", "   ", "未运行"]) {
@@ -66,7 +69,7 @@ test("关闭只在本次 Codey 启动内生效，Codex 重启后仍隐藏，Code
   assert.match(textContent(tree), /v26\.601\.21317/);
 
   elementProps(closeButton(tree)).onClick();
-  assert.equal(stored.get("codey.dismissedAnnouncement.codex-upgrade-26.1215"), "1001-1");
+  assert.equal(stored.get("codey.dismissedAnnouncement.codex-upgrade-26.1218"), "1001-1");
   assert.equal(render(), null);
   assert.equal((await mountBanner(notice, "1001-1"))(), null);
 

@@ -4,7 +4,7 @@ export type PinnedAnnouncement = {
   text: string;
 };
 
-export const RECOMMENDED_CODEX_VERSION = "26.1215";
+export const RECOMMENDED_CODEX_VERSION = "26.1218";
 const DISMISSED_ANNOUNCEMENT_STORAGE_PREFIX = "codey.dismissedAnnouncement.";
 
 function versionParts(version: string): number[] | null {
@@ -29,7 +29,7 @@ export function pinnedAnnouncementFor(codexAppVersion?: string): PinnedAnnouncem
   return {
     id: `codex-upgrade-${RECOMMENDED_CODEX_VERSION}`,
     title: "建议升级 Codex",
-    text: `当前版本 v${version} 较旧，部分功能可能异常，请升级到 v${RECOMMENDED_CODEX_VERSION} 或更高版本以获得更好的体验。`,
+    text: `当前版本 v${version} 较旧，部分页面增强可能失效。请升级到 v${RECOMMENDED_CODEX_VERSION} 或更高版本。`,
   };
 }
 

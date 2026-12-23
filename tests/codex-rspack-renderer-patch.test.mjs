@@ -32,7 +32,7 @@ test("rspack hosted manager marker registers/cleans up RPC clients and follows r
     'function E(e,r){',
     'let O=v.appServices.appServerManagers;if(null==O)throw Error("Desktop host did not provide its AppServerManager service");',
     'let N=(t,n,r)=>{let i=n.connection;n.connection=null,e.set(t,{status:r,client:null}),i?.stop()};',
-    'let connect=(t,n,r)=>{let account={hostId:t,rpc:O.account};let W={hostId:t,rpc:n,cloudThreadDeletion:O.cloudThreadDeletion,directPortGeneration:r,supportsTranscriptToolUpdates:!0,asyncSnapshots:!1};return W};',
+    'let connect=(t,n,r)=>{let account={hostId:t,rpc:O.account},a={directPortGeneration:r,supportsTranscriptToolUpdates:!0,supportsRemoteFirstSendAdmission:!0};let W={hostId:t,rpc:n,cloudThreadDeletion:O.cloudThreadDeletion,...a,asyncSnapshots:null!=r};return W};',
     'return{dup:()=>O.dup(),connect,disconnect:N}}',
   ].join("");
   const hostedPatched = patch(hosted);
@@ -54,6 +54,8 @@ test("rspack hosted manager marker registers/cleans up RPC clients and follows r
     const connected = mgr.connect("local", rpc, 1);
     assert.equal(connected.supportsTranscriptToolUpdates, true);
     assert.equal(connected.directPortGeneration, 1);
+    assert.equal(connected.supportsRemoteFirstSendAdmission, true);
+    assert.equal(connected.asyncSnapshots, true);
     const remote = { sendRequest() {} };
     mgr.connect("remote", remote, 2);
     assert.equal(globalThis.__codeyAppServerRequestClients?.get("remote"), remote);
@@ -500,13 +502,16 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
 
   // 1. Pierre syntax highlight worker pool: poolSize 2/4 -> 1 and totalASTLRUCacheSize 100 -> 32; Shiki tokenizeTimeLimit 0 -> 250.
   const pierreUrl = "app://-/assets/async/660852.c4b8f73f76.js";
-  const pierreSource = "function k(){return{}}function render(){let t={workerFactory:k,poolSize:2,totalASTLRUCacheSize:100};return t}";
+  const pierreSource = "function k(){return{}}function render(){let a=1e5,t={workerFactory:k,poolSize:2,totalASTLRUCacheSize:100,mainThreadMaxCharacters:a};return t}";
   const patchedPierre = patch(pierreSource, pierreUrl);
   assert.ok(patchedPierre?.includes("/*codey-pierre-pool-size*/1"));
   assert.equal(patch(patchedPierre, pierreUrl), null);
   const pierreCfg = Function(`${patchedPierre};return render()`)();
   assert.equal(pierreCfg.poolSize, 1);
   assert.equal(pierreCfg.totalASTLRUCacheSize, 32);
+  assert.equal(pierreCfg.mainThreadMaxCharacters, 100000);
+  const smallerCache = patch(pierreSource.replace("CacheSize:100", "CacheSize:16"), pierreUrl);
+  assert.equal(Function(`${smallerCache};return render()`)().totalASTLRUCacheSize, 16);
   assert.equal(
     patch("function k(){return{}}function render(){let t={workerFactory:k,poolSize:1,totalASTLRUCacheSize:32};return t}", pierreUrl),
     null,
@@ -1056,9 +1061,9 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
 
   // (c) Turn diff analytics full-repo Git snapshot short-circuit (#54955)
   const turnDiffSource = [
-    'function makeDiff(s,git,vis,enabled){let x=s.getTurnDiffContext,X=!0,Z=new Map,en=t=>X&&enabled()&&"last-turn-only"!==s.mode,',
+    'function makeDiff(s,git,vis,enabled){let x=s.getTurnDiffContext,X=!0,Z=new Map,b=s.host(s),en=()=>{if(!X||!enabled()||"last-turn-only"===s.get(s.mode))return null;let n=s.account(s,b,"turn_diff");return null!=n&&s.flag(s,"586515394")?n:null},',
     'drop=r=>git.request({method:"turn-diff-capture-complete",params:{capture:r,operationSource:"turn_diff_analytics"}});',
-    'return{start(n,r){if(!en(n))return;Z.set(r,{capture:x(n,r).then(()=>git.request({method:"turn-diff-capture-start",params:{operationSource:"turn_diff_analytics"}})),visualizationSnapshot:vis()})},',
+    'return{start(n,r){let i=en();if(null==i||null==s.get(s.events).submitCodexAnalyticsEvent)return;Z.set(r,{capture:x(n,r).then(()=>git.request({method:"turn-diff-capture-start",params:{operationSource:"turn_diff_analytics"}})),visualizationSnapshot:vis()})},',
     'async complete(r){let a=Z.get(r);if(null==a)return;let[u,d]=await Promise.all([a.capture,a.visualizationSnapshot]);if(null==u)return;await drop(u)},',
     'review(){return git.request({method:"turn-diff-capture-start",params:{operationSource:"review_model"}})},size(){return Z.size}}}',
   ].join("");
@@ -1068,7 +1073,11 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   const runTurnDiff = async (source) => {
     const calls = [];
     const diff = Function(`${source};return makeDiff`)()(
-      { getTurnDiffContext: async () => calls.push("context") },
+      {
+        getTurnDiffContext: async () => calls.push("context"),
+        host: () => "local", get: () => ({ submitCodexAnalyticsEvent() {} }),
+        account: () => { calls.push("account"); return {}; }, flag: () => true,
+      },
       { request: async ({ method, params }) => calls.push([method, params.operationSource]) },
       async () => calls.push("visualization"),
       () => true,
@@ -1080,7 +1089,7 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
   };
   const review = ["turn-diff-capture-start", "review_model"];
   assert.deepEqual(await runTurnDiff(turnDiffSource), {
-    calls: ["context", "visualization", ["turn-diff-capture-start", "turn_diff_analytics"],
+    calls: ["account", "context", "visualization", ["turn-diff-capture-start", "turn_diff_analytics"],
       ["turn-diff-capture-complete", "turn_diff_analytics"], review],
     size: 1,
   });
@@ -1814,11 +1823,48 @@ test("rspack Git live-query storm guard applies exponential backoff and invalida
   );
 });
 
+test("file contents copy keeps the native cache, remote hosts and cloud workspaces separate", async () => {
+  const { logs, patch } = await installPatch();
+  const source = [
+    'const action="workspace-file-copy-contents",o={P:args=>({queryKey:args})},s={D:{FIVE_SECONDS:5000}};',
+    'function copy(e,{hostId:t,environmentId:n,executorAccess:u,path:c}){if(n)return "cloud";',
+    'let d=o.P({hostId:t,path:c}),p=e.getQueryData(d.queryKey);return null!=p?l.E(p.contents):l.l(e.fetchQuery({...d,gcTime:s.D.FIVE_SECONDS}).then(({contents:e})=>e))}',
+  ].join("");
+  const patched = patch(source);
+  assert.ok(patched?.includes("/*codey-file-copy*/"));
+  assert.equal(patch(patched), null);
+  assert.deepEqual(logs, []);
+  const calls = [];
+  const runtime = {
+    copyLocalFileContents(path, copy) {
+      calls.push(path);
+      return path === "video.mp4" ? false : copy();
+    },
+  };
+  const copy = vm.runInNewContext(`${patched};copy`, {
+    __codeySharedRuntime: runtime, l: { E: text => text, l: promise => promise },
+  });
+  const client = {
+    getQueryData: ({ path }) => path === "cached" ? { contents: "cached text" } : null,
+    async fetchQuery({ queryKey, gcTime }) {
+      assert.equal(gcTime, 5000);
+      calls.push(`read:${queryKey.path}`);
+      return { contents: "file text" };
+    },
+  };
+  assert.equal(await copy(client, { hostId: "local", path: "video.mp4" }), false);
+  assert.equal(await copy(client, { path: "cached" }), "cached text");
+  assert.equal(await copy(client, { hostId: "local", path: "file" }), "file text");
+  assert.equal(await copy(client, { hostId: "ssh", path: "remote" }), "file text");
+  assert.equal(await copy(client, { environmentId: "cloud", path: "video.mp4" }), "cloud");
+  assert.deepEqual(calls, ["video.mp4", "cached", "file", "read:file", "read:remote"]);
+});
+
 test("large single-line Pierre files use plain text and horizontal scroll without changing edits (#68919)", async () => {
   const { logs, patch } = await installPatch();
   const source = [
     'function editor(nG,e,sg,ns,iK){return{"data-pierre-editor-surface":nG.isReadOnly?void 0:"",',
-    'disableWorkerPool:!0,onItemEditChange:e.onEdit,options:{searchOptions:{disableShortcuts:!0},...sg,...e.fileOptions,',
+    'disableWorkerPool:!0,onItemEditChange:e.onEdit,options:{...sg,...e.fileOptions,',
     'diffStyle:"split"===ns?"split":"unified",itemMetrics:{lineHeight:18},useTokenTransformer:!nG.isReadOnly||"markdown"===iK&&e.fileOptions.useTokenTransformer}}}',
   ].join("");
   const patched = patch(source);

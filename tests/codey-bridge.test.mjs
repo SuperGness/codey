@@ -70,6 +70,57 @@ function createRuntime({
   };
 }
 
+test("file contents copy checks local metadata before reading a large or binary file (#69588, #56051)", async () => {
+  const { window, document } = createRuntime();
+  const alerts = [];
+  document.getElementById = () => null;
+  document.createElement = () => ({ dataset: {}, setAttribute() {} });
+  document.documentElement.appendChild = (node) => {
+    if (node.dataset.tone === "error") alerts.push(node.textContent);
+  };
+  const copy = window.__codeySharedRuntime.copyLocalFileContents;
+  let reads = 0;
+  const read = () => { reads += 1; return true; };
+  const limit = 16 * 1024 * 1024;
+  const inspections = [];
+  assert.equal(await copy("file.txt", read), false);
+  assert.match(alerts.at(-1), /文件检查服务不可用/);
+  let metadata;
+  window.__codeyAppServices = { workspaceFiles: { async inspect(options) {
+    inspections.push(options);
+    if (metadata instanceof Error) throw metadata;
+    return { isFile: true, ...metadata };
+  } } };
+  metadata = { sizeBytes: 310 * 1024 * 1024 };
+  assert.equal(await copy("large.mp4", read), false);
+  assert.deepEqual({ ...inspections[0] }, {
+    hostId: "local", path: "large.mp4", bypassCache: true,
+    contentSampleByteLimit: 4096, contentSampleMaxFileBytes: limit,
+  });
+  assert.match(alerts.at(-1), /16 MiB/);
+  for (const [file, contentKind] of [
+    ["sample.png", "image"], ["small.zip", "archive"], ["sample.mp4", "video"],
+    ["sound.mp3", "audio"], ["document.pdf", "pdf"], ["data.bin", "binary"],
+  ]) {
+    metadata = { sizeBytes: 1024, contentKind };
+    assert.equal(await copy(file, read), false);
+    assert.match(alerts.at(-1), /二进制/);
+  }
+  metadata = { isFile: false, sizeBytes: 0 };
+  assert.equal(await copy("pipe", read), false);
+  assert.match(alerts.at(-1), /普通文件/);
+  metadata = new Error("EACCES");
+  assert.equal(await copy("denied.txt", read), false);
+  assert.match(alerts.at(-1), /EACCES/);
+  assert.equal(reads, 0);
+  metadata = { sizeBytes: limit, contentKind: "text" };
+  assert.equal(await copy("source.txt", read), true);
+  metadata = { sizeBytes: 1024, contentKind: "image" };
+  assert.equal(await copy("icon.SVG", read), true);
+  assert.equal(reads, 2);
+  assert.equal(alerts.length, 10);
+});
+
 function createLifecycleRuntime() {
   const animationFrames = new Map();
   let nextAnimationFrameId = 1;
@@ -721,6 +772,7 @@ test("shared runtime exposes common helpers without wrapping window.fetch", () =
 
   for (const name of [
     "appServerRequestClient",
+    "copyLocalFileContents",
     "callBridge",
     "codeyTimed",
     "createElementContinuation",

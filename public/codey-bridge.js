@@ -6,6 +6,7 @@
     && window.__codeySharedRuntime?.appServerRequestClient
     && window.__codeySharedRuntime?.callBridge
     && window.__codeySharedRuntime?.codeyTimed
+    && window.__codeySharedRuntime?.copyLocalFileContents
     && window.__codeySharedRuntime?.publishInjectionStatus
     && window.__codeySharedRuntime?.reactFiberFor
     && window.__codeySharedRuntime?.reactInternalGraphIncludes
@@ -213,6 +214,43 @@
     window.__codeyShowRuntimeToast = showRuntimeToast;
   }
 
+  // #69588、#56051：原生复制会把整个文件读为字符串，再通过进程间通信写入剪贴板。
+  // 复用预览的文件类型检测。超过上限时宿主只读取元数据，不传输文件正文。
+  const copyLocalFileContents = async (path, copy) => {
+    const files = window.__codeyAppServices?.workspaceFiles;
+    if (!files?.inspect) {
+      showRuntimeToast("Codex 文件检查服务不可用，请改用复制路径", "error");
+      return false;
+    }
+    const maxBytes = 16 * 1024 * 1024;
+    let info;
+    try {
+      info = await files.inspect({
+        hostId: "local", path, bypassCache: true,
+        // 使用宿主预览的采样大小，宿主仅在这一取值下限制底层读取长度。
+        contentSampleByteLimit: 4096, contentSampleMaxFileBytes: maxBytes,
+      });
+    } catch (error) {
+      showRuntimeToast(`无法检查待复制的文件，${error.message}`, "error");
+      return false;
+    }
+    if (!info.isFile) {
+      showRuntimeToast("只能复制普通文件的文本内容，请改用复制路径", "error");
+      return false;
+    }
+    if (info.sizeBytes > maxBytes) {
+      showRuntimeToast("文件超过 16 MiB，请改用复制路径或在外部编辑器中复制所需内容", "error");
+      return false;
+    }
+    // 宿主把文本格式的 SVG 也归为图片。
+    const svg = info.contentKind === "image" && /\.svg$/i.test(path);
+    if (!svg && ["archive", "audio", "video", "binary", "pdf", "image"].includes(info.contentKind)) {
+      showRuntimeToast("无法将二进制文件作为文本复制，请改用复制路径", "error");
+      return false;
+    }
+    return copy();
+  };
+
   const injectionStatusChangedEvent = "codey-injection-status-changed";
   const publishInjectionStatus = (id, status, detail) => {
     const entry = window.__codeyInjectionStatus?.[id];
@@ -297,6 +335,7 @@
     appServerRequestClient,
     callBridge,
     codeyTimed,
+    copyLocalFileContents,
     createElementContinuation,
     hasElementContinuation,
     objectGraphIncludes,

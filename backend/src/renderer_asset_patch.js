@@ -67,6 +67,7 @@
     "review.fileSource.breadcrumb.ariaLabel",
     "tokenizeTimeLimit:0",
     "data-pierre-editor-surface",
+    "workspace-file-copy-contents",
     "operationSource:\"turn_diff_analytics\"",
     ".appServices.customAvatars.load()",
     "KO:()=>5e3",
@@ -237,6 +238,7 @@
     { "allOf": ["review.fileSource.breadcrumb.ariaLabel", "currentCSSZoom", "\"--path-width\""] },
     { "allOf": ["tokenizeTimeLimit:0", "tokenizeMaxLineLength:", "cssVariablePrefix:"] },
     { "allOf": ["\"data-pierre-editor-surface\"", "disableWorkerPool:!0", ".fileOptions,diffStyle:", "useTokenTransformer:!"] },
+    { "allOf": ["workspace-file-copy-contents", ".getQueryData(", ".FIVE_SECONDS", ".contents)"] },
     { "allOf": ["operationSource:\"turn_diff_analytics\"", "turn-diff-capture-start", "turn-diff-capture-complete", "visualizationSnapshot:"] },
     { "allOf": [".appServices.customAvatars.load()", "\"custom-avatars\""] },
     { "allOf": ["KO:()=>5e3", "tR:()=>25e3", "I2:()=>\"wsl\""] },
@@ -271,15 +273,14 @@
       && source.includes("submitDisabledReasons:")
       && !source.includes("/*codey-local-quota-gate*/")
     ) {
-      // Codex 26.1120 起把 usage-limit 与 reserve-limit 合并进共享额度原因原子，
-      // 经 let 变量汇总进 submitDisabledReasons。仅在本机允许第三方线路发送时清空
-      // 该额度原因，保留共享订阅、其他禁用原因与 React Compiler 缓存失效。
+      // 模型切换的 pending 状态和禁用原因共用一条声明。在 React 缓存比较前只清除
+      // 已确认的额度原因，保留扩展、策略及其他发送限制。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<prefix>\{activeMode:(?<mode>[$A-Z_a-z][$\w]*),modelSettings:[\s\S]{0,16000}?resolvedHostId:(?<host>[$A-Z_a-z][$\w]*),[\s\S]{0,16000}?)(?<reasons>let [$A-Z_a-z][$\w]*=(?:void 0!==[$A-Z_a-z][$\w]*&&)?[$A-Z_a-z][$\w]*&&[`"]caller-disabled[`"][\s\S]{0,2400}?\[(?:(?:[$A-Z_a-z][$\w]*|![01]|null|void 0),)+(?<quota>[$A-Z_a-z][$\w]*)\]\.filter\(Boolean\)[\s\S]{0,8000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
+        /(?<prefix>\{activeMode:(?<mode>[$A-Z_a-z][$\w]*),modelSettings:[\s\S]{0,16000}?resolvedHostId:(?<host>[$A-Z_a-z][$\w]*),[\s\S]{0,16000}?)(?<reasons>let [$\w]+=[$\w]+\|\|(?<extension>[$\w]+)\?\.pending,[$\w]+=[$\w]+&&"caller-disabled",[$\w]+=\k<extension>\?\.disabledReason,[\s\S]{0,2400}?\[(?:(?:[$A-Z_a-z][$\w]*|![01]|null|void 0),)+(?<quota>[$A-Z_a-z][$\w]*)\]\.filter\(Boolean\)[\s\S]{0,8000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
         (...args) => {
           const { prefix, reasons, host, mode, quota } = args.at(-1);
-          return `${prefix}/*codey-local-quota-gate*/if(${quota}&&(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${mode}?.settings?.model})===true}catch{return false}})())${quota}="";${reasons}`;
+          return `${prefix}/*codey-local-quota-gate*/globalThis.__codeyComposerQuotaReady??=!0;if(${quota}&&/^(?:reserve-limit|usage-limit)(?:,(?:reserve-limit|usage-limit))*$/.test(${quota})&&(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${mode}?.settings?.model})===true}catch{return false}})())${quota}="";${reasons}`;
         },
         "local third-party composer quota",
       );
@@ -378,13 +379,14 @@
     if (
       !source.includes("/*codey-pierre-pool-size*/")
       && source.includes("totalASTLRUCacheSize:")
-      && (/poolSize:[2-9]\d*/.test(source) || /totalASTLRUCacheSize:(?:3[3-9]|[4-9]\d|\d{3,})\b/.test(source))
+      && source.includes("workerFactory:") && source.includes("poolSize:")
     ) {
       // 代码高亮与 diff 池收敛到单常驻 Web Worker 且限制 AST LRU 缓存容量，减少线程与内存占用。
       patched = replaceUniqueRendererGate(
         patched,
-        /(\{workerFactory:[$A-Z_a-z][$\w]*,poolSize:)[1-9]\d*(,totalASTLRUCacheSize:)\d+(\})/g,
-        (_match, prefix, mid, suffix) => `${prefix}/*codey-pierre-pool-size*/1${mid}32${suffix}`,
+        /(\{workerFactory:[$\w]+,poolSize:)([1-9]\d*)(,totalASTLRUCacheSize:)(\d+)(?=[,}])/g,
+        (match, prefix, size, mid, cache) => Number(size) === 1 && Number(cache) <= 32
+          ? match : `${prefix}/*codey-pierre-pool-size*/1${mid}${Math.min(32, Number(cache))}`,
         "syntax highlight worker pool",
       );
     }
@@ -412,13 +414,25 @@
       // Pierre 编辑模式在主线程处理整行，分词上限按行数计算。超长首行改用纯文本横向滚动（#68919）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(options:\{searchOptions:\{disableShortcuts:!0\},\.\.\.[$\w]+,\.\.\.([$\w]+)\.fileOptions,)(?=diffStyle:"split"===[^;]{0,600}?useTokenTransformer:!(?<state>[$\w]+)\.isReadOnly\|\|"markdown"===[$\w]+&&\2\.fileOptions\.useTokenTransformer\})/g,
+        /(options:\{\.\.\.[$\w]+,\.\.\.([$\w]+)\.fileOptions,)(?=diffStyle:"split"===[^;]{0,600}?useTokenTransformer:!(?<state>[$\w]+)\.isReadOnly\|\|"markdown"===[$\w]+&&\2\.fileOptions\.useTokenTransformer\})/g,
         (...args) => {
           const { state } = args.at(-1);
           const text = `${state}.file?.contents`;
           return `${args[1]}/*codey-long-line-editor*/...null==${state}.externalReview&&null==${state}.selectionReview&&${text}.length>=1048576&&!/[\\r\\n]/.test(${text}.slice(0,1048576))?{overflow:"scroll",tokenizeMaxLength:0}:null,`;
         },
         "large single-line file editor",
+      );
+    }
+    if (source.includes("workspace-file-copy-contents") && !source.includes("/*codey-file-copy*/")) {
+      // 聊天文件菜单与审查面板共用复制入口。云端分支已在此之前返回。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(let (?<options>[$\w]+)=[$\w]+\.[$\w]+\(\{hostId:(?<host>[$\w]+),path:(?<path>[$\w]+)\}\),(?<cached>[$\w]+)=(?<client>[$\w]+)\.getQueryData\(\k<options>\.queryKey\);return )(?<copy>null!=\k<cached>\?(?<clipboard>[$\w]+)\.[$\w]+\(\k<cached>\.contents\):\k<clipboard>\.[$\w]+\(\k<client>\.fetchQuery\(\{\.\.\.\k<options>,gcTime:[$\w]+\.[$\w]+\.FIVE_SECONDS\}\)\.then\(\(\{contents:(?<text>[$\w]+)\}\)=>\k<text>\)\))/g,
+        (...args) => {
+          const { host, path, copy } = args.at(-1);
+          return `${args[1]}/*codey-file-copy*/((__copy)=>"local"===(${host}??"local")&&globalThis.__codeySharedRuntime?.copyLocalFileContents?globalThis.__codeySharedRuntime.copyLocalFileContents(${path},__copy):__copy())(()=>${copy})`;
+        },
+        "local workspace file copy",
       );
     }
     if (
@@ -603,8 +617,8 @@
       // 在遥测入口关闭采集，避免查询会话、保存 Git 快照和扫描可视化文件。手动审查使用独立流程（#54955）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(\.getTurnDiffContext,(?<active>[$\w]+)=!0,[$\w]+=new Map,[$\w]+=[$\w]+=>)\k<active>(?=&&[$\w]+\(\)&&"last-turn-only"!==[^;]{1,140},[\s\S]{1,600}?method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics")/g,
-        (_match, head) => `${head}/*codey-turn-diff-analytics-skip*/!1`,
+        /(\.getTurnDiffContext,(?<active>[$\w]+)=!0,[$\w]+=new Map,[^;{}]{0,120}?=\(\)=>\{if\()!\k<active>(?=\|\|![$\w]+\(\)\|\|"last-turn-only"===[^;]{1,100}return null;let [$\w]+=[^;]{1,120},"turn_diff"\);[^{}]{1,140}\},[\s\S]{1,600}?method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics")/g,
+        (_match, head) => `${head}/*codey-turn-diff-analytics-skip*/!0`,
         "turn diff analytics eligibility",
       );
     }
@@ -969,11 +983,12 @@
       );
       patched = replaceUniqueRendererGate(
         patched,
-        /(let [$\w]+=\{hostId:(?<host>[$\w]+),rpc:(?<rpc>[$\w]+),(?:[^{};]*,)?directPortGeneration:[$\w]+(?:,[^{};]*)?\};)/g,
+        // 端口信息已移入展开的连接参数，用云端会话删除和快照字段区分账号客户端。
+        /(let [$\w]+=\{hostId:(?<host>[$\w]+),rpc:(?<rpc>[$\w]+),cloudThreadDeletion:[$\w]+\.cloudThreadDeletion,\.\.\.[$\w]+,asyncSnapshots:[^{};]{1,100}\};)/g,
         (...args) => {
           const [, decl] = args;
           const { host, rpc } = args.at(-1);
-          return `${decl}(globalThis.__codeyAppServerRequestClients??(globalThis.__codeyAppServerRequestClients=new Map)).set(${host},${rpc});`;
+          return `${decl}/*codey-hosted-client-register*/(globalThis.__codeyAppServerRequestClients??(globalThis.__codeyAppServerRequestClients=new Map)).set(${host},${rpc});`;
         },
         "hosted app server rpc client register",
       );
@@ -983,7 +998,7 @@
         (...args) => {
           const [, prefix] = args;
           const { host, prev } = args.at(-1);
-          return `${prefix}null!=${prev}?.client&&globalThis.__codeyAppServerRequestClients?.get?.(${host})===${prev}.client&&globalThis.__codeyAppServerRequestClients?.delete?.(${host}),`;
+          return `${prefix}/*codey-hosted-client-cleanup*/null!=${prev}?.client&&globalThis.__codeyAppServerRequestClients?.get?.(${host})===${prev}.client&&globalThis.__codeyAppServerRequestClients?.delete?.(${host}),`;
         },
         "hosted app server rpc client cleanup",
       );
