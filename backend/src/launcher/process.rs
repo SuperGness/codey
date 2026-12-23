@@ -1379,9 +1379,6 @@ async fn prepare_cli_wrapper(
         misc_model,
     );
     if input_relay_required {
-        // 主进程补丁移除后，包装器环境是此变量唯一的投递通道：
-        // 让 Desktop 为本进程拉起 app-server CLI，经包装器转发请求。
-        environment.push(("CODEX_APP_SERVER_FORCE_CLI".to_string(), "1".to_string()));
         environment.extend(local_router_proxy_bypass_environment(
             runtime_config_overrides,
             std::env::var("NO_PROXY").ok().as_deref(),
@@ -1404,25 +1401,35 @@ async fn prepare_cli_wrapper(
         .context("写入 macOS Codex CLI 兼容入口的任务异常退出")??;
         path
     };
-    if input_relay_required {
-        environment.push((
-            crate::codex_startup_patch::CLI_WRAPPER_STDIN_RELAY_ENV.to_string(),
-            wrapper.to_string_lossy().to_string(),
-        ));
-    }
-    environment.insert(
-        0,
-        (
-            "CODEX_CLI_PATH".to_string(),
-            wrapper.to_string_lossy().to_string(),
-        ),
-    );
+    set_desktop_cli_environment(&mut environment, &wrapper, input_relay_required);
     Ok(CliWrapperLaunch {
         listener,
         token: token.into_bytes(),
         marker_path,
         environment,
     })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn set_desktop_cli_environment(
+    environment: &mut Vec<(String, String)>,
+    wrapper: &std::path::Path,
+    input_relay_required: bool,
+) {
+    let wrapper = wrapper.to_string_lossy();
+    environment.insert(0, ("CODEX_CLI_PATH".into(), wrapper.to_string()));
+    if input_relay_required {
+        // CODEX_CLI_PATH 已让本机服务跳过共享守护进程。清空本机 WebSocket 覆盖即可，
+        // 全局强制 CLI 会让 durable 云端连接也启动本机服务，争用同一会话的写入锁。
+        environment.extend([
+            ("CODEX_APP_SERVER_FORCE_CLI".into(), "0".into()),
+            ("CODEX_APP_SERVER_WS_URL".into(), String::new()),
+            (
+                crate::codex_startup_patch::CLI_WRAPPER_STDIN_RELAY_ENV.into(),
+                wrapper.into_owned(),
+            ),
+        ]);
+    }
 }
 
 /// Local routing terminates at Codey's loopback listener. Keep that hop out of
@@ -2022,6 +2029,26 @@ fn spawn_command(command: Vec<String>, environment: &[(String, String)]) -> Resu
 #[cfg(test)]
 mod cli_wrapper_tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn desktop_relay_keeps_the_durable_host_on_its_own_websocket() {
+        let wrapper = std::path::Path::new("codey-wrapper");
+        let mut environment = Vec::new();
+        set_desktop_cli_environment(&mut environment, wrapper, true);
+        let vars = std::collections::HashMap::<_, _>::from_iter(environment);
+        assert_eq!(vars["CODEX_CLI_PATH"], "codey-wrapper");
+        assert_eq!(
+            vars[crate::codex_startup_patch::CLI_WRAPPER_STDIN_RELAY_ENV],
+            vars["CODEX_CLI_PATH"]
+        );
+        assert_eq!(vars["CODEX_APP_SERVER_FORCE_CLI"], "0");
+        assert_eq!(vars["CODEX_APP_SERVER_WS_URL"], "");
+
+        let mut direct = Vec::new();
+        set_desktop_cli_environment(&mut direct, wrapper, false);
+        assert_eq!(direct, [("CODEX_CLI_PATH".into(), "codey-wrapper".into())]);
+    }
 
     #[cfg(windows)]
     #[test]
