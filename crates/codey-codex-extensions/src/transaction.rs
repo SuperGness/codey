@@ -152,6 +152,46 @@ pub fn commit(data: &Path, operation: &str, changes: Vec<Change>) -> Result<()> 
 }
 
 // 只在当前调用中保留原始内容；逐文件原子替换不保证进程中断时整批恢复。
+enum CompensationOutcome {
+    Restored,
+    AlreadyRestored,
+    ExternalChange,
+    VerificationFailed,
+}
+
+fn compensate_change(
+    change: &Change,
+    apply: &mut impl FnMut(&Path, &Option<Vec<u8>>, Option<u32>) -> Result<()>,
+) -> Result<CompensationOutcome> {
+    if change
+        .matches_after()
+        .with_context(|| format!("检查 {} 当前内容失败", change.path.display()))?
+    {
+        apply(&change.path, &change.before, change.before_mode)
+            .with_context(|| format!("恢复 {} 失败", change.path.display()))?;
+        return Ok(
+            if change
+                .matches_before()
+                .with_context(|| format!("校验 {} 恢复结果失败", change.path.display()))?
+            {
+                CompensationOutcome::Restored
+            } else {
+                CompensationOutcome::VerificationFailed
+            },
+        );
+    }
+    Ok(
+        if change
+            .matches_before()
+            .with_context(|| format!("检查 {} 当前状态失败", change.path.display()))?
+        {
+            CompensationOutcome::AlreadyRestored
+        } else {
+            CompensationOutcome::ExternalChange
+        },
+    )
+}
+
 fn commit_with_apply(
     data: &Path,
     operation: &str,
@@ -195,15 +235,31 @@ fn commit_with_apply(
     })();
     if let Err(error) = result {
         let mut recovered = true;
-        for c in changes[..applied].iter().rev() {
-            if c.matches_after().unwrap_or(false) {
-                if apply(&c.path, &c.before, c.before_mode).is_err()
-                    || !c.matches_before().unwrap_or(false)
-                {
+        let mut recovery_errors = Vec::new();
+        for change in changes[..applied].iter().rev() {
+            match compensate_change(change, &mut apply) {
+                Ok(CompensationOutcome::Restored | CompensationOutcome::AlreadyRestored) => {}
+                Ok(CompensationOutcome::ExternalChange) => {
                     recovered = false;
+                    recovery_errors.push(format!(
+                        "检测到 {} 已被外部修改，未覆盖该文件",
+                        change.path.display()
+                    ));
                 }
-            } else if !c.matches_before().unwrap_or(false) {
-                recovered = false;
+                Ok(CompensationOutcome::VerificationFailed) => {
+                    recovered = false;
+                    recovery_errors.push(format!(
+                        "恢复 {} 后校验不一致，文件可能在恢复期间被修改",
+                        change.path.display()
+                    ));
+                }
+                Err(recovery_error) => {
+                    recovered = false;
+                    recovery_errors.push(format!(
+                        "补偿 {} 失败：{recovery_error:#}",
+                        change.path.display()
+                    ));
+                }
             }
         }
         let state = if recovered {
@@ -211,12 +267,23 @@ fn commit_with_apply(
         } else {
             "recovery-required"
         };
-        let _ = audit(data, &id, operation, changes.len(), state);
-        return Err(error.context(if recovered {
-            "操作失败，本次已写入的文件已恢复"
+        let audit_error = audit(data, &id, operation, changes.len(), state).err();
+        let mut context = if recovered {
+            "操作失败，本次已写入的文件已恢复".to_string()
         } else {
-            "操作失败，部分文件无法恢复；为避免覆盖外部修改已停止补偿，请检查当前配置"
-        }));
+            "操作失败，部分文件无法恢复；为避免覆盖外部修改已停止补偿，请检查当前配置".to_string()
+        };
+        if !recovery_errors.is_empty() {
+            context.push_str("；恢复检查详情：");
+            context.push_str(&recovery_errors.join("；"));
+        }
+        context.push_str("；原始错误：");
+        context.push_str(&format!("{error:#}"));
+        if let Some(audit_error) = audit_error {
+            context.push_str("；写入恢复审计记录失败：");
+            context.push_str(&format!("{audit_error:#}"));
+        }
+        return Err(error.context(context));
     }
     Ok(())
 }
@@ -361,7 +428,80 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("部分文件无法恢复"));
+        assert!(error.to_string().contains("恢复"));
         assert_eq!(fs::read(first).unwrap(), b"changed");
         assert!(!second.exists());
+    }
+
+    #[test]
+    fn recovery_audit_failure_is_returned_with_the_original_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("target");
+        fs::write(&target, b"original").unwrap();
+        let changes = vec![Change::new(target.clone(), Some(b"changed".to_vec())).unwrap()];
+        let audit_path = root.join("audit.jsonl");
+        let mut calls = 0;
+        let error = commit_with_apply(&root, "test", changes, |path, bytes, mode| {
+            calls += 1;
+            fsutil::apply(path, bytes, mode)?;
+            if calls == 1 {
+                fs::remove_file(&audit_path)?;
+                fs::create_dir(&audit_path)?;
+                anyhow::bail!("injected write failure")
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("injected write failure"));
+        assert!(text.contains("已写入的文件已恢复"), "{text}");
+        assert!(text.contains("写入恢复审计记录失败"), "{text}");
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert!(audit_path.is_dir());
+    }
+
+    #[test]
+    fn recovery_check_errors_are_reported_instead_of_being_treated_as_external_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("target");
+        fs::write(&target, b"original").unwrap();
+        let changes = vec![Change::new(target.clone(), Some(b"changed".to_vec())).unwrap()];
+        let error = commit_with_apply(&root, "test", changes, |path, bytes, mode| {
+            fsutil::apply(path, bytes, mode)?;
+            fs::remove_file(path)?;
+            fs::create_dir(path)?;
+            anyhow::bail!("injected write failure")
+        })
+        .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("恢复检查详情"), "{text}");
+        assert!(text.contains("目标不是普通文件"), "{text}");
+        assert!(target.is_dir());
+    }
+
+    #[test]
+    fn recovery_verification_mismatch_is_reported_separately_from_external_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("target");
+        fs::write(&target, b"original").unwrap();
+        let changes = vec![Change::new(target.clone(), Some(b"changed".to_vec())).unwrap()];
+        let mut calls = 0;
+        let error = commit_with_apply(&root, "test", changes, |path, bytes, mode| {
+            calls += 1;
+            fsutil::apply(path, bytes, mode)?;
+            if calls == 1 {
+                anyhow::bail!("injected write failure")
+            }
+            fs::write(path, b"external-after-restore")?;
+            Ok(())
+        })
+        .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("后校验不一致"), "{text}");
+        assert!(text.contains("文件可能在恢复期间被修改"), "{text}");
+        assert_eq!(fs::read(&target).unwrap(), b"external-after-restore");
     }
 }

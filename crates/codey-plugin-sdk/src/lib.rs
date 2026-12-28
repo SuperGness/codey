@@ -221,26 +221,79 @@ pub fn append_log(directory: &std::path::Path, name: &str, event: &str) -> Resul
     };
     // 宿主和不同版本的插件各有独立的互斥锁，跨实例轮转依靠同一把文件锁。
     file_size(&lock_path)?;
-    let lock = fs::OpenOptions::new()
+    let mut lock_options = fs::OpenOptions::new();
+    lock_options
         .create(true)
         .read(true)
         .write(true)
-        .truncate(false)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options.mode(0o600);
+    }
+    let lock = lock_options
         .open(lock_path)
         .map_err(|e| format!("打开 {name} 的日志锁失败，{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = lock
+            .metadata()
+            .map_err(|e| format!("读取 {name} 的日志锁权限失败，{e}"))?
+            .permissions();
+        permissions.set_mode(0o600);
+        lock.set_permissions(permissions)
+            .map_err(|e| format!("设置 {name} 的日志锁权限失败，{e}"))?;
+    }
     lock.try_lock()
         .map_err(|e| format!("{name} 正被占用或无法锁定，{e}"))?;
     let timestamp = timestamp_log();
     let line = format!("{timestamp} {}\n", event.replace(['\r', '\n'], " "));
     file_size(&backup)?;
     if file_size(&path)? + line.len() as u64 > 1024 * 1024 {
+        #[cfg(windows)]
+        match fs::symlink_metadata(&backup) {
+            Ok(_) => {
+                fs::remove_file(&backup).map_err(|e| format!("替换 {name} 的日志备份失败，{e}"))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("读取 {name} 的日志备份失败，{e}")),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&path)
+                .map_err(|e| format!("读取 {name} 的轮转日志权限失败，{e}"))?
+                .permissions();
+            permissions.set_mode(0o600);
+            fs::set_permissions(&path, permissions)
+                .map_err(|e| format!("设置 {name} 的轮转日志权限失败，{e}"))?;
+        }
         fs::rename(&path, &backup).map_err(|e| format!("轮转 {name} 失败，{e}"))?;
     }
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut log_options = fs::OpenOptions::new();
+    log_options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_options.mode(0o600);
+    }
+    let mut file = log_options
         .open(&path)
-        .and_then(|mut file| file.write_all(line.as_bytes()))
+        .map_err(|e| format!("打开 {name} 失败，{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = file
+            .metadata()
+            .map_err(|e| format!("读取 {name} 的日志权限失败，{e}"))?
+            .permissions();
+        permissions.set_mode(0o600);
+        file.set_permissions(permissions)
+            .map_err(|e| format!("设置 {name} 的日志权限失败，{e}"))?;
+    }
+    file.write_all(line.as_bytes())
         .map_err(|e| format!("追加 {name} 失败，{e}"))
 }
 
@@ -413,6 +466,8 @@ macro_rules! export_plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn logger_does_not_rotate_while_another_instance_holds_the_lock() {
@@ -529,13 +584,20 @@ mod tests {
     #[test]
     fn event_logs_are_bounded_and_do_not_recreate_directories() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("plugin.log"), vec![b'x'; 1024 * 1024]).unwrap();
+        let current = temp.path().join("plugin.log");
+        fs::write(&current, vec![b'x'; 1024 * 1024]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&current, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         append_log(temp.path(), "plugin.log", "rotated\nentry").unwrap();
+        let backup = temp.path().join("plugin.log.1");
+        assert_eq!(fs::metadata(&backup).unwrap().len(), 1024 * 1024);
+        #[cfg(unix)]
         assert_eq!(
-            fs::metadata(temp.path().join("plugin.log.1"))
-                .unwrap()
-                .len(),
-            1024 * 1024
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
         );
         assert!(
             fs::read_to_string(temp.path().join("plugin.log"))

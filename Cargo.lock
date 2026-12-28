@@ -193,6 +193,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml_edit",
+ "windows",
  "zip",
 ]
 

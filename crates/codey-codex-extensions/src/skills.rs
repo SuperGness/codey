@@ -128,21 +128,35 @@ pub fn entries(
     }).collect()
 }
 
-/// 列出一个根目录下所有可解析 Skill 的名称与清单路径，用于同范围重名检查。
-/// 无法解析的元数据直接跳过：它们已在清单里单独报告，不参与重名判断。
-pub fn named_manifests(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// 列出一个根目录下所有 Skill 的名称与清单路径，用于同范围重名检查。
+/// 名称检查必须完整，无法读取或解析的清单会阻止继续变更，避免漏掉冲突项。
+pub fn named_manifests(root: &Path, target: Option<&Path>) -> Result<Vec<(String, PathBuf)>> {
     let mut warnings = Vec::new();
+    let manifests = discover(root, &mut warnings);
+    ensure!(
+        warnings.is_empty(),
+        "无法完整检查 Skill 名称：{}",
+        warnings.join("；")
+    );
     let mut cache = fsutil::ReadCache::default();
-    let manifests = discover(root, &mut warnings)
-        .into_iter()
-        .filter_map(|manifest| {
-            let bytes = cache.read(&manifest).ok().flatten()?;
-            let (name, _) = metadata(bytes).ok()?;
-            Some((name, manifest))
-        })
-        .collect();
+    let mut result = Vec::with_capacity(manifests.len());
+    for manifest in manifests {
+        if target.is_some_and(|target| target == manifest) {
+            continue;
+        }
+        let bytes = cache
+            .read(&manifest)?
+            .with_context(|| format!("Skill 文件已消失：{}", manifest.display()))?;
+        match metadata(bytes) {
+            Ok((name, _)) => result.push((name, manifest)),
+            Err(_error) if manifest.components().any(|c| c.as_os_str() == ".system") => {}
+            Err(error) => {
+                return Err(error.context(format!("无法验证 Skill 名称：{}", manifest.display())));
+            }
+        }
+    }
     cache.ensure_complete()?;
-    Ok(manifests)
+    Ok(result)
 }
 
 pub fn external_removal_files(path: &Path) -> Result<Vec<PathBuf>> {

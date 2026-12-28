@@ -229,6 +229,58 @@ pub fn safe_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ensure_opened_file_matches_path(path: &Path, opened: &fs::File) -> Result<()> {
+    let current = fs::symlink_metadata(path)
+        .with_context(|| format!("读取期间目标消失或无法检查: {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = opened.metadata()?;
+        ensure!(
+            !current.file_type().is_symlink()
+                && current.dev() == opened.dev()
+                && current.ino() == opened.ino(),
+            "目标在读取期间发生变化: {}",
+            path.display()
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file_identity = |file: &fs::File| -> Result<(u64, u64)> {
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+                .map_err(|error| anyhow::anyhow!("读取 Windows 文件身份失败: {error}"))?;
+            Ok((
+                u64::from(info.dwVolumeSerialNumber),
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            ))
+        };
+        let current_file = fs::File::open(path)
+            .with_context(|| format!("读取期间目标消失或无法检查: {}", path.display()))?;
+        let current_after_open = fs::symlink_metadata(path)
+            .with_context(|| format!("读取期间目标消失或无法检查: {}", path.display()))?;
+        ensure!(
+            current.file_attributes() & 0x400 == 0
+                && current_after_open.file_attributes() & 0x400 == 0
+                && file_identity(opened)? == file_identity(&current_file)?,
+            "目标在读取期间发生变化: {}",
+            path.display()
+        );
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = opened;
+        safe_path(path)?;
+    }
+    Ok(())
+}
+
 pub fn is_symlink_target(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -265,6 +317,7 @@ fn read_limited(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     };
     let meta = f.metadata()?;
     ensure!(meta.is_file(), "目标不是普通文件");
+    ensure_opened_file_matches_path(path, &f)?;
     let capacity = usize::try_from(meta.len().min(limit.saturating_add(1))).unwrap_or(0);
     let mut bytes = Vec::with_capacity(capacity);
     (&mut f).take(limit + 1).read_to_end(&mut bytes)?;
@@ -337,6 +390,23 @@ pub fn apply(path: &Path, data: &Option<Vec<u8>>, mode: Option<u32>) -> Result<(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opened_file_identity_rejects_a_replaced_path() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let file = fs::File::open(&first).unwrap();
+        let error = ensure_opened_file_matches_path(&second, &file).unwrap_err();
+        assert!(error.to_string().contains("目标在读取期间发生变化"));
     }
 }
 

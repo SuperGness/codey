@@ -87,7 +87,7 @@ impl ExtensionService {
     /// 因此安装、创建和改名都要确认名称在整个作用域内唯一。
     fn ensure_name_available(&self, scope: &Scope, name: &str, target: &Path) -> Result<()> {
         for root in self.skill_roots(scope) {
-            for (existing, manifest) in skills::named_manifests(&root)? {
+            for (existing, manifest) in skills::named_manifests(&root, Some(target))? {
                 // 系统内置资源由 Codex 提供，用户无法改名或卸载，不能因此挡住自己的 Skill。
                 if manifest.components().any(|c| c.as_os_str() == ".system") {
                     continue;
@@ -756,12 +756,30 @@ impl ExtensionService {
             .filter(|c| c.before.is_none())
             .map(|c| c.path.clone())
             .collect();
-        transaction::commit(&self.data_dir, action, changes)
-            .inspect_err(|_| self.clean_empty_skill_dirs(&scope, &created))?;
-        self.clean_empty_skill_dirs(&scope, &removed);
-        Ok(
-            json!({"inventory":self.inventory(&scope)?,"applyStatus":if matches!(action, "save_mcp" | "set_mcp_enabled" | "set_mcps_enabled" | "remove_mcp") {"reload-required"} else {"restart-required"},"message":"配置已保存。"}),
-        )
+        match transaction::commit(&self.data_dir, action, changes) {
+            Ok(()) => {}
+            Err(error) => {
+                let cleanup_warnings = self.clean_empty_skill_dirs(&scope, &created);
+                if cleanup_warnings.is_empty() {
+                    return Err(error);
+                }
+                let context = format!(
+                    "配置事务失败：{error:#}；清理失败：{}",
+                    cleanup_warnings.join("；")
+                );
+                return Err(error.context(context));
+            }
+        }
+        let cleanup_warnings = self.clean_empty_skill_dirs(&scope, &removed);
+        let mut result = json!({
+            "inventory": self.inventory(&scope)?,
+            "applyStatus": if matches!(action, "save_mcp" | "set_mcp_enabled" | "set_mcps_enabled" | "remove_mcp") {"reload-required"} else {"restart-required"},
+            "message": "配置已保存。"
+        });
+        if !cleanup_warnings.is_empty() {
+            result["warnings"] = json!(cleanup_warnings);
+        }
+        Ok(result)
     }
 
     fn batch_ids(request: &Value) -> Result<Vec<String>> {
@@ -785,23 +803,61 @@ impl ExtensionService {
         Ok(ids.into_iter().collect())
     }
 
-    fn clean_empty_skill_dirs(&self, scope: &Scope, removed: &[PathBuf]) {
+    fn clean_empty_skill_dirs(&self, scope: &Scope, removed: &[PathBuf]) -> Vec<String> {
         let roots = self.skill_roots(scope);
+        let mut warnings = Vec::new();
         for file in removed {
             let Some(root) = roots.iter().find(|root| file.starts_with(root)) else {
                 continue;
             };
             let mut dir = file.parent();
             while let Some(path) = dir {
-                if path == root || !path.starts_with(root) || fsutil::safe_path(path).is_err() {
+                if path == root || !path.starts_with(root) {
                     break;
                 }
-                if std::fs::remove_dir(path).is_err() {
+                if let Err(error) = fsutil::safe_path(path) {
+                    warnings.push(format!("无法检查待清理目录 {}：{error:#}", path.display()));
                     break;
                 }
-                dir = path.parent();
+                match std::fs::remove_dir(path) {
+                    Ok(()) => dir = path.parent(),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(error) => {
+                        warnings.push(format!("无法清理空目录 {}：{error}", path.display()));
+                        break;
+                    }
+                }
             }
         }
+        warnings
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn empty_skill_directory_cleanup_reports_unexpected_filesystem_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("codex");
+        let data = root.path().join("data");
+        let user_home = root.path().join("user");
+        let skill_root = user_home.join(".agents/skills");
+        std::fs::create_dir_all(&skill_root).unwrap();
+        std::fs::write(skill_root.join("demo"), b"not a directory").unwrap();
+        let service = ExtensionService::new(home, data, user_home);
+        let warnings = service
+            .clean_empty_skill_dirs(&Scope::User, &[skill_root.join("demo").join("SKILL.md")]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("无法清理空目录"), "{warnings:?}");
     }
 }
 

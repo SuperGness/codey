@@ -50,20 +50,59 @@ fn removable_files(root: &Path, directory: &Path) -> Result<Vec<PathBuf>> {
 }
 
 // 只删除已经为空的目录；不删除扫描之外的文件，也不向 Skill 的父目录递归。
-fn clean_empty_dirs(directory: &Path, depth: usize) {
-    if depth > 20 || fsutil::safe_path(directory).is_err() {
-        return;
+fn clean_empty_dirs(directory: &Path, depth: usize) -> Vec<String> {
+    if depth > 20 {
+        return vec![format!("目录层级超过清理上限：{}", directory.display())];
     }
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
+    if let Err(error) = fsutil::safe_path(directory) {
+        return vec![format!(
+            "无法检查待清理目录 {}：{error:#}",
+            directory.display()
+        )];
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            return vec![format!(
+                "无法读取待清理目录 {}：{error}",
+                directory.display()
+            )];
+        }
     };
-    for entry in entries.flatten().take(fsutil::MAX_FILES) {
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            clean_empty_dirs(&path, depth + 1);
+    let mut warnings = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= fsutil::MAX_FILES {
+            warnings.push(format!(
+                "待清理目录项超过 {} 个，剩余目录未检查：{}",
+                fsutil::MAX_FILES,
+                directory.display()
+            ));
+            break;
+        }
+        match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => {
+                        warnings.extend(clean_empty_dirs(&path, depth + 1));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warnings.push(format!("无法检查待清理目录项 {}：{error}", path.display()))
+                    }
+                }
+            }
+            Err(error) => warnings.push(format!("无法读取待清理目录项：{error}")),
         }
     }
-    let _ = fs::remove_dir(directory);
+    match fs::remove_dir(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+        Err(error) => warnings.push(format!("无法清理空目录 {}：{error}", directory.display())),
+    }
+    warnings
 }
 
 impl ExtensionService {
@@ -97,11 +136,23 @@ impl ExtensionService {
             // 可删除目录的每项资源参与版本检查，防止按过时确认删除变化后的内容。
             let paths = files.unwrap_or_else(|_| vec![directory.join("SKILL.md")]);
             for path in paths {
-                fingerprints.push(json!([
-                    path,
-                    cache.read(&path).ok().flatten().map(fsutil::digest),
-                    fsutil::file_mode(&path).ok().flatten()
-                ]));
+                let fingerprint = (|| -> Result<Value> {
+                    let bytes = cache.read(&path)?;
+                    let mode = fsutil::file_mode(&path)?;
+                    Ok(json!([path.clone(), bytes.map(fsutil::digest), mode]))
+                })();
+                match fingerprint {
+                    Ok(fingerprint) => fingerprints.push(fingerprint),
+                    Err(error) => {
+                        entry["canRemove"] = json!(false);
+                        entry["reason"] =
+                            json!(format!("缓存内容无法完整校验，已暂停删除：{error:#}"));
+                        warnings.push(format!(
+                            "{} 的缓存内容无法完整校验：{error:#}",
+                            path.display()
+                        ));
+                    }
+                }
             }
         }
         entries.sort_by_key(|entry| {
@@ -164,9 +215,29 @@ impl ExtensionService {
             "缓存在准备删除期间发生变化，请刷新后重试"
         );
         transaction::commit(&self.data_dir, "remove_skill_cache", changes)?;
-        clean_empty_dirs(&directory, 0);
-        Ok(
-            json!({"cache":self.skill_cache_inventory()?,"message":"已删除所选 Skill 缓存；插件可能需要重新下载相关资源。"}),
-        )
+        let cleanup_warnings = clean_empty_dirs(&directory, 0);
+        let mut result = json!({
+            "cache": self.skill_cache_inventory()?,
+            "message": "已删除所选 Skill 缓存；插件可能需要重新下载相关资源。"
+        });
+        if !cleanup_warnings.is_empty() {
+            result["warnings"] = json!(cleanup_warnings);
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn empty_cache_directory_cleanup_reports_unexpected_filesystem_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-directory");
+        fs::write(&file, b"content").unwrap();
+        let warnings = clean_empty_dirs(&file, 0);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("无法读取待清理目录"), "{warnings:?}");
     }
 }
