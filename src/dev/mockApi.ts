@@ -208,6 +208,8 @@ if (import.meta.env.DEV) {
     let previewOlemStatus: OlemStatus = {
       userConfigured: previewOlem === "external" || previewOlem === "conflict" || previewOlem === "project",
       externalServerEnabled: previewOlem === "external",
+      externalOlem: previewOlem === "external" || previewOlem === "project",
+      externalHooks: false,
       serverId: previewOlem === "external" ? "my-olem" : previewOlem === "conflict" || previewOlem === "project" ? "olem" : undefined,
       projectName: previewOlem === "project" ? "demo" : undefined,
       detectionFailed: previewOlem === "unknown",
@@ -982,6 +984,34 @@ if (import.meta.env.DEV) {
         if (previewOlem === "local-error") throw new Error("本地 Olem 兼容性检查失败：缺少所需工具 olem_verify");
         if (previewOlem === "local-changed") return { path: args?.path, version: "0.1.17", sha256: "b".repeat(64) };
         return { ...exampleLocal, path: args?.path };
+      }
+      if (command === "remove_olem") {
+        previewOlemStatus = {
+          ...previewOlemStatus,
+          available: false,
+          version: undefined,
+          latestVersion: undefined,
+          runningVersion: undefined,
+          installError: undefined,
+        };
+        return { ...previewOlemStatus };
+      }
+      if (command === "unmanage_olem") {
+        previewOlemStatus = {
+          ...previewOlemStatus,
+          userConfigured: false,
+          externalServerEnabled: false,
+          externalOlem: false,
+          externalHooks: false,
+          serverId: undefined,
+          projectName: undefined,
+        };
+        return {
+          configFiles: ["/preview/.codex/config.toml"],
+          hooksFiles: [],
+          restartRequired: Boolean(previewOlemActive),
+          status: { ...previewOlemStatus },
+        };
       }
       if (command === "get_olem_status") {
         if (!previewOlemOperation) return { ...previewOlemStatus };

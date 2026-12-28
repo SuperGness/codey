@@ -156,6 +156,8 @@ function OperationsPanelComponent({
       olemStatus.serverId,
       olemStatus.userConfigured,
       olemStatus.externalServerEnabled,
+      olemStatus.externalHooks,
+      olemStatus.externalOlem,
       olemStatus.detectionFailed,
       olemStatus.available,
       status.activeNotificationChannelCount,

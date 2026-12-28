@@ -430,12 +430,15 @@ type FeaturePolicyCardProps = {
   olemActive: boolean;
   olemLocalActive?: Config["olemLocal"];
   savedOlemLocal?: Config["olemLocal"];
+  savedOlemEnabled: boolean;
   isWindowsClient: boolean;
   popupContainer: HTMLElement | null;
   isBusy: boolean;
   configEditingDisabled: boolean;
   onConfigChange: (config: Config) => void;
   onToggleOlem: (checked: boolean, source?: { localPath: string | null }) => Promise<boolean>;
+  onRemoveOlem: () => void;
+  onUnmanageOlem: () => void;
   onCheckOlemUpdate: () => void;
   onUpdateOlem: () => void;
   onAddChannel?: (channel: NotificationChannel) => Promise<boolean>;
@@ -475,6 +478,7 @@ function FeaturePolicyCardComponent({
   olemActive,
   olemLocalActive,
   savedOlemLocal,
+  savedOlemEnabled,
   active = true,
   isWindowsClient,
   popupContainer,
@@ -482,6 +486,8 @@ function FeaturePolicyCardComponent({
   configEditingDisabled,
   onConfigChange,
   onToggleOlem,
+  onRemoveOlem,
+  onUnmanageOlem,
   onCheckOlemUpdate,
   onUpdateOlem,
   onAddChannel,
@@ -682,12 +688,15 @@ function FeaturePolicyCardComponent({
               enabled={config.olemEnabled}
               local={config.olemLocal ?? null}
               savedLocal={savedOlemLocal ?? null}
+              savedEnabled={savedOlemEnabled}
               running={olemActive}
               runningLocal={olemLocalActive ?? null}
               container={popupContainer}
               busy={isBusy}
               editingDisabled={configEditingDisabled}
               onToggle={onToggleOlem}
+              onRemove={onRemoveOlem}
+              onUnmanage={onUnmanageOlem}
               onCheck={onCheckOlemUpdate}
               onUpdate={onUpdateOlem}
             />

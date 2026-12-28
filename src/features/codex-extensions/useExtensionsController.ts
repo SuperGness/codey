@@ -192,7 +192,15 @@ export function useExtensionsController(
         // 已提交的清单比提交前启动的读取更新，旧读取不得再覆盖它。
         readEpoch.current++;
         setLoading(false);
-        setInventory(result.inventory);
+        const mutationWarnings = result.warnings ?? [];
+        setInventory(
+          mutationWarnings.length === 0
+            ? result.inventory
+            : {
+                ...result.inventory,
+                warnings: [...result.inventory.warnings, ...mutationWarnings],
+              },
+        );
         // 后端 message 已说明保存结果，这里只在仍需重启时补充生效方式，避免同一句提示重复两遍。
         postNotice(
           result.applyStatus === "restart-required"

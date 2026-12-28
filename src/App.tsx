@@ -61,6 +61,7 @@ import type {
   Config,
   LocalOlem,
   OlemStatus,
+  OlemUnmanageResult,
   ModelState,
   PluginMarketplaceStatus,
   Notice,
@@ -1230,6 +1231,29 @@ export function App({
     });
   }
 
+  function askRemoveOlem() {
+    if (isBusy || !olemStatus.available || olemStatus.userConfigured || olemStatus.runningVersion) return;
+    setConfirmation({
+      action: "remove-olem",
+      title: "移除 Codey 管理的 Olem？",
+      description: "将删除 Codey 应用状态目录中的 Olem 安装包和版本记录，不会删除你选择的本地 Olem、项目文件或 Codex 配置。当前配置必须已关闭 Olem，且 Codex 不能仍在使用它。",
+      confirmLabel: "移除安装",
+      run: () => void removeOlem(),
+    });
+  }
+
+  function askUnmanageOlem() {
+    if (isBusy || olemStatus.detectionFailed || olemStatus.externalOlem !== true) return;
+    const scope = "Codex 全局配置及所有已信任项目配置";
+    setConfirmation({
+      action: "unmanage-olem",
+      title: "取消外部 Olem 纳管？",
+      description: `将从${scope}中移除可识别的外部 Olem 服务与会话钩子，不会删除 Olem 程序、项目文件或其他 MCP 服务。${status.running ? "当前运行中的 Codex 需要重启后生效。" : "完成后可以选择 Codey 管理或本地 Olem。"}`,
+      confirmLabel: "取消外部纳管",
+      run: () => void unmanageOlem(),
+    });
+  }
+
   async function repairCodexConfig() {
     await runOperation("repair-codex-config", async () => {
       const report = (notice: { tone: "info" | "success" | "error"; text: string }) => {
@@ -1339,6 +1363,27 @@ export function App({
     }
   }
 
+  async function removeOlem() {
+    await runOperation("remove-olem", async () => {
+      const next = await invoke<OlemStatus>("remove_olem");
+      setOlemStatus(next);
+      setNotice({ tone: "success", text: "Codey 管理的 Olem 已移除" });
+    });
+  }
+
+  async function unmanageOlem() {
+    await runOperation("unmanage-olem", async () => {
+      const result = await invoke<OlemUnmanageResult>("unmanage_olem");
+      setOlemStatus(result.status);
+      setNotice({
+        tone: "success",
+        text: result.restartRequired
+          ? "外部 Olem 已取消纳管，重启 Codex 后生效"
+          : "外部 Olem 已取消纳管，可以选择新的 Olem 来源",
+      });
+    });
+  }
+
   const handleToggleOlem = useStableEvent(async (checked: boolean, source?: { localPath: string | null }) => {
     const generation = olemDraftGeneration.current;
     let local = config?.olemLocal ?? null;
@@ -1424,6 +1469,8 @@ export function App({
     },
   );
   const handleRepairCodexConfig = useStableEvent(askRepairCodexConfig);
+  const handleRemoveOlem = useStableEvent(askRemoveOlem);
+  const handleUnmanageOlem = useStableEvent(askUnmanageOlem);
   const handleChangeUpdatePolicy = useStableEvent(changeUpdatePolicy);
   const handleModelPickerOpenChange = useStableEvent((open: boolean) => {
     if (!isBusy || open) setModelPickerVisible(open);
@@ -1757,6 +1804,7 @@ export function App({
                 olemActive={status.running && status.olemActive === true}
                 olemLocalActive={status.olemLocalActive}
                 savedOlemLocal={persistedConfigRef.current?.olemLocal}
+                savedOlemEnabled={persistedConfigRef.current?.olemEnabled ?? config.olemEnabled}
                 isWindowsClient={status.clientPlatform === "windows"}
                 active={active && overlayActive}
                 popupContainer={popupContainer}
@@ -1764,6 +1812,8 @@ export function App({
                 configEditingDisabled={isBusy && busy !== "save"}
                 onConfigChange={handleConfigChange}
                 onToggleOlem={handleToggleOlem}
+                onRemoveOlem={handleRemoveOlem}
+                onUnmanageOlem={handleUnmanageOlem}
                 onCheckOlemUpdate={handleCheckOlemUpdate}
                 onUpdateOlem={handleUpdateOlem}
                 onAddChannel={handleAddNotificationChannel}

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   IconAlertCircle, IconCheck, IconChevronDown, IconDownload, IconFileSearch,
-  IconFolderOpen, IconPackage, IconRefresh, IconShieldCheck, IconTerminal2,
+  IconFolderOpen, IconPackage, IconRefresh, IconShieldCheck, IconTerminal2, IconTrash,
 } from "@tabler/icons-react";
 import type { LocalOlem, LocalOlemDiscovery, LocalOlemVersion, OlemStatus } from "./App.types";
 import { invoke } from "./api";
@@ -13,6 +13,7 @@ import { olemSettingDetails } from "./runtimeStatusPresentation";
 type Props = {
   active: boolean;
   enabled: boolean;
+  savedEnabled: boolean;
   status: OlemStatus;
   local: LocalOlem | null;
   savedLocal: LocalOlem | null;
@@ -22,6 +23,8 @@ type Props = {
   busy: boolean;
   editingDisabled: boolean;
   onToggle: (enabled: boolean, source?: { localPath: string | null }) => Promise<boolean>;
+  onRemove: () => void;
+  onUnmanage: () => void;
   onCheck: () => void;
   onUpdate: () => void;
 };
@@ -50,8 +53,8 @@ function InstallProgress({ status }: { status: OlemStatus }) {
   </div>;
 }
 
-export function OlemFileTools({ active, enabled, local, savedLocal, status, running, runningLocal, container,
-  busy, editingDisabled, onToggle, onCheck, onUpdate }: Props) {
+export function OlemFileTools({ active, enabled, savedEnabled, local, savedLocal, status, running, runningLocal, container,
+  busy, editingDisabled, onToggle, onRemove, onUnmanage, onCheck, onUpdate }: Props) {
   const [discovery, setDiscovery] = useState<LocalOlemDiscovery>();
   const [scan, setScan] = useState(0);
   const [scanning, setScanning] = useState(false);
@@ -65,6 +68,9 @@ export function OlemFileTools({ active, enabled, local, savedLocal, status, runn
   const [checkError, setCheckError] = useState<{ path: string; message: string }>();
   const { blockedReason, description } = olemSettingDetails(status, enabled, running);
   const blocked = Boolean(blockedReason);
+  const managedInUse = running || Boolean(status.runningVersion);
+  const managedSourceEnabled = !local && (enabled || savedEnabled);
+  const canUnmanage = status.userConfigured && status.externalOlem === true && !status.detectionFailed;
   const pending = Boolean(operation || checkingPath || status.installing || status.checking);
   const localError = local && sameLocal(local, discovery?.selected) ? discovery?.selectedError : null;
   const detected = discovery?.paths ?? [];
@@ -201,6 +207,23 @@ export function OlemFileTools({ active, enabled, local, savedLocal, status, runn
               <IconDownload aria-hidden="true" />更新至 v{status.latestVersion}
             </Button>
           )}
+          {!blocked && status.available && (
+            <Tooltip
+              content={managedSourceEnabled || managedInUse ? "请先关闭 Olem 并保存设置，重启 Codex 后再移除安装" : "移除 Codey 管理的 Olem 安装"}
+              position="top"
+            >
+              <span>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={busy || pending || managedSourceEnabled || managedInUse}
+                  onClick={onRemove}
+                >
+                  <IconTrash aria-hidden="true" />移除安装
+                </Button>
+              </span>
+            </Tooltip>
+          )}
         </div>
         {blocked ? <Tooltip content={blockedReason} position="top">
           <span className="olem-disabled-switch-tooltip" tabIndex={0} aria-label={blockedReason}>{toggleControl}</span>
@@ -208,6 +231,11 @@ export function OlemFileTools({ active, enabled, local, savedLocal, status, runn
       </div>
       <div className="feature-card-body olem-management">
         {status.installing ? <InstallProgress status={status} /> : <small>{detail}</small>}
+        {blocked && canUnmanage && <div className="olem-install-error">
+          <Button size="xs" variant="secondary" disabled={busy || pending} onClick={onUnmanage}>
+            取消外部纳管
+          </Button>
+        </div>}
         {!blocked && localError && <div className="olem-install-error">
           <span role="alert">{localError}</span><Button variant="secondary" size="xs" onClick={showSources}>重新验证</Button>
         </div>}

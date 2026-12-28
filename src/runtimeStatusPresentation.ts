@@ -105,8 +105,9 @@ export function buildEnabledOptimizationFeatures(
     });
   }
 
+  const externalOlemActive = olemStatus.externalServerEnabled || olemStatus.externalHooks === true;
   const externalOlem = !status.olemActive && !olemStatus.projectName && olemStatus.userConfigured &&
-    olemStatus.externalServerEnabled && !olemStatus.detectionFailed;
+    externalOlemActive && !olemStatus.detectionFailed;
   if (!status.running || (!status.olemActive && !externalOlem)) return appliedFeatures;
 
   return [

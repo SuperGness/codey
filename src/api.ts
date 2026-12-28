@@ -17,6 +17,8 @@ export const CODEY_API_COMMANDS = [
   "verify_local_olem",
   "check_olem_update",
   "install_olem",
+  "remove_olem",
+  "unmanage_olem",
   "query_olem_gain",
   "open_olem_repository",
   "open_route_request_logs",

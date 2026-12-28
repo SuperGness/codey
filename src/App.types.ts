@@ -197,6 +197,8 @@ export type LocalOlemDiscovery = {
 export type OlemStatus = {
   userConfigured: boolean;
   externalServerEnabled: boolean;
+  externalOlem?: boolean;
+  externalHooks?: boolean;
   detectionFailed: boolean;
   serverId?: string;
   projectName?: string;
@@ -213,6 +215,13 @@ export type OlemStatus = {
   downloadedBytes?: number;
   totalBytes?: number;
   installError?: string;
+};
+
+export type OlemUnmanageResult = {
+  configFiles: string[];
+  hooksFiles: string[];
+  restartRequired: boolean;
+  status: OlemStatus;
 };
 
 export type Maintenance = {
@@ -353,7 +362,9 @@ export type Confirmation = {
     | "delete-route"
     | "delete-official-account"
     | "disable-official-account-siwc"
-    | "set-default-official-account";
+    | "set-default-official-account"
+    | "remove-olem"
+    | "unmanage-olem";
   title: string;
   description: string;
   releaseNotes?: string;

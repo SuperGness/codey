@@ -60,6 +60,7 @@ export interface SkillCacheInventory {
 }
 export interface MutationResult {
   inventory: Inventory;
+  warnings?: string[];
   applyStatus:
     | "restart-required"
     | "reload-required"
