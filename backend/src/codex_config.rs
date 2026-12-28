@@ -40,7 +40,9 @@ pub(crate) use repair::{ConfigRepairFailure, repair_codex_config};
 use fs_io::{
     atomic_write, create_private_dir_all, read_optional, remove_optional, write_private_file,
 };
-pub(crate) use olem::{OlemStatus, olem_status};
+pub(crate) use olem::{OlemStatus, olem_status, unmanage_olem};
+#[cfg(test)]
+pub(crate) use olem::unmanage_olem_at;
 pub(crate) use olem_gain::query_olem_gain;
 use runtime_role_transaction::refresh_runtime_subagent_roles_at;
 

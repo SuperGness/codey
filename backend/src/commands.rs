@@ -84,7 +84,9 @@ use wechat_claw::{
 
 use crate::account_usage;
 use crate::cdp;
-use crate::codex_config::{OlemStatus, codex_home, olem_status, reconcile_runtime_subagent_roles};
+use crate::codex_config::{
+    OlemStatus, codex_home, olem_status, reconcile_runtime_subagent_roles, unmanage_olem,
+};
 use crate::codex_provider;
 use crate::codex_provider::OfficialAccountProfileStatus;
 use crate::config::{
@@ -1201,6 +1203,31 @@ async fn invoke_command(
     match command {
         "load_codey_config" => load_codey_config(state).await,
         "get_olem_status" => component_result(olem_manager::status(state).await),
+        "remove_olem" => component_result(olem_manager::remove(state).await),
+        "unmanage_olem" => {
+            let status = current_olem_status(state);
+            if status.detection_failed {
+                return Err("无法确认 Codex 配置，已取消外部 Olem 纳管操作".to_string());
+            }
+            if !status.external_olem {
+                return Err("未找到可识别的外部 Olem 配置".to_string());
+            }
+            let report = tokio::task::spawn_blocking(|| unmanage_olem(codex_home()))
+                .await
+                .map_err(|error| format!("取消外部 Olem 纳管任务异常退出：{error}"))?
+                .map_err(|error| format!("取消外部 Olem 纳管失败：{error:#}"))?;
+            if !report.changed() {
+                return Err("外部 Olem 配置已发生变化，请重新检查后重试".to_string());
+            }
+            let status = current_olem_status(state);
+            let restart_required = state.runtime.lock().await.is_some();
+            Ok(json!({
+                "configFiles": report.config_files,
+                "hooksFiles": report.hooks_files,
+                "restartRequired": restart_required,
+                "status": status,
+            }))
+        }
         "discover_local_olem" => {
             olem_manager::local::discover(state, optional_argument(&args, "selected")?)
                 .await

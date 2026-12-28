@@ -283,6 +283,56 @@ impl Drop for OwnedProcess {
     }
 }
 
+async fn cleanup_owned_process(process: &mut OwnedProcess) -> Result<()> {
+    let mut errors = Vec::new();
+    #[cfg(unix)]
+    {
+        if process.group != 0 {
+            let result = unsafe { libc::kill(-process.group, libc::SIGKILL) };
+            if result != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    let fallback = unsafe { libc::kill(process.group, libc::SIGKILL) };
+                    if fallback != 0 {
+                        let fallback_error = std::io::Error::last_os_error();
+                        if fallback_error.raw_os_error() != Some(libc::ESRCH) {
+                            errors.push(format!(
+                                "终止 MCP 检查进程组失败：{error}；终止主进程失败：{fallback_error}"
+                            ));
+                        }
+                    }
+                }
+            }
+            process.group = 0;
+        }
+    }
+    let Some(mut child) = process.child.take() else {
+        if errors.is_empty() {
+            return Ok(());
+        }
+        bail!("{}", errors.join("；"));
+    };
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if let Err(error) = child.start_kill() {
+                errors.push(format!("终止 MCP 检查进程失败：{error}"));
+            }
+        }
+        Err(error) => errors.push(format!("检查 MCP 进程状态失败：{error}")),
+    }
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => errors.push(format!("等待 MCP 检查进程退出失败：{error}")),
+        Err(_) => errors.push("等待 MCP 检查进程退出超时".to_owned()),
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("{}", errors.join("；"));
+    }
+}
+
 #[cfg(windows)]
 fn attach_job(child: &Child) -> Result<windows::Win32::Foundation::HANDLE> {
     use windows::Win32::Foundation::HANDLE;
@@ -541,15 +591,15 @@ async fn probe_stdio(
         })
     }
     .await;
-    // Drop closes the complete owned group, including on timeout or task cancellation.
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-process.group, libc::SIGKILL);
-        process.group = 0;
+    let cleanup = cleanup_owned_process(&mut process).await;
+    match (result, cleanup) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup)) => Err(anyhow!("MCP 检查完成，但清理检查进程失败：{cleanup:#}")),
+        (Err(error), Err(cleanup)) => Err(anyhow!(
+            "MCP 检查失败：{error:#}；清理检查进程失败：{cleanup:#}"
+        )),
     }
-    let _ = process.child.as_mut().unwrap().start_kill();
-    let _ = process.child.as_mut().unwrap().wait().await;
-    result
 }
 
 fn http_settings(config: &Value) -> Result<(Url, HeaderMap)> {

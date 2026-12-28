@@ -340,6 +340,48 @@ async fn request_size_errors_are_413_and_damaged_compression_is_400() {
 }
 
 #[tokio::test]
+async fn malformed_http_request_head_is_rejected_before_routing() {
+    let router = LocalRouter::start(&CodeyConfig::default()).await.unwrap();
+    let endpoint = router.endpoint();
+    let url = reqwest::Url::parse(&endpoint.base_url).unwrap();
+    for head in [
+        "GET /healthz\r\nHost: localhost\r\n\r\n",
+        "GET /healthz HTTP/1.1 extra\r\nHost: localhost\r\n\r\n",
+        "GET /healthz HTTP/2.0\r\nHost: localhost\r\n\r\n",
+        "GET /healthz HTTP/1.1\r\nBrokenHeader\r\n\r\n",
+        "GET /healthz HTTP/1.1\r\n Host: localhost\r\n\r\n",
+    ] {
+        let mut stream = TcpStream::connect((url.host_str().unwrap(), url.port().unwrap()))
+            .await
+            .unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+            .await
+            .expect("格式错误请求应及时结束")
+            .unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 400 "),
+            "{head:?}: {response}"
+        );
+        assert!(response.contains("invalid_http_request"), "{response}");
+    }
+
+    let mut valid = TcpStream::connect((url.host_str().unwrap(), url.port().unwrap()))
+        .await
+        .unwrap();
+    valid
+        .write_all(b"GET /healthz?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    valid.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains("\"status\":\"ok\""), "{response}");
+    router.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn large_request_budget_is_released_before_native_response_finishes() {
     let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (config, provider, model) =

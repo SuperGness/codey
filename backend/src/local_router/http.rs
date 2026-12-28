@@ -120,11 +120,20 @@ where
     let mut request_parts = request_line.split_whitespace();
     let method = request_parts
         .next()
-        .ok_or_else(|| anyhow::anyhow!("HTTP 请求缺少方法"))?
-        .to_string();
+        .ok_or_else(|| anyhow::anyhow!("HTTP 请求缺少方法"))?;
     let raw_path = request_parts
         .next()
         .ok_or_else(|| anyhow::anyhow!("HTTP 请求缺少路径"))?;
+    let version = request_parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("HTTP 请求缺少版本"))?;
+    anyhow::ensure!(request_parts.next().is_none(), "HTTP 请求行包含多余字段");
+    anyhow::ensure!(is_http_token(method), "HTTP 请求方法无效");
+    anyhow::ensure!(!raw_path.is_empty(), "HTTP 请求路径不能为空");
+    anyhow::ensure!(
+        matches!(version, "HTTP/1.0" | "HTTP/1.1"),
+        "HTTP 版本不受支持"
+    );
     let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
     let mut headers = Vec::new();
     let mut content_length = 0_usize;
@@ -133,11 +142,13 @@ where
         if line.is_empty() {
             continue;
         }
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim().to_string();
-        let value = value.trim().to_string();
+        let (raw_name, raw_value) = line
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("HTTP 头字段格式无效"))?;
+        let name = raw_name.trim();
+        anyhow::ensure!(name == raw_name && is_http_token(name), "HTTP 头字段名无效");
+        let value = raw_value.trim();
+        anyhow::ensure!(is_http_header_value(value), "HTTP 头字段值无效");
         if name.eq_ignore_ascii_case("content-length") {
             let parsed = value.parse::<usize>().context("HTTP Content-Length 无效")?;
             if saw_content_length && parsed != content_length {
@@ -150,7 +161,7 @@ where
         {
             anyhow::bail!("Codey 本地路由不接受分块请求体");
         }
-        headers.push((name, value));
+        headers.push((name.to_string(), value.to_string()));
     }
     if content_length > MAX_REQUEST_BYTES {
         return Err(RequestBodyTooLarge {
@@ -165,7 +176,7 @@ where
     body.extend_from_slice(&buffered_body[..buffered_body.len().min(content_length)]);
     Ok(PendingHttpRequest {
         request: HttpRequest {
-            method,
+            method: method.to_string(),
             path,
             headers,
             body,
@@ -479,6 +490,36 @@ fn shrink_request_body_budget(
     drop(held);
     *permit = Some(retained);
     Ok(())
+}
+
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | 39
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_http_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte) || byte >= 0x80)
 }
 
 pub(crate) fn find_header_end(buffer: &[u8]) -> Option<usize> {

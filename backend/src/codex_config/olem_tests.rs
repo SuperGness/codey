@@ -66,6 +66,128 @@ impl Fixture {
     }
 }
 
+#[test]
+fn unmanage_removes_external_servers_hooks_and_trusted_project_entries() -> Result<()> {
+    let fixture = Fixture::new();
+    let project = fixture.home.with_file_name("项目");
+    let untrusted = fixture.home.with_file_name("未信任项目");
+    fs::create_dir_all(project.join(".codex"))?;
+    fs::create_dir_all(untrusted.join(".codex"))?;
+    fs::write(
+        fixture.home.join("config.toml"),
+        format!(
+            "[mcp_servers.external]\ncommand = \"olem\"\nargs = [\"mcp\", \"--global\", \"--host\", \"codex\", \"--mode\", \"full\"]\n\n[features.code_mode]\ndirect_only_tool_namespaces = [\"mcp__olem\", \"mcp__other\"]\n\n[projects.'{}']\ntrust_level = \"trusted\"\n\n[projects.'{}']\ntrust_level = \"untrusted\"\n",
+            project.display(),
+            untrusted.display()
+        ),
+    )?;
+    fs::write(
+        fixture.home.join("hooks.json"),
+        r#"{
+  "description": "keep this file",
+  "hooks": {
+    "SessionStart": [{
+      "hooks": [
+        {"type": "command", "command": "olem hook session-start --host codex", "timeout": 5},
+        {"type": "command", "command": "echo keep", "timeout": 5}
+      ]
+    }]
+  }
+}
+"#,
+    )?;
+    fs::write(
+        project.join(".codex/config.toml"),
+        "[mcp_servers.olem]\ncommand = \"olem\"\nargs = [\"mcp\", \"--global\", \"--host\", \"codex\", \"--mode\", \"full\"]\n",
+    )?;
+    fs::write(
+        untrusted.join(".codex/config.toml"),
+        "[mcp_servers.olem]\ncommand = \"olem\"\nargs = [\"mcp\", \"--global\", \"--host\", \"codex\", \"--mode\", \"full\"]\n",
+    )?;
+
+    let before = olem::status_at(
+        &fixture.home,
+        &fixture.marker.with_file_name("olem"),
+        &fixture.marker,
+    )?;
+    assert!(before.user_configured && before.external_olem);
+
+    let report = unmanage_olem_at(&fixture.home, &fixture.marker)?;
+    assert_eq!(report.config_files.len(), 2);
+    assert_eq!(report.hooks_files.len(), 1);
+    let config = fs::read_to_string(fixture.home.join("config.toml"))?;
+    assert!(!config.contains("command = \"olem\""));
+    assert!(config.contains("mcp__other"));
+    let project_config = fs::read_to_string(project.join(".codex/config.toml"))?;
+    assert!(!project_config.contains("command = \"olem\""));
+    let untrusted_config = fs::read_to_string(untrusted.join(".codex/config.toml"))?;
+    assert!(untrusted_config.contains("command = \"olem\""));
+    let hooks = fs::read_to_string(fixture.home.join("hooks.json"))?;
+    assert!(!hooks.contains("olem hook"));
+    assert!(hooks.contains("echo keep"));
+
+    let after = olem::status_at(
+        &fixture.home,
+        &fixture.marker.with_file_name("olem"),
+        &fixture.marker,
+    )?;
+    assert!(!after.user_configured && !after.external_olem);
+    Ok(())
+}
+
+#[test]
+fn unmanage_preserves_running_codey_olem_hooks() -> Result<()> {
+    let fixture = Fixture::new();
+    let running = fixture.marker.with_file_name("running-olem");
+    fs::create_dir_all(fixture.marker.parent().unwrap())?;
+    fs::write(
+        fixture.home.join("config.toml"),
+        "[mcp_servers.external]\ncommand = \"olem\"\nargs = [\"mcp\", \"--global\", \"--host\", \"codex\", \"--mode\", \"full\"]\n",
+    )?;
+    let managed = format!("'{}' hook session-start --host codex", running.display());
+    fs::write(
+        fixture.home.join("hooks.json"),
+        format!(
+            "{{\"hooks\":{{\"SessionStart\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"{}\",\"commandWindows\":\"{}\",\"timeout\":5}},{{\"type\":\"command\",\"command\":\"olem hook session-start --host codex\",\"timeout\":5}}]}}]}}}}",
+            managed, managed
+        ),
+    )?;
+    fs::write(
+        &fixture.marker,
+        serde_json::to_vec(&json!({
+            "backupDir": fixture.marker.with_file_name("backup"),
+            "subagentModel": "model",
+            "subagentReasoningEffort": "medium",
+            "runtimeHome": fixture.home,
+            "runtimeHooksApplied": true,
+            "olemCommand": running,
+        }))?,
+    )?;
+
+    let report = unmanage_olem_at(&fixture.home, &fixture.marker)?;
+    assert!(report.changed());
+    let hooks = fs::read_to_string(fixture.home.join("hooks.json"))?;
+    assert!(hooks.contains(&managed));
+    assert!(!hooks.contains("\"command\": \"olem hook session-start --host codex\""));
+    Ok(())
+}
+
+#[test]
+fn unmanage_preserves_unrelated_same_name_server() -> Result<()> {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.home.join("config.toml"),
+        "[mcp_servers.olem]\ncommand = \"other-tool\"\n",
+    )?;
+    let report = unmanage_olem_at(&fixture.home, &fixture.marker)?;
+    assert!(!report.changed());
+    assert_eq!(
+        fs::read_to_string(fixture.home.join("config.toml"))?,
+        "[mcp_servers.olem]\ncommand = \"other-tool\"\n"
+    );
+    Ok(())
+}
+
 fn override_value(applied: &AppliedRuntimeRouterConfig, key: &str) -> Value {
     let mut entries = applied
         .runtime_config_overrides

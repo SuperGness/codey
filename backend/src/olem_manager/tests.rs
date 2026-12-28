@@ -7,6 +7,29 @@ use std::{
 };
 
 #[test]
+fn removes_managed_files_without_touching_user_paths() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("olem");
+    install::prepare_root(&root)?;
+    let version = root.join("v0.1.15-test");
+    fs::create_dir_all(&version)?;
+    fs::write(version.join("olem"), b"managed")?;
+    fs::write(root.join("current.json"), br#"{"directory":"v0.1.15-test","sha256":"00"}"#)?;
+    fs::write(root.join("check.json"), b"cache")?;
+    let user_path = tmp.path().join("user-olem");
+    fs::write(&user_path, b"untouched")?;
+
+    install::remove_managed(&root)?;
+
+    assert!(!root.join("current.json").exists());
+    assert!(!root.join("check.json").exists());
+    assert!(!version.exists());
+    assert!(root.join("install.lock").is_file());
+    assert_eq!(fs::read(&user_path)?, b"untouched");
+    Ok(())
+}
+
+#[test]
 fn rejects_escaped_paths_and_concurrent_installs() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("olem");

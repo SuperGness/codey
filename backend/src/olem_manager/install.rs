@@ -142,6 +142,41 @@ pub(super) fn install_lock(root: &Path) -> Result<File> {
     Ok(lock)
 }
 
+/// Removes every Codey-managed installation entry while retaining the lock
+/// file used to serialize future installs. User-selected binaries live outside
+/// this directory and are never touched here.
+pub(super) fn remove_managed(root: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_dir() && !is_symlink_or_reparse_point(&metadata),
+        "Olem 安装目录不能是链接或普通文件"
+    );
+    let _lock = install_lock(root)?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.file_name().and_then(|name| name.to_str()) == Some("install.lock") {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(
+            !is_symlink_or_reparse_point(&metadata),
+            "Olem 安装目录包含链接，已停止移除：{}",
+            path.display()
+        );
+        if metadata.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 // 只自行创建白名单文件，不使用压缩包提供的路径、权限或链接。
 fn copy_entry(dir: &Path, name: &str, mut input: impl Read, size: u64, binary: &str) -> Result<()> {
     let limit = if name == binary {

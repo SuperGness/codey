@@ -19,6 +19,11 @@ pub(crate) struct OlemStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
     pub external_server_enabled: bool,
+    /// Whether the detected configuration contains an identifiable external
+    /// Olem server or hook. A same-name unrelated MCP server is not enough.
+    pub external_olem: bool,
+    /// Whether an external Olem hook is present and may run in Codex.
+    pub external_hooks: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(flatten)]
@@ -66,8 +71,11 @@ fn inspect_config(
     running: Option<&Path>,
 ) -> Result<OlemStatus> {
     let server = configured_server(doc)?;
+    let has_hooks = has_user_hooks(doc, hooks, running)?;
     Ok(OlemStatus {
-        user_configured: server.is_some() || has_user_hooks(doc, hooks, running)?,
+        user_configured: server.is_some() || has_hooks,
+        external_olem: recognized_server_present(doc)? || has_hooks,
+        external_hooks: has_hooks,
         server_id: server.map(|(id, _)| id.to_owned()),
         external_server_enabled: server.is_some_and(|(_, enabled)| enabled),
         ..OlemStatus::default()
@@ -295,6 +303,16 @@ pub(super) fn is_olem_server(server: &Item) -> bool {
 }
 
 // 同名服务会占用注册位置，但不一定是已启用的 Olem。
+fn recognized_server_present(doc: &DocumentMut) -> Result<bool> {
+    let Some(servers) = doc.get("mcp_servers") else {
+        return Ok(false);
+    };
+    let servers = servers
+        .as_table_like()
+        .context("mcp_servers 必须是 TOML 表")?;
+    Ok(servers.iter().any(|(_, server)| is_olem_server(server)))
+}
+
 pub(super) fn configured_server(doc: &DocumentMut) -> Result<Option<(&str, bool)>> {
     let Some(servers) = doc.get("mcp_servers") else {
         return Ok(None);
@@ -429,6 +447,457 @@ pub(super) fn has_user_hooks(
         }
     }
     Ok(false)
+}
+
+fn current_olem_hook(command: &str, event: &str, running: Option<&Path>) -> bool {
+    let Some(path) = running else {
+        return false;
+    };
+    let commands = hook_command(path, event);
+    command == commands.command || command == commands.command_windows
+}
+
+fn table_has_olem_hook(table: &dyn TableLike, event: &str, running: Option<&Path>) -> bool {
+    ["command", "commandWindows", "command_windows"]
+        .into_iter()
+        .filter_map(|key| table.get(key).and_then(Item::as_str))
+        .any(|command| is_olem_hook(command, event) && !current_olem_hook(command, event, running))
+}
+
+fn remove_olem_handler_array(
+    item: &mut Item,
+    event: &str,
+    running: Option<&Path>,
+) -> Result<bool> {
+    if let Some(handlers) = item.as_array_of_tables_mut() {
+        let before = handlers.len();
+        handlers.retain(|handler| !table_has_olem_hook(handler, event, running));
+        return Ok(before != handlers.len());
+    }
+    if let Some(handlers) = item.as_array_mut() {
+        for handler in handlers.iter() {
+            anyhow::ensure!(
+                handler.as_inline_table().is_some(),
+                "hooks.{event} 的处理项必须是 TOML 表"
+            );
+        }
+        let before = handlers.len();
+        handlers.retain(|handler| {
+            handler
+                .as_inline_table()
+                .is_none_or(|table| !table_has_olem_hook(table, event, running))
+        });
+        return Ok(before != handlers.len());
+    }
+    anyhow::bail!("hooks.{event} 的处理项必须是数组")
+}
+
+fn remove_olem_handler_value(
+    value: &mut Value,
+    event: &str,
+    running: Option<&Path>,
+) -> Result<bool> {
+    let handlers = value
+        .as_array_mut()
+        .with_context(|| format!("hooks.{event} 的处理项必须是数组"))?;
+    for handler in handlers.iter() {
+        anyhow::ensure!(
+            handler.as_inline_table().is_some(),
+            "hooks.{event} 的处理项必须是 TOML 表"
+        );
+    }
+    let before = handlers.len();
+    handlers.retain(|handler| {
+        handler
+            .as_inline_table()
+            .is_none_or(|table| !table_has_olem_hook(table, event, running))
+    });
+    Ok(before != handlers.len())
+}
+
+fn value_is_empty_array(value: &Value) -> bool {
+    value.as_array().is_some_and(|array| array.is_empty())
+}
+
+fn item_is_empty_array(item: &Item) -> bool {
+    item.as_array_of_tables().is_some_and(|array| array.is_empty())
+        || item.as_array().is_some_and(|array| array.is_empty())
+}
+
+fn remove_olem_hook_groups(
+    item: &mut Item,
+    event: &str,
+    running: Option<&Path>,
+) -> Result<bool> {
+    if let Some(groups) = item.as_array_of_tables_mut() {
+        let mut changed = false;
+        let mut remove = Vec::new();
+        for (index, group) in groups.iter_mut().enumerate() {
+            let handlers = group
+                .get_mut("hooks")
+                .with_context(|| format!("hooks.{event} 缺少 hooks 数组"))?;
+            if remove_olem_handler_array(handlers, event, running)? {
+                changed = true;
+            }
+            if item_is_empty_array(handlers) {
+                remove.push(index);
+            }
+        }
+        for index in remove.into_iter().rev() {
+            groups.remove(index);
+            changed = true;
+        }
+        return Ok(changed);
+    }
+    if let Some(groups) = item.as_array_mut() {
+        let mut changed = false;
+        let mut remove = Vec::new();
+        for (index, value) in groups.iter_mut().enumerate() {
+            let group = value
+                .as_inline_table_mut()
+                .with_context(|| format!("hooks.{event} 的分组必须是 TOML 表"))?;
+            let handlers = group
+                .get_mut("hooks")
+                .with_context(|| format!("hooks.{event} 缺少 hooks 数组"))?;
+            if remove_olem_handler_value(handlers, event, running)? {
+                changed = true;
+            }
+            if value_is_empty_array(handlers) {
+                remove.push(index);
+            }
+        }
+        for index in remove.into_iter().rev() {
+            groups.remove(index);
+            changed = true;
+        }
+        return Ok(changed);
+    }
+    anyhow::bail!("hooks.{event} 必须是数组")
+}
+
+fn remove_olem_hooks_from_document(
+    doc: &mut DocumentMut,
+    running: Option<&Path>,
+) -> Result<bool> {
+    let Some(hooks) = doc.get_mut("hooks") else {
+        return Ok(false);
+    };
+    let hooks = hooks
+        .as_table_like_mut()
+        .context("hooks 必须是 TOML 表")?;
+    let mut changed = false;
+    for (event, verb) in [("SessionStart", "session-start"), ("PreCompact", "pre-compact")] {
+        let Some(groups) = hooks.get_mut(event) else {
+            continue;
+        };
+        if remove_olem_hook_groups(groups, verb, running)? {
+            changed = true;
+        }
+        if item_is_empty_array(groups) {
+            hooks.remove(event);
+        }
+    }
+    Ok(changed)
+}
+
+fn remove_olem_namespace(doc: &mut DocumentMut) -> bool {
+    let Some(features) = doc
+        .get_mut("features")
+        .and_then(Item::as_table_like_mut)
+    else {
+        return false;
+    };
+    let Some(code_mode) = features
+        .get_mut("code_mode")
+        .and_then(Item::as_table_like_mut)
+    else {
+        return false;
+    };
+    let Some(namespaces) = code_mode
+        .get_mut("direct_only_tool_namespaces")
+        .and_then(Item::as_array_mut)
+    else {
+        return false;
+    };
+    let before = namespaces.len();
+    namespaces.retain(|entry| entry.as_str() != Some(NAMESPACE));
+    before != namespaces.len()
+}
+
+pub(super) fn remove_from_document(
+    doc: &mut DocumentMut,
+    running: Option<&Path>,
+) -> Result<bool> {
+    let mut changed = false;
+    if let Some(item) = doc.get_mut("mcp_servers") {
+        let servers = item
+            .as_table_like_mut()
+            .context("mcp_servers 必须是 TOML 表")?;
+        let ids = servers
+            .iter()
+            .filter(|(_, server)| is_olem_server(server))
+            .map(|(id, _)| id.to_owned())
+            .collect::<Vec<_>>();
+        for id in ids {
+            servers.remove(&id);
+            changed = true;
+        }
+    }
+    if remove_olem_hooks_from_document(doc, running)? {
+        changed = true;
+    }
+    changed |= remove_olem_namespace(doc);
+    Ok(changed)
+}
+
+fn json_handler_has_olem_hook(
+    handler: &serde_json::Value,
+    event: &str,
+    running: Option<&Path>,
+) -> bool {
+    handler.as_object().is_some_and(|object| {
+        ["command", "commandWindows", "command_windows"]
+            .into_iter()
+            .filter_map(|key| object.get(key).and_then(serde_json::Value::as_str))
+            .any(|command| is_olem_hook(command, event) && !current_olem_hook(command, event, running))
+    })
+}
+
+fn remove_olem_hooks_json(
+    bytes: &[u8],
+    running: Option<&Path>,
+) -> Result<Option<Vec<u8>>> {
+    let mut document = serde_json::from_slice::<serde_json::Value>(bytes)
+        .context("解析 Codex hooks.json 失败")?;
+    let root = document
+        .as_object_mut()
+        .context("Codex hooks.json 顶层必须是 JSON object")?;
+    let Some(hooks) = root.get_mut("hooks") else {
+        return Ok(None);
+    };
+    let hooks = hooks
+        .as_object_mut()
+        .context("Codex hooks.json 的 hooks 必须是 JSON object")?;
+    let mut changed = false;
+    for (event, verb) in [("SessionStart", "session-start"), ("PreCompact", "pre-compact")] {
+        let Some(groups) = hooks.get_mut(event) else {
+            continue;
+        };
+        let groups = groups
+            .as_array_mut()
+            .with_context(|| format!("hooks.json 的 {event} 必须是数组"))?;
+        let mut error = None;
+        groups.retain_mut(|group| {
+            if error.is_some() {
+                return true;
+            }
+            let Some(group) = group.as_object_mut() else {
+                error = Some(anyhow::anyhow!("hooks.json 的 {event} 分组必须是对象"));
+                return true;
+            };
+            let Some(handlers) = group.get_mut("hooks").and_then(serde_json::Value::as_array_mut)
+            else {
+                error = Some(anyhow::anyhow!("hooks.json 的 {event} 缺少 hooks 数组"));
+                return true;
+            };
+            let before = handlers.len();
+            handlers.retain(|handler| !json_handler_has_olem_hook(handler, verb, running));
+            changed |= before != handlers.len();
+            !handlers.is_empty()
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if groups.is_empty() {
+            hooks.remove(event);
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    if hooks.is_empty() {
+        root.remove("hooks");
+    }
+    let mut rendered = serde_json::to_vec_pretty(&document)?;
+    rendered.push(b'\n');
+    Ok(Some(rendered))
+}
+
+fn remove_olem_hooks_file(path: &Path, running: Option<&Path>) -> Result<bool> {
+    let Some(original) = read_hook_file(path)? else {
+        return Ok(false);
+    };
+    let Some(rendered) = remove_olem_hooks_json(&original, running)? else {
+        return Ok(false);
+    };
+    let current = read_hook_file(path)?;
+    anyhow::ensure!(
+        current.as_deref() == Some(original.as_slice()),
+        "Codex hooks.json 在取消纳管期间发生变化，请重试：{}",
+        path.display()
+    );
+    atomic_write(path, &rendered)?;
+    Ok(true)
+}
+
+fn remove_olem_config_file(path: &Path, running: Option<&Path>) -> Result<bool> {
+    let manager = ConfigManager::new(path);
+    let snapshot = manager.load()?;
+    if !snapshot.exists() {
+        return Ok(false);
+    }
+    let mut document = snapshot.document().clone();
+    if !remove_from_document(&mut document, running)? {
+        return Ok(false);
+    }
+    manager.replace_document(
+        Some(snapshot.revision()),
+        document,
+        "remove external Olem configuration",
+        "codex_config.unmanage_olem",
+    )?;
+    Ok(true)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct OlemUnmanageReport {
+    pub(crate) config_files: Vec<PathBuf>,
+    pub(crate) hooks_files: Vec<PathBuf>,
+}
+
+impl OlemUnmanageReport {
+    pub(crate) fn changed(&self) -> bool {
+        !self.config_files.is_empty() || !self.hooks_files.is_empty()
+    }
+}
+
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+pub(crate) fn unmanage_olem(home: &Path) -> Result<OlemUnmanageReport> {
+    let marker = lease_marker_path();
+    unmanage_olem_at(home, &marker)
+}
+
+pub(crate) fn unmanage_olem_at(home: &Path, marker: &Path) -> Result<OlemUnmanageReport> {
+    unmanage_olem_locked(home, marker)
+}
+
+fn running_olem_command(home: &Path, marker: &Path) -> Result<Option<PathBuf>> {
+    let Some(bytes) = read_optional(marker)? else {
+        return Ok(None);
+    };
+    let state = serde_json::from_slice::<RuntimeConfigLease>(&bytes)
+        .context("解析 Codey 运行配置记录失败")?;
+    if state.runtime_hooks_applied && state.runtime_home == home {
+        Ok(state.olem_command)
+    } else {
+        Ok(None)
+    }
+}
+
+fn validate_olem_config_file(path: &Path, running: Option<&Path>) -> Result<()> {
+    let manager = ConfigManager::new(path);
+    let snapshot = manager.load()?;
+    if snapshot.exists() {
+        let mut document = snapshot.document().clone();
+        let _ = remove_from_document(&mut document, running)?;
+    }
+    Ok(())
+}
+
+fn validate_olem_hooks_file(path: &Path, running: Option<&Path>) -> Result<()> {
+    if let Some(bytes) = read_hook_file(path)? {
+        let _ = remove_olem_hooks_json(&bytes, running)?;
+    }
+    Ok(())
+}
+
+fn changed_paths(report: &OlemUnmanageReport) -> String {
+    let paths = report
+        .config_files
+        .iter()
+        .chain(report.hooks_files.iter())
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        "无".to_string()
+    } else {
+        paths.join("、")
+    }
+}
+
+fn unmanage_olem_locked(home: &Path, marker: &Path) -> Result<OlemUnmanageReport> {
+    anyhow::ensure!(home.is_absolute(), "Codex 配置目录必须是绝对路径");
+    let _runtime_config_lock = RuntimeConfigLock::acquire(marker)?;
+    let running = running_olem_command(home, marker)?;
+    let config_path = home.join("config.toml");
+    let snapshot = ConfigManager::new(&config_path).load()?;
+    let project_roots = project_trust(snapshot.document())
+        .filter_map(|(root, trusted)| trusted.then_some(root.to_owned()))
+        .collect::<Vec<_>>();
+    let global_hooks = home.join("hooks.json");
+    let mut config_paths = vec![config_path.clone()];
+    let mut hooks_paths = vec![global_hooks];
+
+    for project in project_roots {
+        let directory = project.join(".codex");
+        let metadata = match fs::symlink_metadata(&directory) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(
+            metadata.is_dir() && !crate::fs_util::is_symlink_or_reparse_point(&metadata),
+            "无法确认项目的 .codex 目录：{}",
+            directory.display()
+        );
+        if crate::fs_util::same_managed_dir(&directory, home) {
+            continue;
+        }
+        push_unique(&mut config_paths, directory.join("config.toml"));
+        push_unique(&mut hooks_paths, directory.join("hooks.json"));
+    }
+
+    // Preflight every target before the first write. This keeps malformed or
+    // unreadable trusted-project files from leaving only the global config
+    // partially updated.
+    for path in &config_paths {
+        validate_olem_config_file(path, running.as_deref())?;
+    }
+    for path in &hooks_paths {
+        validate_olem_hooks_file(path, running.as_deref())?;
+    }
+
+    let mut report = OlemUnmanageReport::default();
+    for path in config_paths {
+        match remove_olem_config_file(&path, running.as_deref()) {
+            Ok(true) => push_unique(&mut report.config_files, path),
+            Ok(false) => {}
+            Err(error) => {
+                return Err(error.context(format!(
+                    "取消外部 Olem 时部分文件可能已修改：{}",
+                    changed_paths(&report)
+                )));
+            }
+        }
+    }
+    for path in hooks_paths {
+        match remove_olem_hooks_file(&path, running.as_deref()) {
+            Ok(true) => push_unique(&mut report.hooks_files, path),
+            Ok(false) => {}
+            Err(error) => {
+                return Err(error.context(format!(
+                    "取消外部 Olem 时部分文件可能已修改：{}",
+                    changed_paths(&report)
+                )));
+            }
+        }
+    }
+    Ok(report)
 }
 
 pub(super) fn register(doc: &mut DocumentMut, command: &Path) -> Result<()> {

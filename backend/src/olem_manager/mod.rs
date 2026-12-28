@@ -136,6 +136,10 @@ impl Manager {
         self.pending_restart.load(Ordering::Acquire)
     }
 
+    fn clear_pending_restart(&self) {
+        self.pending_restart.store(false, Ordering::Release);
+    }
+
     pub(crate) fn decorate(&self, mut status: OlemStatus) -> OlemStatus {
         let task = self.activity();
         if let Some(active) = &task.active {
@@ -163,6 +167,26 @@ pub(crate) async fn status(state: &AppState) -> Result<OlemStatus> {
     if let Some(active) = state.olem.activity().active.clone() {
         return Ok(active);
     }
+    Ok(state.olem.decorate(inspect().await?))
+}
+
+pub(crate) async fn remove(state: &Arc<AppState>) -> Result<OlemStatus> {
+    ensure!(
+        state.olem.activity().active.is_none(),
+        "Olem 操作正在进行中，请等待当前操作完成"
+    );
+    let config = state.config.read().await.clone();
+    ensure!(
+        !config.managed_olem_enabled(),
+        "请先关闭 Codey 管理的 Olem 并保存设置"
+    );
+    let status = inspect().await?;
+    ensure!(
+        status.component.running_version.is_none(),
+        "当前 Codex 仍在使用 Olem，请先重启 Codex"
+    );
+    install::remove_managed(&root())?;
+    state.olem.clear_pending_restart();
     Ok(state.olem.decorate(inspect().await?))
 }
 
