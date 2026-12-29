@@ -251,7 +251,8 @@ pub fn append_log(directory: &std::path::Path, name: &str, event: &str) -> Resul
     let timestamp = timestamp_log();
     let line = format!("{timestamp} {}\n", event.replace(['\r', '\n'], " "));
     file_size(&backup)?;
-    if file_size(&path)? + line.len() as u64 > 1024 * 1024 {
+    let current_size = file_size(&path)?;
+    if current_size > 0 && current_size + line.len() as u64 > 1024 * 1024 {
         #[cfg(windows)]
         match fs::symlink_metadata(&backup) {
             Ok(_) => {
@@ -262,12 +263,24 @@ pub fn append_log(directory: &std::path::Path, name: &str, event: &str) -> Resul
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = fs::metadata(&path)
-                .map_err(|e| format!("读取 {name} 的轮转日志权限失败，{e}"))?
-                .permissions();
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let before = fs::symlink_metadata(&path)
+                .map_err(|e| format!("读取 {name} 的轮转日志属性失败，{e}"))?;
+            if !before.file_type().is_file() {
+                return Err(format!("日志文件必须是普通文件，{}", path.display()));
+            }
+            let opened = fs::File::open(&path)
+                .map_err(|e| format!("打开 {name} 的轮转日志失败，{e}"))?;
+            let meta = opened
+                .metadata()
+                .map_err(|e| format!("读取 {name} 的轮转日志元数据失败，{e}"))?;
+            if meta.dev() != before.dev() || meta.ino() != before.ino() {
+                return Err(format!("轮转期间 {name} 已发生变化"));
+            }
+            let mut permissions = meta.permissions();
             permissions.set_mode(0o600);
-            fs::set_permissions(&path, permissions)
+            opened
+                .set_permissions(permissions)
                 .map_err(|e| format!("设置 {name} 的轮转日志权限失败，{e}"))?;
         }
         fs::rename(&path, &backup).map_err(|e| format!("轮转 {name} 失败，{e}"))?;

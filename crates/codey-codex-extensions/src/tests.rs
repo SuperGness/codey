@@ -1522,6 +1522,37 @@ fn skill_names_stay_unique_across_scope_roots_and_renames() {
 }
 
 #[test]
+fn unrelated_symlink_and_broken_external_skill_do_not_block_valid_writes() {
+    let f = Fixture::new("");
+    let skills_root = f.home.join("skills");
+    let broken = skills_root.join("broken-external");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("SKILL.md"), "not valid yaml frontmatter").unwrap();
+    let existing = skills_root.join("existing-other-dir");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(
+        existing.join("SKILL.md"),
+        "---\nname: existing-valid\ndescription: keep checking duplicates\n---\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&f.source, skills_root.join("linked-external")).unwrap();
+
+    // 与正常 Skill 重名仍然要拒绝。
+    assert!(
+        f.mutate(json!({"action":"create_skill","content":"---\nname: existing-valid\ndescription: dup\n---\n"}))
+            .unwrap_err()
+            .to_string()
+            .contains("已存在名为 existing-valid")
+    );
+    // 无关符号链接和损坏的外部清单不得阻断其他正常 Skill 的创建与安装。
+    f.mutate(json!({"action":"create_skill","content":"---\nname: healthy-new\ndescription: ok\n---\n"}))
+        .unwrap();
+    f.mutate(json!({"action":"install_skill","sourcePath":f.source}))
+        .unwrap();
+}
+
+#[test]
 fn builtin_skills_do_not_block_installing_a_user_skill() {
     let f = Fixture::new("");
     let builtin = f.home.join("skills/.system/system");

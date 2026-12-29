@@ -269,8 +269,10 @@ impl Drop for OwnedProcess {
             }
         }
         #[cfg(windows)]
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.job);
+        if !self.job.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.job);
+            }
         }
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
@@ -285,6 +287,19 @@ impl Drop for OwnedProcess {
 
 async fn cleanup_owned_process(process: &mut OwnedProcess) -> Result<()> {
     let mut errors = Vec::new();
+    #[cfg(windows)]
+    {
+        // 先关闭 Job 句柄以利用 KILL_ON_JOB_CLOSE 终止整棵子进程树，再等待主进程退出。
+        if !process.job.is_invalid() {
+            let job = std::mem::replace(
+                &mut process.job,
+                windows::Win32::Foundation::HANDLE::default(),
+            );
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(job);
+            }
+        }
+    }
     #[cfg(unix)]
     {
         if process.group != 0 {
@@ -306,25 +321,32 @@ async fn cleanup_owned_process(process: &mut OwnedProcess) -> Result<()> {
             process.group = 0;
         }
     }
-    let Some(mut child) = process.child.take() else {
-        if errors.is_empty() {
-            return Ok(());
+    if let Some(child) = process.child.as_mut() {
+        let mut exited = false;
+        match child.try_wait() {
+            Ok(Some(_)) => exited = true,
+            Ok(None) => {
+                if let Err(error) = child.start_kill() {
+                    // Windows 上进程在 try_wait 与 TerminateProcess 之间退出可能返回 AccessDenied。
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                    } else {
+                        errors.push(format!("终止 MCP 检查进程失败：{error}"));
+                    }
+                }
+            }
+            Err(error) => errors.push(format!("检查 MCP 进程状态失败：{error}")),
         }
-        bail!("{}", errors.join("；"));
-    };
-    match child.try_wait() {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            if let Err(error) = child.start_kill() {
-                errors.push(format!("终止 MCP 检查进程失败：{error}"));
+        if !exited {
+            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(Ok(_)) => exited = true,
+                Ok(Err(error)) => errors.push(format!("等待 MCP 检查进程退出失败：{error}")),
+                Err(_) => errors.push("等待 MCP 检查进程退出超时".to_owned()),
             }
         }
-        Err(error) => errors.push(format!("检查 MCP 进程状态失败：{error}")),
-    }
-    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => errors.push(format!("等待 MCP 检查进程退出失败：{error}")),
-        Err(_) => errors.push("等待 MCP 检查进程退出超时".to_owned()),
+        if exited {
+            process.child = None;
+        }
     }
     if errors.is_empty() {
         Ok(())

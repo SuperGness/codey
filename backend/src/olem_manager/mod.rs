@@ -109,7 +109,16 @@ pub(crate) fn installed_status(root: &Path, running: Option<&Path>, status: &mut
 #[derive(Default)]
 struct Activity {
     active: Option<OlemStatus>,
+    removing: bool,
     error: Option<String>,
+}
+
+struct RemoveGuard<'a>(&'a Manager);
+
+impl Drop for RemoveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.activity().removing = false;
+    }
 }
 
 #[derive(Default)]
@@ -171,10 +180,15 @@ pub(crate) async fn status(state: &AppState) -> Result<OlemStatus> {
 }
 
 pub(crate) async fn remove(state: &Arc<AppState>) -> Result<OlemStatus> {
-    ensure!(
-        state.olem.activity().active.is_none(),
-        "Olem 操作正在进行中，请等待当前操作完成"
-    );
+    let _remove_guard = {
+        let mut task = state.olem.activity();
+        ensure!(
+            task.active.is_none() && !task.removing,
+            "Olem 操作正在进行中，请等待当前操作完成"
+        );
+        task.removing = true;
+        RemoveGuard(&state.olem)
+    };
     let config = state.config.read().await.clone();
     ensure!(
         !config.managed_olem_enabled(),
@@ -185,8 +199,10 @@ pub(crate) async fn remove(state: &Arc<AppState>) -> Result<OlemStatus> {
         status.component.running_version.is_none(),
         "当前 Codex 仍在使用 Olem，请先重启 Codex"
     );
-    install::remove_managed(&root())?;
+    let dir = root();
+    tokio::task::spawn_blocking(move || install::remove_managed(&dir)).await??;
     state.olem.clear_pending_restart();
+    state.olem.activity().error = None;
     Ok(state.olem.decorate(inspect().await?))
 }
 
@@ -226,6 +242,7 @@ fn begin(
     status.component.checking = matches!(action, Action::Check);
     {
         let mut task = state.olem.activity();
+        ensure!(!task.removing, "正在移除 Olem，请稍候");
         ensure!(task.active.is_none(), "Olem 操作正在进行中");
         task.active = Some(status.clone());
         task.error = None;

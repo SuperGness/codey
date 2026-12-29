@@ -138,19 +138,66 @@ fn unmanage_removes_external_servers_hooks_and_trusted_project_entries() -> Resu
 #[test]
 fn unmanage_preserves_running_codey_olem_hooks() -> Result<()> {
     let fixture = Fixture::new();
-    let running = fixture.marker.with_file_name("running-olem");
+    let running = fixture.marker.with_file_name("running").join("olem");
+    let project = fixture.home.with_file_name("项目钩子");
+    fs::create_dir_all(running.parent().unwrap())?;
     fs::create_dir_all(fixture.marker.parent().unwrap())?;
+    fs::create_dir_all(project.join(".codex"))?;
+    let commands = olem::hook_commands(&running);
+    let session_start = &commands[0].1;
+    let managed_handler = json!({
+        "type": "command",
+        "command": session_start.command,
+        "commandWindows": session_start.command_windows,
+        "timeout": 5,
+    });
     fs::write(
         fixture.home.join("config.toml"),
-        "[mcp_servers.external]\ncommand = \"olem\"\nargs = [\"mcp\", \"--global\", \"--host\", \"codex\", \"--mode\", \"full\"]\n",
+        format!(
+            "[mcp_servers.external]\ncommand = \"olem\"\nargs = [\"mcp\", \"--global\", \"--host\", \"codex\", \"--mode\", \"full\"]\n\n[projects.'{}']\ntrust_level = \"trusted\"\n\n[[hooks.SessionStart]]\nhooks = []\n\n[[hooks.SessionStart]]\nhooks = [{{ type = \"command\", command = \"{}\", timeout = 5 }}]\n",
+            project.display(),
+            session_start.command,
+        ),
     )?;
-    let managed = format!("'{}' hook session-start --host codex", running.display());
     fs::write(
         fixture.home.join("hooks.json"),
-        format!(
-            "{{\"hooks\":{{\"SessionStart\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"{}\",\"commandWindows\":\"{}\",\"timeout\":5}},{{\"type\":\"command\",\"command\":\"olem hook session-start --host codex\",\"timeout\":5}}]}}]}}}}",
-            managed, managed
-        ),
+        serde_json::to_vec_pretty(&json!({
+            "hooks": {
+                "SessionStart": [
+                    {
+                        "hooks": [
+                            managed_handler,
+                            // 第二条相同托管钩子属于用户重复配置，应被移除。
+                            managed_handler,
+                            {
+                                "type": "command",
+                                "command": "olem hook session-start --host codex",
+                                "timeout": 5
+                            }
+                        ]
+                    },
+                    {
+                        // 带 matcher 的同路径钩子不属于 Codey 托管项，应被移除。
+                        "matcher": "startup",
+                        "hooks": [managed_handler]
+                    },
+                    {
+                        // 原本就为空的无关分组必须保留。
+                        "hooks": []
+                    }
+                ]
+            }
+        }))?,
+    )?;
+    fs::write(
+        project.join(".codex/hooks.json"),
+        serde_json::to_vec_pretty(&json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [managed_handler]
+                }]
+            }
+        }))?,
     )?;
     fs::write(
         &fixture.marker,
@@ -166,9 +213,29 @@ fn unmanage_preserves_running_codey_olem_hooks() -> Result<()> {
 
     let report = unmanage_olem_at(&fixture.home, &fixture.marker)?;
     assert!(report.changed());
-    let hooks = fs::read_to_string(fixture.home.join("hooks.json"))?;
-    assert!(hooks.contains(&managed));
-    assert!(!hooks.contains("\"command\": \"olem hook session-start --host codex\""));
+    let config = fs::read_to_string(fixture.home.join("config.toml"))?;
+    assert!(!config.contains("command = \"olem\""));
+    assert!(!config.contains(&session_start.command));
+    assert!(config.contains("hooks = []"), "应保留 config.toml 原有的空分组：{config}");
+
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.home.join("hooks.json"))?)?;
+    let groups = hooks["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{hooks}");
+    assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["hooks"][0], managed_handler);
+    assert_eq!(groups[1]["hooks"].as_array().unwrap().len(), 0);
+
+    let project_hooks: serde_json::Value =
+        serde_json::from_slice(&fs::read(project.join(".codex/hooks.json"))?)?;
+    assert!(project_hooks.get("hooks").is_none(), "{project_hooks}");
+
+    let after = olem::status_at(
+        &fixture.home,
+        &fixture.marker.with_file_name("olem"),
+        &fixture.marker,
+    )?;
+    assert!(!after.user_configured && !after.external_olem);
     Ok(())
 }
 

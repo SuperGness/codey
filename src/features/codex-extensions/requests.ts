@@ -37,7 +37,7 @@ export function createSkillCacheRequests(request: ExtensionTransport, timeout = 
       if (blocked || pending) throw new Error("请先刷新缓存列表，确认上次操作结果后再删除。");
       const current = ++generation;
       blocked = true;
-      const operation = request<{ cache: SkillCacheInventory; message: string }>({ action: "remove_skill_cache", id, revision, confirmed: true });
+      const operation = request<{ cache: SkillCacheInventory; message: string; warnings?: string[] }>({ action: "remove_skill_cache", id, revision, confirmed: true });
       pending = operation;
       void operation.then(() => { if (pending === operation) pending = undefined; }, () => { if (pending === operation) pending = undefined; });
       const result = await withTimeout(operation, true, timeout);

@@ -449,29 +449,17 @@ pub(super) fn has_user_hooks(
     Ok(false)
 }
 
-fn current_olem_hook(command: &str, event: &str, running: Option<&Path>) -> bool {
-    let Some(path) = running else {
-        return false;
-    };
-    let commands = hook_command(path, event);
-    command == commands.command || command == commands.command_windows
-}
-
-fn table_has_olem_hook(table: &dyn TableLike, event: &str, running: Option<&Path>) -> bool {
+fn table_has_olem_hook(table: &dyn TableLike, event: &str) -> bool {
     ["command", "commandWindows", "command_windows"]
         .into_iter()
         .filter_map(|key| table.get(key).and_then(Item::as_str))
-        .any(|command| is_olem_hook(command, event) && !current_olem_hook(command, event, running))
+        .any(|command| is_olem_hook(command, event))
 }
 
-fn remove_olem_handler_array(
-    item: &mut Item,
-    event: &str,
-    running: Option<&Path>,
-) -> Result<bool> {
+fn remove_olem_handler_array(item: &mut Item, event: &str) -> Result<bool> {
     if let Some(handlers) = item.as_array_of_tables_mut() {
         let before = handlers.len();
-        handlers.retain(|handler| !table_has_olem_hook(handler, event, running));
+        handlers.retain(|handler| !table_has_olem_hook(handler, event));
         return Ok(before != handlers.len());
     }
     if let Some(handlers) = item.as_array_mut() {
@@ -485,18 +473,14 @@ fn remove_olem_handler_array(
         handlers.retain(|handler| {
             handler
                 .as_inline_table()
-                .is_none_or(|table| !table_has_olem_hook(table, event, running))
+                .is_none_or(|table| !table_has_olem_hook(table, event))
         });
         return Ok(before != handlers.len());
     }
     anyhow::bail!("hooks.{event} 的处理项必须是数组")
 }
 
-fn remove_olem_handler_value(
-    value: &mut Value,
-    event: &str,
-    running: Option<&Path>,
-) -> Result<bool> {
+fn remove_olem_handler_value(value: &mut Value, event: &str) -> Result<bool> {
     let handlers = value
         .as_array_mut()
         .with_context(|| format!("hooks.{event} 的处理项必须是数组"))?;
@@ -510,7 +494,7 @@ fn remove_olem_handler_value(
     handlers.retain(|handler| {
         handler
             .as_inline_table()
-            .is_none_or(|table| !table_has_olem_hook(table, event, running))
+            .is_none_or(|table| !table_has_olem_hook(table, event))
     });
     Ok(before != handlers.len())
 }
@@ -524,11 +508,7 @@ fn item_is_empty_array(item: &Item) -> bool {
         || item.as_array().is_some_and(|array| array.is_empty())
 }
 
-fn remove_olem_hook_groups(
-    item: &mut Item,
-    event: &str,
-    running: Option<&Path>,
-) -> Result<bool> {
+fn remove_olem_hook_groups(item: &mut Item, event: &str) -> Result<bool> {
     if let Some(groups) = item.as_array_of_tables_mut() {
         let mut changed = false;
         let mut remove = Vec::new();
@@ -536,11 +516,12 @@ fn remove_olem_hook_groups(
             let handlers = group
                 .get_mut("hooks")
                 .with_context(|| format!("hooks.{event} 缺少 hooks 数组"))?;
-            if remove_olem_handler_array(handlers, event, running)? {
+            let group_changed = remove_olem_handler_array(handlers, event)?;
+            if group_changed {
                 changed = true;
-            }
-            if item_is_empty_array(handlers) {
-                remove.push(index);
+                if item_is_empty_array(handlers) {
+                    remove.push(index);
+                }
             }
         }
         for index in remove.into_iter().rev() {
@@ -559,11 +540,12 @@ fn remove_olem_hook_groups(
             let handlers = group
                 .get_mut("hooks")
                 .with_context(|| format!("hooks.{event} 缺少 hooks 数组"))?;
-            if remove_olem_handler_value(handlers, event, running)? {
+            let group_changed = remove_olem_handler_value(handlers, event)?;
+            if group_changed {
                 changed = true;
-            }
-            if value_is_empty_array(handlers) {
-                remove.push(index);
+                if value_is_empty_array(handlers) {
+                    remove.push(index);
+                }
             }
         }
         for index in remove.into_iter().rev() {
@@ -575,10 +557,7 @@ fn remove_olem_hook_groups(
     anyhow::bail!("hooks.{event} 必须是数组")
 }
 
-fn remove_olem_hooks_from_document(
-    doc: &mut DocumentMut,
-    running: Option<&Path>,
-) -> Result<bool> {
+fn remove_olem_hooks_from_document(doc: &mut DocumentMut) -> Result<bool> {
     let Some(hooks) = doc.get_mut("hooks") else {
         return Ok(false);
     };
@@ -590,11 +569,12 @@ fn remove_olem_hooks_from_document(
         let Some(groups) = hooks.get_mut(event) else {
             continue;
         };
-        if remove_olem_hook_groups(groups, verb, running)? {
+        let event_changed = remove_olem_hook_groups(groups, verb)?;
+        if event_changed {
             changed = true;
-        }
-        if item_is_empty_array(groups) {
-            hooks.remove(event);
+            if item_is_empty_array(groups) {
+                hooks.remove(event);
+            }
         }
     }
     Ok(changed)
@@ -624,10 +604,7 @@ fn remove_olem_namespace(doc: &mut DocumentMut) -> bool {
     before != namespaces.len()
 }
 
-pub(super) fn remove_from_document(
-    doc: &mut DocumentMut,
-    running: Option<&Path>,
-) -> Result<bool> {
+pub(super) fn remove_from_document(doc: &mut DocumentMut) -> Result<bool> {
     let mut changed = false;
     if let Some(item) = doc.get_mut("mcp_servers") {
         let servers = item
@@ -643,23 +620,19 @@ pub(super) fn remove_from_document(
             changed = true;
         }
     }
-    if remove_olem_hooks_from_document(doc, running)? {
+    if remove_olem_hooks_from_document(doc)? {
         changed = true;
     }
     changed |= remove_olem_namespace(doc);
     Ok(changed)
 }
 
-fn json_handler_has_olem_hook(
-    handler: &serde_json::Value,
-    event: &str,
-    running: Option<&Path>,
-) -> bool {
+fn json_handler_has_olem_hook(handler: &serde_json::Value, event: &str) -> bool {
     handler.as_object().is_some_and(|object| {
         ["command", "commandWindows", "command_windows"]
             .into_iter()
             .filter_map(|key| object.get(key).and_then(serde_json::Value::as_str))
-            .any(|command| is_olem_hook(command, event) && !current_olem_hook(command, event, running))
+            .any(|command| is_olem_hook(command, event))
     })
 }
 
@@ -686,6 +659,7 @@ fn remove_olem_hooks_json(
         let groups = groups
             .as_array_mut()
             .with_context(|| format!("hooks.json 的 {event} 必须是数组"))?;
+        let mut ours = running.map(|path| hook_command(path, verb));
         let mut error = None;
         groups.retain_mut(|group| {
             if error.is_some() {
@@ -695,15 +669,28 @@ fn remove_olem_hooks_json(
                 error = Some(anyhow::anyhow!("hooks.json 的 {event} 分组必须是对象"));
                 return true;
             };
+            let has_matcher = group.get("matcher").is_some();
             let Some(handlers) = group.get_mut("hooks").and_then(serde_json::Value::as_array_mut)
             else {
                 error = Some(anyhow::anyhow!("hooks.json 的 {event} 缺少 hooks 数组"));
                 return true;
             };
             let before = handlers.len();
-            handlers.retain(|handler| !json_handler_has_olem_hook(handler, verb, running));
-            changed |= before != handlers.len();
-            !handlers.is_empty()
+            handlers.retain(|handler| {
+                // 与 has_user_hooks 对齐：仅一次性保留全局 hooks.json 中无 matcher 且完全匹配的托管钩子。
+                if !has_matcher
+                    && ours
+                        .as_ref()
+                        .is_some_and(|commands| managed_handler(handler, commands))
+                {
+                    ours = None;
+                    return true;
+                }
+                !json_handler_has_olem_hook(handler, verb)
+            });
+            let group_changed = before != handlers.len();
+            changed |= group_changed;
+            !(group_changed && handlers.is_empty())
         });
         if let Some(error) = error {
             return Err(error);
@@ -740,14 +727,14 @@ fn remove_olem_hooks_file(path: &Path, running: Option<&Path>) -> Result<bool> {
     Ok(true)
 }
 
-fn remove_olem_config_file(path: &Path, running: Option<&Path>) -> Result<bool> {
+fn remove_olem_config_file(path: &Path) -> Result<bool> {
     let manager = ConfigManager::new(path);
     let snapshot = manager.load()?;
     if !snapshot.exists() {
         return Ok(false);
     }
     let mut document = snapshot.document().clone();
-    if !remove_from_document(&mut document, running)? {
+    if !remove_from_document(&mut document)? {
         return Ok(false);
     }
     manager.replace_document(
@@ -799,12 +786,12 @@ fn running_olem_command(home: &Path, marker: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn validate_olem_config_file(path: &Path, running: Option<&Path>) -> Result<()> {
+fn validate_olem_config_file(path: &Path) -> Result<()> {
     let manager = ConfigManager::new(path);
     let snapshot = manager.load()?;
     if snapshot.exists() {
         let mut document = snapshot.document().clone();
-        let _ = remove_from_document(&mut document, running)?;
+        let _ = remove_from_document(&mut document)?;
     }
     Ok(())
 }
@@ -841,7 +828,7 @@ fn unmanage_olem_locked(home: &Path, marker: &Path) -> Result<OlemUnmanageReport
         .collect::<Vec<_>>();
     let global_hooks = home.join("hooks.json");
     let mut config_paths = vec![config_path.clone()];
-    let mut hooks_paths = vec![global_hooks];
+    let mut hooks_paths = vec![global_hooks.clone()];
 
     for project in project_roots {
         let directory = project.join(".codex");
@@ -850,14 +837,14 @@ fn unmanage_olem_locked(home: &Path, marker: &Path) -> Result<OlemUnmanageReport
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
+        if crate::fs_util::same_managed_dir(&directory, home) {
+            continue;
+        }
         anyhow::ensure!(
             metadata.is_dir() && !crate::fs_util::is_symlink_or_reparse_point(&metadata),
             "无法确认项目的 .codex 目录：{}",
             directory.display()
         );
-        if crate::fs_util::same_managed_dir(&directory, home) {
-            continue;
-        }
         push_unique(&mut config_paths, directory.join("config.toml"));
         push_unique(&mut hooks_paths, directory.join("hooks.json"));
     }
@@ -866,15 +853,16 @@ fn unmanage_olem_locked(home: &Path, marker: &Path) -> Result<OlemUnmanageReport
     // unreadable trusted-project files from leaving only the global config
     // partially updated.
     for path in &config_paths {
-        validate_olem_config_file(path, running.as_deref())?;
+        validate_olem_config_file(path)?;
     }
     for path in &hooks_paths {
-        validate_olem_hooks_file(path, running.as_deref())?;
+        let scoped_running = (path == &global_hooks).then_some(running.as_deref()).flatten();
+        validate_olem_hooks_file(path, scoped_running)?;
     }
 
     let mut report = OlemUnmanageReport::default();
     for path in config_paths {
-        match remove_olem_config_file(&path, running.as_deref()) {
+        match remove_olem_config_file(&path) {
             Ok(true) => push_unique(&mut report.config_files, path),
             Ok(false) => {}
             Err(error) => {
@@ -886,7 +874,8 @@ fn unmanage_olem_locked(home: &Path, marker: &Path) -> Result<OlemUnmanageReport
         }
     }
     for path in hooks_paths {
-        match remove_olem_hooks_file(&path, running.as_deref()) {
+        let scoped_running = (path == global_hooks).then_some(running.as_deref()).flatten();
+        match remove_olem_hooks_file(&path, scoped_running) {
             Ok(true) => push_unique(&mut report.hooks_files, path),
             Ok(false) => {}
             Err(error) => {

@@ -219,7 +219,16 @@ export function SkillCacheDialog({ open, request, container, onClose }: {
       </Dialog>
       {confirmation && <ConfirmationDialog container={container} title={`删除缓存 Skill：${confirmation.name}`} description={`将删除当前用户全局缓存中的 ${confirmation.name}${confirmation.version ? `（${confirmation.version}）` : ""} 目录及其数据，不受当前项目范围影响。此操作不能从本页恢复，可能影响对应插件的后续加载。来源：${confirmation.sourcePath}`} destructive busy={busy === "remove"} onCancel={() => setConfirmation(null)} onConfirm={() => {
         if (unavailable || !cache) return;
-        void run("remove", () => session.remove(confirmation.id, cache.revision), (result) => { setCache(result.cache); setDocument(null); setNotice(result.message); }).then(() => setConfirmation(null));
+        void run("remove", () => session.remove(confirmation.id, cache.revision), (result) => {
+          const cleanupWarnings = result.warnings ?? [];
+          setCache(
+            cleanupWarnings.length === 0
+              ? result.cache
+              : { ...result.cache, warnings: [...result.cache.warnings, ...cleanupWarnings] },
+          );
+          setDocument(null);
+          setNotice(result.message);
+        }).then(() => setConfirmation(null));
       }} />}
     </>
   );

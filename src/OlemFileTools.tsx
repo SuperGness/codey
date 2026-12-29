@@ -68,8 +68,13 @@ export function OlemFileTools({ active, enabled, savedEnabled, local, savedLocal
   const [checkError, setCheckError] = useState<{ path: string; message: string }>();
   const { blockedReason, description } = olemSettingDetails(status, enabled, running);
   const blocked = Boolean(blockedReason);
-  const managedInUse = running || Boolean(status.runningVersion);
-  const managedSourceEnabled = !local && (enabled || savedEnabled);
+  const managedInUse = (running && !runningLocal) || Boolean(status.runningVersion);
+  const managedSourceEnabled = (!local && enabled) || (!savedLocal && savedEnabled);
+  const removeTooltip = managedInUse
+    ? "当前 Codex 正在使用 Codey 管理的 Olem，请先关闭或切换来源并重启 Codex"
+    : managedSourceEnabled
+      ? "请先关闭或切换 Codey 管理的 Olem 并保存设置后再移除安装"
+      : "移除 Codey 管理的 Olem 安装";
   const canUnmanage = status.userConfigured && status.externalOlem === true && !status.detectionFailed;
   const pending = Boolean(operation || checkingPath || status.installing || status.checking);
   const localError = local && sameLocal(local, discovery?.selected) ? discovery?.selectedError : null;
@@ -209,7 +214,7 @@ export function OlemFileTools({ active, enabled, savedEnabled, local, savedLocal
           )}
           {!blocked && status.available && (
             <Tooltip
-              content={managedSourceEnabled || managedInUse ? "请先关闭 Olem 并保存设置，重启 Codex 后再移除安装" : "移除 Codey 管理的 Olem 安装"}
+              content={removeTooltip}
               position="top"
             >
               <span>
