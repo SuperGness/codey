@@ -18,6 +18,7 @@ import {
   IconListDetails,
   IconPlus as Plus,
   IconRefresh as RefreshCw,
+  IconRepeat,
   IconRoute,
   IconServer as Server,
   IconShieldCheck,
@@ -230,6 +231,20 @@ const routeProtocolOptions: Array<{
 
 const REQUIRED_FIELD_MARKER = <span aria-hidden="true" className="text-[var(--codey-red,#d70015)]">*</span>;
 
+const QUICK_STREAM_RETRY_STATUS_DESCRIPTIONS: Record<number, string> = {
+  429: "429 请求过多 / 限流",
+  502: "502 网关错误",
+  503: "503 服务暂不可用",
+  500: "500 服务内部错误",
+  504: "504 网关超时",
+  408: "408 请求超时",
+  425: "425 请求过早",
+};
+
+function sameNumberList(left: readonly number[], right: readonly number[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
 function formatStreamRetryStatusCodes(values: readonly unknown[]): string {
   return normalizeStreamRetryStatusCodes(values).join(", ");
 }
@@ -308,9 +323,15 @@ function ModelSectionComponent({
   const [retryStatusCodesText, setRetryStatusCodesText] = useState(() =>
     formatStreamRetryStatusCodes(config.streamRetryStatusCodes ?? []),
   );
+  const retryStatusCodesTextRef = useRef(retryStatusCodesText);
+  retryStatusCodesTextRef.current = retryStatusCodesText;
   const [retryStatusCodesError, setRetryStatusCodesError] = useState("");
   const routeImportGeneration = useRef(0);
   const routeConfigReadOnly = !config.localRouterEnabled;
+  const selectedRetryStatusCodes = useMemo(
+    () => normalizeStreamRetryStatusCodes(config.streamRetryStatusCodes ?? []),
+    [config.streamRetryStatusCodes],
+  );
   const compactionRuntimeStatus = useMemo(
     () => ({ remoteCompaction }),
     [remoteCompaction],
@@ -324,39 +345,57 @@ function ModelSectionComponent({
     setRouteImportApplied(false);
   }, []);
 
-  const updateRetryStatusCodes = useCallback((values: readonly number[]) => {
+  const commitRetryStatusCodes = useCallback((values: readonly number[], formatText: boolean) => {
     const normalized = normalizeStreamRetryStatusCodes(values);
-    const current = normalizeStreamRetryStatusCodes(config.streamRetryStatusCodes ?? []);
-    setRetryStatusCodesText(formatStreamRetryStatusCodes(normalized));
+    if (formatText) {
+      const formatted = formatStreamRetryStatusCodes(normalized);
+      retryStatusCodesTextRef.current = formatted;
+      setRetryStatusCodesText(formatted);
+    }
     setRetryStatusCodesError("");
-    if (normalized.length !== current.length || normalized.some((value, index) => value !== current[index])) {
+    if (!sameNumberList(normalized, selectedRetryStatusCodes)) {
       onConfigChange?.({ ...config, streamRetryStatusCodes: normalized });
     }
-  }, [config, onConfigChange]);
+  }, [config, onConfigChange, selectedRetryStatusCodes]);
 
   const handleRetryStatusCodesInputChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
     const text = event.target.value;
+    retryStatusCodesTextRef.current = text;
     setRetryStatusCodesText(text);
     const parsed = parseStreamRetryStatusCodes(text);
     setRetryStatusCodesError(parsed.error);
-    if (!parsed.error) updateRetryStatusCodes(parsed.codes);
-  }, [updateRetryStatusCodes]);
+    if (!parsed.error) commitRetryStatusCodes(parsed.codes, false);
+  }, [commitRetryStatusCodes]);
+
+  const handleRetryStatusCodesBlur = useCallback(() => {
+    const parsed = parseStreamRetryStatusCodes(retryStatusCodesTextRef.current);
+    if (!parsed.error) commitRetryStatusCodes(parsed.codes, true);
+  }, [commitRetryStatusCodes]);
+
+  const handleRetryStatusCodesKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    const parsed = parseStreamRetryStatusCodes(retryStatusCodesTextRef.current);
+    if (!parsed.error) commitRetryStatusCodes(parsed.codes, true);
+  }, [commitRetryStatusCodes]);
 
   const toggleRetryStatusCode = useCallback((statusCode: number) => {
-    const parsed = parseStreamRetryStatusCodes(retryStatusCodesText);
-    const current = parsed.error
-      ? normalizeStreamRetryStatusCodes(config.streamRetryStatusCodes ?? [])
-      : parsed.codes;
+    const parsed = parseStreamRetryStatusCodes(retryStatusCodesTextRef.current);
+    const current = parsed.error ? selectedRetryStatusCodes : parsed.codes;
     if (current.includes(statusCode)) {
-      updateRetryStatusCodes(current.filter((value) => value !== statusCode));
+      commitRetryStatusCodes(current.filter((value) => value !== statusCode), true);
       return;
     }
     if (current.length >= STREAM_RETRY_STATUS_CODE_LIMIT) {
       setRetryStatusCodesError(`最多选择 ${STREAM_RETRY_STATUS_CODE_LIMIT} 个状态码`);
       return;
     }
-    updateRetryStatusCodes([...current, statusCode]);
-  }, [config.streamRetryStatusCodes, retryStatusCodesText, updateRetryStatusCodes]);
+    commitRetryStatusCodes([...current, statusCode], true);
+  }, [commitRetryStatusCodes, selectedRetryStatusCodes]);
+
+  const clearRetryStatusCodes = useCallback(() => {
+    commitRetryStatusCodes([], true);
+  }, [commitRetryStatusCodes]);
 
   useEffect(() => () => { routeImportGeneration.current += 1; }, []);
 
@@ -365,7 +404,14 @@ function ModelSectionComponent({
   }, [busy]);
 
   useEffect(() => {
-    setRetryStatusCodesText(formatStreamRetryStatusCodes(config.streamRetryStatusCodes ?? []));
+    const incoming = normalizeStreamRetryStatusCodes(config.streamRetryStatusCodes ?? []);
+    const parsed = parseStreamRetryStatusCodes(retryStatusCodesTextRef.current);
+    if (!parsed.error && sameNumberList(parsed.codes, incoming)) {
+      return;
+    }
+    const formatted = formatStreamRetryStatusCodes(incoming);
+    retryStatusCodesTextRef.current = formatted;
+    setRetryStatusCodesText(formatted);
     setRetryStatusCodesError("");
   }, [config.streamRetryStatusCodes]);
 
@@ -1425,51 +1471,82 @@ function ModelSectionComponent({
             </div>
           </div>
 
-          <div className="route-setting-row">
+          <div className="route-setting-row route-setting-row-top">
             <div className="route-setting-text">
               <div className="route-setting-title">
-                <IconInfoCircle size={14} className="route-auxiliary-icon" aria-hidden="true" />
+                <IconRepeat size={14} className="route-auxiliary-icon" aria-hidden="true" />
                 <strong>重试状态码</strong>
-                <Tooltip content="仅本地路由模式用于判断哪些 HTTP 错误可以重试，仍受会话重试次数限制。" position="top" asChild>
+                <Tooltip content="仅本地路由模式生效，保存后即时应用于新请求，无需重启 Codex。默认留空以沿用原有错误分类；命中时按上游 Retry-After 或服务端错误触发重试，仍受上方「会话重试」次数限制，且仅作用于上游 HTTP 错误。" position="top" asChild>
                   <span className="route-auxiliary-help-trigger" tabIndex={0} aria-label="重试状态码说明">
                     <IconInfoCircle size={13} className="route-auxiliary-help" aria-hidden="true" />
                   </span>
                 </Tooltip>
               </div>
-              <p>仅本地路由模式生效；输入 400–599 的状态码，多个值用逗号或空格分隔</p>
-              <p>最多选择 32 个状态码，仍受会话重试次数限制</p>
-              <p className="route-setting-warning">429 也可能表示额度耗尽，选中后会按配置继续重试</p>
+              <p>
+                {routeConfigReadOnly
+                  ? "仅本地路由模式生效；当前本地路由已关闭，配置已锁定"
+                  : "默认留空；指定需触发重试的上游 HTTP 状态码（400–599），保存后即时生效"}
+              </p>
+              {selectedRetryStatusCodes.includes(429) && (
+                <p className="route-setting-warning">已包含 429：部分上游也会用 429 表示额度耗尽，开启后仍会按重试次数继续尝试</p>
+              )}
             </div>
             <div className="route-setting-control route-retry-status-codes-control">
-              <Input
-                value={retryStatusCodesText}
-                disabled={isBusy || routeConfigReadOnly}
-                placeholder="例如 429, 502, 503"
-                aria-label="会话重试状态码"
-                aria-invalid={Boolean(retryStatusCodesError)}
-                aria-describedby={retryStatusCodesError ? "stream-retry-status-codes-error" : undefined}
-                onChange={handleRetryStatusCodesInputChange}
-              />
-              <div className="flex flex-wrap gap-1.5" role="group" aria-label="常用重试状态码">
-                {QUICK_STREAM_RETRY_STATUS_CODES.map((statusCode) => {
-                  const selected = normalizeStreamRetryStatusCodes(config.streamRetryStatusCodes ?? []).includes(statusCode);
-                  return (
-                    <Button
-                      key={statusCode}
-                      size="xs"
-                      variant={selected ? "filled" : "outline"}
-                      aria-pressed={selected}
-                      aria-label={`切换重试状态码 ${statusCode}`}
-                      disabled={isBusy || routeConfigReadOnly}
-                      onClick={() => toggleRetryStatusCode(statusCode)}
-                    >
-                      {statusCode}
-                    </Button>
-                  );
-                })}
+              <div className="route-retry-status-codes-input-row">
+                <Input
+                  className="route-retry-status-codes-input"
+                  value={retryStatusCodesText}
+                  disabled={isBusy || routeConfigReadOnly}
+                  placeholder="输入 400–599，逗号或空格分隔"
+                  aria-label="会话重试状态码"
+                  aria-invalid={Boolean(retryStatusCodesError)}
+                  aria-describedby={retryStatusCodesError ? "stream-retry-status-codes-error" : undefined}
+                  onChange={handleRetryStatusCodesInputChange}
+                  onBlur={handleRetryStatusCodesBlur}
+                  onKeyDown={handleRetryStatusCodesKeyDown}
+                />
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="route-misc-model-reset"
+                  disabled={isBusy || routeConfigReadOnly || (selectedRetryStatusCodes.length === 0 && retryStatusCodesText.trim() === "")}
+                  onClick={clearRetryStatusCodes}
+                >
+                  清空
+                </Button>
+              </div>
+              <div className="route-retry-status-codes-presets-wrap">
+                <div className="route-retry-status-codes-presets-meta">
+                  <span>常用状态码</span>
+                  {selectedRetryStatusCodes.length > 0 && (
+                    <span className="route-retry-status-codes-count">
+                      已选 {selectedRetryStatusCodes.length}/{STREAM_RETRY_STATUS_CODE_LIMIT}
+                    </span>
+                  )}
+                </div>
+                <div className="route-retry-status-codes-presets" role="group" aria-label="常用重试状态码">
+                  {QUICK_STREAM_RETRY_STATUS_CODES.map((statusCode) => {
+                    const selected = selectedRetryStatusCodes.includes(statusCode);
+                    return (
+                      <Button
+                        key={statusCode}
+                        size="xs"
+                        variant={selected ? "brand-outline" : "outline"}
+                        className={`route-retry-status-code-chip ${selected ? "is-selected" : ""}`}
+                        aria-pressed={selected}
+                        aria-label={`切换重试状态码 ${statusCode}`}
+                        title={QUICK_STREAM_RETRY_STATUS_DESCRIPTIONS[statusCode]}
+                        disabled={isBusy || routeConfigReadOnly}
+                        onClick={() => toggleRetryStatusCode(statusCode)}
+                      >
+                        {statusCode}
+                      </Button>
+                    );
+                  })}
+                </div>
               </div>
               {retryStatusCodesError && (
-                <small id="stream-retry-status-codes-error" className="text-[var(--codey-red,#d70015)]" role="alert">
+                <small id="stream-retry-status-codes-error" className="route-retry-status-codes-error" role="alert">
                   {retryStatusCodesError}
                 </small>
               )}

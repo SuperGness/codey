@@ -264,6 +264,70 @@ async fn native_chat_and_anthropic_stream_failures_keep_provider_classification(
     }
 }
 
+#[tokio::test]
+async fn lifecycle_wrapped_adapted_stream_preserves_retry_after_and_ignores_local_errors() {
+    let body = format!(
+        "event: error\ndata: {}\n\n",
+        json!({"type":"error","status":418,"error":{"type":"invalid_request_error","message":"fixture temporary"}})
+    );
+    let (url, task, _) = error_upstream(200, body, "text/event-stream").await;
+    let (mut config, provider, model) = router_config(url);
+    config.profiles[0].upstream_protocol = UPSTREAM_PROTOCOL_OPENAI_CHAT_COMPLETIONS.into();
+    config.profiles[0].normalize();
+    config.stream_retry_status_codes = vec![404, 418];
+    let router = LocalRouter::start(&config).await.unwrap();
+    let endpoint = router.endpoint();
+    let client = test_http_client_builder().no_proxy().build().unwrap();
+
+    let response = client
+        .post(format!("{}/responses", endpoint.base_url))
+        .bearer_auth(&endpoint.token)
+        .json(&json!({"model":model_alias(&provider,&model),"input":"hello","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let events = parse_responses_websocket_sse_events(&response.text().await.unwrap()).unwrap();
+    let error = &events.last().unwrap()["response"]["error"];
+    assert_eq!(error["code"], "rate_limit_exceeded", "{error}");
+    assert_eq!(error["codey"]["retryForcedByStatus"], true);
+    assert_eq!(error["codey"]["retryStatusCode"], 418);
+    assert!(error["codey"]["retryAfterMs"].as_u64().unwrap() <= 1000);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Please try again in ")
+    );
+
+    // 本地路由返回的 404 model_not_enabled 不得因配置了 404 被改写为重试错误。
+    let missing = client
+        .post(format!("{}/responses", endpoint.base_url))
+        .bearer_auth(&endpoint.token)
+        .json(&json!({"model":"unknown/model","input":"hello","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status().as_u16(), 200);
+    let missing_events =
+        parse_responses_websocket_sse_events(&missing.text().await.unwrap()).unwrap();
+    let missing_error = &missing_events.last().unwrap()["response"]["error"];
+    assert_eq!(missing_error["code"], "invalid_prompt", "{missing_error}");
+    assert_eq!(
+        missing_error["codey"]["originalCode"],
+        "model_not_enabled",
+        "{missing_error}"
+    );
+    assert_eq!(
+        missing_error["codey"].get("retryForcedByStatus"),
+        None,
+        "{missing_error}"
+    );
+
+    router.stop().await.unwrap();
+    task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires CODEY_NATIVE_CODEX_BIN; isolated native client retry contract"]
 async fn native_codex_restarts_retry_budget_after_exhaustion_and_transport_fallback() {

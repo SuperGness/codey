@@ -208,10 +208,16 @@ test("配置接口不提供明文回读或清空 Key 的后端命令", () => {
 
 test("会话重试状态码提供自定义输入和快捷选项", () => {
   modelSection.reset();
-  const tree = modelSection.exports.ModelSection(modelSectionProps());
+  const baseProps = modelSectionProps();
+  const tree = modelSection.exports.ModelSection(baseProps);
   const [input] = collectElements(tree, (element) => elementProps(element)["aria-label"] === "会话重试状态码");
   assert.ok(input, "应渲染会话重试状态码输入");
   assert.equal(elementProps(input).value, "");
+  assert.equal(
+    collectElements(tree, (element) => elementProps(element).className === "route-setting-warning" && String(elementProps(element).children || "").includes("429")).length,
+    0,
+    "未包含 429 时不应显示 429 额度耗尽警告",
+  );
   const quickButtons = collectElements(tree, (element) => /^切换重试状态码 /.test(elementProps(element)["aria-label"] || ""));
   assert.deepEqual(quickButtons.map((element) => elementProps(element)["aria-label"]), [
     "切换重试状态码 429",
@@ -223,13 +229,60 @@ test("会话重试状态码提供自定义输入和快捷选项", () => {
     "切换重试状态码 425",
   ]);
   const updates = [];
-  const interactiveProps = modelSectionProps();
-  interactiveProps.onConfigChange = (next) => updates.push(next);
+  let currentProps = modelSectionProps();
+  currentProps.onConfigChange = (next) => {
+    updates.push(next);
+    currentProps = { ...currentProps, config: next };
+  };
   modelSection.reset();
-  const interactiveTree = modelSection.exports.ModelSection(interactiveProps);
+  const renderInteractive = () => modelSection.exports.ModelSection(currentProps);
+  let interactiveTree = renderInteractive();
   const [quick429] = collectElements(interactiveTree, (element) => elementProps(element)["aria-label"] === "切换重试状态码 429");
   elementProps(quick429).onClick();
   assert.deepEqual(updates.at(-1).streamRetryStatusCodes, [429]);
+  modelSection.restart();
+  interactiveTree = renderInteractive();
+  assert.equal(
+    collectElements(interactiveTree, (element) => elementProps(element).className === "route-setting-warning" && String(elementProps(element).children || "").includes("429")).length,
+    1,
+    "包含 429 时应显示 429 额度耗尽警告",
+  );
+
+  // 手动输入尾随逗号/空格时不吞掉分隔符，失焦后再排序格式化。
+  const getInput = (node) =>
+    collectElements(node, (element) => elementProps(element)["aria-label"] === "会话重试状态码")[0];
+  elementProps(getInput(interactiveTree)).onChange({ target: { value: "429," } });
+  modelSection.restart();
+  interactiveTree = renderInteractive();
+  assert.equal(elementProps(getInput(interactiveTree)).value, "429,");
+  assert.deepEqual(currentProps.config.streamRetryStatusCodes, [429]);
+
+  elementProps(getInput(interactiveTree)).onChange({ target: { value: "429, " } });
+  modelSection.restart();
+  interactiveTree = renderInteractive();
+  assert.equal(elementProps(getInput(interactiveTree)).value, "429, ");
+
+  elementProps(getInput(interactiveTree)).onChange({ target: { value: "503, 429" } });
+  modelSection.restart();
+  interactiveTree = renderInteractive();
+  assert.equal(elementProps(getInput(interactiveTree)).value, "503, 429");
+  assert.deepEqual(currentProps.config.streamRetryStatusCodes, [429, 503]);
+
+  elementProps(getInput(interactiveTree)).onBlur();
+  modelSection.restart();
+  interactiveTree = renderInteractive();
+  assert.equal(elementProps(getInput(interactiveTree)).value, "429, 503");
+
+  const [clearButton] = collectElements(
+    interactiveTree,
+    (element) => elementType(element) === ui.Button && elementProps(element).children === "清空",
+  );
+  assert.ok(clearButton, "应渲染清空按钮");
+  elementProps(clearButton).onClick();
+  modelSection.restart();
+  interactiveTree = renderInteractive();
+  assert.equal(elementProps(getInput(interactiveTree)).value, "");
+  assert.deepEqual(currentProps.config.streamRetryStatusCodes, []);
 });
 
 test("线路 Key 输入在打开编辑弹窗后渲染为带 autoComplete=new-password 的 PasswordInput", () => {

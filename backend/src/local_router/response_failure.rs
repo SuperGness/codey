@@ -80,6 +80,13 @@ impl ResponsesFailure {
         }
     }
 
+    pub(crate) fn mark_upstream_http(&mut self) {
+        if !self.event["response"]["error"]["codey"].is_object() {
+            self.event["response"]["error"]["codey"] = json!({});
+        }
+        self.event["response"]["error"]["codey"]["upstreamHttp"] = true.into();
+    }
+
     pub(crate) fn normalized_event_with_status_codes(&self, statuses: &[u16]) -> Value {
         let mut event = self.event.clone();
         normalize_response_failure_with_status_codes(
@@ -118,6 +125,7 @@ impl ResponsesFailure {
             }
             failure.event["response"]["error"]["codey"]["httpStatus"] = status.into();
         }
+        failure.mark_upstream_http();
         failure
     }
 }
@@ -286,9 +294,16 @@ pub(crate) fn normalize_response_failure_with_status_codes(
         .or_else(|| error.get("retry_after_ms").and_then(Value::as_u64))
         .or_else(|| metadata.get("retryAfterMs").and_then(Value::as_u64))
         .map(|delay| delay.min(MAX_RETRY_DELAY_MS));
-    let configured_retry = status
-        .and_then(|status| u16::try_from(status).ok())
-        .is_some_and(|status| retry_status_codes.binary_search(&status).is_ok())
+    let is_upstream_failure = error_type != "codey_route_error"
+        || metadata
+            .get("upstreamHttp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || original_code == "upstream_http_error";
+    let configured_retry = is_upstream_failure
+        && status
+            .and_then(|status| u16::try_from(status).ok())
+            .is_some_and(|status| retry_status_codes.binary_search(&status).is_ok())
         && !context_exceeded;
     let code = if context_exceeded {
         CONTEXT_LENGTH_EXCEEDED
@@ -580,6 +595,33 @@ mod tests {
                 true
             );
         }
+    }
+
+    #[test]
+    fn configured_statuses_do_not_rewrite_local_router_errors() {
+        let statuses = [400_u16, 404, 409, 503];
+        for (status, code) in [
+            (400_u16, "steering_required_input"),
+            (404, "model_not_enabled"),
+            (409, "portable_compaction_unavailable"),
+            (503, "router_busy"),
+        ] {
+            let local = ResponsesFailure::new(status, code, "local failure".into(), None);
+            let event = local.normalized_event_with_status_codes(&statuses);
+            assert_ne!(event["response"]["error"]["code"], "server_error", "{code}");
+            assert_eq!(
+                event["response"]["error"]["codey"].get("retryForcedByStatus"),
+                None,
+                "{code}"
+            );
+        }
+
+        let mut upstream = ResponsesFailure::new(404, "upstream_failed", "not found".into(), None);
+        upstream.mark_upstream_http();
+        let event = upstream.normalized_event_with_status_codes(&statuses);
+        assert_eq!(event["response"]["error"]["code"], "server_error");
+        assert_eq!(event["response"]["error"]["codey"]["retryForcedByStatus"], true);
+        assert_eq!(event["response"]["error"]["codey"]["retryStatusCode"], 404);
     }
 
     #[test]

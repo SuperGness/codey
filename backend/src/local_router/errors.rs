@@ -109,6 +109,7 @@ pub(crate) fn streaming_response_failure(
         {
             failure.status = status as u16;
             metadata["httpStatus"] = status.into();
+            metadata["upstreamHttp"] = true.into();
         }
         if let Some(delay) = upstream
             .0
@@ -601,6 +602,9 @@ pub(crate) fn gateway_compaction_response_failure(
         phase.append_context_length_hint(&mut message);
     }
     let mut failure = ResponsesFailure::new(status, code, message, Some(route));
+    if upstream.is_some() {
+        failure.mark_upstream_http();
+    }
     let metadata = &mut failure.event["response"]["error"]["codey"];
     metadata["compactionPhase"] = phase.label().into();
     if let Some(code) = summary.code {
@@ -811,6 +815,7 @@ where
         "upstream_http_error"
     };
     let mut failure = ResponsesFailure::new(status, code, message, Some(&resolved.route));
+    failure.mark_upstream_http();
     let metadata = &mut failure.event["response"]["error"]["codey"];
     if let Some(phase) = compaction_phase {
         metadata["compactionPhase"] = phase.label().into();

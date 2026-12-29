@@ -203,6 +203,7 @@
     { "allOf": ["modelSettingsPersistAsDefault:", "userSavedReasoningEffort:", "draftModelSettings:", "isNewThreadDraft:"] },
     { "allOf": ["isManuallyChanged:!1,modelSettings:null,serviceTier:null"] },
     { "allOf": ["submitDisabledReasons:", "CodexComposerAdapter", "resolvedHostId:", "let{agentMode:"] },
+    { "allOf": ["codex.userMessage.sendEditedMessage", "blocksSend", "isSendBlockedNow"] },
     { "allOf": ["providerUsageNotice:", "imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:", "canShowUsageBanners:", "lowerPriorityContent"] },
     { "allOf": ["CheckoutPersonalWebviewHost", "isPrewarm:!0"] },
     { "allOf": ["Desktop host did not provide its AppServerManager service"] },
@@ -315,6 +316,42 @@
       }
     }
     return patched;
+  };
+
+  const patchUnchangedMessageEditSubmit = (patched, source) => {
+    const marker = "/*codey-allow-unchanged-message-edit*/";
+    const name = "unchanged message edit submit";
+    if (
+      !source.includes("codex.userMessage.sendEditedMessage")
+      || !source.includes("blocksSend")
+      || !source.includes("isSendBlockedNow")
+      || source.includes(marker)
+      || activeRendererPatchFailures?.has(name)
+    ) {
+      return patched;
+    }
+    const disabledPattern = /let (?<notice>[$A-Z_a-z][$\w]*)=(?<controller>[$A-Z_a-z][$\w]*)\?\.notice,(?<disabled>[$A-Z_a-z][$\w]*)=(?<locked>[$A-Z_a-z][$\w]*)\|\|(?<unchanged>[$A-Z_a-z][$\w]*)\|\|\k<controller>\?\.blocksSend===!0\|\|!(?<history>[$A-Z_a-z][$\w]*)\.hasLatestTurn;/g;
+    const canSubmitPattern = /(?<canSubmit>[$A-Z_a-z][$\w]*)=\(\)=>!(?<pending>[$A-Z_a-z][$\w]*)\(\)&&(?<available>[$A-Z_a-z][$\w]*)\(\)&&!(?<unchanged>[$A-Z_a-z][$\w]*)\(\)&&!(?<controller>[$A-Z_a-z][$\w]*)\?\.isSendBlockedNow\(\)(?=[,;])/g;
+    const disabledMatches = [...patched.matchAll(disabledPattern)];
+    const canSubmitMatches = [...patched.matchAll(canSubmitPattern)];
+    if (disabledMatches.length !== 1 || canSubmitMatches.length !== 1) {
+      return recordIncompatibleRendererGate(
+        patched,
+        name,
+        disabledMatches.length + canSubmitMatches.length,
+      );
+    }
+    const disabledReplacement = (...args) => {
+      const { notice, controller, disabled, locked, history } = args.at(-1);
+      return `let ${notice}=${controller}?.notice,${disabled}=${locked}||${controller}?.blocksSend===!0||!${history}.hasLatestTurn;`;
+    };
+    const canSubmitReplacement = (...args) => {
+      const { canSubmit, pending, available, controller } = args.at(-1);
+      return `${canSubmit}=()=>!${pending}()&&${available}()&&!${controller}?.isSendBlockedNow()`;
+    };
+    return patched
+      .replace(disabledPattern, (...args) => `${marker}${disabledReplacement(...args)}`)
+      .replace(canSubmitPattern, canSubmitReplacement);
   };
 
   const patchPerformanceAndPrewarmGates = (patched, source) => {
@@ -969,6 +1006,7 @@
       );
     }
     patched = patchComposerQuotaGates(patched, source);
+    patched = patchUnchangedMessageEditSubmit(patched, source);
     if (
       source.includes("Desktop host did not provide its AppServerManager service")
       && !source.includes("__codeyAppServerManagerHosted")

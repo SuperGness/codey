@@ -658,6 +658,12 @@ impl<D: ResponsesDownstream + ?Sized> ResponsesDownstream for LifecycleDownstrea
     fn set_streaming_errors(&mut self, enabled: bool) {
         self.inner.set_streaming_errors(enabled);
     }
+    fn set_stream_retry_status_codes(&mut self, statuses: Arc<[u16]>) {
+        self.inner.set_stream_retry_status_codes(statuses);
+    }
+    fn stream_retry_status_codes(&self) -> &[u16] {
+        self.inner.stream_retry_status_codes()
+    }
     fn set_compaction_disconnect_monitor(&mut self, enabled: bool) {
         self.inner.set_compaction_disconnect_monitor(enabled);
     }

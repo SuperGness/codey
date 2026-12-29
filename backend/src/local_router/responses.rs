@@ -1350,9 +1350,7 @@ impl RouterServer {
                                 error.to_string(),
                                 None,
                             );
-                            let mut event = failure.normalized_event_with_status_codes(
-                                downstream.stream_retry_status_codes(),
-                            );
+                            let mut event = failure.normalized_event();
                             downstream.steering.sequence_response_event(&mut event);
                             downstream
                                 .write_text(encode_responses_websocket_event(

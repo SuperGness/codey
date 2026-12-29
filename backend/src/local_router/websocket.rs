@@ -303,8 +303,7 @@ impl WebSocketResponsesDownstream {
         let failure = ResponsesFailure::new(503, code, message.into(), None);
         if waiting {
             // 拒绝的是后续请求，不得结束当前响应或清除其续接状态。
-            let event =
-                failure.normalized_event_with_status_codes(self.stream_retry_status_codes());
+            let event = failure.normalized_event();
             self.write_steering_event(&event).await
         } else {
             self.clear_stream_id();
@@ -1309,7 +1308,11 @@ impl WebSocketResponsesDownstream {
                                 probe.mark_upstream_error_summary(error_summary);
                             }
                             raw_json_text = None;
-                            normalize_response_failure(&mut event, None);
+                            normalize_response_failure_with_status_codes(
+                                &mut event,
+                                None,
+                                self.stream_retry_status_codes(),
+                            );
                         }
                         if let Some(probe) = probe {
                             probe.observe_event(&event);
@@ -2286,7 +2289,7 @@ pub(crate) async fn proxy_native_response_to_websocket(
                 "Responses HTTP 上游返回无法解析的响应（HTTP {status}，Content-Type: {}），需要 JSON 或 SSE；请检查线路地址和上游协议。解析错误：{error}",
                 content_type.as_deref().unwrap_or("未提供")
             );
-            let failure = ResponsesFailure::new(
+            let mut failure = ResponsesFailure::new(
                 if (200..300).contains(&status) {
                     502
                 } else {
@@ -2296,6 +2299,9 @@ pub(crate) async fn proxy_native_response_to_websocket(
                 message,
                 None,
             );
+            if !(200..300).contains(&status) {
+                failure.mark_upstream_http();
+            }
             write_probed_websocket_failure(downstream, &failure, probe).await
         }
     }
