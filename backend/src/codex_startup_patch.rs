@@ -451,6 +451,8 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             CLI_WRAPPER_PORT_ENV,
             CLI_WRAPPER_TOKEN_ENV,
             CLI_WRAPPER_MARKER_ENV,
+            #[cfg(windows)]
+            crate::desktop_evidence::pipe::ENV,
             "NODE_OPTIONS",
         ] {
             command.env_remove(name);
@@ -553,6 +555,9 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             let relay_input = app_server
                 && app_server_input_relay_required(&runtime_overrides, misc_model.as_deref());
             let observe_output = app_server && local_router_runtime_enabled(&runtime_overrides);
+            if managed_launch && relay_input && observe_output {
+                crate::desktop_evidence::pipe::start();
+            }
             if relay_input || observe_output {
                 in_process_relays = Some(InProcessStdioRelays::start(
                     &mut command,
@@ -1069,6 +1074,26 @@ fn rewrite_app_server_args(
             .flat_map(|config| [OsString::from("-c"), OsString::from(config)]),
     );
     Ok(rewritten)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn relay_test_frame(input: bool, line: &[u8], home: &std::path::Path) {
+    let mut forwarded = Vec::new();
+    if input {
+        forward_app_server_input_with_catalog_file(
+            line,
+            &mut forwarded,
+            &[],
+            Some(home),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    } else {
+        observe_local_app_server_output(line, &mut forwarded, home).unwrap();
+    }
+    assert_eq!(forwarded, line);
 }
 
 #[cfg(test)]

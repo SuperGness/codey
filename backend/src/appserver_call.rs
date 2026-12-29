@@ -17,6 +17,16 @@ pub(crate) async fn handle(body: &[u8]) -> (u16, Value) {
             200,
             codey_plugin_sdk::appserver::success(crate::task_activity::task_counts().await),
         ),
+        codey_plugin_sdk::appserver::Call::DesktopEvidence(target) => {
+            #[cfg(windows)]
+            let evidence = crate::desktop_evidence::pipe::read(target.as_ref()).await;
+            #[cfg(not(windows))]
+            let evidence = {
+                let _ = target;
+                codey_plugin_sdk::appserver::DesktopEvidence::default()
+            };
+            (200, codey_plugin_sdk::appserver::success(evidence))
+        }
         codey_plugin_sdk::appserver::Call::Method { method, .. } => {
             if !codey_plugin_sdk::appserver::allowed_method(&method) {
                 return rejected("app-server 方法无效");
