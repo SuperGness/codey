@@ -644,6 +644,10 @@ pub struct CodeyConfig {
     /// Number of times Codex retries a dropped streaming session.
     #[serde(default = "default_stream_max_retries")]
     pub stream_max_retries: u32,
+    /// Upstream HTTP statuses that should be emitted as retryable streaming failures.
+    /// Empty by default so existing upstream error classification is preserved.
+    #[serde(default)]
+    pub stream_retry_status_codes: Vec<u16>,
     #[serde(default)]
     pub active_profile_id: String,
     #[serde(default)]
@@ -862,6 +866,7 @@ impl Default for CodeyConfig {
             local_router_enabled: true,
             route_request_log: RouteRequestLogConfig::default(),
             stream_max_retries: default_stream_max_retries(),
+            stream_retry_status_codes: Vec::new(),
             active_profile_id: profile.id.clone(),
             profiles: vec![profile],
             webhook: WebhookConfig::default(),
@@ -903,6 +908,8 @@ impl Default for CodeyConfig {
 pub(super) fn default_stream_max_retries() -> u32 {
     5
 }
+
+pub const MAX_STREAM_RETRY_STATUS_CODES: usize = 32;
 
 pub(super) fn default_true() -> bool {
     true

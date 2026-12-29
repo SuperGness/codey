@@ -6,6 +6,15 @@ pub(super) async fn error_upstream(
     body: String,
     content_type: &'static str,
 ) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+    error_upstream_with_retry_after(status, body, content_type, Some("1")).await
+}
+
+async fn error_upstream_with_retry_after(
+    status: u16,
+    body: String,
+    content_type: &'static str,
+    retry_after: Option<&'static str>,
+) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -19,7 +28,10 @@ pub(super) async fn error_upstream(
             connections.spawn(async move {
                 let request = read_http_request(&mut socket).await.unwrap();
                 recorded.lock().unwrap().push(serde_json::from_slice(&request.body).unwrap());
-                let headers = format!("HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\nretry-after: 1\r\nx-request-id: retry-contract\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reason_phrase(status), body.len());
+                let retry_after_header = retry_after
+                    .map(|value| format!("retry-after: {value}\r\n"))
+                    .unwrap_or_default();
+                let headers = format!("HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\n{retry_after_header}x-request-id: retry-contract\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reason_phrase(status), body.len());
                 socket.write_all(headers.as_bytes()).await.unwrap();
                 socket.write_all(body.as_bytes()).await.unwrap();
             });
@@ -43,6 +55,59 @@ async fn websocket_terminal(socket: &mut WebSocketStream<MaybeTlsStream<TcpStrea
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn configured_stream_status_is_retryable_over_http_and_websocket() {
+    let (url, task, _) = error_upstream(
+        418,
+        json!({"error":{"code":"invalid_request_error","message":"temporary upstream failure"}})
+            .to_string(),
+        "application/json",
+    )
+    .await;
+    let (mut config, provider, model) = router_config(url);
+    config.stream_retry_status_codes = vec![418];
+    let router = LocalRouter::start(&config).await.unwrap();
+    let endpoint = router.endpoint();
+    let model = model_alias(&provider, &model);
+    let client = test_http_client_builder().no_proxy().build().unwrap();
+
+    let response = client
+        .post(format!("{}/responses", endpoint.base_url))
+        .bearer_auth(&endpoint.token)
+        .json(&json!({"model":model,"input":"hello","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let events = parse_responses_websocket_sse_events(&response.text().await.unwrap()).unwrap();
+    let error = &events.last().unwrap()["response"]["error"];
+    assert_eq!(error["code"], "rate_limit_exceeded");
+    assert_eq!(error["codey"]["httpStatus"], 418);
+    assert_eq!(error["codey"]["retryForcedByStatus"], true);
+    assert_eq!(error["codey"]["retryStatusCode"], 418);
+    assert_eq!(error["codey"]["upstreamCode"], "invalid_request_error");
+
+    let mut websocket = connect_router_websocket(&endpoint).await;
+    websocket
+        .send(WebSocketMessage::Text(
+            json!({"type":"response.create","model":model,"input":"hello"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let event = websocket_terminal(&mut websocket).await;
+    let error = &event["response"]["error"];
+    assert_eq!(error["code"], "rate_limit_exceeded");
+    assert_eq!(error["codey"]["httpStatus"], 418);
+    assert_eq!(error["codey"]["retryForcedByStatus"], true);
+    assert_eq!(error["codey"]["retryStatusCode"], 418);
+
+    websocket.close(None).await.unwrap();
+    router.stop().await.unwrap();
+    task.abort();
 }
 
 #[tokio::test]
@@ -236,20 +301,27 @@ async fn native_codex_restarts_retry_budget_after_exhaustion_and_transport_fallb
     let binary = std::env::var_os("CODEY_NATIVE_CODEX_BIN")
         .expect("set CODEY_NATIVE_CODEX_BIN to a native Codex CLI");
     for websocket in [false, true] {
-        for (status, code, retryable) in [
-            (429, "rate_limit_exceeded", true),
-            (503, "server_error", true),
-            (429, "insufficient_quota", false),
-            (401, "invalid_api_key", false),
+        for (status, code, retryable, configured_status_retry, retry_after) in [
+            (429, "rate_limit_exceeded", true, false, Some("1")),
+            (503, "server_error", true, false, Some("1")),
+            (429, "insufficient_quota", false, false, Some("1")),
+            (401, "invalid_api_key", false, false, Some("1")),
+            (429, "server_error", true, true, None),
+            (502, "server_error", true, true, None),
+            (503, "server_error", true, true, None),
         ] {
-            let (url, task, requests) = error_upstream(
+            let (url, task, requests) = error_upstream_with_retry_after(
                 status,
                 json!({"error":{"code":code,"message":"isolated retry fixture"}}).to_string(),
                 "application/json",
+                retry_after,
             )
             .await;
-            let (config, provider, model) = router_config(url);
-            let router = LocalRouter::start(&config).await.unwrap();
+            let (mut codey_config, provider, model) = router_config(url);
+            if configured_status_retry {
+                codey_config.stream_retry_status_codes = vec![429, 502, 503];
+            }
+            let router = LocalRouter::start(&codey_config).await.unwrap();
             let endpoint = router.endpoint();
             let model = model_alias(&provider, &model);
             let home = tempfile::tempdir().unwrap();
@@ -328,22 +400,24 @@ async fn native_codex_restarts_retry_budget_after_exhaustion_and_transport_fallb
                 };
                 assert_eq!(
                     generated, expected,
-                    "ws={websocket} status={status} code={code} turn={turn} retries={retries:?}"
+                    "ws={websocket} status={status} code={code} configured={configured_status_retry} retry_after={retry_after:?} turn={turn} requests={generated} retries={retries:?}"
                 );
                 if retryable {
                     assert!(
                         !retries.is_empty(),
                         "new turn must receive a fresh retry budget"
                     );
-                    assert!(
-                        started.elapsed() >= Duration::from_millis(900),
-                        "Retry-After was ignored"
-                    );
+                    if retry_after.is_some() {
+                        assert!(
+                            started.elapsed() >= Duration::from_millis(900),
+                            "Retry-After was ignored"
+                        );
+                    }
                 } else {
                     assert!(retries.is_empty(), "permanent failure retried: {retries:?}");
                 }
                 eprintln!(
-                    "native retry contract: ws={websocket} status={status} code={code} turn={turn} requests={generated} retries={retries:?}"
+                    "native retry contract: ws={websocket} status={status} code={code} configured={configured_status_retry} retry_after={retry_after:?} turn={turn} requests={generated} retries={retries:?}"
                 );
             }
             child.kill().await.unwrap();

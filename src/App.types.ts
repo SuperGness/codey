@@ -112,6 +112,8 @@ export type Config = {
   localRouterEnabled: boolean;
   routeRequestLog: RouteRequestLogConfig;
   streamMaxRetries: number;
+  /** 流式响应触发会话重试的 HTTP 状态码；仅本地路由模式使用。 */
+  streamRetryStatusCodes: number[];
   activeProfileId: string;
   profiles: Profile[];
   initialRouteImportCompleted: boolean;

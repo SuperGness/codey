@@ -24,6 +24,8 @@ test("HeroUI controls preserve native input values, labels and disabled states",
   assert.match(render(NumberInput, { value: 4, "aria-label": "会话错误重试次数" }), /value="4"/);
   assert.match(render(NumberInput, { value: 4, "aria-label": "会话错误重试次数" }), /data-slot="number-field"/);
   assert.match(render(NumberInput, { value: 4, disabled: true, "aria-label": "会话错误重试次数" }), /data-disabled="true"/);
+  assert.match(render(Input, { value: "429, 502", "aria-label": "会话重试状态码" }), /aria-label="会话重试状态码"/);
+  assert.match(render(Button, { variant: "filled", "aria-pressed": true, "aria-label": "切换重试状态码 429", children: 429 }), /切换重试状态码 429/);
   assert.match(render(TextArea, { value: "优化指令", readOnly: true, "aria-label": "优化指令", error: true }), /优化指令/);
   assert.match(render(TextArea, { error: true }), /aria-invalid="true"/);
   assert.match(render(TextArea, { disabled: true }), /data-disabled="true"/);

@@ -43,6 +43,12 @@ pub(crate) trait ResponsesDownstream: Send {
 
     fn set_streaming_errors(&mut self, _enabled: bool) {}
 
+    fn set_stream_retry_status_codes(&mut self, _statuses: Arc<[u16]>) {}
+
+    fn stream_retry_status_codes(&self) -> &[u16] {
+        &[]
+    }
+
     fn set_compaction_disconnect_monitor(&mut self, _enabled: bool) {}
 
     fn compaction_disconnect_monitor(&self) -> bool {
@@ -309,6 +315,14 @@ where
         self.inner.set_streaming_errors(enabled);
     }
 
+    fn set_stream_retry_status_codes(&mut self, statuses: Arc<[u16]>) {
+        self.inner.set_stream_retry_status_codes(statuses);
+    }
+
+    fn stream_retry_status_codes(&self) -> &[u16] {
+        self.inner.stream_retry_status_codes()
+    }
+
     fn set_compaction_disconnect_monitor(&mut self, enabled: bool) {
         self.inner.set_compaction_disconnect_monitor(enabled);
     }
@@ -535,6 +549,7 @@ pub(crate) struct HttpResponsesDownstream {
     event_stream_started: bool,
     streaming_errors: bool,
     compaction_disconnect_monitor: bool,
+    stream_retry_status_codes: Arc<[u16]>,
     #[cfg(test)]
     write_pause: Option<(usize, oneshot::Receiver<()>)>,
 }
@@ -546,6 +561,7 @@ impl HttpResponsesDownstream {
             event_stream_started: false,
             streaming_errors: false,
             compaction_disconnect_monitor: false,
+            stream_retry_status_codes: Arc::from([]),
             #[cfg(test)]
             write_pause: None,
         }
@@ -632,6 +648,14 @@ impl ResponsesDownstream for HttpResponsesDownstream {
         self.streaming_errors = enabled;
     }
 
+    fn set_stream_retry_status_codes(&mut self, statuses: Arc<[u16]>) {
+        self.stream_retry_status_codes = statuses;
+    }
+
+    fn stream_retry_status_codes(&self) -> &[u16] {
+        &self.stream_retry_status_codes
+    }
+
     fn set_compaction_disconnect_monitor(&mut self, enabled: bool) {
         self.compaction_disconnect_monitor = enabled;
     }
@@ -682,7 +706,9 @@ impl ResponsesDownstream for HttpResponsesDownstream {
         begin_compaction_delivery();
         if self.streaming_errors || self.event_stream_started {
             self.start_event_stream().await?;
-            self.write_event(&failure.normalized_event()).await?;
+            let event =
+                failure.normalized_event_with_status_codes(self.stream_retry_status_codes());
+            self.write_event(&event).await?;
             self.finish_event_stream().await
         } else if failure.code == CONTEXT_LENGTH_EXCEEDED {
             write_json_response(
@@ -760,7 +786,8 @@ impl ResponsesDownstream for HttpResponsesDownstream {
 
     async fn write_event(&mut self, event: &Value) -> Result<()> {
         begin_compaction_delivery();
-        let event = normalized_response_event(event);
+        let event =
+            normalized_response_event_with_status_codes(event, self.stream_retry_status_codes());
         write_responses_sse_event(&mut self.stream, &event).await
     }
 
@@ -795,7 +822,15 @@ impl ResponsesDownstream for HttpResponsesDownstream {
         response: reqwest::Response,
         probe: Option<&RouteRequestLogProbe>,
     ) -> Result<()> {
-        write_proxy_response(&mut self.stream, response, probe, true).await
+        let retry_status_codes = Arc::clone(&self.stream_retry_status_codes);
+        write_proxy_response_with_retry_status_codes(
+            &mut self.stream,
+            response,
+            probe,
+            true,
+            &retry_status_codes,
+        )
+        .await
     }
 }
 
@@ -814,6 +849,7 @@ pub(crate) struct WebSocketResponsesDownstream {
     pub(crate) request_body_budget: Arc<Semaphore>,
     pub(crate) config_changes: tokio::sync::watch::Receiver<u64>,
     pub(crate) idle_registry: Arc<Mutex<IdleDownstreamRegistry>>,
+    pub(crate) stream_retry_status_codes: Arc<[u16]>,
 }
 
 /// Tool calls announce their payload in a separate event, so an item whose

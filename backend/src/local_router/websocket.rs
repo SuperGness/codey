@@ -217,6 +217,7 @@ impl WebSocketResponsesDownstream {
             request_body_budget,
             config_changes,
             idle_registry,
+            stream_retry_status_codes: Arc::from([]),
         }
     }
 
@@ -302,7 +303,9 @@ impl WebSocketResponsesDownstream {
         let failure = ResponsesFailure::new(503, code, message.into(), None);
         if waiting {
             // 拒绝的是后续请求，不得结束当前响应或清除其续接状态。
-            self.write_steering_event(&failure.normalized_event()).await
+            let event =
+                failure.normalized_event_with_status_codes(self.stream_retry_status_codes());
+            self.write_steering_event(&event).await
         } else {
             self.clear_stream_id();
             self.write_response_failure(&failure).await
@@ -1896,6 +1899,14 @@ impl WebSocketResponsesDownstream {
 }
 
 impl ResponsesDownstream for WebSocketResponsesDownstream {
+    fn set_stream_retry_status_codes(&mut self, statuses: Arc<[u16]>) {
+        self.stream_retry_status_codes = statuses;
+    }
+
+    fn stream_retry_status_codes(&self) -> &[u16] {
+        &self.stream_retry_status_codes
+    }
+
     async fn wait_for_admission<T, F>(&mut self, future: F) -> Result<T>
     where
         T: Send,
@@ -1966,7 +1977,8 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
     }
 
     async fn write_response_failure(&mut self, failure: &ResponsesFailure) -> Result<()> {
-        self.write_event(&failure.normalized_event()).await
+        let event = failure.normalized_event_with_status_codes(self.stream_retry_status_codes());
+        self.write_event(&event).await
     }
 
     async fn write_json(&mut self, status: u16, value: &Value) -> Result<()> {
@@ -1986,7 +1998,8 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
 
     async fn write_event(&mut self, event: &Value) -> Result<()> {
         begin_compaction_delivery();
-        let mut event = normalized_response_event(event);
+        let mut event =
+            normalized_response_event_with_status_codes(event, self.stream_retry_status_codes());
         if self.steering.controls_sent {
             self.steering.sequence_response_event(event.to_mut());
         }
@@ -2097,7 +2110,11 @@ async fn forward_fallback_event(
     if let Some(item_id) = responses_event_rejected_reasoning_item(&event) {
         record_rejected_reasoning_item(item_id);
     }
-    normalize_response_failure(&mut event, retry_advice);
+    normalize_response_failure_with_status_codes(
+        &mut event,
+        retry_advice,
+        downstream.stream_retry_status_codes(),
+    );
     if let Some(fix) = response_fix {
         fix.apply(&mut event);
     }
@@ -2292,9 +2309,13 @@ async fn write_probed_websocket_failure(
     // 内部下游直接写出错误时，外层观察器看不到 write_error 调用。
     if let Some(probe) = probe {
         probe.mark_error(failure.status, &failure.code);
-        probe.observe_event(&failure.normalized_event());
+        probe.observe_event(
+            &failure.normalized_event_with_status_codes(downstream.stream_retry_status_codes()),
+        );
     }
-    observe_lifecycle_response_failure(&failure.normalized_event());
+    let normalized =
+        failure.normalized_event_with_status_codes(downstream.stream_retry_status_codes());
+    observe_lifecycle_response_failure(&normalized);
     downstream.write_response_failure(failure).await
 }
 

@@ -342,6 +342,17 @@ pub(crate) async fn write_proxy_response(
     probe: Option<&RouteRequestLogProbe>,
     validate_responses: bool,
 ) -> Result<()> {
+    write_proxy_response_with_retry_status_codes(stream, response, probe, validate_responses, &[])
+        .await
+}
+
+pub(crate) async fn write_proxy_response_with_retry_status_codes(
+    stream: &mut TcpStream,
+    response: reqwest::Response,
+    probe: Option<&RouteRequestLogProbe>,
+    validate_responses: bool,
+    retry_status_codes: &[u16],
+) -> Result<()> {
     let status = response.status().as_u16();
     let reason = reason_phrase(status);
     let original_content_type = response
@@ -392,7 +403,8 @@ pub(crate) async fn write_proxy_response(
                 response_fix.as_ref(),
                 validate_responses,
                 retry_advice.as_ref(),
-            );
+            )
+            .with_stream_retry_status_codes(retry_status_codes);
             if validate_responses {
                 rewriter
                     .with_terminal_validation()

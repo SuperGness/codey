@@ -2,14 +2,31 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
 
-const { configsHaveSameDraftValues, reconcileConfigDraft } = await loadTypeScriptModule(new URL("../src/configDraft.ts", import.meta.url));
+const {
+  configsHaveSameDraftValues,
+  normalizeStreamRetryStatusCodes,
+  parseStreamRetryStatusCodes,
+  reconcileConfigDraft,
+} = await loadTypeScriptModule(new URL("../src/configDraft.ts", import.meta.url));
 
 const baseline = () => ({
   settingsRevision: 1,
   streamMaxRetries: 2,
+  streamRetryStatusCodes: [],
   routeRequestLog: { enabled: false, batchSize: 20 },
   activeProfileId: "official",
   profiles: [{ id: "official", officialAccount: true }, { id: "custom", name: "old" }],
+});
+
+test("stream retry status codes are validated, deduplicated and sorted", () => {
+  assert.deepEqual(normalizeStreamRetryStatusCodes([503, 429, 429, 600, 399, 500]), [429, 500, 503]);
+  assert.deepEqual(parseStreamRetryStatusCodes("").codes, []);
+  assert.deepEqual(parseStreamRetryStatusCodes("599，429 400, 429"), { codes: [400, 429, 599], error: "" });
+  assert.match(parseStreamRetryStatusCodes("399").error, /400/);
+  assert.match(parseStreamRetryStatusCodes("600").error, /599/);
+  assert.match(parseStreamRetryStatusCodes("42").error, /整数/);
+  const tooMany = Array.from({ length: 33 }, (_, index) => String(400 + index)).join(" ");
+  assert.match(parseStreamRetryStatusCodes(tooMany).error, /32/);
 });
 
 test("account refresh preserves the current draft and updates its saved baseline revision", () => {
@@ -36,11 +53,12 @@ test("account refresh preserves the current draft and updates its saved baseline
 test("an Olem source draft keeps its verified version and hash together during refresh", () => {
   const local = { path: "/a/olem", version: "0.1.16", sha256: "old" };
   const base = { ...baseline(), olemEnabled: true, olemLocal: local };
-  const draft = { ...base, olemLocal: { ...local, path: "/b/olem" } };
+  const draft = { ...base, olemLocal: { ...local, path: "/b/olem" }, streamRetryStatusCodes: [429, 502] };
   const incoming = { ...base, settingsRevision: 2, olemEnabled: false,
     olemLocal: { ...local, version: "0.1.17", sha256: "updated" } };
   const result = reconcileConfigDraft(base, draft, incoming);
   assert.deepEqual(result.config.olemLocal, draft.olemLocal);
+  assert.deepEqual(result.config.streamRetryStatusCodes, [429, 502]);
   assert.equal(result.config.olemEnabled, true);
   assert.equal(result.dirty, true);
   assert.deepEqual(reconcileConfigDraft(base, base, incoming).config, incoming);

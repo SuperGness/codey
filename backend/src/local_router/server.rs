@@ -1196,10 +1196,21 @@ pub(crate) struct RouterSnapshot {
     pub(crate) misc_model: Option<AliasTarget>,
     pub(crate) request_log_backend: RouteRequestLogBackend,
     pub(crate) request_log_catalog: RequestLogCatalog,
+    pub(crate) stream_retry_status_codes: Arc<[u16]>,
 }
 
 impl RouterSnapshot {
     pub(crate) fn from_config(config: &CodeyConfig) -> Self {
+        let stream_retry_status_codes: Arc<[u16]> = if config.local_router_enabled {
+            let mut statuses = config.stream_retry_status_codes.clone();
+            statuses.sort_unstable();
+            statuses.dedup();
+            statuses.retain(|status| (400..=599).contains(status));
+            statuses.truncate(crate::config::MAX_STREAM_RETRY_STATUS_CODES);
+            statuses.into()
+        } else {
+            Arc::from([])
+        };
         let mut routes = HashMap::new();
         let mut aliases = HashMap::new();
         let mut raw_models = HashMap::<String, Vec<AliasTarget>>::new();
@@ -1347,6 +1358,7 @@ impl RouterSnapshot {
             }),
             request_log_backend: config.route_request_log.backend,
             request_log_catalog: RequestLogCatalog::from_config(config),
+            stream_retry_status_codes,
         }
     }
 
@@ -2066,10 +2078,22 @@ mod decision_tests {
         let (mut config, _, model) =
             super::super::tests::router_config("http://127.0.0.1:9/v1".into());
         config.settings_revision = 7;
+        config.stream_retry_status_codes = vec![418];
         let router = LocalRouter::start(&config).await.unwrap();
         let original = router.snapshot.read().unwrap().clone();
         config.settings_revision = 8;
+        config.stream_retry_status_codes = vec![503];
         router.update_config(&config);
+        assert_eq!(original.stream_retry_status_codes.as_ref(), [418]);
+        assert_eq!(
+            router
+                .snapshot
+                .read()
+                .unwrap()
+                .stream_retry_status_codes
+                .as_ref(),
+            [503]
+        );
         for (snapshot, revision) in [(original, 7), (router.snapshot.read().unwrap().clone(), 8)] {
             let mut decision = RouteDecision::default();
             snapshot

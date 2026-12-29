@@ -292,6 +292,7 @@ if (import.meta.env.DEV) {
         retentionDays: 30,
       },
       streamMaxRetries: 5,
+      streamRetryStatusCodes: [],
       activeProfileId: "primary",
       initialRouteImportCompleted: true,
       profiles: [

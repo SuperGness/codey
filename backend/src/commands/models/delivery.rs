@@ -212,6 +212,7 @@ async fn hot_reload_runtime_models_inner(
         catalog_refresh::runtime_catalog_inputs_changed(&previous, &delivered)
             || previous.user_catalog_speed_overrides() != delivered.user_catalog_speed_overrides()
             || previous.stream_max_retries != delivered.stream_max_retries
+            || previous.stream_retry_status_codes != delivered.stream_retry_status_codes
             || previous.runtime_supports_websockets() != delivered.runtime_supports_websockets();
     if skip_unchanged
         && !runtime_catalog_changed

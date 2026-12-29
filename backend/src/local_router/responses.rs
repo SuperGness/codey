@@ -1344,13 +1344,15 @@ impl RouterServer {
                         }
                         Err(error) => {
                             // 这次 create 校验失败，不改变仍在等待工具结果的原响应。
-                            let mut event = ResponsesFailure::new(
+                            let failure = ResponsesFailure::new(
                                 400,
                                 "steering_required_input",
                                 error.to_string(),
                                 None,
-                            )
-                            .normalized_event();
+                            );
+                            let mut event = failure.normalized_event_with_status_codes(
+                                downstream.stream_retry_status_codes(),
+                            );
                             downstream.steering.sequence_response_event(&mut event);
                             downstream
                                 .write_text(encode_responses_websocket_event(
@@ -1744,6 +1746,7 @@ impl RouterServer {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+        downstream.set_stream_retry_status_codes(Arc::clone(&snapshot.stream_retry_status_codes));
         let requested_model = body
             .as_object()
             .and_then(|body| body.get("model"))

@@ -1850,6 +1850,7 @@ struct CodeyConfigSaveInput {
     local_router_enabled_present: bool,
     route_request_log_present: bool,
     stream_max_retries_present: bool,
+    stream_retry_status_codes_present: bool,
     subagent_roles_present: bool,
     subagent_model_present: bool,
     subagent_reasoning_effort_present: bool,
@@ -1868,6 +1869,7 @@ impl CodeyConfigSaveInput {
             local_router_enabled_present: true,
             route_request_log_present: true,
             stream_max_retries_present: true,
+            stream_retry_status_codes_present: true,
             subagent_roles_present: true,
             subagent_model_present: true,
             subagent_reasoning_effort_present: true,
@@ -1889,6 +1891,7 @@ fn codey_config_save_input(args: &Value) -> Result<CodeyConfigSaveInput, String>
     let model_context_present = fields.contains_key("modelContextByProvider");
     let route_request_log_present = fields.contains_key("routeRequestLog");
     let stream_max_retries_present = fields.contains_key("streamMaxRetries");
+    let stream_retry_status_codes_present = fields.contains_key("streamRetryStatusCodes");
     let subagent_roles_present = fields.contains_key("subagentRoles");
     let subagent_model_present = fields.contains_key("subagentModel");
     let subagent_reasoning_effort_present = fields.contains_key("subagentReasoningEffort");
@@ -1904,6 +1907,7 @@ fn codey_config_save_input(args: &Value) -> Result<CodeyConfigSaveInput, String>
         local_router_enabled_present,
         route_request_log_present,
         stream_max_retries_present,
+        stream_retry_status_codes_present,
         subagent_roles_present,
         subagent_model_present,
         subagent_reasoning_effort_present,
@@ -1944,6 +1948,7 @@ async fn save_codey_config_locked(
         local_router_enabled_present,
         route_request_log_present,
         stream_max_retries_present,
+        stream_retry_status_codes_present,
         subagent_roles_present,
         subagent_model_present,
         subagent_reasoning_effort_present,
@@ -2060,6 +2065,9 @@ async fn save_codey_config_locked(
     }
     if stream_max_retries_present {
         config.stream_max_retries = config_input.stream_max_retries;
+    }
+    if stream_retry_status_codes_present {
+        config.stream_retry_status_codes = config_input.stream_retry_status_codes;
     }
     // Native providers can have model selections without a saved Codey route.
     // Do not prune these caches during read-only saves or router transitions.

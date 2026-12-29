@@ -1,5 +1,36 @@
 import type { Config, Profile } from "./App.types";
 
+export const STREAM_RETRY_STATUS_CODE_LIMIT = 32;
+export const QUICK_STREAM_RETRY_STATUS_CODES = [429, 502, 503, 500, 504, 408, 425] as const;
+
+export function normalizeStreamRetryStatusCodes(values: readonly unknown[]): number[] {
+  const unique = new Set<number>();
+  for (const value of values) {
+    if (typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599) {
+      unique.add(value);
+    }
+  }
+  return [...unique].sort((left, right) => left - right).slice(0, STREAM_RETRY_STATUS_CODE_LIMIT);
+}
+
+export function parseStreamRetryStatusCodes(text: string): { codes: number[]; error: string } {
+  const tokens = text.split(/[\s,，、]+/).map((token) => token.trim()).filter(Boolean);
+  const values: number[] = [];
+  for (const token of tokens) {
+    if (!/^\d{3}$/.test(token)) {
+      return { codes: [], error: "状态码必须为 400–599 之间的整数" };
+    }
+    const value = Number(token);
+    if (value < 400 || value > 599) {
+      return { codes: [], error: "状态码必须为 400–599 之间的整数" };
+    }
+    values.push(value);
+  }
+  if (new Set(values).size > STREAM_RETRY_STATUS_CODE_LIMIT) {
+    return { codes: [], error: `最多选择 ${STREAM_RETRY_STATUS_CODE_LIMIT} 个状态码` };
+  }
+  return { codes: normalizeStreamRetryStatusCodes(values), error: "" };
+}
 function equal(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (Array.isArray(left) || Array.isArray(right)) {

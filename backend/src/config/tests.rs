@@ -1681,6 +1681,30 @@ fn legacy_diagnostic_guard_fields_are_ignored_on_load() {
 }
 
 #[test]
+fn stream_retry_status_codes_are_normalized() {
+    let mut config = CodeyConfig::default();
+    config.stream_retry_status_codes = vec![599, 503, 503, 399, 600, 400, 429];
+    let normalized = config.normalize();
+    assert_eq!(normalized.stream_retry_status_codes, [400, 429, 503, 599]);
+
+    let serialized = serde_json::to_value(&normalized).unwrap();
+    assert_eq!(
+        serialized["streamRetryStatusCodes"],
+        serde_json::json!([400, 429, 503, 599])
+    );
+
+    let mut capped = CodeyConfig::default();
+    capped.stream_retry_status_codes = (400..=599).collect();
+    let capped = capped.normalize();
+    assert_eq!(
+        capped.stream_retry_status_codes.len(),
+        MAX_STREAM_RETRY_STATUS_CODES
+    );
+    assert_eq!(capped.stream_retry_status_codes[0], 400);
+    assert_eq!(capped.stream_retry_status_codes.last(), Some(&431));
+}
+
+#[test]
 fn local_router_defaults_to_enabled_for_existing_configs() {
     let legacy = serde_json::from_str::<CodeyConfig>(r#"{"activeProfileId":"","profiles":[]}"#)
         .unwrap()

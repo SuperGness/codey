@@ -132,6 +132,7 @@ function modelSectionProps() {
       showAccountUsageInHeader: false,
       slimCodexPet: false,
       streamMaxRetries: 3,
+      streamRetryStatusCodes: [],
       subagentModel: "",
       subagentModelOptions: [],
       subagentOptimization: false,
@@ -203,6 +204,32 @@ test("配置接口不提供明文回读或清空 Key 的后端命令", () => {
   assert.doesNotMatch(apiSource, /reveal_(?:route|prompt_optimization)_api_key/);
   assert.doesNotMatch(backendSource, /profile\.api_key\.clear\(\)/);
   assert.doesNotMatch(backendSource, /prompt_optimization\.api_key\.clear\(\)/);
+});
+
+test("会话重试状态码提供自定义输入和快捷选项", () => {
+  modelSection.reset();
+  const tree = modelSection.exports.ModelSection(modelSectionProps());
+  const [input] = collectElements(tree, (element) => elementProps(element)["aria-label"] === "会话重试状态码");
+  assert.ok(input, "应渲染会话重试状态码输入");
+  assert.equal(elementProps(input).value, "");
+  const quickButtons = collectElements(tree, (element) => /^切换重试状态码 /.test(elementProps(element)["aria-label"] || ""));
+  assert.deepEqual(quickButtons.map((element) => elementProps(element)["aria-label"]), [
+    "切换重试状态码 429",
+    "切换重试状态码 502",
+    "切换重试状态码 503",
+    "切换重试状态码 500",
+    "切换重试状态码 504",
+    "切换重试状态码 408",
+    "切换重试状态码 425",
+  ]);
+  const updates = [];
+  const interactiveProps = modelSectionProps();
+  interactiveProps.onConfigChange = (next) => updates.push(next);
+  modelSection.reset();
+  const interactiveTree = modelSection.exports.ModelSection(interactiveProps);
+  const [quick429] = collectElements(interactiveTree, (element) => elementProps(element)["aria-label"] === "切换重试状态码 429");
+  elementProps(quick429).onClick();
+  assert.deepEqual(updates.at(-1).streamRetryStatusCodes, [429]);
 });
 
 test("线路 Key 输入在打开编辑弹窗后渲染为带 autoComplete=new-password 的 PasswordInput", () => {

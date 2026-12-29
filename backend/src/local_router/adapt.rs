@@ -343,7 +343,9 @@ pub(crate) async fn stream_adapted_as_responses<D: ResponsesDownstream + ?Sized>
         let _ = output
             .fail_with_error(
                 downstream,
-                failure.normalized_event()["response"]["error"].clone(),
+                failure.normalized_event_with_status_codes(downstream.stream_retry_status_codes())
+                    ["response"]["error"]
+                    .clone(),
             )
             .await;
     }

@@ -212,6 +212,7 @@ pub(crate) struct ResponsesSseRewriter<'a> {
     validate_terminal: bool,
     terminal: bool,
     retry_advice: Option<&'a ResponseRetryAdvice>,
+    retry_status_codes: &'a [u16],
     rejected_reasoning_recorder: Option<&'a (dyn Fn(&str) + Send + Sync)>,
     buffer: Vec<u8>,
     cursor: SseCursor,
@@ -260,12 +261,18 @@ impl<'a> ResponsesSseRewriter<'a> {
             validate_terminal: false,
             terminal: false,
             retry_advice,
+            retry_status_codes: &[],
             rejected_reasoning_recorder: None,
             buffer: Vec::new(),
             cursor: SseCursor::default(),
             forwarded: 0,
             budget: RetainedMemoryBudget::default(),
         }
+    }
+
+    pub(crate) fn with_stream_retry_status_codes(mut self, statuses: &'a [u16]) -> Self {
+        self.retry_status_codes = statuses;
+        self
     }
 
     pub(crate) fn with_terminal_validation(mut self) -> Self {
@@ -438,8 +445,12 @@ impl<'a> ResponsesSseRewriter<'a> {
         {
             recorder(item_id);
         }
-        let mut changed =
-            self.normalize_failures && normalize_response_failure(&mut event, self.retry_advice);
+        let mut changed = self.normalize_failures
+            && normalize_response_failure_with_status_codes(
+                &mut event,
+                self.retry_advice,
+                self.retry_status_codes,
+            );
         if let Some(fix) = self.response_fix {
             changed |= fix.apply(&mut event);
         }
@@ -863,6 +874,22 @@ mod tests {
                 .starts_with("Please try again in ")
         );
         assert!(error["message"].as_str().unwrap().ends_with("s. busy"));
+    }
+
+    #[test]
+    fn responses_rewriter_applies_configured_retry_statuses() {
+        let input = b"event: error\ndata: {\"type\":\"error\",\"status\":418,\"error\":{\"code\":\"invalid_request_error\",\"message\":\"temporary\"}}\n\n";
+        let mut rewriter =
+            ResponsesSseRewriter::new(None, true, None).with_stream_retry_status_codes(&[418]);
+        let output = rewriter.push(input).unwrap();
+        let event = rewritten_event(&output);
+        assert_eq!(event["response"]["error"]["code"], "server_error");
+        assert_eq!(event["response"]["error"]["codey"]["httpStatus"], 418);
+        assert_eq!(
+            event["response"]["error"]["codey"]["retryForcedByStatus"],
+            true
+        );
+        assert_eq!(event["response"]["error"]["codey"]["retryStatusCode"], 418);
     }
 
     #[test]
