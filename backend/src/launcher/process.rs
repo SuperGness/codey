@@ -996,6 +996,75 @@ fn prune_abandoned_runtime_staging(
     }
 }
 
+#[cfg(windows)]
+fn active_runtime_copy_keys() -> std::result::Result<HashSet<String>, String> {
+    let processes = codey_runtime_core::windows_enumerate_processes()
+        .map_err(|error| format!("无法检查 Codex 运行副本占用情况：{error}"))?;
+    Ok(processes
+        .into_iter()
+        .filter_map(|process| process.executable_path)
+        .filter_map(|path| path.parent().map(|parent| parent.to_path_buf()))
+        .map(|path| path.to_string_lossy().to_ascii_lowercase())
+        .collect())
+}
+
+#[cfg(all(test, not(windows)))]
+fn active_runtime_copy_keys() -> std::result::Result<HashSet<String>, String> {
+    Ok(HashSet::new())
+}
+
+/// 保留当前副本和一个最近副本，避免每次 Codex 更新都永久增加整套运行文件。
+/// 删除失败时保留目录，Windows 上正在使用的文件会自然触发删除失败。
+#[cfg(any(windows, test))]
+fn prune_published_runtime_copies(cache_root: &std::path::Path, current: &std::path::Path) {
+    const KEEP_COUNT: usize = 2;
+    let Ok(entries) = std::fs::read_dir(cache_root) else {
+        return;
+    };
+    let mut candidates = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if name.starts_with('.') || !staged_runtime_complete(&path) {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((path, modified))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|(_, a), (_, b)| b.cmp(a));
+
+    let active_copies = match active_runtime_copy_keys() {
+        Ok(active_copies) => Some(active_copies),
+        Err(reason) => {
+            #[cfg(not(test))]
+            let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+                "launcher.runtime_copy_prune_process_scan_failed",
+                serde_json::json!({"detail": reason}),
+            );
+            #[cfg(test)]
+            let _ = reason;
+            None
+        }
+    };
+    let mut kept = 1usize;
+    for (path, _) in candidates {
+        if path == current {
+            continue;
+        }
+        let is_active = active_copies
+            .as_ref()
+            .is_none_or(|active| active.contains(&path.to_string_lossy().to_ascii_lowercase()));
+        if kept < KEEP_COUNT || is_active {
+            kept += 1;
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
 #[cfg(any(windows, test))]
 fn publish_windows_staged_runtime(
     staging: &std::path::Path,
@@ -1082,14 +1151,36 @@ fn publish_windows_staged_runtime(
 /// without re-hashing several hundred megabytes on every launch; content is
 /// verified once, when the copy is made.
 #[cfg(any(windows, test))]
+fn read_staged_runtime_manifest(destination: &std::path::Path) -> Option<StagedRuntimeManifest> {
+    let bytes = std::fs::read(destination.join(STAGED_RUNTIME_MANIFEST)).ok()?;
+    serde_json::from_slice::<StagedRuntimeManifest>(&bytes).ok()
+}
+
+#[cfg(any(windows, test))]
+fn staged_runtime_complete(destination: &std::path::Path) -> bool {
+    let Some(manifest) = read_staged_runtime_manifest(destination) else {
+        return false;
+    };
+    manifest.version == STAGED_RUNTIME_MANIFEST_VERSION
+        && manifest.files.len() == WINDOWS_CLI_RUNTIME_FILES.len()
+        && WINDOWS_CLI_RUNTIME_FILES.iter().all(|name| {
+            manifest
+                .files
+                .iter()
+                .find(|file| file.name == *name)
+                .is_some_and(|file| {
+                    std::fs::symlink_metadata(destination.join(name))
+                        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == file.len)
+                })
+        })
+}
+
+#[cfg(any(windows, test))]
 fn staged_runtime_ready(
     destination: &std::path::Path,
     sources: &[WindowsCliRuntimeSource],
 ) -> bool {
-    let Ok(bytes) = std::fs::read(destination.join(STAGED_RUNTIME_MANIFEST)) else {
-        return false;
-    };
-    let Ok(manifest) = serde_json::from_slice::<StagedRuntimeManifest>(&bytes) else {
+    let Some(manifest) = read_staged_runtime_manifest(destination) else {
         return false;
     };
     if manifest.version != STAGED_RUNTIME_MANIFEST_VERSION || manifest.files.len() != sources.len()
@@ -1132,6 +1223,7 @@ fn stage_windows_cli_runtime(
     let destination = cache_root.join(hash_name);
     if let Some(ready) = find_ready_windows_runtime(&cache_root, &destination, hash_name, &sources)
     {
+        prune_published_runtime_copies(&cache_root, &ready);
         return Ok(ready.join("codex.exe"));
     }
 
@@ -1179,6 +1271,11 @@ fn stage_windows_cli_runtime(
     })();
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staging);
+    }
+    if let Ok(codex_path) = &result
+        && let Some(runtime_dir) = codex_path.parent()
+    {
+        prune_published_runtime_copies(&cache_root, runtime_dir);
     }
     result
 }
@@ -2738,6 +2835,18 @@ mod cli_wrapper_tests {
         let updated = stage_windows_cli_runtime(&target, &local_app_data).unwrap();
         assert_ne!(updated.parent(), staged.parent());
         assert_eq!(std::fs::read(&updated).unwrap(), b"payload:codex.exe v2");
+
+        // A third build triggers retention and leaves only the current and one recent copy.
+        std::fs::write(&target, "payload:codex.exe v3").unwrap();
+        let newest = stage_windows_cli_runtime(&target, &local_app_data).unwrap();
+        assert_eq!(std::fs::read(&newest).unwrap(), b"payload:codex.exe v3");
+        let runtime_root = local_app_data.join("Codey/codex-runtime");
+        let complete_copies = std::fs::read_dir(runtime_root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| staged_runtime_complete(&entry.path()))
+            .count();
+        assert_eq!(complete_copies, 2);
     }
 
     #[cfg(target_os = "macos")]
