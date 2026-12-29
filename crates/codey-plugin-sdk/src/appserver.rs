@@ -14,19 +14,8 @@ pub const METHODS: &[&str] = &[];
 pub struct Request {
     pub schema: String,
     pub call: String,
-    #[serde(
-        default,
-        deserialize_with = "request_params",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Map<String, Value>>,
-}
-
-// 省略 params 才是无参探测；显式 null 不能把错误的目标查询变成探测。
-fn request_params<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Map<String, Value>>, D::Error> {
-    Map::deserialize(deserializer).map(Some)
 }
 
 impl Request {
@@ -226,25 +215,35 @@ impl DesktopEvidence {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Call, String> {
-    let request: Request = serde_json::from_slice(bytes).map_err(|_| schema_error())?;
+    // 保留旧版 Option<Map> 对显式 null 的兼容，仅在桌面证据分支区分它。
+    let raw: Value = serde_json::from_slice(bytes).map_err(|_| schema_error())?;
+    let request: Request = serde_json::from_value(raw.clone()).map_err(|_| schema_error())?;
     if request.schema != SCHEMA {
         return Err(schema_error());
     }
     let Some(uri) = request.call.strip_prefix("codey://") else {
         return Err(schema_error());
     };
-    parse_uri(uri, request.params)
+    let params_was_null = raw.get("params").is_some_and(Value::is_null);
+    parse_uri(uri, request.params, params_was_null)
 }
 
 pub fn allowed_method(method: &str) -> bool {
     METHODS.contains(&method) && method_name_is_safe(method)
 }
 
-fn parse_uri(path: &str, params: Option<Map<String, Value>>) -> Result<Call, String> {
+fn parse_uri(
+    path: &str,
+    params: Option<Map<String, Value>>,
+    params_was_null: bool,
+) -> Result<Call, String> {
     if path.is_empty() || path.contains(['?', '#', ' ', '\\']) {
         return Err(schema_error());
     }
     if path == "getDesktopEvidence" {
+        if params_was_null {
+            return Err(schema_error());
+        }
         let Some(params) = params else {
             return Ok(Call::DesktopEvidence(None));
         };
@@ -335,6 +334,14 @@ mod tests {
                 failed: 1
             }
         );
+    }
+
+    #[test]
+    fn task_request_keeps_explicit_null_params_compatible() {
+        let bytes = br#"{"schema":"codey.appserver.v1","call":"codey://getTasks","params":null}"#;
+        assert_eq!(parse(bytes).unwrap(), Call::Tasks);
+        let request: Request = serde_json::from_slice(bytes).unwrap();
+        assert!(request.params.is_none());
     }
 
     #[test]
