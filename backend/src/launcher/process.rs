@@ -1004,7 +1004,7 @@ fn active_runtime_copy_keys() -> std::result::Result<HashSet<String>, String> {
         .into_iter()
         .filter_map(|process| process.executable_path)
         .filter_map(|path| path.parent().map(|parent| parent.to_path_buf()))
-        .map(|path| path.to_string_lossy().to_ascii_lowercase())
+        .map(|path| crate::fs_util::windows_path_comparison_key(&path))
         .collect())
 }
 
@@ -1030,11 +1030,15 @@ fn prune_published_runtime_copies(cache_root: &std::path::Path, current: &std::p
             if name.starts_with('.') || !staged_runtime_complete(&path) {
                 return None;
             }
-            let modified = entry.metadata().ok()?.modified().ok()?;
+            let modified = std::fs::symlink_metadata(path.join(STAGED_RUNTIME_MANIFEST))
+                .or_else(|_| entry.metadata())
+                .ok()?
+                .modified()
+                .ok()?;
             Some((path, modified))
         })
         .collect::<Vec<_>>();
-    candidates.sort_by(|(_, a), (_, b)| b.cmp(a));
+    candidates.sort_by(|(pa, a), (pb, b)| b.cmp(a).then_with(|| pa.cmp(pb)));
 
     let active_copies = match active_runtime_copy_keys() {
         Ok(active_copies) => Some(active_copies),
@@ -1049,14 +1053,15 @@ fn prune_published_runtime_copies(cache_root: &std::path::Path, current: &std::p
             None
         }
     };
+    let current_key = crate::fs_util::windows_path_comparison_key(current);
     let mut kept = 1usize;
     for (path, _) in candidates {
-        if path == current {
+        if crate::fs_util::windows_path_comparison_key(&path) == current_key {
             continue;
         }
         let is_active = active_copies
             .as_ref()
-            .is_none_or(|active| active.contains(&path.to_string_lossy().to_ascii_lowercase()));
+            .is_none_or(|active| active.contains(&crate::fs_util::windows_path_comparison_key(&path)));
         if kept < KEEP_COUNT || is_active {
             kept += 1;
             continue;

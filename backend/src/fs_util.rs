@@ -335,6 +335,31 @@ pub(crate) fn is_directory_symlink(metadata: &fs::Metadata) -> bool {
     }
 }
 
+pub(crate) fn normalize_windows_path_key(raw: &str) -> String {
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+    let mut normalized = stripped.replace('/', r"\");
+    // 去掉非根目录（例如 `c:\`）末尾的分隔符，保证不同写法生成一致键。
+    while normalized.len() > 1 && normalized.ends_with('\\') {
+        let bytes = normalized.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    normalized.to_ascii_lowercase()
+}
+
+pub(crate) fn windows_path_comparison_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_windows_path_key(&resolved.to_string_lossy())
+}
+
 /// 判断两个受管目录路径是否指向同一目录（优先词法比较，必要时按规范路径比较）。
 pub(crate) fn same_managed_dir(a: &Path, b: &Path) -> bool {
     if a == b {
@@ -685,5 +710,18 @@ mod tests {
                     .unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn windows_path_comparison_key_normalizes_prefixes_slashes_and_case() {
+        assert_eq!(
+            normalize_windows_path_key(r"\\?\C:\Users\Dev\AppData\Local\Codey/codex-runtime/"),
+            r"c:\users\dev\appdata\local\codey\codex-runtime"
+        );
+        assert_eq!(
+            normalize_windows_path_key(r"\\?\UNC\Server\Share\Codey\"),
+            r"\\server\share\codey"
+        );
+        assert_eq!(normalize_windows_path_key(r"\\?\C:\"), r"c:\");
     }
 }

@@ -667,7 +667,7 @@ pub(super) fn scan_deleted_session_data(
         title: "已删除会话的残留数据",
         source_label: format!("Codex 数据目录（{}）", codex.display()),
         basis: "会话正文已缺失且不在会话索引、桌面端会话列表及存活父子关系中，无法再被打开；按会话 ID 命名的附属缓存也一并核对",
-        impact: "不影响现有会话；已删除会话遗留的历史记录、僵尸会话表行、模型记录、生成产物、浏览缓存和工作树一并移除",
+        impact: "不影响现有会话；已删除会话遗留的历史记录、僵尸会话表行、模型记录、生成产物、浏览缓存和空壳工作树一并移除",
     };
 
     let mut resolved = Vec::new();
@@ -813,17 +813,6 @@ pub(super) fn scan_deleted_session_data(
             "个目录或文件",
             Some(RUNTIME_IDLE),
         ),
-        TreeChild::new(
-            "session-worktrees",
-            "已删除会话的非空工作树",
-            codex,
-            orphan_session_dirs(&codex.join("worktrees"), &known)
-                .into_iter()
-                .filter(|path| !is_empty_real_dir(path))
-                .collect(),
-            "个目录",
-            Some(RUNTIME_IDLE),
-        ),
     ];
 
     match orphan_attachment_dirs(codex, &known) {
@@ -850,6 +839,34 @@ pub(super) fn scan_deleted_session_data(
         }
     }
     push_group(c, parent, resolved, protected, cancel);
+
+    let session_worktrees: Vec<PathBuf> = orphan_session_dirs(&codex.join("worktrees"), &known)
+        .into_iter()
+        .filter(|path| !is_empty_real_dir(path))
+        .collect();
+    if !session_worktrees.is_empty() {
+        push_tree_group(
+            c,
+            ParentSpec {
+                id: "deleted-session-worktrees",
+                group: CleanupGroupKind::Manual,
+                category: CleanupCategory::DeletedSessionData,
+                title: "已删除会话的非空工作树",
+                source_label: format!("Codex 数据目录（{}）", codex.display()),
+                basis: "按会话 ID 命名且不在现有会话索引或数据库中的非空工作树目录",
+                impact: "不影响现有会话，但工作树中可能保留尚未合并的本地改动；清理前请确认无需保留",
+            },
+            vec![TreeChild::new(
+                "session-worktrees",
+                "已删除会话的非空工作树",
+                codex,
+                session_worktrees,
+                "个目录",
+                Some(RUNTIME_IDLE),
+            )],
+            cancel,
+        );
+    }
 }
 
 pub(super) fn scan_database_space(
@@ -1398,7 +1415,7 @@ fn active_runtime_copy_keys() -> Result<HashSet<String>, String> {
         .into_iter()
         .filter_map(|process| process.executable_path)
         .filter_map(|path| path.parent().map(|parent| parent.to_path_buf()))
-        .map(|path| path.to_string_lossy().to_ascii_lowercase())
+        .map(|path| crate::fs_util::windows_path_comparison_key(&path))
         .collect())
 }
 
@@ -1480,15 +1497,21 @@ pub(super) fn scan_codex_runtime(
         .filter(|path| is_runtime_copy(path))
         .collect::<Vec<_>>();
     copies.sort_by(|a, b| {
-        let a_modified = fs::metadata(a).and_then(|meta| meta.modified()).ok();
-        let b_modified = fs::metadata(b).and_then(|meta| meta.modified()).ok();
+        let a_modified = fs::symlink_metadata(a.join(".codey-staged.json"))
+            .or_else(|_| fs::symlink_metadata(a))
+            .and_then(|meta| meta.modified())
+            .ok();
+        let b_modified = fs::symlink_metadata(b.join(".codey-staged.json"))
+            .or_else(|_| fs::symlink_metadata(b))
+            .and_then(|meta| meta.modified())
+            .ok();
         b_modified.cmp(&a_modified).then_with(|| a.cmp(b))
     });
     if copies.len() <= 1 {
         return;
     }
     copies.remove(0);
-    copies.retain(|path| !active_copies.contains(&path.to_string_lossy().to_ascii_lowercase()));
+    copies.retain(|path| !active_copies.contains(&crate::fs_util::windows_path_comparison_key(path)));
     let parent = ParentSpec {
         id: "codex-runtime",
         group: CleanupGroupKind::Recommended,

@@ -291,17 +291,36 @@ fn deleted_session_scans_session_named_cache_paths() {
         "deleted-sessions:generated-images",
         "deleted-sessions:visualizations",
         "deleted-sessions:browser-sessions",
-        "deleted-sessions:session-worktrees",
     ] {
         assert!(
             item.children.iter().any(|entry| entry.id == child),
             "missing {child}"
         );
     }
+    assert!(
+        !item
+            .children
+            .iter()
+            .any(|entry| entry.id == "deleted-sessions:session-worktrees")
+    );
+    let worktrees_item = report
+        .manual
+        .iter()
+        .find(|item| item.id == "deleted-session-worktrees")
+        .expect("non-empty deleted session worktrees are listed as manual");
+    assert!(
+        worktrees_item
+            .children
+            .iter()
+            .any(|entry| entry.id == "deleted-session-worktrees:session-worktrees")
+    );
 
     let result = execute_storage_cleanup(
         snapshot,
-        &["deleted-sessions".to_string()],
+        &[
+            "deleted-sessions".to_string(),
+            "deleted-session-worktrees".to_string(),
+        ],
         &DirectRequestLogBackend {
             recording_enabled: false,
         },

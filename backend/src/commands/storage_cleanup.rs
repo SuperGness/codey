@@ -82,9 +82,16 @@ async fn build_roots_from_state(state: &AppState) -> Result<StorageCleanupRoots,
         .and_then(|base| distinct_real_dir(base.home_dir().join(".codey")));
     let codey_runtime_dir = cfg!(windows)
         .then(|| {
-            crate::directories::BaseDirs::new().and_then(|base| {
-                distinct_real_dir(base.data_local_dir().join("Codey").join("codex-runtime"))
-            })
+            std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| {
+                    crate::directories::BaseDirs::new()
+                        .map(|base| base.data_local_dir().to_path_buf())
+                })
+                .and_then(|local_app_data| {
+                    distinct_real_dir(local_app_data.join("Codey").join("codex-runtime"))
+                })
         })
         .flatten();
     Ok(StorageCleanupRoots {
