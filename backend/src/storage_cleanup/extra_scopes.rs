@@ -531,6 +531,10 @@ fn orphan_session_paths(dir: &Path, known: &KnownThreads) -> Vec<PathBuf> {
     })
 }
 
+fn orphan_session_dirs(dir: &Path, known: &KnownThreads) -> Vec<PathBuf> {
+    list_children(dir, |name| is_uuid(name) && !known.contains(name))
+}
+
 fn is_empty_real_dir(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
@@ -662,8 +666,8 @@ pub(super) fn scan_deleted_session_data(
         category: CleanupCategory::DeletedSessionData,
         title: "已删除会话的残留数据",
         source_label: format!("Codex 数据目录（{}）", codex.display()),
-        basis: "会话正文已缺失且不在会话索引、桌面端会话列表及存活父子关系中，无法再被打开",
-        impact: "不影响现有会话；已删除会话遗留的历史记录、僵尸会话表行、模型记录和空目录一并移除",
+        basis: "会话正文已缺失且不在会话索引、桌面端会话列表及存活父子关系中，无法再被打开；按会话 ID 命名的附属缓存也一并核对",
+        impact: "不影响现有会话；已删除会话遗留的历史记录、僵尸会话表行、模型记录、生成产物、浏览缓存和工作树一并移除",
     };
 
     let mut resolved = Vec::new();
@@ -782,6 +786,41 @@ pub(super) fn scan_deleted_session_data(
             "空壳工作树目录",
             codex,
             empty_worktree_dirs(codex),
+            "个目录",
+            Some(RUNTIME_IDLE),
+        ),
+        TreeChild::new(
+            "generated-images",
+            "已删除会话的生成图片",
+            codex,
+            orphan_session_paths(&codex.join("generated_images"), &known),
+            "个目录或文件",
+            Some(RUNTIME_IDLE),
+        ),
+        TreeChild::new(
+            "visualizations",
+            "已删除会话的可视化产物",
+            codex,
+            orphan_session_paths(&codex.join("visualizations"), &known),
+            "个目录或文件",
+            Some(RUNTIME_IDLE),
+        ),
+        TreeChild::new(
+            "browser-sessions",
+            "已删除会话的浏览器缓存",
+            codex,
+            orphan_session_paths(&codex.join("browser/sessions"), &known),
+            "个目录或文件",
+            Some(RUNTIME_IDLE),
+        ),
+        TreeChild::new(
+            "session-worktrees",
+            "已删除会话的非空工作树",
+            codex,
+            orphan_session_dirs(&codex.join("worktrees"), &known)
+                .into_iter()
+                .filter(|path| !is_empty_real_dir(path))
+                .collect(),
             "个目录",
             Some(RUNTIME_IDLE),
         ),
@@ -1300,7 +1339,9 @@ pub(super) fn scan_codex_caches(
             "browser-sessions",
             "内置浏览器历史会话缓存",
             codex,
-            list_children(&codex.join("browser/sessions"), |_| true),
+            list_children(&codex.join("browser/sessions"), |name| {
+                uuids_in(name).is_empty()
+            }),
             "项",
             Some(APP_LOG_IDLE),
         ),
@@ -1309,6 +1350,26 @@ pub(super) fn scan_codex_caches(
             "环境建议缓存",
             codex,
             list_children(&codex.join("ambient-suggestions"), |_| true),
+            "项",
+            Some(APP_LOG_IDLE),
+        ),
+        TreeChild::new(
+            "generated-images",
+            "生成图片缓存",
+            codex,
+            list_children(&codex.join("generated_images"), |name| {
+                uuids_in(name).is_empty()
+            }),
+            "项",
+            Some(APP_LOG_IDLE),
+        ),
+        TreeChild::new(
+            "visualizations",
+            "可视化产物缓存",
+            codex,
+            list_children(&codex.join("visualizations"), |name| {
+                uuids_in(name).is_empty()
+            }),
             "项",
             Some(APP_LOG_IDLE),
         ),
@@ -1321,10 +1382,133 @@ pub(super) fn scan_codex_caches(
             category: CleanupCategory::CodexCache,
             title: "Codex 远端目录与功能缓存",
             source_label: format!("Codex 数据目录（{}）", codex.display()),
-            basis: "Codex 从远端拉取的应用/模型目录缓存、插件市场同步暂存以及 7 天前的浏览器与建议缓存",
-            impact: "支持在线清理；正被读写或占用的缓存会自动保留，其余内容在 Codex 下次使用时重新下载或生成",
+            basis: "Codex 从远端拉取的应用/模型目录缓存、插件市场同步暂存、7 天前的浏览器与建议缓存，以及 7 天前的生成图片和可视化产物",
+            impact: "按需清理；正被读写或占用的缓存会自动保留，远端缓存会重新下载，生成图片和可视化产物需要重新生成",
         },
         children,
+        cancel,
+    );
+}
+
+#[cfg(windows)]
+fn active_runtime_copy_keys() -> Result<HashSet<String>, String> {
+    let processes = codey_runtime_core::windows_enumerate_processes()
+        .map_err(|error| format!("无法检查 Codex 运行副本占用情况：{error}"))?;
+    Ok(processes
+        .into_iter()
+        .filter_map(|process| process.executable_path)
+        .filter_map(|path| path.parent().map(|parent| parent.to_path_buf()))
+        .map(|path| path.to_string_lossy().to_ascii_lowercase())
+        .collect())
+}
+
+#[cfg(not(windows))]
+fn active_runtime_copy_keys() -> Result<HashSet<String>, String> {
+    Ok(HashSet::new())
+}
+
+fn is_runtime_copy(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let mut parts = name.splitn(2, '-');
+    let hash = parts.next().unwrap_or_default();
+    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    if let Some(suffix) = parts.next()
+        && (suffix.len() != 8 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() || is_symlink_or_reparse_point(&meta) {
+        return false;
+    }
+    let Ok(manifest) = crate::fs_util::read_bounded(&path.join(".codey-staged.json"), 64 * 1024)
+    else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&manifest) else {
+        return false;
+    };
+    let Some(files) = value.get("files").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) || files.len() != 4 {
+        return false;
+    }
+    [
+        "codex.exe",
+        "codex-code-mode-host.exe",
+        "codex-windows-sandbox-setup.exe",
+        "codex-command-runner.exe",
+    ]
+    .iter()
+    .all(|name| {
+        files
+            .iter()
+            .find(|file| file.get("name").and_then(serde_json::Value::as_str) == Some(*name))
+            .and_then(|file| file.get("len").and_then(serde_json::Value::as_u64))
+            .is_some_and(|len| {
+                fs::symlink_metadata(path.join(name)).is_ok_and(|meta| {
+                    meta.is_file() && meta.len() == len && !is_symlink_or_reparse_point(&meta)
+                })
+            })
+    })
+}
+
+pub(super) fn scan_codex_runtime(
+    c: &mut ScanCollector,
+    roots: &StorageCleanupRoots,
+    cancel: &CancelFlag,
+) {
+    let Some(runtime_root) = roots.codey_runtime_dir.as_ref() else {
+        return;
+    };
+    let active_copies = match active_runtime_copy_keys() {
+        Ok(active_copies) => active_copies,
+        Err(reason) => {
+            c.unscanned("Codex 运行副本", runtime_root, reason);
+            return;
+        }
+    };
+    let mut copies = list_children(runtime_root, |_| true)
+        .into_iter()
+        .filter(|path| is_runtime_copy(path))
+        .collect::<Vec<_>>();
+    copies.sort_by(|a, b| {
+        let a_modified = fs::metadata(a).and_then(|meta| meta.modified()).ok();
+        let b_modified = fs::metadata(b).and_then(|meta| meta.modified()).ok();
+        b_modified.cmp(&a_modified).then_with(|| a.cmp(b))
+    });
+    if copies.len() <= 1 {
+        return;
+    }
+    copies.remove(0);
+    copies.retain(|path| !active_copies.contains(&path.to_string_lossy().to_ascii_lowercase()));
+    let parent = ParentSpec {
+        id: "codex-runtime",
+        group: CleanupGroupKind::Recommended,
+        category: CleanupCategory::CodexRuntime,
+        title: "旧版 Codex 运行副本",
+        source_label: format!("Codex 运行副本目录（{}）", runtime_root.display()),
+        basis: "保留最近一次副本，其他完整副本已超过 24 小时未更新",
+        impact: "删除后切换到旧版时需要重新准备运行文件；正在使用的文件会自动保留",
+    };
+    push_tree_group(
+        c,
+        parent,
+        vec![TreeChild::new(
+            "stale-copies",
+            "历史运行副本",
+            runtime_root,
+            copies,
+            "个目录",
+            Some(RUNTIME_IDLE),
+        )],
         cancel,
     );
 }

@@ -155,6 +155,9 @@ fn describe(root_id: &str, name: &str) -> Option<&'static str> {
             _ if starts("BrowserMetrics") => "运行指标缓存",
             _ => return None,
         },
+        "codey-runtime" => match stem {
+            _ => "Codex 运行副本",
+        },
         "codey-state" => match stem {
             "renderer-patch-cache" => "页面补丁缓存",
             "route-requests.sqlite3" => "本地请求日志",
@@ -313,6 +316,11 @@ pub(super) fn scan_storage_overview(
             "codey-state",
             "Codey 状态目录",
             Some(&roots.codey_state_dir),
+        ),
+        (
+            "codey-runtime",
+            "Codex 运行副本目录",
+            roots.codey_runtime_dir.as_ref(),
         ),
         (
             "codex-app",

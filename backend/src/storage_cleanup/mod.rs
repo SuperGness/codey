@@ -109,6 +109,8 @@ pub(crate) struct StorageCleanupRoots {
     pub codex_home: PathBuf,
     pub codey_config_dir: PathBuf,
     pub codey_state_dir: PathBuf,
+    /// Codey 在 Windows 上保存的 Codex CLI 运行副本目录。
+    pub codey_runtime_dir: Option<PathBuf>,
     /// Codex 桌面应用的 Electron 数据目录、缓存目录与日志目录；不存在或无法识别时为 `None`。
     pub codex_app_data_dir: Option<PathBuf>,
     pub codex_app_cache_dir: Option<PathBuf>,
@@ -129,6 +131,7 @@ impl StorageCleanupRoots {
             &self.codey_state_dir,
         ];
         for extra in [
+            self.codey_runtime_dir.as_ref(),
             self.codex_app_data_dir.as_ref(),
             self.codex_app_cache_dir.as_ref(),
             self.codex_bundle_cache_dir.as_ref(),
@@ -171,6 +174,7 @@ pub(crate) enum CleanupCategory {
     CodexTempFiles,
     RotatedLogs,
     CodexCache,
+    CodexRuntime,
     CodexAppCache,
     ProtectedResource,
 }
@@ -189,11 +193,12 @@ impl CleanupCategory {
             Self::RotatedLogs => 9,
             Self::PluginLogs => 10,
             Self::CodexCache => 11,
-            Self::CodexAppCache => 12,
-            Self::RequestLogs => 13,
-            Self::OrphanSessionRollout => 14,
-            Self::MissingRolloutIndex => 15,
-            Self::ProtectedResource => 16,
+            Self::CodexRuntime => 12,
+            Self::CodexAppCache => 13,
+            Self::RequestLogs => 14,
+            Self::OrphanSessionRollout => 15,
+            Self::MissingRolloutIndex => 16,
+            Self::ProtectedResource => 17,
         }
     }
 }

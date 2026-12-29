@@ -55,6 +55,7 @@ impl TestSandbox {
                 codex_home,
                 codey_config_dir,
                 codey_state_dir,
+                codey_runtime_dir: None,
                 codex_app_data_dir: None,
                 codex_app_cache_dir: None,
                 codex_bundle_cache_dir: None,
@@ -176,6 +177,140 @@ fn scenario_1_scan_cancel_and_preview_return_have_zero_side_effects() {
     assert_eq!(
         before, after,
         "只扫描、取消扫描或预览返回不得删除、修改或新增任何文件（含 .lock / marker / backup）"
+    );
+}
+
+fn write_runtime_copy(root: &Path, name: &str, age: Duration) -> PathBuf {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let names = [
+        "codex.exe",
+        "codex-code-mode-host.exe",
+        "codex-windows-sandbox-setup.exe",
+        "codex-command-runner.exe",
+    ];
+    for file in names {
+        fs::write(dir.join(file), format!("runtime:{name}:{file}")).unwrap();
+    }
+    fs::write(
+        dir.join(".codey-staged.json"),
+        json!({
+            "version": 1,
+            "files": names.iter().map(|name| json!({
+                "name": name,
+                "len": fs::metadata(dir.join(name)).unwrap().len(),
+                "sourceModifiedMs": 1,
+                "sha256": "0".repeat(64),
+            })).collect::<Vec<_>>(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for entry in fs::read_dir(&dir).unwrap() {
+        set_file_age(&entry.unwrap().path(), age);
+    }
+    dir
+}
+
+#[test]
+fn scenario_runtime_copies_keep_latest_and_clean_stale_versions() {
+    let mut sb = TestSandbox::new("0.5.0");
+    let runtime_root = sb._temp.path().join("codey-runtime");
+    fs::create_dir_all(&runtime_root).unwrap();
+    sb.roots.codey_runtime_dir = Some(runtime_root.clone());
+    let old = write_runtime_copy(
+        &runtime_root,
+        "1111111111111111",
+        Duration::from_secs(3 * 24 * 3600),
+    );
+    let latest = write_runtime_copy(&runtime_root, "2222222222222222", Duration::from_secs(1));
+
+    let (report, snapshot) = scan_storage_cleanup(
+        "runtime-scan".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .expect("runtime scan succeeds");
+    let item = report
+        .recommended
+        .iter()
+        .find(|item| item.id == "codex-runtime")
+        .expect("stale runtime copies are listed");
+    assert_eq!(item.children.len(), 1);
+    assert_eq!(item.children[0].path, old.display().to_string());
+    assert_eq!(item.size_bytes, item.children[0].size_bytes);
+
+    let result = execute_storage_cleanup(
+        snapshot,
+        &["codex-runtime".to_string()],
+        &DirectRequestLogBackend {
+            recording_enabled: false,
+        },
+    );
+    assert!(result.failed.is_empty());
+    assert!(!old.exists());
+    assert!(latest.exists());
+}
+
+#[test]
+fn deleted_session_scans_session_named_cache_paths() {
+    let sb = TestSandbox::new("0.5.0");
+    let live_id = "01900000-0000-7000-8000-000000000101";
+    let deleted_id = "01900000-0000-7000-8000-000000000102";
+    fs::write(
+        sb.roots.codex_home.join("session_index.jsonl"),
+        format!("{{\"id\":\"{live_id}\",\"thread_name\":\"live\"}}\n"),
+    )
+    .unwrap();
+    let paths = [
+        format!("generated_images/{deleted_id}/image.png"),
+        format!("visualizations/{deleted_id}/chart.json"),
+        format!("browser/sessions/{deleted_id}/state.json"),
+        format!("worktrees/{deleted_id}/README.md"),
+    ];
+    for relative in &paths {
+        write_aged(
+            &sb.roots.codex_home.join(relative),
+            b"deleted session cache",
+            Duration::from_secs(3 * 24 * 3600),
+        );
+    }
+
+    let (report, snapshot) = scan_storage_cleanup(
+        "deleted-session-cache-scan".to_string(),
+        sb.roots.clone(),
+        &CancelFlag::new(),
+    )
+    .expect("scan succeeds");
+    let item = report
+        .recommended
+        .iter()
+        .find(|item| item.id == "deleted-sessions")
+        .expect("deleted session item is listed");
+    for child in [
+        "deleted-sessions:generated-images",
+        "deleted-sessions:visualizations",
+        "deleted-sessions:browser-sessions",
+        "deleted-sessions:session-worktrees",
+    ] {
+        assert!(
+            item.children.iter().any(|entry| entry.id == child),
+            "missing {child}"
+        );
+    }
+
+    let result = execute_storage_cleanup(
+        snapshot,
+        &["deleted-sessions".to_string()],
+        &DirectRequestLogBackend {
+            recording_enabled: false,
+        },
+    );
+    assert!(result.failed.is_empty());
+    assert!(
+        paths
+            .iter()
+            .all(|relative| !sb.roots.codex_home.join(relative).exists())
     );
 }
 
@@ -867,6 +1002,18 @@ fn legacy_residues_rotated_logs_and_codex_caches_are_classified_and_rechecked() 
     write_aged(&recent_legacy, b"still-written", Duration::from_secs(60));
     let codex_cache = codex.join("cache/codex_apps_tools/catalog.json");
     write_aged(&codex_cache, b"remote-catalog", Duration::from_secs(60));
+    let generated_image_cache = codex.join("generated_images/old-output.png");
+    write_aged(
+        &generated_image_cache,
+        b"old-generated-image",
+        Duration::from_secs(8 * 24 * 3600),
+    );
+    let visualization_cache = codex.join("visualizations/old-chart.json");
+    write_aged(
+        &visualization_cache,
+        b"old-visualization",
+        Duration::from_secs(8 * 24 * 3600),
+    );
     write_aged(
         &state.join("codey.log"),
         b"current-log",
@@ -916,6 +1063,24 @@ fn legacy_residues_rotated_logs_and_codex_caches_are_classified_and_rechecked() 
                 .iter()
                 .any(|detail| detail.path.contains("codey-main"))
     }));
+
+    let codex_caches = report
+        .manual
+        .iter()
+        .find(|item| item.id == "codex-caches")
+        .unwrap();
+    assert!(
+        codex_caches
+            .children
+            .iter()
+            .any(|child| child.id == "codex-caches:generated-images")
+    );
+    assert!(
+        codex_caches
+            .children
+            .iter()
+            .any(|child| child.id == "codex-caches:visualizations")
+    );
 
     let rotated = report
         .manual

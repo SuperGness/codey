@@ -16,7 +16,7 @@ export interface SelectionSummary {
   protectedBytes: number;
 }
 
-const CODEX_CACHE_CATEGORIES = new Set(["codexCache", "codexAppCache"]);
+const CODEX_CACHE_CATEGORIES = new Set(["codexCache", "codexRuntime", "codexAppCache"]);
 const DATABASE_CATEGORIES = new Set(["deletedSessionData", "databaseSpace"]);
 
 export interface StorageBreakdown {

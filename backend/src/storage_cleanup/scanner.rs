@@ -5,8 +5,8 @@ use std::time::SystemTime;
 
 use super::codex_app::scan_codex_app_cache;
 use super::extra_scopes::{
-    scan_codex_caches, scan_codex_config_backups, scan_codex_temp_files, scan_database_space,
-    scan_deleted_session_data, scan_legacy_residues, scan_rotated_logs,
+    scan_codex_caches, scan_codex_config_backups, scan_codex_runtime, scan_codex_temp_files,
+    scan_database_space, scan_deleted_session_data, scan_legacy_residues, scan_rotated_logs,
     scan_uninstalled_plugin_data,
 };
 use super::overview::{attribute_cleanable_bytes, scan_storage_overview};
@@ -39,13 +39,14 @@ const STAGE_REQUEST_LOGS: &str = "请求日志";
 const STAGE_LEGACY: &str = "旧版本遗留数据";
 const STAGE_ROTATED_LOGS: &str = "诊断日志历史副本";
 const STAGE_CODEX_CACHE: &str = "Codex 缓存";
+const STAGE_CODEX_RUNTIME: &str = "Codex 运行副本";
 const STAGE_CODEX_TEMP: &str = "Codex 临时文件";
 const STAGE_CODEX_APP: &str = "Codex 应用缓存";
 const STAGE_DELETED_SESSIONS: &str = "已删除会话残留";
 const STAGE_DATABASE_SPACE: &str = "数据库空闲空间";
 const STAGE_SESSIONS: &str = "会话与索引核对";
 const STAGE_OVERVIEW: &str = "空间占用统计";
-const STAGE_COUNT: usize = 15;
+const STAGE_COUNT: usize = 16;
 
 type ScopeScanner = fn(&mut ScanCollector, &StorageCleanupRoots, &CancelFlag);
 
@@ -323,7 +324,7 @@ pub(crate) fn scan_storage_cleanup_with_progress(
         });
 
         let mut c = ScanCollector::default();
-        let stages: [(&'static str, ScopeScanner); 11] = [
+        let stages: [(&'static str, ScopeScanner); 12] = [
             (STAGE_LEGACY, scan_legacy_residues),
             (STAGE_CODEX_TEMP, scan_codex_temp_files),
             (STAGE_UPDATES, scan_updates_scope),
@@ -333,6 +334,7 @@ pub(crate) fn scan_storage_cleanup_with_progress(
             (STAGE_ROTATED_LOGS, scan_rotated_logs),
             (STAGE_PLUGIN_LOGS, scan_plugin_logs_scope),
             (STAGE_CODEX_CACHE, scan_codex_caches),
+            (STAGE_CODEX_RUNTIME, scan_codex_runtime),
             (STAGE_CODEX_APP, scan_codex_app_cache),
             (STAGE_REQUEST_LOGS, scan_request_logs_scope),
         ];

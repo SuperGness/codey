@@ -80,15 +80,23 @@ async fn build_roots_from_state(state: &AppState) -> Result<StorageCleanupRoots,
     };
     let legacy_codey_dir = crate::directories::BaseDirs::new()
         .and_then(|base| distinct_real_dir(base.home_dir().join(".codey")));
+    let codey_runtime_dir = cfg!(windows)
+        .then(|| {
+            crate::directories::BaseDirs::new().and_then(|base| {
+                distinct_real_dir(base.data_local_dir().join("Codey").join("codex-runtime"))
+            })
+        })
+        .flatten();
     Ok(StorageCleanupRoots {
         codex_home: codex_home_dir,
+        codey_config_dir,
+        codey_state_dir,
+        codey_runtime_dir,
         codex_app_data_dir: app_dirs.data_dir,
         codex_app_cache_dir: app_dirs.cache_dir,
         codex_bundle_cache_dir: app_dirs.bundle_cache_dir,
         codex_app_logs_dir: app_dirs.logs_dir,
         legacy_codey_dir,
-        codey_config_dir,
-        codey_state_dir,
         current_version: env!("CARGO_PKG_VERSION").to_string(),
         available_update_version,
         shutting_down_for_update,

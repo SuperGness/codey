@@ -294,6 +294,21 @@ test("selection summary flags Codex cache so the confirm dialog can warn", () =>
   assert.deepEqual(summary.payloadIds, ["codex-caches:remote-catalogs"]);
 });
 
+test("selection summary flags Codex runtime copies as cache cleanup", () => {
+  const report = createSampleReport();
+  report.recommended.push({
+    ...report.recommended[0],
+    id: "codex-runtime",
+    category: "codexRuntime",
+    children: [
+      { id: "codex-runtime:stale-copies", title: "历史运行副本", path: "/local/Codey/codex-runtime/old", count: 1, countUnit: "个目录", sizeBytes: 10 },
+    ],
+  });
+  const summary = state.computeSelectionSummary(report, new Set(["codex-runtime:stale-copies"]));
+  assert.equal(summary.includesCodexCache, true);
+  assert.deepEqual(summary.payloadIds, ["codex-runtime:stale-copies"]);
+});
+
 test("selection summary flags database maintenance for deleted session history and free pages", () => {
   const report = createSampleReport();
   report.recommended.push(

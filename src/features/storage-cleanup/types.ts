@@ -15,6 +15,7 @@ export type CleanupCategory =
   | "codexTempFiles"
   | "rotatedLogs"
   | "codexCache"
+  | "codexRuntime"
   | "codexAppCache"
   | "protectedResource";
 

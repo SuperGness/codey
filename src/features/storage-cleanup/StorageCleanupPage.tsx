@@ -835,7 +835,7 @@ function ConfirmDialog({ open, busy, selection, container, onCancel, onConfirm }
         )}
         {selection.includesCodexCache && (
           <Callout tone="neutral" icon={<IconInfoCircle size={15} />} title="包含 Codex 缓存">
-            <p className="storage-callout-text">支持在 Codex 运行时直接清理：正被读写或占用的文件会自动跳过，已清理的缓存按需重新下载或重建。</p>
+            <p className="storage-callout-text">支持在 Codex 运行时直接清理：正被读写或占用的文件会自动跳过，旧版运行副本和缓存需要时会重新准备或重建。</p>
           </Callout>
         )}
         {selection.includesDatabaseMaintenance && (
@@ -895,7 +895,7 @@ function StorageCleanupPageComponent({ active = true, container }: { active?: bo
         id="storage-cleanup-title"
         title="存储清理"
         icon={<IconDatabaseExport size={15} />}
-        description="查看 Codex 与 Codey 数据目录的空间去向，按来源清理不再需要的文件。"
+        description="查看 Codex 与 Codey 数据目录的空间去向。已删除会话的关联残留列入建议，通用缓存需按需选择。"
         actions={
           scanning ? (
             <Button size="sm" variant="outline" onClick={controller.cancelScan}>
