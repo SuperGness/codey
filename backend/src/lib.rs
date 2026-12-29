@@ -12,6 +12,8 @@ mod codey_plugins;
 mod commands;
 mod config;
 mod conversation_stats;
+#[cfg(any(windows, test))]
+mod desktop_evidence;
 #[cfg(windows)]
 mod desktop_instance;
 mod error_log;

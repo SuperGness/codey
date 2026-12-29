@@ -1290,6 +1290,12 @@ async fn prepare_cli_wrapper(
             marker_path.to_string_lossy().to_string(),
         ),
     ];
+    #[cfg(windows)]
+    crate::desktop_evidence::pipe::prepare(
+        &mut environment,
+        crate::codex_startup_patch::local_router_runtime_enabled(runtime_config_overrides),
+    )
+    .await;
     if let Some(url) = native_resume_url {
         environment.push((
             crate::codex_startup_patch::CLI_WRAPPER_NATIVE_RESUME_URL_ENV.to_string(),
