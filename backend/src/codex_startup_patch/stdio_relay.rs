@@ -183,6 +183,8 @@ impl InProcessStdioRelays {
                 .name("codey-stdout-observer".into())
                 .spawn(move || {
                     let result = observe_local_app_server_output(input, &mut output, &codex_home);
+                    #[cfg(windows)]
+                    crate::desktop_evidence::pipe::observation_gap();
                     if let Err(error) = result
                         && error.kind() != std::io::ErrorKind::BrokenPipe
                     {
@@ -263,12 +265,16 @@ pub(super) fn observe_local_app_server_output(
             if streaming {
                 output.write_all(&chunk_buf[start..=nl])?;
             } else if line.len() + segment.len() > PREDICTION_RESUME_LINE_LIMIT {
+                #[cfg(windows)]
+                crate::desktop_evidence::pipe::observation_gap();
                 if !line.is_empty() {
                     output.write_all(&line)?;
                 }
                 output.write_all(&chunk_buf[start..=nl])?;
             } else {
                 line.extend_from_slice(segment);
+                #[cfg(windows)]
+                crate::desktop_evidence::pipe::observe(&line, false);
                 remember_app_server_settings(&line, home);
                 match rewrite_prediction_resume_response(&line) {
                     Some(rewritten) => output.write_all(&rewritten)?,
@@ -286,6 +292,8 @@ pub(super) fn observe_local_app_server_output(
             if streaming || oversized {
                 output.write_all(tail)?;
             } else if line.len() + tail.len() > PREDICTION_RESUME_LINE_LIMIT {
+                #[cfg(windows)]
+                crate::desktop_evidence::pipe::observation_gap();
                 if !line.is_empty() {
                     output.write_all(&line)?;
                     line.clear();
@@ -814,6 +822,8 @@ pub(super) fn forward_app_server_input_with_catalog_file(
             line = serde_json::to_vec(&message).map_err(std::io::Error::other)?;
             line.push(b'\n');
         }
+        #[cfg(windows)]
+        crate::desktop_evidence::pipe::observe(&line, true);
         output.write_all(&line)?;
         output.flush()?;
     }

@@ -6,6 +6,19 @@
   "required": ["schema", "call"],
   "properties": {
     "schema": { "const": "codey.appserver.v1" },
-    "call": { "const": "codey://getTasks" }
-  }
+    "call": { "type": "string" },
+    "params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoint", "attemptId"],
+      "properties": {
+        "endpoint": { "type": "string", "pattern": "\\S" },
+        "attemptId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$" }
+      }
+    }
+  },
+  "oneOf": [
+    { "properties": { "call": { "const": "codey://getTasks" } }, "not": { "required": ["params"] } },
+    { "properties": { "call": { "const": "codey://getDesktopEvidence" } } }
+  ]
 }

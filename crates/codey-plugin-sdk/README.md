@@ -55,6 +55,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`Request::desktop_evidence(None)` 构造 `codey://getDesktopEvidence` 探测请求，只返回当前受管中继的 `endpoint`，不可用时为 `null`。读取单次记录时传 `Some(DesktopTarget { endpoint, attempt_id })`，将 `result` 解码为 `DesktopEvidence`。这两个查询不发起原生请求，也不提供创建、发送或重试能力。
+
+Windows 本地路由只关联同一中继上显式标记的 JSON-RPC 请求 ID `thread/start:codey:<attemptId>` 和 `turn/start:codey:<attemptId>`（1–96 个 ASCII 字母、数字、`_` 或 `-`）。两次应答绑定新线程和首轮；每个实例最多保留 64 次尝试，不复用标识。`localStart` 需要本机 `turn/started` 的实际配置和同轮执行项，`view` 需要绑定后另行发出的 `thread/read`（`includeTurns: true`）及其响应。
+
+`observedCalls` 只统计中继输入端带该标记的 `threadStart` 和 `turnStart`，回执丢失或冲突不清零，未观察到标记时为 `null`。`DesktopEvidence::matches_target` 要求两者各一次，并核对原端点、尝试、线程、首轮、时序和两处配置。中继看不到未到达它的调用，仍须独立核对客户端调用审计。
+
+端点可用不代表客户端会标记请求或返回完整字段。中继不改写请求 ID，不从请求或历史补齐执行配置。只读状态能撤销过期快照，不能生成快照；输出超过观察上限也使快照失效。查询不返回消息正文；工作区路径仅供授权调用者核对，不应写入日志。
+
 声明 `provider.route.v1` 后，宿主在启用时调用 `provider.describe`。返回对象包含 `name`、`baseUrl`、`upstreamProtocol`（`openaiResponses`、`openaiChatCompletions` 或 `anthropicMessages`）、至少 1 个且最多 32 个 `models`，以及可选 `headers`。线路名最多 15 个字符。请求头不能携带密钥，名称限制与生命周期相同；普通线路的密钥由用户填写。该调用不能通过管理接口进入。
 
 同时声明 `provider.transport.v1` 与 `provider.account.v1` 可接管本插件线路的请求传输，通过邮箱绑定已保存账号并声明模型上下文预算。正文通过有界分块传递，客户端断开或插件停用时取消请求；管理接口拒绝整个 `provider.request.*` 前缀。使用 `transport::Frame::headers` 构造经过宿主规则校验的响应头帧，使用 `Frame::error` 构造隐藏未知错误文本的错误帧；这些辅助接口不改变 ABI。完整协议与清理约定见 [供应商传输协议](PROVIDER_TRANSPORT.md)。
