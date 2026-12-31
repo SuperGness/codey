@@ -62,9 +62,23 @@ export function olemSettingDetails(status: OlemStatus, enabled: boolean, active:
   return { blockedReason, description };
 }
 
+export function olemDiagnostic(
+  status: Pick<RuntimeStatus, "running" | "olemActive" | "olemStartupError">,
+  config: OlemStatus,
+) {
+  if (!status.running || status.olemActive) return null;
+  if (status.olemStartupError) {
+    return { warning: true, text: `本次启动时 Codey 未加载 Olem。${status.olemStartupError}` };
+  }
+  if (config.externalOlem && !config.detectionFailed) {
+    const scope = config.projectName ? `项目 ${config.projectName}` : "Codex";
+    return { warning: false, text: `${scope} 有外部 Olem 配置，Codey 无法确认是否生效。` };
+  }
+  return null;
+}
+
 export function buildEnabledOptimizationFeatures(
   status: OptimizationRuntimeStatus,
-  olemStatus: OlemStatus,
 ): EnabledOptimizationFeature[] {
   const injectedFeatures = (status.injectionScripts ?? [])
     .filter(
@@ -105,24 +119,15 @@ export function buildEnabledOptimizationFeatures(
     });
   }
 
-  const externalOlemActive = olemStatus.externalServerEnabled || olemStatus.externalHooks === true;
-  const externalOlem = !status.olemActive && !olemStatus.projectName && olemStatus.userConfigured &&
-    externalOlemActive && !olemStatus.detectionFailed;
-  if (!status.running || (!status.olemActive && !externalOlem)) return appliedFeatures;
+  if (!status.running || !status.olemActive) return appliedFeatures;
 
   return [
     {
       id: "olem-file-tools",
       icon: "olem",
       name: "Olem 文件工具",
-      detail: externalOlem
-        ? `Codex 已配置 Olem${
-            olemStatus.serverId
-              ? `（${olemStatus.serverId}）`
-              : ""
-          }`
-        : status.olemLocalActive ? `本次已加载本地 Olem v${status.olemLocalActive.version}` : "Codey 已加载独立安装的 Olem",
-      sourceLabel: externalOlem ? "外部配置" : status.olemLocalActive ? "本地" : "Codey",
+      detail: status.olemLocalActive ? `本次已加载本地 Olem v${status.olemLocalActive.version}` : "Codey 已加载独立安装的 Olem",
+      sourceLabel: status.olemLocalActive ? "本地" : "Codey",
     },
     ...appliedFeatures,
   ];

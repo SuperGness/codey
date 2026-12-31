@@ -782,6 +782,88 @@ test("persistent deletion waits for the native subscription to be released", asy
   assert.equal(deleteCalls, 1);
 });
 
+test("deletes a new conversation fragment with its canonical active sidebar id", async () => {
+  const conversationId = "019f8339-ddc1-7652-8922-13e2b52d0d00";
+  const activeThread = new FakeElement({
+    "data-app-action-sidebar-thread-active": "true",
+    "data-app-action-sidebar-thread-id": "local:client-new-thread:temporary-id",
+  });
+  activeThread.__reactFiber$test = {
+    memoizedProps: {},
+    pendingProps: null,
+    return: {
+      memoizedProps: { entry: { conversationId } },
+      pendingProps: null,
+      return: null,
+    },
+  };
+  const events = [];
+  const reconcileEvents = [];
+  const runtime = loadInjection({
+    initialSessionId: "client-new-thread:temporary-id",
+    selectedTurnIds: ["turn-1"],
+    sessionElements: {
+      '[data-app-action-sidebar-thread-active="true"]': [activeThread],
+    },
+    codexSessionController: createRecoveryController(reconcileEvents, {
+      async prepareMessageDeletion(sessionId) { events.push(["prepare", sessionId]); },
+      async finishMessageDeletion(sessionId, messageIds) {
+        events.push(["finish", sessionId, [...messageIds]]);
+      },
+    }),
+    bridgeHandler: async (path, payload) => {
+      if (path === "/session/delete-messages") {
+        events.push(["persist", payload.sessionId]);
+        return { status: "ok", deleted: 1 };
+      }
+      return { status: "ok" };
+    },
+  });
+
+  await runtime.window.__codeyDeleteSelectedMessages();
+
+  assert.deepEqual(events, [
+    ["prepare", conversationId],
+    ["persist", conversationId],
+    ["finish", conversationId, ["turn-1"]],
+  ]);
+  assert.deepEqual(runtime.alerts, []);
+});
+
+test("a new conversation cannot delete turns through a stale active sidebar row", async () => {
+  const oldId = "019f8339-ddc1-7652-8922-13e2b52d0d00";
+  for (const id of [`local:${oldId}`, "local:client-new-thread:old", "local:client-new-thread:new"]) {
+    const activeThread = new FakeElement({
+      "data-app-action-sidebar-thread-active": "true",
+      "data-app-action-sidebar-thread-id": id,
+    });
+    if (id === "local:client-new-thread:new") {
+      // 当前行尚未获得正式 ID，列表中只有相邻会话已有 ID。
+      activeThread.__reactFiber$test = {
+        memoizedProps: { entry: {} },
+        return: { memoizedProps: { children: [{ props: { entry: { conversationId: oldId } } }, {}] } },
+      };
+    } else {
+      activeThread.setAttribute("data-sidebar-archive-thread-id", oldId);
+    }
+    const prepared = [];
+    const runtime = loadInjection({
+      initialSessionId: "client-new-thread:new",
+      selectedTurnIds: ["turn-1"],
+      sessionElements: { '[data-app-action-sidebar-thread-active="true"]': [activeThread] },
+      codexSessionController: createRecoveryController([], {
+        async prepareMessageDeletion(sessionId) { prepared.push(sessionId); },
+        async finishMessageDeletion() {},
+      }),
+    });
+    await runtime.window.__codeyDeleteSelectedMessages();
+    assert.deepEqual(runtime.confirmations, []);
+    assert.deepEqual(prepared, []);
+    assert.equal(runtime.bridgeCalls.some((call) => call.path === "/session/delete-messages"), false);
+    assert.match(runtime.alerts[0], /会话/);
+  }
+});
+
 test("reports a failed in-place update without reloading the conversation", async () => {
   const runtime = loadInjection({
     selectedTurnIds: ["turn-1"],
@@ -2561,7 +2643,7 @@ test("hosted message deletion releases the thread before files change and reload
   await controller.prepareMessageDeletion("thread-1");
   // The host call updates its own state; the direct call covers streams it skips.
   assert.deepEqual(runtime.calls.map(([name, arg]) => name === "sendRequest" ? arg : name), [
-    "getThreadExecutionState", "unsubscribeInactiveConversation", "thread/unsubscribe",
+    "getThreadExecutionState", "unsubscribeInactiveConversation", "thread/unsubscribe", "getConversationCwd",
   ]);
   runtime.calls.length = 0;
   // Read the workspace before eviction removes its store entry, then explicitly
@@ -2569,7 +2651,6 @@ test("hosted message deletion releases the thread before files change and reload
   await controller.finishMessageDeletion("thread-1", ["turn-1"]);
   assert.deepEqual(runtime.calls.map(([name, arg]) => [name, name === "resumeConversation"
     ? { ...arg, workspaceRoots: [...arg.workspaceRoots] } : arg]), [
-    ["getConversationCwd", "thread-1"],
     ["discardConversationFromCache", "thread-1"],
     ["resumeConversation", {
       conversationId: "thread-1", model: null, reasoningEffort: null, workspaceRoots: ["/repo"],
@@ -2639,6 +2720,59 @@ test("a reinjected script replaces a cached hosted adapter that lacks deletion",
   assert.equal(typeof controller.prepareMessageDeletion, "function");
 });
 
+test("hosted deletion starts the cwd lookup before waiting for file deletion", async () => {
+  let releaseCwd;
+  let deleteCalls = 0;
+  const { handlers } = hostedDeletionHandlers({
+    getConversationCwd: () => new Promise((resolve) => { releaseCwd = resolve; }),
+  });
+  const runtime = loadHostedManagerInjection(handlers, {
+    turnIds: ["turn-1"],
+    selectedTurnIds: ["turn-1"],
+    bridgeHandler: async (path) => {
+      if (path === "/session/delete-messages") deleteCalls += 1;
+      return { status: "ok", deleted: 1 };
+    },
+  });
+  runtime.setSessionId("thread-1");
+  await runtime.window.__codeyLoadCodexSessionController({ feature: "deleteMessages" });
+  const pending = runtime.window.__codeyDeleteSelectedMessages();
+  for (let index = 0; index < 5; index += 1) await flushMicrotasks();
+  assert.equal(deleteCalls, 1);
+  assert.equal(typeof releaseCwd, "function");
+  releaseCwd("/repo");
+  await pending;
+  assert.deepEqual(runtime.alerts, []);
+});
+
+test("prefetched cwd failures surface during the restore step", async () => {
+  let rejectCwd;
+  let deleteCalls = 0;
+  const { handlers } = hostedDeletionHandlers({
+    getConversationCwd: () => new Promise((resolve, reject) => {
+      void resolve;
+      rejectCwd = reject;
+    }),
+  });
+  const runtime = loadHostedManagerInjection(handlers, {
+    turnIds: ["turn-1"],
+    selectedTurnIds: ["turn-1"],
+    bridgeHandler: async (path) => {
+      if (path === "/session/delete-messages") deleteCalls += 1;
+      return { status: "ok", deleted: 1 };
+    },
+  });
+  runtime.setSessionId("thread-1");
+  await runtime.window.__codeyLoadCodexSessionController({ feature: "deleteMessages" });
+  const pending = runtime.window.__codeyDeleteSelectedMessages();
+  for (let index = 0; index < 5; index += 1) await flushMicrotasks();
+  assert.equal(deleteCalls, 1);
+  assert.equal(typeof rejectCwd, "function");
+  rejectCwd(new Error("cwd lookup failed"));
+  await pending;
+  assert.match(runtime.alerts[0], /cwd lookup failed/);
+});
+
 test("hosted deletion hides the deleted turns at once and reloads the conversation behind them", async () => {
   const events = [];
   const { handlers } = hostedDeletionHandlers({
@@ -2666,6 +2800,184 @@ test("hosted deletion hides the deleted turns at once and reloads the conversati
   assert.equal(runtime.getTurnRow(1).dataset.codeyHardDeleted, undefined);
   assert.deepEqual(runtime.alerts, []);
   assert.equal(runtime.getReloadCount(), 0);
+});
+
+test("hosted deletion recovers when rpc() disconnects during cwd prefetch after unsubscribe", async () => {
+  const calls = [];
+  const clients = new Map();
+  const first = fakeRpcStub({
+    getThreadExecutionState: () => ({ inProgress: false }),
+    unsubscribeInactiveConversation: () => {},
+    sendRequest: (method) => {
+      calls.push(method);
+      clients.delete("local");
+      return { status: "unsubscribed" };
+    },
+  });
+  const second = fakeRpcStub({
+    getConversationCwd: (id) => { calls.push(`cwd:${id}`); return "/tmp/project"; },
+    discardConversationFromCache: (id) => calls.push(`discard:${id}`),
+    resumeConversation: ({ workspaceRoots }) => {
+      calls.push(`resume:${workspaceRoots.join(",")}`);
+      return { status: "ready" };
+    },
+    refreshRecentConversations: () => calls.push("refresh"),
+  });
+  clients.set("local", first);
+  const runtime = loadInjection({
+    turnIds: ["turn-1"],
+    selectedTurnIds: ["turn-1"],
+    bridgeHandler: async (path) => {
+      if (path === "/session/delete-messages") {
+        assert.equal(clients.has("local"), false);
+        calls.push("persist");
+        clients.set("local", second);
+      }
+      return { status: "ok", deleted: 1 };
+    },
+  });
+  runtime.window.__codeyAppServerRequestClients = clients;
+  await runtime.window.__codeyLoadCodexSessionController({ feature: "deleteMessages" });
+  await runtime.window.__codeyDeleteSelectedMessages();
+  assert.deepEqual(runtime.alerts, []);
+  assert.deepEqual(calls, [
+    "thread/unsubscribe", "persist", "cwd:session-1", "discard:session-1", "resume:/tmp/project", "refresh",
+  ]);
+});
+
+test("hosted deletion with deferred refresh resolves before refresh and toasts on async rejection", async () => {
+  let rejectRefresh;
+  const { handlers } = hostedDeletionHandlers({
+    sendRequest: () => ({ status: "unsubscribed" }),
+    discardConversationFromCache: () => {},
+    resumeConversation: () => ({ status: "ready" }),
+    refreshRecentConversations: () => new Promise((_, reject) => { rejectRefresh = reject; }),
+  });
+  const runtime = loadHostedManagerInjection(handlers, {
+    turnIds: ["turn-1"],
+    selectedTurnIds: ["turn-1"],
+    bridgeHandler: async () => ({ status: "ok", deleted: 1 }),
+  });
+  const toasts = [];
+  runtime.window.__codeyShowRuntimeToast = (message, tone) => toasts.push({ message, tone });
+  runtime.setSessionId("session-1");
+  await runtime.window.__codeyLoadCodexSessionController({ feature: "deleteMessages" });
+  await runtime.window.__codeyDeleteSelectedMessages();
+  assert.equal(typeof rejectRefresh, "function");
+  rejectRefresh(new Error("refresh boom"));
+  for (let i = 0; i < 6; i += 1) await flushMicrotasks();
+  assert.deepEqual(runtime.alerts, []);
+  assert.equal(toasts.at(-1).tone, "error");
+  assert.match(toasts.at(-1).message, /会话列表刷新失败.*refresh boom/);
+});
+
+async function checkReloadMask(frameDelay) {
+  const start = source.indexOf("const createConversationReloadMask = () => {");
+  const end = source.indexOf("const logicalAnchorForMessageRow =", start);
+  assert.ok(start > 0 && end > start);
+  const fnSource = source.slice(start, end);
+
+  let now = 0;
+  let observerCb = null;
+  let disconnected = false;
+  let canceledRafs = 0;
+  const timers = new Map();
+  let nextId = 1;
+  class MockHTMLElement {}
+  const row = {
+    getAttribute: (name) => (name === "data-turn-key" ? "turn-2" : null),
+    getBoundingClientRect: () => ({ top: 150 }),
+  };
+  const live = Object.assign(new MockHTMLElement(), {
+    scrollTop: 50,
+    scrollHeight: 800,
+    children: [],
+    style: {},
+    parentElement: { isConnected: true, appendChild() {} },
+    querySelector: () => row,
+    querySelectorAll: () => [row],
+    getBoundingClientRect: () => ({ top: 20, left: 0, width: 400, height: 600 }),
+    cloneNode: () => ({
+      style: {},
+      children: [],
+      attributes: [],
+      querySelectorAll: () => [],
+      setAttribute() {},
+      removeAttribute() {},
+      remove() {},
+      getBoundingClientRect: () => ({ top: 20, left: 0, width: 400, height: 600 }),
+    }),
+  });
+  const context = vm.createContext({
+    disposed: false,
+    HTMLElement: MockHTMLElement,
+    reloadMaskAttribute: "data-codey-reload-mask",
+    conversationTurnSelector: "[data-turn-key]",
+    opaqueBackgroundColor: () => "#ffffff",
+    firstVisibleTurnAnchor: () => ({ key: "turn-2", offset: 100 }),
+    reloadMaskStrippedAttribute: () => false,
+    performance: { now: () => now },
+    MutationObserver: class {
+      constructor(cb) { observerCb = cb; }
+      observe() {}
+      disconnect() { disconnected = true; }
+    },
+    document: {
+      body: { isConnected: true, appendChild() {} },
+      querySelector: () => live,
+      createElement: () => ({ style: {}, setAttribute() {}, remove() {}, cloneNode() { return { style: {}, setAttribute() {}, remove() {} }; } }),
+    },
+    window: {
+      setTimeout: (cb, ms) => {
+        const id = nextId++;
+        timers.set(id, { cb, at: now + ms });
+        return id;
+      },
+      clearTimeout: (id) => timers.delete(id),
+      requestAnimationFrame: frameDelay == null ? undefined : (cb) => {
+        const id = nextId++;
+        timers.set(id, { cb: () => cb(now), at: now + frameDelay });
+        return id;
+      },
+      cancelAnimationFrame: (id) => {
+        if (timers.delete(id)) canceledRafs += 1;
+      },
+    },
+  });
+  const createMask = vm.runInContext(`(${fnSource.replace(/^const createConversationReloadMask = /, "").replace(/;\s*$/, "")})`, context);
+  const mask = createMask();
+  assert.ok(mask);
+  let done = false;
+  const settling = mask.settle().then(() => { done = true; });
+  // Trigger an unrelated mutation at t=1ms; mask must NOT settle early.
+  now = 1;
+  observerCb?.();
+  for (let i = 0; i < 4; i += 1) await flushMicrotasks();
+  assert.equal(done, false);
+
+  while (!done && now < 1000) {
+    const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (!next) break;
+    timers.delete(next[0]);
+    now = next[1].at;
+    next[1].cb();
+    for (let i = 0; i < 4; i += 1) await flushMicrotasks();
+  }
+  assert.equal(done, true);
+  assert.ok(now >= 150, `expected settle to wait >=150ms, got ${now}ms`);
+  assert.equal(disconnected, true);
+  assert.equal(live.scrollTop, 80, "恢复滚动位置应补偿行位置的 30px 变化");
+  assert.equal(timers.size, 0, "结束后必须清除所有定时器及动画帧");
+  assert.equal(canceledRafs, frameDelay > 120 ? 2 : 0);
+  await settling;
+}
+
+test("createConversationReloadMask waits past minSettleMs and ignores unrelated early mutations", () =>
+  checkReloadMask(16));
+
+test("the reload mask restores the scroll anchor even when animation frames are throttled or absent", async () => {
+  await checkReloadMask(500);
+  await checkReloadMask(null);
 });
 
 test("hosted RPC stub registered on __codeyAppServerRequestClients bypasses React fiber discovery and follows reconnects", async () => {

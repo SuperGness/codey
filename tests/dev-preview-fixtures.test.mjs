@@ -155,6 +155,33 @@ test("Olem rescans follow the verified draft and reverting restores the original
   assert.deepEqual(await invoke("discover_local_olem", {}), original);
 });
 
+test("a changed local Olem and external configuration require separate recovery steps", async context => {
+  const invoke = previewApi(context, "?olem=local-changed&externalOlem");
+  const { config, olemStatus } = await invoke("load_codey_config", {});
+  const path = config.olemLocal.path;
+  const runtime = () => invoke("runtime_status", {});
+  assert.equal(olemStatus.externalOlem, true);
+  assert.equal((await runtime()).restartRequired, false);
+  assert.match((await runtime()).olemStartupError, /已更改/);
+  assert.match((await invoke("discover_local_olem", {})).selectedError, /已更改/);
+  await assert.rejects(invoke("verify_local_olem", { path }), /外部配置/);
+  await invoke("unmanage_olem", {});
+  await invoke("restart_codey", {});
+  assert.equal((await runtime()).olemActive, false);
+  assert.match((await runtime()).olemStartupError, /已更改/);
+  const verified = await invoke("verify_local_olem", { path });
+  assert.equal(verified.version, config.olemLocal.version);
+  assert.notEqual(verified.sha256, config.olemLocal.sha256);
+  const saved = await invoke("save_codey_config", { config: { ...config, olemLocal: verified } });
+  assert.equal(saved.restartRequired, true);
+  assert.equal((await runtime()).olemActive, false);
+  await invoke("restart_codey", {});
+  const ready = await runtime();
+  assert.equal(ready.olemStartupError, null);
+  assert.equal(ready.olemActive, true);
+  assert.deepEqual(ready.olemLocalActive, verified);
+});
+
 test("managed updates resume after saving the source change without losing Olem gains", async context => {
   const invoke = previewApi(context, "?olem=local");
   const { config } = await invoke("load_codey_config", {});
@@ -322,4 +349,14 @@ test("the Olem switch takes effect only at the next launch", async (context) => 
     assert.equal(status.restartRequired, false);
     config = saved.config;
   }
+});
+
+test("取消外部 Olem 纳管后的重启提示会保留到下次启动", async (context) => {
+  const invoke = previewApi(context, "?olem=external");
+  const { config } = await invoke("load_codey_config", {});
+  assert.equal((await invoke("unmanage_olem", {})).restartRequired, true);
+  assert.equal((await invoke("runtime_status", {})).restartRequired, true);
+  assert.equal((await invoke("save_codey_config", { config })).restartRequired, true);
+  await invoke("restart_codey", {});
+  assert.equal((await invoke("runtime_status", {})).restartRequired, false);
 });

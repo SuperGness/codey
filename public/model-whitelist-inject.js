@@ -34,12 +34,9 @@
     models: [],
     defaultModel: "",
     modelMetadata: {},
-    routeMetadata: {},
     modelNamesByKey: new Map(),
-    routes: [],
     routeBySelectorKey: new Map(),
     routesBySourceKey: new Map(),
-    routeByRouteProviderSource: new Map(),
     routeByAnyProviderSource: new Map(),
     legacyAliases: new Map(),
     nativeProviderId: "",
@@ -120,9 +117,8 @@
       ? index.get(providerKey)?.get(sourceKey) || null
       : null;
   };
-  const addRouteToNestedIndex = (index, providerId, sourceModel, route) => {
+  const addRouteToNestedIndex = (index, providerId, sourceKey, route) => {
     const providerKey = modelKey(providerId);
-    const sourceKey = modelKey(sourceModel);
     if (!providerKey || !sourceKey) return;
     let bySource = index.get(providerKey);
     if (!bySource) {
@@ -131,21 +127,15 @@
     }
     if (!bySource.has(sourceKey)) bySource.set(sourceKey, route);
   };
-  const uniqueModelNames = (values) => {
-    const seen = new Set();
-    return (Array.isArray(values) ? values : []).reduce((models, value) => {
-      if (typeof value !== "string") return models;
+  const indexModelNames = (values) => {
+    const names = new Map();
+    for (const value of Array.isArray(values) ? values : []) {
+      if (typeof value !== "string") continue;
       const model = value.trim();
       const key = modelKey(model);
-      if (!key || seen.has(key)) return models;
-      seen.add(key);
-      models.push(model);
-      return models;
-    }, []);
-  };
-  const canonicalModelName = (models, value) => {
-    const key = modelKey(value);
-    return key ? models.find((model) => modelKey(model) === key) || "" : "";
+      if (key && !names.has(key)) names.set(key, model);
+    }
+    return names;
   };
   const requestProviderId = (providerId) => (
     typeof providerId === "string" ? providerId.trim() : ""
@@ -184,10 +174,10 @@
     const separator = displayName.indexOf(" / ");
     return separator > 0
       ? {
-        routeName: cleanText(displayName.slice(0, separator)),
-        modelName: cleanText(displayName.slice(separator + 3)),
+        routeName: displayName.slice(0, separator),
+        modelName: displayName.slice(separator + 3),
       }
-      : { routeName: "", modelName: cleanText(displayName) };
+      : { routeName: "", modelName: displayName };
   };
   const modelFallbackName = (modelName) => {
     const separator = modelName.indexOf("/");
@@ -200,6 +190,49 @@
     && left.every((value, index) => value === right[index])
   );
 
+  const routeFromCatalogEntry = (model, key, metadata) => {
+    const separator = model.indexOf("/");
+    const providerId = requestProviderId(metadata?.provider_id);
+    if (providerId) {
+      const routeProviderId = requestProviderId(metadata.route_provider_id)
+        || (!isGatewayProviderId(providerId) ? providerId : "")
+        || (separator > 0 ? model.slice(0, separator).trim() : "")
+        || (modelKey(providerId) === officialProviderId ? officialProviderId : "");
+      const upstream = typeof metadata.upstream_model === "string"
+        ? metadata.upstream_model.trim() : "";
+      let sourceModel = upstream || (
+        typeof metadata.source_model === "string" ? metadata.source_model.trim() : ""
+      );
+      if (!upstream && modelKey(sourceModel) === key
+        && key.startsWith(`${routeProviderId.toLowerCase()}/`)) {
+        sourceModel = sourceModel.slice(routeProviderId.length + 1).replace(/#\d+$/, "").trim();
+      }
+      if (routeProviderId && sourceModel) {
+        return {
+          selectorModel: model,
+          providerId,
+          routeProviderId,
+          sourceModel,
+          routeName: typeof metadata.route_name === "string"
+            ? metadata.route_name.trim()
+            : displayNameParts(metadataText(metadata, "display_name")).routeName || providerId,
+          officialAccount: metadataBoolean(metadata, "official_account"),
+          supportsRemoteCompaction: metadata.supports_remote_compaction === true,
+        };
+      }
+    }
+    if (separator <= 0) return null;
+    const routeProviderId = model.slice(0, separator).trim();
+    const sourceModel = model.slice(separator + 1).replace(/#\d+$/, "").trim();
+    return routeProviderId && sourceModel ? {
+      selectorModel: model,
+      providerId: localRouterProviderId,
+      routeProviderId,
+      sourceModel,
+      routeName: routeProviderId,
+    } : null;
+  };
+
   const normalizedCatalog = (value) => {
     if (
       !value
@@ -209,129 +242,42 @@
     ) {
       return null;
     }
-    const models = uniqueModelNames(value.models);
+    const modelNamesByKey = indexModelNames(value.models);
+    const models = Array.from(modelNamesByKey.values());
     if (nativeSelectionOnly && models.length === 0 && value.clear_models !== true) return null;
-    const requestedDefault = [value.default_model, value.model]
-      .map((model) => canonicalModelName(models, model))
-      .find(Boolean);
-    const modelMetadata = Object.fromEntries(
-      (Array.isArray(value.model_metadata) ? value.model_metadata : [])
-        .flatMap((metadata) => {
-          if (
-            !metadata
-            || typeof metadata !== "object"
-            || typeof metadata.model !== "string"
-          ) return [];
-          const model = canonicalModelName(models, metadata.model);
-          if (!model) return [];
-          if (!nativeSelectionOnly && Array.isArray(metadata.service_tiers)) {
-            return [[model, {
-              ...metadata,
-              service_tiers: nativeFastServiceTiers(metadata.service_tiers),
-              additional_speed_tiers: nativeFastSpeedTiers(metadata.additional_speed_tiers),
-            }]];
-          }
-          return [[model, metadata]];
-        }),
-    );
-    const routeMetadata = nativeSelectionOnly ? {} : Object.fromEntries(
-      Object.entries(modelMetadata).map(([model, metadata]) => {
-        const providerId = typeof metadata.provider_id === "string"
-          ? metadata.provider_id.trim()
-          : "";
-        let sourceModel = [metadata.upstream_model, metadata.source_model]
-          .find((candidate) => typeof candidate === "string" && candidate.trim())
-          ?.trim() || "";
-        const explicitRouteProviderId = typeof metadata.route_provider_id === "string"
-          ? metadata.route_provider_id.trim()
-          : "";
-        const selectorSeparator = model.indexOf("/");
-        const routeProviderId = explicitRouteProviderId
-          || (!isGatewayProviderId(providerId) ? providerId : "")
-          || (selectorSeparator > 0 ? model.slice(0, selectorSeparator).trim() : "")
-          || (modelKey(providerId) === officialProviderId ? officialProviderId : "");
-        const selectorPrefix = `${routeProviderId}/`;
-        if (
-          !metadataText(metadata, "upstream_model")
-          && modelKey(sourceModel) === modelKey(model)
-          && sourceModel.toLowerCase().startsWith(selectorPrefix.toLowerCase())
-        ) {
-          sourceModel = sourceModel.slice(selectorPrefix.length).replace(/#\d+$/, "").trim();
+    const requestedDefault = modelNamesByKey.get(modelKey(value.default_model))
+      ?? modelNamesByKey.get(modelKey(value.model));
+    const modelMetadata = Object.create(null);
+    for (const metadata of Array.isArray(value.model_metadata) ? value.model_metadata : []) {
+      if (!metadata || typeof metadata !== "object" || typeof metadata.model !== "string") continue;
+      const model = modelNamesByKey.get(modelKey(metadata.model));
+      if (!model) continue;
+      modelMetadata[model] = !nativeSelectionOnly && Array.isArray(metadata.service_tiers)
+        ? {
+          ...metadata,
+          service_tiers: nativeFastServiceTiers(metadata.service_tiers),
+          additional_speed_tiers: nativeFastSpeedTiers(metadata.additional_speed_tiers),
         }
-        const routeName = typeof metadata.route_name === "string"
-          ? metadata.route_name.trim()
-          : displayNameParts(metadataText(metadata, "display_name")).routeName || providerId;
-        return [model, {
-          selectorModel: model,
-          providerId,
-          routeProviderId,
-          sourceModel,
-          routeName,
-          officialAccount: metadataBoolean(metadata, "official_account"),
-          supportsRemoteCompaction: metadata?.supports_remote_compaction === true,
-        }];
-      }).filter(([, route]) => (
-        route.providerId && route.routeProviderId && route.sourceModel
-      )),
-    );
-    for (const model of models) {
-      if (nativeSelectionOnly) break;
-      if (routeMetadata[model]) continue;
-      const separator = model.indexOf("/");
-      if (separator <= 0) continue;
-      const providerId = model.slice(0, separator).trim();
-      const sourceModel = model.slice(separator + 1).replace(/#\d+$/, "").trim();
-      if (providerId && sourceModel) {
-        routeMetadata[model] = {
-          selectorModel: model,
-          providerId: localRouterProviderId,
-          routeProviderId: providerId,
-          sourceModel,
-          routeName: providerId,
-        };
-      }
+        : metadata;
     }
-    const modelNamesByKey = new Map(models.map((model) => [modelKey(model), model]));
-    const routes = [];
     const routeBySelectorKey = new Map();
     const routesBySourceKey = new Map();
-    const routeByRouteProviderSource = new Map();
     const routeByAnyProviderSource = new Map();
-    for (const model of models) {
-      const route = routeMetadata[model];
+    for (const [key, model] of modelNamesByKey) {
+      if (nativeSelectionOnly) break;
+      const route = routeFromCatalogEntry(model, key, modelMetadata[model]);
       if (!route) continue;
-      routes.push(route);
-      routeBySelectorKey.set(modelKey(model), route);
+      routeBySelectorKey.set(key, route);
       const sourceKey = modelKey(route.sourceModel);
-      if (sourceKey) {
-        const sourceRoutes = routesBySourceKey.get(sourceKey) || [];
-        sourceRoutes.push(route);
-        routesBySourceKey.set(sourceKey, sourceRoutes);
-      }
-      addRouteToNestedIndex(
-        routeByRouteProviderSource,
-        route.routeProviderId,
-        route.sourceModel,
-        route,
-      );
-      addRouteToNestedIndex(
-        routeByAnyProviderSource,
-        route.routeProviderId,
-        route.sourceModel,
-        route,
-      );
-      addRouteToNestedIndex(
-        routeByAnyProviderSource,
-        route.providerId,
-        route.sourceModel,
-        route,
-      );
+      const sourceRoutes = routesBySourceKey.get(sourceKey);
+      if (sourceRoutes) sourceRoutes.push(route);
+      else routesBySourceKey.set(sourceKey, [route]);
+      addRouteToNestedIndex(routeByAnyProviderSource, route.routeProviderId, sourceKey, route);
+      addRouteToNestedIndex(routeByAnyProviderSource, route.providerId, sourceKey, route);
     }
     const legacyAliases = new Map(catalog.legacyAliases);
-    for (const route of catalog.routes) {
-      if (modelKey(route.selectorModel) !== modelKey(route.sourceModel)) {
-        legacyAliases.set(modelKey(route.selectorModel), route.sourceModel);
-      }
+    for (const [key, route] of catalog.routeBySelectorKey) {
+      if (key !== modelKey(route.sourceModel)) legacyAliases.set(key, route.sourceModel);
     }
     for (const [alias, source] of Object.entries(value.legacy_model_aliases || {})) {
       const separator = alias.indexOf("/");
@@ -347,12 +293,14 @@
       routePrefixByProviderKey.set(key, prefix);
     };
     const bracketPrefix = (displayName) => {
-      const match = /^\[([^\[\]]+)\](?=\s+\S)/.exec(displayName);
+      if (typeof displayName !== "string") return "";
+      const match = /^\s*\[([^\[\]]+)\](?=\s+\S)/.exec(displayName);
       return match ? cleanText(match[1]) : "";
     };
-    for (const [model, metadata] of Object.entries(modelMetadata)) {
+    for (const model in modelMetadata) {
+      const metadata = modelMetadata[model];
       const prefix = metadataText(metadata, "route_prefix")
-        || bracketPrefix(metadataText(metadata, "display_name"));
+        || bracketPrefix(metadata.display_name);
       if (!prefix) continue;
       rememberRoutePrefix(metadataText(metadata, "route_provider_id"), prefix);
       const separator = model.indexOf("/");
@@ -372,14 +320,11 @@
     return {
       loaded: true,
       models,
-      defaultModel: requestedDefault?.trim() || models[0] || "",
+      defaultModel: requestedDefault || models[0] || "",
       modelMetadata,
-      routeMetadata,
       modelNamesByKey,
-      routes,
       routeBySelectorKey,
       routesBySourceKey,
-      routeByRouteProviderSource,
       routeByAnyProviderSource,
       legacyAliases,
       routePrefixByProviderKey,
@@ -401,9 +346,9 @@
         : ""
   );
 
-  const reasoningEffortDescriptors = (values) => uniqueModelNames(
+  const reasoningEffortDescriptors = (values) => Array.from(indexModelNames(
     (Array.isArray(values) ? values : []).map(reasoningEffortName),
-  ).map((reasoningEffort) => ({
+  ).values(), (reasoningEffort) => ({
     reasoningEffort,
     description: `${reasoningEffort} effort`,
   }));
@@ -501,9 +446,10 @@
   };
 
   const modelPresentationFromCatalog = (sourceCatalog, modelName, current = null) => {
-    const canonicalModelName = sourceCatalog.modelNamesByKey?.get(modelKey(modelName)) || modelName;
+    const key = modelKey(modelName);
+    const canonicalModelName = sourceCatalog.modelNamesByKey.get(key) || modelName;
     const metadata = sourceCatalog.modelMetadata[canonicalModelName];
-    const route = sourceCatalog.routeMetadata[canonicalModelName];
+    const route = sourceCatalog.routeBySelectorKey.get(key);
     const metadataDisplayName = metadataText(metadata, "display_name");
     const displayParts = displayNameParts(metadataDisplayName);
     const routeName = typeof metadata?.route_name === "string"
@@ -1950,9 +1896,7 @@
       previousCatalog.streamMaxRetries !== nextCatalog.streamMaxRetries
       || previousCatalog.runtimeSupportsWebsockets !== nextCatalog.runtimeSupportsWebsockets
     );
-    for (const modelName of nextCatalog.models) {
-      const key = modelKey(modelName);
-      if (!key) continue;
+    for (const [key, modelName] of nextCatalog.modelNamesByKey) {
       const previousName = previousCatalog.modelNamesByKey.get(key);
       if (
         providerConfigChanged
@@ -2036,10 +1980,9 @@
 
   const routeForModel = (modelName) => {
     const key = modelKey(modelName);
-    const canonicalModel = catalog.modelNamesByKey.get(key) || modelName;
-    const route = catalog.routeBySelectorKey.get(key)
-      || catalog.routeMetadata[canonicalModel];
+    const route = catalog.routeBySelectorKey.get(key);
     if (route) return route;
+    const canonicalModel = catalog.modelNamesByKey.get(key) || modelName;
     const metadata = catalog.modelMetadata[canonicalModel];
     const providerId = typeof metadata?.provider_id === "string"
       ? metadata.provider_id.trim()
@@ -2115,9 +2058,8 @@
 
   const rememberSupersededModelMenuItems = (previousCatalog, nextCatalog) => {
     if (!previousCatalog?.loaded) return;
-    const nextModelKeys = new Set(nextCatalog.models.map(modelKey));
-    for (const modelName of previousCatalog.models) {
-      if (nextModelKeys.has(modelKey(modelName))) continue;
+    for (const [key, modelName] of previousCatalog.modelNamesByKey) {
+      if (nextCatalog.modelNamesByKey.has(key)) continue;
       const displayName = cleanText(
         modelPresentationFromCatalog(previousCatalog, modelName).displayName,
       );
@@ -2126,6 +2068,7 @@
       supersededModelMenuLabels.set(displayName, modelName);
     }
     for (const modelName of nextCatalog.models) {
+      if (!supersededModelMenuLabels.size) break;
       const displayName = cleanText(
         modelPresentationFromCatalog(nextCatalog, modelName).displayName,
       );
@@ -2180,17 +2123,10 @@
     const providerKey = modelKey(providerId);
     const sourceKey = modelKey(model);
     if (!providerKey || !sourceKey) return null;
-    const matches = catalog.routes.filter((route) => (
-      modelKey(route?.sourceModel) === sourceKey
-      && (
-        modelKey(route?.routeProviderId) === providerKey
-        || modelKey(route?.providerId) === providerKey
-      )
+    const matches = (catalog.routesBySourceKey.get(sourceKey) || []).filter((route) => (
+      modelKey(route.routeProviderId) === providerKey || modelKey(route.providerId) === providerKey
     ));
-    const uniqueMatches = new Map(
-      matches.map((route) => [modelKey(route.selectorModel), route]),
-    );
-    return uniqueMatches.size === 1 ? uniqueMatches.values().next().value : null;
+    return matches.length === 1 ? matches[0] : null;
   };
   const providerFromThread = (thread) => requestProviderId(
     thread?.modelProvider || thread?.model_provider,

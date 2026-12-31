@@ -193,12 +193,27 @@ export function useExtensionsController(
         readEpoch.current++;
         setLoading(false);
         const mutationWarnings = result.warnings ?? [];
+        const isSkillAction =
+          typeof action.action === "string" && action.action.includes("skill");
         setInventory(
           mutationWarnings.length === 0
             ? result.inventory
             : {
                 ...result.inventory,
                 warnings: [...result.inventory.warnings, ...mutationWarnings],
+                ...(isSkillAction
+                  ? {
+                      skillWarnings: [
+                        ...(result.inventory.skillWarnings ?? result.inventory.warnings),
+                        ...mutationWarnings,
+                      ],
+                    }
+                  : {
+                      mcpWarnings: [
+                        ...(result.inventory.mcpWarnings ?? result.inventory.warnings),
+                        ...mutationWarnings,
+                      ],
+                    }),
               },
         );
         // 后端 message 已说明保存结果，这里只在仍需重启时补充生效方式，避免同一句提示重复两遍。

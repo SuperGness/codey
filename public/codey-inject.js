@@ -179,6 +179,14 @@
     return Promise.resolve({ status: "failed", message: "Codey bridge unavailable" });
   };
 
+  const normalizeThreadSessionId = (value) => (
+    String(value || "").trim().replace(/^local:/, "")
+  );
+
+  const isCanonicalThreadSessionId = (value) => (
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
+  );
+
   const isRenderedSessionElement = (element) => (
     element instanceof HTMLElement
     && element.getClientRects().length > 0
@@ -210,22 +218,25 @@
       const value = visibleCandidates
         .find((element) => element.hasAttribute?.(attribute))
         ?.getAttribute(attribute);
-      if (value) return String(value).replace(/^local:/, "");
+      if (value) return normalizeThreadSessionId(value);
     }
     return "";
   };
 
+  const sessionIdentityCandidate = () => {
+    const identity = visibleSessionIdentityValue();
+    if (!identity.startsWith("client-new-thread:")) return identity;
+    // 切换会话时，侧栏可能仍选中上一条会话。
+    return sessionIdFromActiveThread(identity) || identity;
+  };
+
   const getSessionId = () => {
-    const sessionIdentity = visibleSessionIdentityValue();
-    if (sessionIdentity) return sessionIdentity;
-    const activeThread = visibleSessionElement('[data-app-action-sidebar-thread-active="true"]')
-      ?.getAttribute("data-app-action-sidebar-thread-id");
-    if (activeThread) return activeThread.replace(/^local:/, "");
+    const sessionId = sessionIdentityCandidate() || sessionIdFromActiveThread();
+    if (sessionId) return sessionId;
     const match = location.pathname.match(/\/local\/([A-Za-z0-9_-]+)/);
     if (match) return match[1];
     return new URLSearchParams(location.search).get("conversation_id") || new URLSearchParams(location.search).get("session_id") || "";
   };
-  const sessionIdentityCandidate = visibleSessionIdentityValue;
 
   const sidebarTitles = (root = document) => queryWithin(root,
     "[data-app-action-sidebar-thread-id][data-app-action-sidebar-thread-title]",
@@ -924,6 +935,15 @@
   const forgetLogicalMessageSelections = (sessionId, messageIds) => {
     intersectingLogicalMessageSelections(sessionId, messageIds)
       .forEach(([key]) => selectedLogicalMessageIdsByKey.delete(key));
+    const normalizedIds = new Set(messageIds.map(normalizeMessageId).filter(Boolean));
+    for (const [key, group] of [...selectedLogicalMessageIdsByKey.entries()]) {
+      if (
+        key.startsWith("client-new-thread:")
+        && group.some((id) => normalizedIds.has(normalizeMessageId(id)))
+      ) {
+        selectedLogicalMessageIdsByKey.delete(key);
+      }
+    }
   };
 
   const clearLogicalMessageSelections = (sessionId) => {
@@ -931,7 +951,9 @@
     if (!normalizedSessionId) return;
     const prefix = `${normalizedSessionId}\u0000`;
     for (const key of selectedLogicalMessageIdsByKey.keys()) {
-      if (key.startsWith(prefix)) selectedLogicalMessageIdsByKey.delete(key);
+      if (key.startsWith(prefix) || key.startsWith("client-new-thread:")) {
+        selectedLogicalMessageIdsByKey.delete(key);
+      }
     }
   };
 
@@ -1092,24 +1114,127 @@
     return {
       async settle() {
         const startedAt = performance.now();
+        const deadline = startedAt + 2500;
+        const minSettleMs = 150;
         let lastHeight = -1;
-        let stableReads = 0;
-        while (performance.now() - startedAt < 2500) {
-          await new Promise((resolve) => window.setTimeout(resolve, 50));
-          const live = document.querySelector(`.thread-scroll-container:not([${reloadMaskAttribute}])`);
-          if (!live?.querySelector(conversationTurnSelector)) {
-            stableReads = 0;
-            continue;
+        let stableFrames = 0;
+        let wake = null;
+        let wakeTimer = 0;
+        let signalRaf = 0;
+        let pendingRaf = 0;
+        const observeRoot = () => (
+          scroller.parentElement?.isConnected !== false && scroller.parentElement
+            ? scroller.parentElement
+            : document.body
+        );
+        let observed = observeRoot();
+        const observer = typeof MutationObserver === "function" && observed
+          ? new MutationObserver(() => {
+            if (disposed || !wake) return;
+            if (typeof window.requestAnimationFrame === "function") {
+              if (!signalRaf) {
+                signalRaf = window.requestAnimationFrame(() => {
+                  signalRaf = 0;
+                  wake?.();
+                });
+              }
+            } else {
+              wake();
+            }
+          })
+          : null;
+        observer?.observe(observed, { childList: true, subtree: true });
+        const waitForRenderSignal = () => new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (wakeTimer) window.clearTimeout(wakeTimer);
+            wakeTimer = 0;
+            if (signalRaf && typeof window.cancelAnimationFrame === "function") {
+              window.cancelAnimationFrame(signalRaf);
+            }
+            signalRaf = 0;
+            if (wake === finish) wake = null;
+            resolve();
+          };
+          wake = finish;
+          const remaining = Math.max(0, deadline - performance.now());
+          wakeTimer = window.setTimeout(finish, Math.min(120, remaining));
+        });
+        const nextFrame = () => new Promise((resolve) => {
+          const remaining = Math.max(0, deadline - performance.now());
+          if (disposed || remaining <= 0) {
+            resolve(false);
+            return;
           }
-          stableReads = live.scrollHeight === lastHeight ? stableReads + 1 : 0;
-          lastHeight = live.scrollHeight;
-          if (stableReads < 3 || performance.now() - startedAt < 150) continue;
+          let settled = false;
+          let fallbackTimer = 0;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (fallbackTimer) window.clearTimeout(fallbackTimer);
+            fallbackTimer = 0;
+            if (pendingRaf && typeof window.cancelAnimationFrame === "function") {
+              window.cancelAnimationFrame(pendingRaf);
+            }
+            pendingRaf = 0;
+            resolve(!disposed && performance.now() < deadline);
+          };
+          if (typeof window.requestAnimationFrame === "function") {
+            pendingRaf = window.requestAnimationFrame(finish);
+          }
+          fallbackTimer = window.setTimeout(finish, Math.min(50, remaining));
+        });
+        const restoreScrollAnchor = (live) => {
           const row = anchor && [...live.querySelectorAll(conversationTurnSelector)]
             .find((candidate) => candidate.getAttribute("data-turn-key") === anchor.key);
           if (row) {
             live.scrollTop += row.getBoundingClientRect().top - live.getBoundingClientRect().top - anchor.offset;
           }
-          return;
+        };
+        try {
+          while (!disposed && performance.now() < deadline) {
+            const nextObserved = observeRoot();
+            if (observer && nextObserved && nextObserved !== observed) {
+              observer.disconnect();
+              observed = nextObserved;
+              observer.observe(observed, { childList: true, subtree: true });
+            }
+            const live = document.querySelector(`.thread-scroll-container:not([${reloadMaskAttribute}])`);
+            if (!live?.querySelector(conversationTurnSelector)) {
+              lastHeight = -1;
+              stableFrames = 0;
+              await waitForRenderSignal();
+              continue;
+            }
+            const height = live.scrollHeight;
+            if (height === lastHeight) stableFrames += 1;
+            else stableFrames = 0;
+            lastHeight = height;
+            if (performance.now() - startedAt >= minSettleMs && stableFrames >= 2) {
+              const frameReady = await nextFrame();
+              if (!frameReady) return;
+              const latest = document.querySelector(`.thread-scroll-container:not([${reloadMaskAttribute}])`);
+              if (latest?.querySelector(conversationTurnSelector) && latest.scrollHeight === height) {
+                restoreScrollAnchor(latest);
+                return;
+              }
+              stableFrames = 0;
+              continue;
+            }
+            await waitForRenderSignal();
+          }
+        } finally {
+          observer?.disconnect();
+          if (wakeTimer) window.clearTimeout(wakeTimer);
+          if (signalRaf && typeof window.cancelAnimationFrame === "function") {
+            window.cancelAnimationFrame(signalRaf);
+          }
+          if (pendingRaf && typeof window.cancelAnimationFrame === "function") {
+            window.cancelAnimationFrame(pendingRaf);
+          }
+          wake = null;
         }
       },
       release() {
@@ -1833,14 +1958,6 @@
     return "";
   };
 
-  const normalizeThreadSessionId = (value) => (
-    String(value || "").trim().replace(/^local:/, "")
-  );
-
-  const isCanonicalThreadSessionId = (value) => (
-    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
-  );
-
   const canonicalThreadSessionIdFromReactValue = (
     value,
     depth = 0,
@@ -1874,13 +1991,27 @@
     if (isCanonicalThreadSessionId(archiveId)) return archiveId;
     let fiber = reactFiberFromElement(row);
     for (let depth = 0; fiber && depth < 18; depth += 1, fiber = fiber.return) {
-      const sessionId = canonicalThreadSessionIdFromReactValue(fiber.memoizedProps)
-        || canonicalThreadSessionIdFromReactValue(fiber.pendingProps);
-      if (sessionId) return sessionId;
+      for (const props of [fiber.memoizedProps, fiber.pendingProps]) {
+        // 祖先的 children 可能包含其他会话，只读取当前行或其包装组件的直接标识属性。
+        const target = depth === 0
+          ? props
+          : {
+            conversationId: props?.conversationId,
+            entry: props?.entry,
+            tooltipContent: props?.tooltipContent,
+          };
+        const sessionId = canonicalThreadSessionIdFromReactValue(target);
+        if (sessionId) return sessionId;
+      }
     }
     return rowSessionId;
   };
-
+  const sessionIdFromActiveThread = (expectedId = "") => {
+    const row = visibleSessionElement('[data-app-action-sidebar-thread-active="true"]');
+    if (!row) return "";
+    if (expectedId && normalizeThreadSessionId(row.getAttribute("data-app-action-sidebar-thread-id")) !== expectedId) return "";
+    return threadSessionIdFromRow(row);
+  };
   const threadIdentityNode = (row) => (
     row?.hasAttribute?.("data-app-action-sidebar-thread-id")
       ? row
@@ -2846,9 +2977,56 @@
     if (state.inProgress === true) throw new Error("当前任务仍在运行，请等待任务结束后再删除");
     await callHostedAppServer(() => rpc().unsubscribeInactiveConversation(conversationId));
     await callHostedAppServer(() => rpc().sendRequest("thread/unsubscribe", { threadId: conversationId }));
+    // 会话缓存会在恢复前丢弃。先启动工作目录读取，让它与文件删除并行，
+    // 但仍在确认退订完成后才发起，避免读取正在释放的会话状态。
+    // 此阶段退订已生效，绝不能因预读异常中断而使会话停留在未恢复状态。
+    let cwd = null;
+    try {
+      const client = rpc();
+      if (typeof client?.getConversationCwd === "function") {
+        cwd = callHostedAppServer(() => client.getConversationCwd(conversationId)).then(
+          (value) => ({ ok: true, value, client }),
+          (error) => ({ ok: false, error, client }),
+        );
+      }
+    } catch {
+      cwd = null;
+    }
+    return { conversationId, cwd };
   };
-  const finishHostedMessageDeletion = async (rpc, conversationId, messageIds = []) => {
-    const cwd = await callHostedAppServer(() => rpc().getConversationCwd(conversationId));
+  const finishHostedMessageDeletion = async (
+    rpc,
+    conversationId,
+    messageIds = [],
+    preparation = null,
+    { deferRefresh = false } = {},
+  ) => {
+    let cwd;
+    if (preparation?.conversationId === conversationId && preparation.cwd) {
+      const prefetched = await preparation.cwd;
+      if (prefetched.ok) {
+        cwd = prefetched.value;
+      } else {
+        // 仅当宿主已重连到新的 RPC 存根时才重试一次；同一存根上的业务失败直接透传。
+        let currentClient = null;
+        try {
+          currentClient = rpc();
+        } catch {
+          currentClient = null;
+        }
+        if (
+          currentClient
+          && currentClient !== prefetched.client
+          && typeof currentClient.getConversationCwd === "function"
+        ) {
+          cwd = await callHostedAppServer(() => currentClient.getConversationCwd(conversationId));
+        } else {
+          throw prefetched.error;
+        }
+      }
+    } else {
+      cwd = await callHostedAppServer(() => rpc().getConversationCwd(conversationId));
+    }
     if (messageIds.length) {
       // 宿主恢复和后台补读都会把已载入的旧轮次并回来，正在查看时也不会清空。
       // 先丢弃旧缓存，再显式恢复改写后的历史；刷新列表本身不会重新载入正文。
@@ -2862,7 +3040,16 @@
     }));
     if (result?.status !== "ready") throw new Error("Codex 暂时无法重新载入当前对话");
     if (messageIds.length) {
-      await callHostedAppServer(() => rpc().refreshRecentConversations());
+      const refresh = callHostedAppServer(() => rpc().refreshRecentConversations());
+      if (deferRefresh) {
+        refresh.catch((error) => {
+          if (disposed) return;
+          const message = error instanceof Error ? error.message : String(error);
+          showRuntimeToast(`会话列表刷新失败：${message}`, "error");
+        });
+      } else {
+        await refresh;
+      }
     }
   };
 
@@ -2871,6 +3058,7 @@
   // 重新注入时旧脚本缓存的适配器可能缺少新方法，只信任本次脚本创建的实例。
   const ownHostedAppServerManagers = new WeakSet();
   const buildHostedAppServerManager = (rpc) => {
+    const pendingDeletionPreparations = new Map();
     const manager = {
       codeyHostedAppServerManager: true,
       sendRequest: (method, params) => callHostedAppServer(() => (
@@ -2878,8 +3066,19 @@
       )),
       refreshRecentConversations: () => callHostedAppServer(() => rpc().refreshRecentConversations()),
       codeyReconcileCompletedConversation: (params) => reconcileHostedConversation(rpc, params),
-      codeyPrepareMessageDeletion: (conversationId) => prepareHostedMessageDeletion(rpc, conversationId),
-      codeyFinishMessageDeletion: (conversationId, messageIds) => finishHostedMessageDeletion(rpc, conversationId, messageIds),
+      codeyPrepareMessageDeletion: async (conversationId) => {
+        const preparation = await prepareHostedMessageDeletion(rpc, conversationId);
+        pendingDeletionPreparations.set(conversationId, preparation);
+        return preparation;
+      },
+      codeyFinishMessageDeletion: async (conversationId, messageIds, options) => {
+        const preparation = pendingDeletionPreparations.get(conversationId) || null;
+        try {
+          return await finishHostedMessageDeletion(rpc, conversationId, messageIds, preparation, options);
+        } finally {
+          pendingDeletionPreparations.delete(conversationId);
+        }
+      },
     };
     ownHostedAppServerManagers.add(manager);
     return manager;
@@ -2948,7 +3147,7 @@
       prepareMessageDeletion: hostedDeletion
         ? (conversationId) => manager.codeyPrepareMessageDeletion(conversationId) : null,
       finishMessageDeletion: hostedDeletion
-        ? (conversationId, messageIds) => manager.codeyFinishMessageDeletion(conversationId, messageIds) : null,
+        ? (conversationId, messageIds, options) => manager.codeyFinishMessageDeletion(conversationId, messageIds, options) : null,
       reloadsConversationAfterDeletion: hostedDeletion,
       refreshRecentConversations: typeof manager.refreshRecentConversations === "function"
         ? () => manager.refreshRecentConversations() : null,
@@ -3120,15 +3319,16 @@
     if (disposed || document.visibilityState === "hidden") return false;
     const now = Date.now();
     if (completionReconcileInFlight) return false;
-    const candidateSessionId = sessionIdentityCandidate();
+    const attrCandidate = visibleSessionIdentityValue();
     const candidateChanged = (
-      candidateSessionId
-      && candidateSessionId !== completionCandidateSessionId
+      attrCandidate
+      && attrCandidate !== completionCandidateSessionId
     );
     // A cheap attribute lookup detects session switches. The geometry-based
     // getSessionId() lookup stays on the throttled/reconcile path.
     if (!candidateChanged && now < completionNextReconcileAt) return false;
-    completionCandidateSessionId = candidateSessionId;
+    const candidateSessionId = sessionIdentityCandidate();
+    completionCandidateSessionId = attrCandidate || candidateSessionId;
     const sessionId = candidateSessionId || getSessionId();
     if (!sessionId) {
       completionReconcileSessionId = "";
@@ -4015,7 +4215,11 @@
   const deleteSelected = async () => {
     if (messageDeleteInFlight) return;
     const rows = selectedRows();
-    const sessionId = String(getSessionId() || "").replace(/^local:/, "").trim();
+    const sessionId = normalizeThreadSessionId(getSessionId());
+    if (sessionId.startsWith("client-new-thread:")) {
+      window.alert("尚未获取当前会话的正式 ID，请稍后再试");
+      return;
+    }
     const selectedGroupsByAnchor = new Map();
     logicalMessageSelectionGroups(sessionId).forEach((messageIds) => {
       if (messageIds[0]) selectedGroupsByAnchor.set(messageIds[0], messageIds);
@@ -4094,7 +4298,7 @@
           physicalRows.forEach((row) => { row.dataset.codeyHardDeleted = "true"; });
           try { reloadMask = createConversationReloadMask(); } catch { reloadMask = null; }
         }
-        await controller.finishMessageDeletion(sessionId, deletedIds);
+        await controller.finishMessageDeletion(sessionId, deletedIds, { deferRefresh: true });
         await reloadMask?.settle();
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

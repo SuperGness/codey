@@ -314,6 +314,7 @@ export type RuntimeStatus = {
   injectionScripts?: InjectionScriptStatus[];
   /** 本次启动实际注册的工具与本地来源。 */
   olemActive?: boolean;
+  olemStartupError?: string | null;
   olemLocalActive?: LocalOlem | null;
   subagentOptimizationActive?: boolean;
   notificationChannelsActive?: boolean;

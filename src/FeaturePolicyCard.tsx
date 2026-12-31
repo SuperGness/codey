@@ -782,6 +782,7 @@ export const FeaturePolicyCard = memo(FeaturePolicyCardComponent, (prev, next) =
     prev.olemActive === next.olemActive &&
     prev.olemLocalActive === next.olemLocalActive &&
     prev.savedOlemLocal === next.savedOlemLocal &&
+    prev.savedOlemEnabled === next.savedOlemEnabled &&
     prev.onToggleOlem === next.onToggleOlem &&
     prev.onCheckOlemUpdate === next.onCheckOlemUpdate &&
     prev.onUpdateOlem === next.onUpdateOlem &&

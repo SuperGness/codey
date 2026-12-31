@@ -137,7 +137,7 @@ test("legacy command results still update restart state when no newer applicatio
   assert.equal(h.state.status.restartRequired, true);
 });
 
-test("App does not broadcast rejected save or route results", async () => {
+function loadAppFunction(name, dependencies) {
   const source = ts.createSourceFile("App.tsx", readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const functions = new Map();
   const visit = node => {
@@ -145,10 +145,60 @@ test("App does not broadcast rejected save or route results", async () => {
     ts.forEachChild(node, visit);
   };
   visit(source);
+  const compiled = ts.transpileModule(functions.get(name), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  return new Function(...Object.keys(dependencies), `${compiled}; return ${name};`)(...Object.values(dependencies));
+}
+
+test("invalid retry text preserves valid draft values, survives refresh, and clears on discard, save, or disabling routing", () => {
+  const initial = { ...baseConfig(), streamRetryStatusCodes: [503] };
+  const h = harness(initial);
+  const invalid = { text: "429, 60", error: "状态码格式错误" };
+  h.draft().editConfig({ ...initial, streamRetryStatusCodes: [429] });
+  h.draft().changeRetryStatusCodesDraft(invalid);
+  assert.equal(h.draft().dirty, true);
+  assert.deepEqual(h.draft().config.streamRetryStatusCodes, [429]);
+  const refreshed = { ...initial, settingsRevision: 2, streamRetryStatusCodes: [502] };
+  h.apply({ config: refreshed });
+  assert.deepEqual(h.draft().retryStatusCodesDraft, invalid);
+  assert.equal(h.draft().dirty, true);
+  h.draft().discardDraft();
+  assert.equal(h.draft().retryStatusCodesDraft, null);
+  assert.equal(h.draft().dirty, false);
+  assert.deepEqual(h.draft().config.streamRetryStatusCodes, [502]);
+  h.draft().changeRetryStatusCodesDraft(invalid);
+  assert.equal(h.draft().dirty, true);
+  h.draft().editConfig({ ...h.draft().config, localRouterEnabled: false });
+  assert.equal(h.draft().retryStatusCodesDraft, null);
+  assert.deepEqual(h.draft().config.streamRetryStatusCodes, [502]);
+  assert.equal(h.draft().canSyncCurrentProvider, true);
+
+  // Cmd+S 保存未格式化但合法的输入后，清空草稿文本以显示规范化结果。
+  h.draft().editConfig({ ...h.draft().config, localRouterEnabled: true, streamRetryStatusCodes: [429, 503] });
+  h.draft().changeRetryStatusCodesDraft({ text: "503, 429", error: "" });
+  h.apply({ config: { ...refreshed, settingsRevision: 3, streamRetryStatusCodes: [429, 503] } });
+  assert.equal(h.draft().retryStatusCodesDraft, null);
+});
+
+test("invalid retry input prevents full config saves even when a previous value is valid", async () => {
+  const config = { ...baseConfig(), streamRetryStatusCodes: [429] };
+  const writes = [];
+  const persist = loadAppFunction("persist", {
+    config,
+    retryStatusCodesDraft: { text: "429, 60", error: "状态码必须为 400–599 之间的整数" },
+    invoke: async (_, args) => { writes.push(args.config); return { config }; },
+    applyCommandResult: () => false,
+  });
+  await assert.rejects(persist(config), /重试状态码/);
+  await assert.rejects(persist({ ...config, miscModel: "other" }), /重试状态码/);
+  assert.deepEqual(writes, []);
+});
+
+test("App does not broadcast rejected save or route results", async () => {
   const effects = [];
   const result = { config: baseConfig(), modelState: { defaultModel: "old" } };
   const dependencies = {
     config: baseConfig(),
+    retryStatusCodesDraft: null,
     invoke: async () => result,
     applyCommandResult: () => false,
     adoptSavedConfig: () => { throw new Error("the shared boundary owns config adoption"); },
@@ -158,11 +208,7 @@ test("App does not broadcast rejected save or route results", async () => {
     window: { dispatchEvent: event => effects.push(event) },
     refreshStatus: async () => effects.push("refresh"),
   };
-  const load = name => {
-    const compiled = ts.transpileModule(functions.get(name), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-    return new Function(...Object.keys(dependencies), `${compiled}; return ${name};`)(...Object.values(dependencies));
-  };
-  assert.equal(await load("persist")(baseConfig()), result);
-  assert.equal(load("applyRouteResult")(result), false);
+  assert.equal(await loadAppFunction("persist", dependencies)(baseConfig()), result);
+  assert.equal(loadAppFunction("applyRouteResult", dependencies)(result), false);
   assert.deepEqual(effects, []);
 });

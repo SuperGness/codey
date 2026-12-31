@@ -26,6 +26,7 @@ import { Disclosure } from "@heroui/react";
 import { Badge, Button } from "./components/ui";
 import {
   buildEnabledOptimizationFeatures,
+  olemDiagnostic,
   summarizeInjectionScripts,
   type EnabledOptimizationFeature as PresentationOptimizationFeature,
 } from "./runtimeStatusPresentation";
@@ -61,6 +62,7 @@ type OperationsRuntimeStatus = Pick<
   | "maintenance"
   | "injectionScripts"
   | "olemActive"
+  | "olemStartupError"
   | "olemLocalActive"
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
@@ -120,7 +122,8 @@ function OperationsPanelComponent({
   const embeddedMarketplaceReady =
     remoteMarketplaceReady && managedConfigCompatible;
   const performanceError = maintenance?.performanceStatus === "error";
-  const startupNeedsAttention = maintenance?.performanceStatus === "degraded";
+  const olemNotice = olemDiagnostic(status, olemStatus);
+  const startupNeedsAttention = maintenance?.performanceStatus === "degraded" || olemNotice?.warning;
   const startupInjectionMode = maintenance?.startupInjectionMode ?? "";
   const injectionModeCard =
     !status.running
@@ -145,21 +148,11 @@ function OperationsPanelComponent({
   const injectionScripts = status.injectionScripts ?? EMPTY_INJECTION_SCRIPTS;
   const enabledOptimizationFeatures = useMemo<EnabledOptimizationFeature[]>(
     () =>
-      buildEnabledOptimizationFeatures(
-        { ...status, injectionScripts },
-        olemStatus,
-      ).map((feature) => ({
+      buildEnabledOptimizationFeatures({ ...status, injectionScripts }).map((feature) => ({
         ...feature,
         icon: OPTIMIZATION_FEATURE_ICONS[feature.icon],
       })),
     [
-      olemStatus.serverId,
-      olemStatus.userConfigured,
-      olemStatus.externalServerEnabled,
-      olemStatus.externalHooks,
-      olemStatus.externalOlem,
-      olemStatus.detectionFailed,
-      olemStatus.available,
       status.activeNotificationChannelCount,
       status.olemActive,
       status.olemLocalActive,
@@ -320,10 +313,11 @@ function OperationsPanelComponent({
                 : "Codex 启动后将在这里汇总已生效功能。"
               : performanceError
                 ? maintenance?.performanceDetail || "启动失败，请查看错误详情。"
-                : startupNeedsAttention
-                  ? maintenance?.performanceDetail ||
-                    "部分启动设置未能应用，请查看错误详情。"
-                  : "已启用功能运行正常。",
+                : maintenance?.performanceStatus === "degraded"
+                  ? maintenance.performanceDetail || "部分启动设置未能应用，请查看错误详情。"
+                  : olemNotice?.warning
+                    ? "Codey 未加载 Olem，请查看诊断。"
+                    : "已启用功能运行正常。",
       metrics: [],
       label: internalInjectionError
         ? "基础异常"
@@ -456,6 +450,11 @@ function OperationsPanelComponent({
                   {expandedStatusCard.showInjectionScripts && configRepairNotice && (
                     <p role="status" className={`mb-3 whitespace-pre-line break-words text-sm ${configRepairNotice.tone === "error" ? "text-danger" : "text-[var(--codey-muted)]"}`}>
                       {configRepairNotice.text}
+                    </p>
+                  )}
+                  {expandedStatusCard.showInjectionScripts && olemNotice && (
+                    <p role="status" className={`mb-3 break-words text-sm ${olemNotice.warning ? "text-[var(--codey-red)]" : "text-[var(--codey-muted)]"}`}>
+                      {olemNotice.text}
                     </p>
                   )}
                   {expandedStatusCard.metrics.length > 0 && (

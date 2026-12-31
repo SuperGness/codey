@@ -86,6 +86,8 @@
     "git-live-query-failed",
     "isWaitingForFallback:",
     "defaultModel?.defaultReasoningEffort??\"medium\"",
+    "codex.userMessage.sendEditedMessage",
+    "isSendBlockedNow",
   ];
   const rendererGateFailureExcerpts = (source) => {
     const excerpts = [];
@@ -330,20 +332,31 @@
     ) {
       return patched;
     }
-    const disabledPattern = /let (?<notice>[$A-Z_a-z][$\w]*)=(?<controller>[$A-Z_a-z][$\w]*)\?\.notice,(?<disabled>[$A-Z_a-z][$\w]*)=(?<locked>[$A-Z_a-z][$\w]*)\|\|(?<unchanged>[$A-Z_a-z][$\w]*)\|\|\k<controller>\?\.blocksSend===!0\|\|!(?<history>[$A-Z_a-z][$\w]*)\.hasLatestTurn;/g;
-    const canSubmitPattern = /(?<canSubmit>[$A-Z_a-z][$\w]*)=\(\)=>!(?<pending>[$A-Z_a-z][$\w]*)\(\)&&(?<available>[$A-Z_a-z][$\w]*)\(\)&&!(?<unchanged>[$A-Z_a-z][$\w]*)\(\)&&!(?<controller>[$A-Z_a-z][$\w]*)\?\.isSendBlockedNow\(\)(?=[,;])/g;
+    const disabledPattern = /(?<prefix>let |const |,)(?<notice>[$A-Z_a-z][$\w]*)=(?<controller>[$A-Z_a-z][$\w]*)\?\.notice,(?<disabled>[$A-Z_a-z][$\w]*)=(?<locked>[$A-Z_a-z][$\w]*)\|\|(?<unchanged>[$A-Z_a-z][$\w]*)\|\|\k<controller>\?\.blocksSend===(?<boolTrue>!0|true)\|\|!(?<history>[$A-Z_a-z][$\w]*)\.hasLatestTurn(?=[,;])/g;
+    const canSubmitPattern = /(?<canSubmit>[$A-Z_a-z][$\w]*)=\(\)=>!(?<pending>[$A-Z_a-z][$\w]*)\(\)&&(?<available>[$A-Z_a-z][$\w]*)\(\)&&!(?<unchanged>[$A-Z_a-z][$\w]*)\(\)&&!(?<controller>[$A-Z_a-z][$\w]*)\?\.isSendBlockedNow\(\)(?=[,;)\n}])/g;
     const disabledMatches = [...patched.matchAll(disabledPattern)];
     const canSubmitMatches = [...patched.matchAll(canSubmitPattern)];
     if (disabledMatches.length !== 1 || canSubmitMatches.length !== 1) {
       return recordIncompatibleRendererGate(
         patched,
         name,
-        disabledMatches.length + canSubmitMatches.length,
+        `disabled=${disabledMatches.length},canSubmit=${canSubmitMatches.length}`,
       );
     }
+    if (disabledMatches[0].groups.controller !== canSubmitMatches[0].groups.controller) {
+      return recordIncompatibleRendererGate(
+        patched,
+        name,
+        `controllerMismatch:${disabledMatches[0].groups.controller}!=${canSubmitMatches[0].groups.controller}`,
+      );
+    }
+    const distance = Math.abs(canSubmitMatches[0].index - disabledMatches[0].index);
+    if (distance > 4000) {
+      return recordIncompatibleRendererGate(patched, name, `controllerDistance:${distance}>4000`);
+    }
     const disabledReplacement = (...args) => {
-      const { notice, controller, disabled, locked, history } = args.at(-1);
-      return `let ${notice}=${controller}?.notice,${disabled}=${locked}||${controller}?.blocksSend===!0||!${history}.hasLatestTurn;`;
+      const { prefix, notice, controller, disabled, locked, boolTrue, history } = args.at(-1);
+      return `${prefix}${notice}=${controller}?.notice,${disabled}=${locked}||${controller}?.blocksSend===${boolTrue}||!${history}.hasLatestTurn`;
     };
     const canSubmitReplacement = (...args) => {
       const { canSubmit, pending, available, controller } = args.at(-1);

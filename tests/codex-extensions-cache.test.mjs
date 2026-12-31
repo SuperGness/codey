@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { collectElements, createModuleGraph, autoStubModule, textContent } from "./helpers/jsx-tree.mjs";
+import { flushMicrotasks } from "./helpers/flush.mjs";
 import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
 const { createSkillCacheRequests, getSkillCacheRequests } = await loadTypeScriptModule(new URL("../src/features/codex-extensions/requests.ts", import.meta.url));
 const { createCodexExtensionsPreview } = await loadTypeScriptModule(new URL("../src/dev/codexExtensionsMock.ts", import.meta.url));
@@ -101,4 +103,56 @@ test("a failed refresh keeps deletion blocked until the current state is read", 
   fail = false;
   await session.list();
   assert.equal(session.blocked, false);
+});
+
+test("删除缓存只提交一次，完成或失败后关闭确认框", async () => {
+  for (const success of [true, false]) {
+    const graph = createModuleGraph(new URL("../src/features/codex-extensions/SkillCacheDialog.tsx", import.meta.url), {
+      stubs: {
+        "../../components/ui": autoStubModule(),
+        "./requests": { getSkillCacheRequests },
+        "./state": { causeText: (error) => error.message },
+        "./ConfirmationDialog": autoStubModule(),
+        "./ExtensionError": autoStubModule(),
+        "./ExtensionWarnings": autoStubModule(),
+      },
+      autoStub: true,
+    });
+    let mount;
+    graph.react.useEffect = (effect) => { mount ??= effect; };
+    graph.react.useRef = (initial) => graph.react.useState(() => ({ current: initial }))[0];
+    const requestCalls = [];
+    let finish;
+    const request = async ({ action }) => {
+      if (action === "list_skill_cache") {
+        return { revision: "a", skills: [{ id: "s1", name: "demo" }], warnings: [] };
+      }
+      requestCalls.push(action);
+      await new Promise((resolve) => { finish = resolve; });
+      if (!success) throw new Error("删除失败");
+      return { cache: { revision: "b", skills: [], warnings: [] }, message: "已删除" };
+    };
+    const render = () => {
+      graph.restart();
+      return graph.exports.SkillCacheDialog({ open: true, request, onClose() {} });
+    };
+    const confirm = () => collectElements(render(), (node) => node.props.onConfirm)[0]?.props;
+    render();
+    mount();
+    await flushMicrotasks();
+    const remove = collectElements(render(), (node) => node.props.onClick && textContent(node) === "删除")[0];
+    assert.equal(remove.props.disabled, false);
+    remove.props.onClick();
+    const { onConfirm } = confirm();
+    onConfirm();
+    onConfirm();
+    await flushMicrotasks();
+    assert.deepEqual(requestCalls, ["remove_skill_cache"]);
+    assert.equal(confirm().busy, true);
+    finish();
+    await flushMicrotasks();
+    assert.equal(confirm(), undefined);
+    if (success) assert.match(textContent(render()), /已删除/);
+    else assert.equal(collectElements(render(), (node) => node.props.message === "删除失败").length, 1);
+  }
 });

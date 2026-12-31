@@ -77,10 +77,13 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   assert.doesNotMatch(sessionTools, /querySelector\("main"\)/);
   assert.match(sessionTools, /fallbackSessionExportMaxBytes = 64 \* 1024 \* 1024/);
   assert.match(sessionTools, /exportSize > fallbackSessionExportMaxBytes/);
-  assert.match(sessionTools, /watcherWakeTimer = window\.setTimeout\(\(\) => \{[\s\S]*\}, 30_000\)/);
   assert.match(sessionTools, /const completedTaskReconcileIntervalMs = 15_000/);
   assert.match(sessionTools, /const reconcileStaleCompletedTask = async \(\) =>/);
-  assert.match(sessionTools, /controller\.reconcileCompletedConversation\(\{/);
+  assert.match(sessionTools, /minSettleMs = 150/);
+  assert.match(sessionTools, /stableFrames >= 2/);
+  assert.match(sessionTools, /window\.cancelAnimationFrame\(signalRaf\)/);
+  assert.match(sessionTools, /window\.cancelAnimationFrame\(pendingRaf\)/);
+  assert.doesNotMatch(sessionTools, /window\.setTimeout\(resolve, 50\)/);
   assert.match(
     sessionTools,
     /loadCodexSessionController\(\{ requireCompletionReconcile: true \}\)/,

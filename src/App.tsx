@@ -136,6 +136,8 @@ export function App({
     config,
     dirty,
     setDirty,
+    retryStatusCodesDraft,
+    changeRetryStatusCodesDraft,
     persistedConfigRef,
     setPersistedConfig,
     canSyncCurrentProvider,
@@ -287,6 +289,7 @@ export function App({
       maintenance: status.maintenance,
       injectionScripts: status.injectionScripts,
       olemActive: status.olemActive,
+      olemStartupError: status.olemStartupError,
       olemLocalActive: status.olemLocalActive,
       subagentOptimizationActive: status.subagentOptimizationActive,
       notificationChannelsActive: status.notificationChannelsActive,
@@ -301,6 +304,7 @@ export function App({
       status.maintenance,
       status.injectionScripts,
       status.olemActive,
+      status.olemStartupError,
       status.olemLocalActive,
       status.subagentOptimizationActive,
       status.notificationChannelsActive,
@@ -510,6 +514,9 @@ export function App({
   }
 
   async function persist(next: Config) {
+    if (retryStatusCodesDraft?.error) {
+      throw new Error(`请在「线路与模型」的高级设置中修正重试状态码。${retryStatusCodesDraft.error}`);
+    }
     const submittedDraft = config;
     const result = await invoke<{
       config: Config;
@@ -1232,7 +1239,15 @@ export function App({
   }
 
   function askRemoveOlem() {
-    if (isBusy || !olemStatus.available || olemStatus.userConfigured || olemStatus.runningVersion) return;
+    if (
+      isBusy ||
+      olemOperationRef.current ||
+      olemStatus.installing ||
+      olemStatus.checking ||
+      !olemStatus.available ||
+      olemStatus.userConfigured ||
+      olemStatus.runningVersion
+    ) return;
     setConfirmation({
       action: "remove-olem",
       title: "移除 Codey 管理的 Olem？",
@@ -1243,12 +1258,19 @@ export function App({
   }
 
   function askUnmanageOlem() {
-    if (isBusy || olemStatus.detectionFailed || olemStatus.externalOlem !== true) return;
+    if (
+      isBusy ||
+      olemOperationRef.current ||
+      olemStatus.installing ||
+      olemStatus.checking ||
+      olemStatus.detectionFailed ||
+      olemStatus.externalOlem !== true
+    ) return;
     const scope = "Codex 全局配置及所有已信任项目配置";
     setConfirmation({
       action: "unmanage-olem",
       title: "取消外部 Olem 纳管？",
-      description: `将从${scope}中移除可识别的外部 Olem 服务与会话钩子，不会删除 Olem 程序、项目文件或其他 MCP 服务。${status.running ? "当前运行中的 Codex 需要重启后生效。" : "完成后可以选择 Codey 管理或本地 Olem。"}`,
+      description: `将从 ${scope}中移除可识别的外部 Olem 服务与会话钩子，不会删除 Olem 程序、项目文件或其他 MCP 服务。${status.running ? "当前运行中的 Codex 需要重启后生效。" : "完成后可以选择 Codey 管理或本地 Olem。"}`,
       confirmLabel: "取消外部纳管",
       run: () => void unmanageOlem(),
     });
@@ -1364,24 +1386,42 @@ export function App({
   }
 
   async function removeOlem() {
-    await runOperation("remove-olem", async () => {
-      const next = await invoke<OlemStatus>("remove_olem");
-      setOlemStatus(next);
-      setNotice({ tone: "success", text: "Codey 管理的 Olem 已移除" });
-    });
+    if (olemOperationRef.current) return;
+    olemOperationRef.current = true;
+    try {
+      await runOperation("remove-olem", async () => {
+        const next = await invoke<OlemStatus>("remove_olem");
+        setOlemStatus(next);
+        await refreshStatus().catch(() => undefined);
+        setNotice({ tone: "success", text: "Codey 管理的 Olem 已移除" });
+      });
+    } finally {
+      olemOperationRef.current = false;
+    }
   }
 
   async function unmanageOlem() {
-    await runOperation("unmanage-olem", async () => {
-      const result = await invoke<OlemUnmanageResult>("unmanage_olem");
-      setOlemStatus(result.status);
-      setNotice({
-        tone: "success",
-        text: result.restartRequired
-          ? "外部 Olem 已取消纳管，重启 Codex 后生效"
-          : "外部 Olem 已取消纳管，可以选择新的 Olem 来源",
+    if (olemOperationRef.current) return;
+    olemOperationRef.current = true;
+    try {
+      await runOperation("unmanage-olem", async () => {
+        const result = await invoke<OlemUnmanageResult>("unmanage_olem");
+        setOlemStatus(result.status);
+        if (result.restartRequired) {
+          setStatus((current) => ({ ...current, restartRequired: true }));
+        }
+        setNotice({
+          tone: "success",
+          text: config?.olemLocal && config.olemEnabled
+            ? "已移除外部配置，请确认本地 Olem 的验证状态，再重启 Codex"
+            : result.restartRequired
+              ? "外部 Olem 已取消纳管，重启 Codex 后生效"
+              : "外部 Olem 已取消纳管，可以选择新的 Olem 来源",
+        });
       });
-    });
+    } finally {
+      olemOperationRef.current = false;
+    }
   }
 
   const handleToggleOlem = useStableEvent(async (checked: boolean, source?: { localPath: string | null }) => {
@@ -1410,6 +1450,7 @@ export function App({
 
   const handleToggleLocalRouter = useStableEvent((checked: boolean) => {
     if (!config) return;
+    const discardInvalidCodes = !checked && Boolean(retryStatusCodesDraft?.error);
     editConfig({
       ...config,
       localRouterEnabled: checked,
@@ -1418,7 +1459,7 @@ export function App({
       tone: "info",
       text: checked
         ? "保存并重启 Codex 后开启本地路由"
-        : "保存并重启 Codex 后关闭本地路由",
+        : `${discardInvalidCodes ? "无效的重试状态码已恢复为保存值。" : ""}保存并重启 Codex 后关闭本地路由`,
     });
   });
   const handleToggleRouteRequestLog = useStableEvent((checked: boolean) => {
@@ -1579,7 +1620,7 @@ export function App({
     <div className="settings-save-bar" role="region" aria-label="未保存的更改">
       <span className="settings-save-bar-text" role="status">
         <span aria-hidden="true" />
-        有未保存的更改
+        {retryStatusCodesDraft?.error ? "请修正重试状态码" : "有未保存的更改"}
       </span>
       <Button disabled={isBusy} onClick={handleDiscardChanges} size="sm" variant="ghost">
         放弃
@@ -1587,7 +1628,7 @@ export function App({
       <Button
         aria-keyshortcuts={status.clientPlatform === "macos" ? "Meta+S" : "Control+S"}
         aria-label={saving ? "正在保存设置" : "保存更改"}
-        disabled={isBusy}
+        disabled={isBusy || Boolean(retryStatusCodesDraft?.error)}
         loading={saving}
         onClick={handleSaveCurrent}
         size="sm"
@@ -1827,6 +1868,8 @@ export function App({
             <ModelSection
               active={active}
               config={config}
+              retryStatusCodesDraft={retryStatusCodesDraft}
+              onRetryStatusCodesDraftChange={changeRetryStatusCodesDraft}
               remoteCompaction={status.remoteCompaction}
               currentProvider={provider ?? null}
               officialAccountAvailable={status.officialAccountAvailable === true}

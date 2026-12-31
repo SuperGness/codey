@@ -1,8 +1,10 @@
 import type { Config, Profile } from "./App.types";
+import { isRecord, valuesEqual } from "./appUtils";
 
 export const STREAM_RETRY_STATUS_CODE_LIMIT = 32;
 export const QUICK_STREAM_RETRY_STATUS_CODES = [429, 502, 503, 500, 504, 408, 425] as const;
 
+export type RetryStatusCodesDraft = { text: string; error: string };
 export function normalizeStreamRetryStatusCodes(values: readonly unknown[]): number[] {
   const unique = new Set<number>();
   for (const value of values) {
@@ -31,23 +33,6 @@ export function parseStreamRetryStatusCodes(text: string): { codes: number[]; er
   }
   return { codes: normalizeStreamRetryStatusCodes(values), error: "" };
 }
-function equal(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    return Array.isArray(left) &&
-      Array.isArray(right) &&
-      left.length === right.length &&
-      left.every((value, index) => equal(value, right[index]));
-  }
-  if (!object(left) || !object(right)) return false;
-  const leftKeys = Object.keys(left);
-  const rightKeys = Object.keys(right);
-  return leftKeys.length === rightKeys.length &&
-    leftKeys.every((key) => (
-      Object.prototype.hasOwnProperty.call(right, key) && equal(left[key], right[key])
-    ));
-}
-
 export function configsHaveSameDraftValues(left: Config | null, right: Config | null) {
   if (Object.is(left, right)) return true;
   if (!left || !right) return false;
@@ -57,18 +42,13 @@ export function configsHaveSameDraftValues(left: Config | null, right: Config | 
   return leftKeys.every(
     (key) =>
       Object.prototype.hasOwnProperty.call(right, key) &&
-      equal(left[key as keyof Config], right[key as keyof Config]),
+      valuesEqual(left[key as keyof Config], right[key as keyof Config]),
   );
 }
 
-function object(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function mergeValue(base: unknown, draft: unknown, incoming: unknown): unknown {
-  if (base === draft) return incoming;
-  if (equal(base, draft)) return incoming;
-  if (!object(base) || !object(draft) || !object(incoming)) return draft;
+  if (base === draft || valuesEqual(base, draft)) return incoming;
+  if (!isRecord(base) || !isRecord(draft) || !isRecord(incoming)) return draft;
   const merged: Record<string, unknown> = {};
   for (const key of new Set([...Object.keys(base), ...Object.keys(draft), ...Object.keys(incoming)])) {
     const value = mergeValue(base[key], draft[key], incoming[key]);
@@ -82,7 +62,7 @@ export function reconcileConfigDraft(base: Config | null, draft: Config | null, 
   if (!base || !draft) return { config: incoming, dirty: false };
   const config = { ...mergeValue(base, draft, incoming) as Config };
   // 程序路径、版本和校验值来自同一次验证，刷新配置时不能逐字段拼接。
-  if (!equal(base.olemLocal, draft.olemLocal)) {
+  if (!valuesEqual(base.olemLocal, draft.olemLocal)) {
     config.olemLocal = draft.olemLocal;
     config.olemEnabled = draft.olemEnabled;
   }

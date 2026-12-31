@@ -46,8 +46,8 @@ test("unchanged historical messages keep the edit submit button enabled", () => 
   const patched = h.patch(editFixture);
 
   assert.equal(patched.split(marker).length - 1, 1);
-  assert.doesNotMatch(patched, /j=D\\|\\|M\\|\\|h\\?\\.blocksSend===!0/);
-  assert.doesNotMatch(patched, /w=\\(\\)=>!L\\(\\)&&R\\(\\)&&!N\\(\\)/);
+  assert.doesNotMatch(patched, /j=D\|\|M\|\|h\?\.blocksSend===!0/);
+  assert.doesNotMatch(patched, /w=\(\)=>!L\(\)&&R\(\)&&!N\(\)/);
   assert.doesNotMatch(patched, /isSendBlockedNow\(\);;/);
   assert.equal(h.patch(patched), patched);
   assert.deepEqual(h.failures, []);
@@ -63,6 +63,7 @@ test("unchanged historical messages keep the edit submit button enabled", () => 
     canSubmit: true,
   });
   assert.equal(render(true, true).disabled, true);
+  assert.equal(render(true, false, true).disabled, true);
   assert.equal(render(true, false, false, false).disabled, true);
 });
 
@@ -123,4 +124,29 @@ function renderDriftedEdit(unchanged){
   const repatched = h.patch(combinedFixture);
   assert.equal(repatched, patched);
   assert.equal(h.failures.length, 1, "同一源码失配应命中缓存，避免重复记录日志");
+});
+
+test("mismatched controllers between edit submit gates are rejected", () => {
+  const h = createHarness();
+  const mismatched = `function renderMismatch(){
+  const h = { blocksSend: false, isSendBlockedNow: () => false };
+  const other = { isSendBlockedNow: () => false };
+  const D = false, M = true, P = { hasLatestTurn: true };
+  const L = () => false, R = () => true, N = () => true;
+  let U=h?.notice,j=D||M||h?.blocksSend===!0||!P.hasLatestTurn;
+  let w=()=>!L()&&R()&&!N()&&!other?.isSendBlockedNow();
+  return { disabled: j, canSubmit: w(), editLabel: "codex.userMessage.sendEditedMessage" };
+}`;
+  assert.equal(h.patch(mismatched), mismatched);
+  assert.equal(h.failures.length, 1);
+  assert.match(h.failures[0].message, /controllerMismatch/);
+});
+
+test("matching edit controllers too far apart report the gate distance", () => {
+  const h = createHarness();
+  const distant = editFixture.replace("let w=", " ".repeat(4001) + "let w=");
+  assert.equal(h.patch(distant), distant);
+  assert.equal(h.failures.length, 1);
+  assert.match(h.failures[0].message, /controllerDistance:\d+>4000/);
+  assert.doesNotMatch(h.failures[0].message, /controllerMismatch/);
 });

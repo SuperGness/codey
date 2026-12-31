@@ -4373,3 +4373,36 @@ test("hot-reload disposes clearPrewarmedThreads handles, reloads follow-ups with
 
   runtime.patch.dispose();
 });
+
+if (process.env.CODEY_CATALOG_BENCH) {
+  test("model catalog scale benchmark", async () => {
+    for (const size of [50, 1000, 10000]) {
+      const models = Array.from({ length: size }, (_, i) => "route/Model-" + i);
+      const input = {
+        status: "ok",
+        models,
+        default_model: models.at(-1).toUpperCase(),
+        model_metadata: models.map((name, i) => ({
+          model: name.toUpperCase(),
+          display_name: "Custom " + i,
+          provider_id: "codey_router",
+          route_provider_id: "route",
+          source_model: "Model-" + i,
+        })).reverse(),
+      };
+      const samples = [];
+      for (let i = 0; i < 11; ++i) {
+        const { patch } = await loadPatch({ status: "ok", models: [] }, [statsigClient()]);
+        const start = performance.now();
+        await patch.setCatalog(input);
+        samples.push(performance.now() - start);
+        assert.deepEqual(patch.snapshot(), { loaded: true, models, defaultModel: models.at(-1) });
+        assert.equal(patch.presentModel(models.at(-1)).displayName, "Custom " + (size - 1));
+        patch.dispose();
+      }
+      const first = samples.shift();
+      samples.sort((a, b) => a - b);
+      console.log({ size, first, p50: samples[4], p95: samples[9] });
+    }
+  });
+}

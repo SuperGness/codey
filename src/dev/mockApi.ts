@@ -205,12 +205,15 @@ if (import.meta.env.DEV) {
           : "macos";
     let previewLaunchId = `preview-${Date.now()}`;
     const previewOlem = new URLSearchParams(window.location.search).get("olem");
+    const externalOlem = previewOlem === "external" || new URLSearchParams(window.location.search).has("externalOlem");
+    const changedOlem = previewOlem === "local-changed";
+    const changedOlemMessage = "本地 Olem 文件已更改，请重新验证后使用";
     let previewOlemStatus: OlemStatus = {
-      userConfigured: previewOlem === "external" || previewOlem === "conflict" || previewOlem === "project",
-      externalServerEnabled: previewOlem === "external",
-      externalOlem: previewOlem === "external" || previewOlem === "project",
-      externalHooks: false,
-      serverId: previewOlem === "external" ? "my-olem" : previewOlem === "conflict" || previewOlem === "project" ? "olem" : undefined,
+      userConfigured: externalOlem || previewOlem === "conflict" || previewOlem === "project",
+      externalServerEnabled: externalOlem,
+      externalOlem: externalOlem || previewOlem === "project",
+      externalHooks: externalOlem,
+      serverId: externalOlem ? "my-olem" : previewOlem === "conflict" || previewOlem === "project" ? "olem" : undefined,
       projectName: previewOlem === "project" ? "demo" : undefined,
       detectionFailed: previewOlem === "unknown",
       unsupported: previewOlem === "unsupported",
@@ -230,6 +233,14 @@ if (import.meta.env.DEV) {
     let pickedLocal = false;
     let previewLocalActive: Config["olemLocal"] = previewOlem === "local" ? exampleLocal : null;
     let previewOlemActive = previewOlem === "outdated" || Boolean(previewLocalActive);
+    let previewOlemStartupError = changedOlem ? changedOlemMessage : null;
+    let externalOlemChanged = false;
+    let launchOlemEnabled = previewOlemActive || changedOlem;
+    let launchOlemLocal = changedOlem ? exampleLocal : previewLocalActive;
+    const previewOlemRestartRequired = () => externalOlemChanged
+      || previewConfig.olemEnabled !== launchOlemEnabled
+      || (launchOlemEnabled && (previewConfig.olemLocal?.path !== launchOlemLocal?.path
+        || previewConfig.olemLocal?.sha256 !== launchOlemLocal?.sha256));
     let previewInjectionMode = new URLSearchParams(window.location.search).get("injection") === "none"
       ? "" : "cli";
     const configRepairPreview = new URLSearchParams(window.location.search).get("configRepair");
@@ -427,8 +438,8 @@ if (import.meta.env.DEV) {
       slimCodexPet: true,
       gpuLaunchMode: "off" as const,
       codexLaunchProxy: "",
-      olemEnabled: previewOlemActive || previewOlem === "local-changed",
-      olemLocal: previewOlem === "local-changed" ? exampleLocal : previewLocalActive,
+      olemEnabled: launchOlemEnabled,
+      olemLocal: launchOlemLocal,
       subagentOptimization: false,
       scopeGuard: false,
       subagentModel: "gpt-5.6-terra",
@@ -952,13 +963,13 @@ if (import.meta.env.DEV) {
       }
       if (command === "discover_local_olem") {
         const selected = (args?.selected as Config["olemLocal"]) ?? previewConfig.olemLocal ?? null;
-        const changed = previewOlem === "local-changed" && selected?.sha256 === exampleLocal.sha256;
+        const changed = changedOlem && selected?.sha256 === exampleLocal.sha256;
         const paths = localPreview === "multiple" ? [localPath, olderPath, unknownPath]
           : localPreview !== null || previewOlem?.startsWith("local") ? [localPath] : [];
         const versions: Record<string, LocalOlemVersion> = {};
         if (paths.includes(localPath) && localPreview !== "unknown" && localPreview !== "check-error") {
           const old = localPreview === "old";
-          versions[localPath] = { version: old ? "0.1.13" : changed ? "0.1.17" : "0.1.16", compatible: !old, source: "binary" };
+          versions[localPath] = { version: old ? "0.1.13" : "0.1.16", compatible: !old, source: "binary" };
         }
         if (paths.includes(olderPath)) versions[olderPath] = { version: "0.1.13", compatible: false, source: "binary" };
         if (pickedLocal) versions[manualPath] = { version: "0.1.16", compatible: true, source: "binary" };
@@ -966,7 +977,7 @@ if (import.meta.env.DEV) {
         if (selected && !changed) versions[selected.path] = { version: selected.version, compatible: true, source: "verified" };
         return {
           paths, versions, minimum: "0.1.14", before: "0.2.0", selected,
-          selectedError: changed ? "本地 Olem 文件已更改，请重新验证后使用" : null,
+          selectedError: changed ? changedOlemMessage : null,
         };
       }
       if (command === "pick_local_olem") {
@@ -982,8 +993,9 @@ if (import.meta.env.DEV) {
         return result;
       }
       if (command === "verify_local_olem") {
+        if (previewOlemStatus.userConfigured) throw new Error("请先处理外部配置");
         if (previewOlem === "local-error") throw new Error("本地 Olem 兼容性检查失败：缺少所需工具 olem_verify");
-        if (previewOlem === "local-changed") return { path: args?.path, version: "0.1.17", sha256: "b".repeat(64) };
+        if (changedOlem && args?.path === localPath) return { ...exampleLocal, sha256: "b".repeat(64) };
         return { ...exampleLocal, path: args?.path };
       }
       if (command === "remove_olem") {
@@ -998,6 +1010,7 @@ if (import.meta.env.DEV) {
         return { ...previewOlemStatus };
       }
       if (command === "unmanage_olem") {
+        externalOlemChanged = true;
         previewOlemStatus = {
           ...previewOlemStatus,
           userConfigured: false,
@@ -1010,7 +1023,7 @@ if (import.meta.env.DEV) {
         return {
           configFiles: ["/preview/.codex/config.toml"],
           hooksFiles: [],
-          restartRequired: Boolean(previewOlemActive),
+          restartRequired: true,
           status: { ...previewOlemStatus },
         };
       }
@@ -1113,7 +1126,7 @@ if (import.meta.env.DEV) {
           officialAccountAvailable: previewOfficialAccounts.some(
             (account) => account.isDefault,
           ),
-          restartRequired: previewConfig.olemEnabled !== previewOlemActive || (previewOlemActive && (previewConfig.olemLocal?.path !== previewLocalActive?.path || previewConfig.olemLocal?.sha256 !== previewLocalActive?.sha256)),
+          restartRequired: previewOlemRestartRequired(),
           restartInProgress: false,
           activeProfileId: previewConfig.activeProfileId,
           activeProfileName:
@@ -1181,6 +1194,7 @@ if (import.meta.env.DEV) {
             },
           ],
           olemActive: previewOlemActive,
+          olemStartupError: previewOlemStartupError,
           olemLocalActive: previewLocalActive,
           subagentOptimizationActive: previewConfig.subagentOptimization,
           notificationChannelsActive: activeNotificationChannelCount > 0,
@@ -1482,7 +1496,7 @@ if (import.meta.env.DEV) {
           modelState: previewModelState,
           providerStatus: previewProviderStatus(),
           olemStatus: previewOlemStatus,
-          restartRequired: previewConfig.olemEnabled !== previewOlemActive || (previewOlemActive && (previewConfig.olemLocal?.path !== previewLocalActive?.path || previewConfig.olemLocal?.sha256 !== previewLocalActive?.sha256)),
+          restartRequired: previewOlemRestartRequired(),
         };
       }
       if (command === "sync_current_provider") {
@@ -1855,10 +1869,16 @@ if (import.meta.env.DEV) {
         };
       }
       if (command === "restart_codey") {
+        externalOlemChanged = false;
         previewLaunchId = `preview-${Date.now()}`;
-        previewOlemActive = previewConfig.olemEnabled && (Boolean(previewConfig.olemLocal) || previewOlemStatus.available) &&
-          !previewOlemStatus.userConfigured && !previewOlemStatus.detectionFailed;
-        previewLocalActive = previewOlemActive ? previewConfig.olemLocal : null;
+        launchOlemEnabled = previewConfig.olemEnabled;
+        launchOlemLocal = previewConfig.olemLocal ?? null;
+        previewOlemStartupError = launchOlemEnabled && changedOlem && launchOlemLocal?.sha256 === exampleLocal.sha256
+          ? changedOlemMessage
+          : launchOlemEnabled && previewOlemStatus.userConfigured ? "Codex 已有外部 Olem 配置" : null;
+        previewOlemActive = launchOlemEnabled && !previewOlemStartupError &&
+          (Boolean(launchOlemLocal) || previewOlemStatus.available) && !previewOlemStatus.detectionFailed;
+        previewLocalActive = previewOlemActive ? launchOlemLocal : null;
         previewOlemStatus.runningVersion = previewOlemActive && !previewLocalActive ? previewOlemStatus.version : undefined;
         return { status: "restarting" };
       }

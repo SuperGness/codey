@@ -1,6 +1,26 @@
 export const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function valuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((value, index) => valuesEqual(value, right[index]));
+  }
+  if (!isRecord(left) || !isRecord(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every((key) => (
+      Object.prototype.hasOwnProperty.call(right, key) && valuesEqual(left[key], right[key])
+    ));
+}
+
 export function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,

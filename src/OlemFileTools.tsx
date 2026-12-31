@@ -82,10 +82,9 @@ export function OlemFileTools({ active, enabled, savedEnabled, local, savedLocal
   const paths = [...new Set([picked, local?.path, savedLocal?.path, ...detected].filter((path): path is string => Boolean(path)))];
 
   useEffect(() => {
-    if (!active || blocked) {
-      setOpen(false);
-      return;
-    }
+    if (!active || blocked) setOpen(false);
+    // 外部配置只阻止注册。仍需只读检查已选程序，避免漏报同一路径的文件变化。
+    if (!active || (blocked && !local)) return;
     let cancelled = false;
     setScanning(true);
     setScanError("");
@@ -162,8 +161,10 @@ export function OlemFileTools({ active, enabled, savedEnabled, local, savedLocal
   const version = local?.version ?? status.version;
   let detail = description;
   if (!blocked && (!running || enabled)) {
-    if (localError) detail = "本地程序暂不可用，Codey 不会自动下载或替换它";
-    else if (running && !sameLocal(local, runningLocal)) {
+    if (local && (localError || scanError)) detail = "本地程序暂不可用，Codey 不会自动下载或替换它";
+    else if (local && enabled && (!sameLocal(local, savedLocal) || !savedEnabled)) {
+      detail = "本地 Olem 已验证，保存设置并重启 Codex 后生效";
+    } else if (running && !sameLocal(local, runningLocal)) {
       detail = `当前使用${runningLocal ? "本地版本" : " Codey 管理的版本"}，重启 Codex 后切换到${local ? "本地版本" : " Codey 管理的版本"}`;
       if (local && runningLocal) detail = `当前使用本地 v${runningLocal.version}，重启 Codex 后切换到所选程序`;
     } else if (local) {
@@ -189,7 +190,7 @@ export function OlemFileTools({ active, enabled, savedEnabled, local, savedLocal
     : !status.available ? (enabled ? "下载并使用" : "下载并启用") : (enabled ? "切换到 Codey 管理" : "启用");
 
   return (
-    <div className={`feature-card ${enabled && !blocked ? "active" : ""}`}>
+    <div className={`feature-card ${enabled && !blocked && !localError ? "active" : ""}`}>
       <span className="feature-card-icon" aria-hidden="true"><IconFileSearch size={15} /></span>
       <div className="feature-card-header olem-header">
         <div className="feature-card-title">
@@ -236,14 +237,16 @@ export function OlemFileTools({ active, enabled, savedEnabled, local, savedLocal
       </div>
       <div className="feature-card-body olem-management">
         {status.installing ? <InstallProgress status={status} /> : <small>{detail}</small>}
-        {blocked && canUnmanage && <div className="olem-install-error">
+        {local && (localError || scanError) && <div className="olem-install-error">
+          <span role="alert">{scanError || localError}</span>
+          {!blocked && <Button variant="secondary" size="xs" disabled={busy || pending} onClick={showSources}>重新验证</Button>}
+        </div>}
+        {canUnmanage && <>
+          {localError && <small>如需由 Codey 加载，请先取消外部纳管，再验证本地程序。</small>}
           <Button size="xs" variant="secondary" disabled={busy || pending} onClick={onUnmanage}>
             取消外部纳管
           </Button>
-        </div>}
-        {!blocked && localError && <div className="olem-install-error">
-          <span role="alert">{localError}</span><Button variant="secondary" size="xs" onClick={showSources}>重新验证</Button>
-        </div>}
+        </>}
         {!blocked && !local && !pending && (status.installError || (!status.available && enabled)) && (
           <div className="olem-install-error">
             {status.installError && <span role="alert">{status.installError}</span>}

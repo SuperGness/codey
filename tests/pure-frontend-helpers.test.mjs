@@ -139,7 +139,6 @@ test("summarizeInjectionScripts flags failed internal scripts without counting t
 test("buildEnabledOptimizationFeatures reports active Codey-managed Olem tools", () => {
   const [olemFeature] = runtimeStatusPresentation.buildEnabledOptimizationFeatures(
     { running: true, olemActive: true },
-    { userConfigured: false, detectionFailed: false, available: true },
   );
   assert.equal(olemFeature.id, "olem-file-tools");
   assert.equal(olemFeature.name, "Olem 文件工具");
@@ -152,7 +151,6 @@ test("buildEnabledOptimizationFeatures reports active Codey-managed Olem tools",
 test("active local Olem reports the running version, independently of managed updates", () => {
   const [feature] = runtimeStatusPresentation.buildEnabledOptimizationFeatures(
     { running: true, olemActive: true, olemLocalActive: { version: "0.1.16" } },
-    { available: true, version: "0.1.14" },
   );
   assert.equal(feature.sourceLabel, "本地");
   assert.match(feature.detail, /本地 Olem v0\.1\.16/);
@@ -163,16 +161,26 @@ test("settings overlay z-index constants use the maximum 32-bit signed integer",
   assert.equal(overlayConstants.SETTINGS_OVERLAY_Z_INDEX_CSS, "2147483647");
 });
 
-test("a conflicting name, disabled server or Olem hook cannot claim a running tool", () => {
-  const show = runtimeStatusPresentation.buildEnabledOptimizationFeatures;
-  const external = { userConfigured: true, externalServerEnabled: true, serverId: "my-olem", detectionFailed: false, available: true };
-  for (const changes of [{ externalServerEnabled: false }, { externalServerEnabled: false, serverId: undefined }, { detectionFailed: true }]) {
-    assert.deepEqual(show({ running: true }, { ...external, ...changes }), []);
+test("external Olem configuration is diagnostic information, not proof of registration", () => {
+  const { buildEnabledOptimizationFeatures: show, olemDiagnostic } = runtimeStatusPresentation;
+  const external = { userConfigured: true, externalOlem: true, externalServerEnabled: true, serverId: "my-olem", detectionFailed: false };
+  const running = { running: true, olemActive: false };
+  assert.deepEqual(show(running), []);
+  assert.deepEqual(show({ running: false, olemActive: true }), []);
+  assert.equal(show({ running: true, olemActive: true })[0].sourceLabel, "Codey");
+  assert.equal(olemDiagnostic({ running: false }, external), null);
+  assert.equal(olemDiagnostic({ running: true, olemActive: true }, external), null);
+  for (const changes of [{}, { externalServerEnabled: false }, { externalHooks: true, serverId: undefined }, { projectName: "demo" }]) {
+    const diagnostic = olemDiagnostic(running, { ...external, ...changes });
+    assert.equal(diagnostic.warning, false);
+    assert.match(diagnostic.text, /外部 Olem 配置.*无法确认/);
+    if (changes.projectName) assert.match(diagnostic.text, /项目 demo/);
   }
-  assert.deepEqual(show({ running: false, olemActive: true }, external), []);
-  assert.deepEqual(show({ running: true }, { ...external, projectName: "demo" }), []);
-  assert.equal(show({ running: true, olemActive: true }, external)[0].sourceLabel, "Codey");
-  assert.equal(show({ running: true, olemActive: false }, external)[0].sourceLabel, "外部配置");
+  assert.equal(olemDiagnostic(running, { ...external, detectionFailed: true }), null);
+  assert.equal(olemDiagnostic(running, { ...external, externalOlem: false }), null);
+  const failure = olemDiagnostic({ ...running, olemStartupError: "本地 Olem 文件已更改" }, external);
+  assert.equal(failure.warning, true);
+  assert.match(failure.text, /本次启动.*未加载.*文件已更改/);
 });
 
 test("Olem setting distinguishes pending enable, pending disable and a blocked launch", () => {

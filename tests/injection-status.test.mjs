@@ -87,23 +87,11 @@ test("runtime feature presentation exposes only confirmed user-facing behavior",
       notificationChannelsActive: true,
       activeNotificationChannelCount: 2,
     },
-    {
-      userConfigured: true,
-      detectionFailed: false,
-      serverId: "olem-local",
-      externalServerEnabled: true,
-      available: true,
-    },
   );
 
   assert.deepEqual(
     features.map(({ id, icon, sourceLabel }) => ({ id, icon, sourceLabel })),
     [
-      {
-        id: "olem-file-tools",
-        icon: "olem",
-        sourceLabel: "外部配置",
-      },
       { id: "builtin-ready", icon: "code", sourceLabel: "内置" },
       { id: "user-ready", icon: "code", sourceLabel: "用户脚本" },
       {
@@ -118,7 +106,8 @@ test("runtime feature presentation exposes only confirmed user-facing behavior",
       },
     ],
   );
-  assert.equal(features[0].detail, "Codex 已配置 Olem（olem-local）");
+  assert.equal(features[0].detail, "已确认");
+  assert.equal(features.some((feature) => feature.id === "olem-file-tools"), false);
   assert.equal(features.some((feature) => feature.id === "internal-ready"), false);
   assert.equal(features.some((feature) => feature.id === "not-confirmed"), false);
 });

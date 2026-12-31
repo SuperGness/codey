@@ -309,3 +309,24 @@ test("切走页签保留已加载清单与检查结果，重新进入平滑刷�
   assert.equal(switched.inventory, null);
   assert.deepEqual(switched.checks, {});
 });
+
+test("skill mutation warnings are merged into skillWarnings so getScopedWarnings displays them", async () => {
+  const { getScopedWarnings } = createModuleGraph(
+    new URL("../src/features/codex-extensions/state.ts", import.meta.url),
+  ).exports;
+  const h = createHarness();
+  h.render(true);
+  h.reads[0].resolve({ revision: "r1", warnings: [], mcpWarnings: [], skillWarnings: [] });
+  await settle();
+  const pending = h.render(true).mutate({ action: "uninstall_skill", id: "s1", revision: "r1" });
+  h.writes[0].resolve({
+    inventory: { revision: "r2", warnings: [], mcpWarnings: [], skillWarnings: [] },
+    applyStatus: "restart-required",
+    message: "已卸载",
+    warnings: ["未能清理空目录"],
+  });
+  await pending;
+  const next = h.render(true).inventory;
+  assert.deepEqual(getScopedWarnings(next, "skill"), ["未能清理空目录"]);
+  assert.deepEqual(getScopedWarnings(next, "mcp"), []);
+});

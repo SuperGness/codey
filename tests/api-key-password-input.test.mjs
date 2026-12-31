@@ -230,6 +230,9 @@ test("会话重试状态码提供自定义输入和快捷选项", () => {
   ]);
   const updates = [];
   let currentProps = modelSectionProps();
+  currentProps.onRetryStatusCodesDraftChange = draft => {
+    currentProps = { ...currentProps, retryStatusCodesDraft: draft };
+  };
   currentProps.onConfigChange = (next) => {
     updates.push(next);
     currentProps = { ...currentProps, config: next };
@@ -262,7 +265,22 @@ test("会话重试状态码提供自定义输入和快捷选项", () => {
   interactiveTree = renderInteractive();
   assert.equal(elementProps(getInput(interactiveTree)).value, "429, ");
 
+  elementProps(getInput(interactiveTree)).onChange({ target: { value: "429, 60" } });
+  modelSection.restart();
+  interactiveTree = renderInteractive();
+  const invalid = elementProps(getInput(interactiveTree));
+  assert.equal(invalid["aria-invalid"], true);
+  invalid.onBlur();
+  invalid.onKeyDown({ key: "Enter", preventDefault() {} });
+  assert.equal(currentProps.retryStatusCodesDraft.text, "429, 60");
+  assert.match(currentProps.retryStatusCodesDraft.error, /400–599/);
+  assert.deepEqual(currentProps.config.streamRetryStatusCodes, [429]);
+  assert.ok(collectElements(interactiveTree, element =>
+    elementProps(element)["aria-label"] === "切换重试状态码 502" && elementProps(element).disabled,
+  ).length);
+
   elementProps(getInput(interactiveTree)).onChange({ target: { value: "503, 429" } });
+  assert.equal(currentProps.retryStatusCodesDraft.error, "");
   modelSection.restart();
   interactiveTree = renderInteractive();
   assert.equal(elementProps(getInput(interactiveTree)).value, "503, 429");
@@ -331,7 +349,7 @@ test("线路 Key 输入在打开编辑弹窗后渲染为带 autoComplete=new-pas
   );
 
   // 可见性切换必须真的接回组件状态。
-  elementProps(input).onVisibilityChange();
+  elementProps(input).onVisibilityChange(true);
   assert.equal(rerender().visibility, true);
 });
 

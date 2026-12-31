@@ -33,7 +33,7 @@ export function SkillCacheDialog({ open, request, container, onClose }: {
   const [confirmation, setConfirmation] = useState<SkillEntry | null>(null);
   const [document, setDocument] = useState<{ name: string; content: string } | null>(null);
 
-  async function run<T>(operation: string, task: () => Promise<T>, apply: (result: T) => void) {
+  async function run<T>(operation: "list" | "read" | "remove", task: () => Promise<T>, apply: (result: T) => void) {
     if (running.current) return;
     running.current = true;
     const current = ++generation.current;
@@ -49,6 +49,7 @@ export function SkillCacheDialog({ open, request, container, onClose }: {
         running.current = false;
         setBusy("");
         setBlocked(session.blocked);
+        if (operation === "remove") setConfirmation(null);
       }
     }
   }
@@ -67,6 +68,7 @@ export function SkillCacheDialog({ open, request, container, onClose }: {
     return () => {
       generation.current++;
       running.current = false;
+      setBusy("");
     };
   }, [open, session]);
 
@@ -228,7 +230,7 @@ export function SkillCacheDialog({ open, request, container, onClose }: {
           );
           setDocument(null);
           setNotice(result.message);
-        }).then(() => setConfirmation(null));
+        });
       }} />}
     </>
   );
