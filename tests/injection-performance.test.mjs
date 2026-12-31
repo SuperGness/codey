@@ -258,19 +258,19 @@ test("shared bridge leaves native window.fetch untouched without wrapping overhe
   assert.equal(fetchCalls.length, 1);
 });
 
-test("adjacent selected turns render as one continuous outline", async () => {
+test("selection keeps outer edges inside the row and joins adjacent turns", async () => {
   const source = await readSource("public/codey-inject.js");
   assert.match(
     source,
-    /\.\$\{selectedClass\}::before \{[^}]*border: 3px solid #7c8cff;/s,
+    /\.\$\{selectedClass\}::before \{[^}]*inset: 0 -12px;[^}]*border: 3px solid #7c8cff;/s,
   );
   assert.match(
     source,
-    /data-codey-selected-previous="true"[^}]*border-top: 0;/s,
+    /data-codey-selected-previous="true"[^}]*top: -12px; border-top: 0;/s,
   );
   assert.match(
     source,
-    /data-codey-selected-next="true"[^}]*border-bottom: 0;/s,
+    /data-codey-selected-next="true"[^}]*bottom: -12px; border-bottom: 0;/s,
   );
   assert.doesNotMatch(source, /outline-offset:\s*12px/);
 });
