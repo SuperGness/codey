@@ -7,8 +7,10 @@
 //! socks5 上游走 RFC 1929 用户名密码握手（socks5h 仍由上游解析目标域名）。
 
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -19,6 +21,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OnceCell, Semaphore};
+
+use crate::local_router::{accept_retry_delay, record_router_failure_nonblocking};
 
 /// 直连与认证中继共用上游解析和探活；原始地址仅用作中继复用键，
 /// 凭据由中继发给上游，不写入 Codex 或共享 app-server 的环境变量。
@@ -133,6 +137,8 @@ static RELAYS: Mutex<BTreeMap<String, Arc<OnceCell<RunningRelay>>>> = Mutex::new
 struct RunningRelay {
     port: u16,
     task: tokio::task::JoinHandle<()>,
+    /// 连续接收失败的次数；失败期间新启动的 Codex 改用新的监听端口。
+    accept_failures: Arc<AtomicU32>,
 }
 
 struct RelayRegistration<'a> {
@@ -170,9 +176,10 @@ pub(crate) async fn ensure_running(upstream: &UpstreamProxy) -> anyhow::Result<u
         relay: Some({
             let mut relays = RELAYS.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(relay) = relays.get(&upstream.raw).filter(|relay| {
-                !relay
-                    .get()
-                    .is_some_and(|running| running.task.is_finished())
+                !relay.get().is_some_and(|running| {
+                    running.task.is_finished()
+                        || running.accept_failures.load(Ordering::Relaxed) > 0
+                })
             }) {
                 Arc::clone(relay)
             } else {
@@ -203,8 +210,15 @@ fn spawn_relay(
     upstream: Arc<UpstreamProxy>,
 ) -> anyhow::Result<RunningRelay> {
     let port = listener.local_addr()?.port();
-    let task = tokio::spawn(async move { accept_loop(listener, upstream).await });
-    Ok(RunningRelay { port, task })
+    let accept_failures = Arc::new(AtomicU32::new(0));
+    let failures = Arc::clone(&accept_failures);
+    let task =
+        tokio::spawn(async move { accept_loop(|| listener.accept(), upstream, &failures).await });
+    Ok(RunningRelay {
+        port,
+        task,
+        accept_failures,
+    })
 }
 
 /// 启动前先探活上游：代理连不通时立刻报错，而不是让 Codex 带着死代理
@@ -311,12 +325,32 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
     tokio_rustls::TlsConnector::from(crate::local_router::shared_client_config())
 }
 
-async fn accept_loop(listener: TcpListener, upstream: Arc<UpstreamProxy>) {
+async fn accept_loop<F, Fut>(mut accept: F, upstream: Arc<UpstreamProxy>, failures: &AtomicU32)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+{
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let Ok((client, _)) = listener.accept().await else {
-            return;
+        let client = match accept().await {
+            Ok((client, _)) => client,
+            Err(error) => {
+                let consecutive_failures = failures.load(Ordering::Relaxed).saturating_add(1);
+                failures.store(consecutive_failures, Ordering::Relaxed);
+                // 运行中的 Codex 固定使用这个端口，句柄耗尽等暂时失败不能让监听退出。
+                if consecutive_failures == 1 {
+                    record_router_failure_nonblocking(
+                        "launch_proxy_relay_accept_failed",
+                        "accept_launch_proxy_relay_connection",
+                        error.to_string(),
+                        serde_json::json!({}),
+                    );
+                }
+                tokio::time::sleep(accept_retry_delay(consecutive_failures)).await;
+                continue;
+            }
         };
+        failures.store(0, Ordering::Relaxed);
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
@@ -996,6 +1030,62 @@ mod tests {
             .await
             .unwrap();
         RELAYS.lock().unwrap().remove(&upstream.raw);
+    }
+
+    #[tokio::test]
+    async fn failing_listener_keeps_running_but_is_not_reused_for_a_new_launch() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let upstream = upstream(&format!(
+            "http://user:pass@{}",
+            listener.local_addr().unwrap()
+        ));
+        let old_port = test_deadline(ensure_running(&upstream)).await.unwrap();
+        RELAYS.lock().unwrap()[&upstream.raw]
+            .get()
+            .unwrap()
+            .accept_failures
+            .store(1, Ordering::Relaxed);
+        let new_port = test_deadline(ensure_running(&upstream)).await.unwrap();
+        assert_ne!(old_port, new_port);
+        // 旧监听仍要服务已经启动的 Codex。
+        for port in [old_port, new_port] {
+            test_deadline(TcpStream::connect((Ipv4Addr::LOCALHOST, port)))
+                .await
+                .unwrap();
+        }
+        RELAYS.lock().unwrap().remove(&upstream.raw);
+    }
+
+    #[tokio::test]
+    async fn relay_keeps_serving_after_temporary_accept_failures() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut failures_left = 2;
+            let accept = || {
+                let fail = failures_left > 0;
+                failures_left -= u32::from(fail);
+                let listener = &listener;
+                async move {
+                    if fail {
+                        return Err(std::io::Error::other("句柄耗尽"));
+                    }
+                    listener.accept().await
+                }
+            };
+            let upstream = Arc::new(upstream("http://user:pass@127.0.0.1:9"));
+            accept_loop(accept, upstream, &AtomicU32::new(0)).await;
+        });
+
+        test_deadline(async {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(b"BAD\r\n\r\n").await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        })
+        .await;
+        task.abort();
     }
 
     #[tokio::test]
