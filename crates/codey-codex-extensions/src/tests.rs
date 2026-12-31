@@ -1223,6 +1223,30 @@ fn recursive_credentials_and_urls_roundtrip_without_disclosure() {
 }
 
 #[test]
+fn mcp_address_allows_at_sign_outside_the_authority() {
+    let f = Fixture::new("[mcp_servers.old]\nurl='https://example.invalid/@scope/old/mcp'\n");
+    assert_eq!(f.list()["mcps"][0]["configurationStatus"], "valid");
+    let url = "https://example.invalid/@scope/server/mcp";
+    f.mutate(json!({"action":"save_mcp","id":"test","configJson":{"url":url}}))
+        .unwrap();
+    assert_eq!(
+        f.service.mcp_configuration(&Scope::User, "test").unwrap()["url"],
+        url
+    );
+    for url in [
+        "https://private-user@example.invalid/mcp",
+        "https://private-user:private-password@example.invalid/@scope/server",
+        "https://private-user@example.invalid?next=/mcp",
+        "https:///private-user@example.invalid/mcp",
+    ] {
+        let error = f
+            .mutate(json!({"action":"save_mcp","id":"next","configJson":{"url":url}}))
+            .unwrap_err();
+        assert!(error.to_string().contains("凭证"), "{error:#}");
+    }
+}
+
+#[test]
 fn comments_opaque_fields_and_command_credentials_are_not_exposed() {
     let f = Fixture::new(
         "[mcp_servers.test]\n# token=private-comment\ncommand='node' # private-inline\nargs=['server.js','--token','private-argument','--api-key=private-inline-argument']\ncustom={nested={opaque='private-opaque'}}\n",
