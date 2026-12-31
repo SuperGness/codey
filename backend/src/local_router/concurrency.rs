@@ -136,7 +136,7 @@ impl OfficialConcurrency {
         state.sequence = state
             .sequence
             .checked_add(1)
-            .expect("official queue sequence exhausted");
+            .ok_or_else(|| anyhow::Error::new(OfficialRouteUnavailable))?;
         let waiter = Arc::new(Waiter {
             state: std::sync::atomic::AtomicU8::new(WAITING),
             wake: tokio::sync::Notify::new(),

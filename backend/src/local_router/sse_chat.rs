@@ -223,39 +223,67 @@ pub(crate) fn chat_usage_to_responses_usage(usage: &Value) -> Option<Value> {
     if !valid_usage(usage) {
         return None;
     }
+    let counts = chat_usage_counts(usage);
+    responses_usage(
+        counts.input_tokens?,
+        counts.output_tokens?,
+        counts.total_tokens,
+        counts.cached_input_tokens,
+        counts.cache_creation_input_tokens,
+        counts.reasoning_output_tokens,
+    )
+}
+
+fn chat_usage_counts(usage: &Value) -> crate::route_request_log::RequestTokenUsage {
     let count = |pointers: &[&str]| {
         pointers
             .iter()
             .find_map(|path| usage.pointer(path).and_then(Value::as_u64))
     };
-    let input = count(&["/prompt_tokens", "/input_tokens"])?;
-    let output = count(&["/completion_tokens", "/output_tokens"])?;
-    let cached = count(&[
-        "/prompt_tokens_details/cached_tokens",
-        "/input_tokens_details/cached_tokens",
-        "/cache_read_input_tokens",
-        "/cache_read_tokens",
-        "/cached_input_tokens",
-    ]);
-    let reasoning = count(&[
-        "/completion_tokens_details/reasoning_tokens",
-        "/output_tokens_details/reasoning_tokens",
-        "/reasoning_tokens",
-    ]);
-    let writes = count(&[
-        "/input_tokens_details/cache_write_tokens",
-        "/prompt_tokens_details/cache_write_tokens",
-        "/cache_creation_input_tokens",
-        "/cache_creation_tokens",
-        "/cache_write_input_tokens",
-    ]);
-    responses_usage(
-        input,
-        output,
-        count(&["/total_tokens"]),
-        cached,
-        writes,
-        reasoning,
+    crate::route_request_log::RequestTokenUsage {
+        input_tokens: count(&["/prompt_tokens", "/input_tokens", "/inputTokens"]),
+        output_tokens: count(&["/completion_tokens", "/output_tokens", "/outputTokens"]),
+        total_tokens: count(&["/total_tokens", "/totalTokens"]),
+        cached_input_tokens: count(&[
+            "/prompt_tokens_details/cached_tokens",
+            "/input_tokens_details/cached_tokens",
+            "/cache_read_input_tokens",
+            "/cache_read_tokens",
+            "/cached_input_tokens",
+        ]),
+        cache_creation_input_tokens: count(&[
+            "/input_tokens_details/cache_write_tokens",
+            "/prompt_tokens_details/cache_write_tokens",
+            "/cache_creation_input_tokens",
+            "/cache_creation_tokens",
+            "/cache_write_input_tokens",
+        ]),
+        reasoning_output_tokens: count(&[
+            "/completion_tokens_details/reasoning_tokens",
+            "/output_tokens_details/reasoning_tokens",
+            "/reasoning_tokens",
+        ]),
+    }
+}
+
+// 帧之间可能改用别名。先统一字段名，新帧只更新实际提供的计数。
+fn normalize_chat_usage_frame(usage: &Value) -> Value {
+    let counts = chat_usage_counts(usage);
+    Value::Object(
+        [
+            ("prompt_tokens", counts.input_tokens),
+            ("completion_tokens", counts.output_tokens),
+            ("total_tokens", counts.total_tokens),
+            ("cache_read_input_tokens", counts.cached_input_tokens),
+            (
+                "cache_creation_input_tokens",
+                counts.cache_creation_input_tokens,
+            ),
+            ("reasoning_tokens", counts.reasoning_output_tokens),
+        ]
+        .into_iter()
+        .filter_map(|(key, count)| Some((key.to_owned(), count?.into())))
+        .collect(),
     )
 }
 
@@ -329,7 +357,7 @@ impl ChatSseAccumulator {
         {
             self.model = model.to_string();
         }
-        self.usage.merge(chunk.get("usage"));
+        self.usage.merge(chunk.get("usage"), Some(normalize_chat_usage_frame));
         let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
             return Ok(());
         };

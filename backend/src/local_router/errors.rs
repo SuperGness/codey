@@ -100,15 +100,10 @@ pub(crate) fn streaming_response_failure(
         if let Some(kind) = summary.error_type {
             metadata["upstreamType"] = kind.into();
         }
-        if let Some(status) = upstream
-            .0
-            .get("status")
-            .or_else(|| upstream.0.pointer("/error/status"))
-            .and_then(Value::as_u64)
-            .filter(|status| (400..600).contains(status))
-        {
-            failure.status = status as u16;
-            metadata["httpStatus"] = status.into();
+        if let Some(status) = upstream_http_status_from_value(&upstream.0) {
+            let status_u64 = u64::from(status);
+            failure.status = status;
+            metadata["httpStatus"] = status_u64.into();
             metadata["upstreamHttp"] = true.into();
         }
         if let Some(delay) = upstream
@@ -143,6 +138,9 @@ pub(crate) fn sanitize_upstream_error_text(
     route: &RouteTarget,
     max_chars: usize,
 ) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
     let sanitized = redact_upstream_error_text(value, route);
     let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
@@ -151,6 +149,7 @@ pub(crate) fn sanitize_upstream_error_text(
     let mut chars = collapsed.chars();
     let mut bounded = chars.by_ref().take(max_chars).collect::<String>();
     if chars.next().is_some() {
+        bounded.pop();
         bounded.push('…');
     }
     Some(bounded)
@@ -475,8 +474,7 @@ impl GatewayCompactionPhase {
     }
 }
 
-/// HTTP 200 也可能携带失败事件；只从明确状态或已知错误标识推导下游状态。
-fn gateway_compaction_failure_status(value: &Value, summary: &UpstreamErrorSummary) -> u16 {
+fn upstream_http_status_from_value(value: &Value) -> Option<u16> {
     for pointer in [
         "/response/error/status",
         "/response/error/status_code",
@@ -490,8 +488,16 @@ fn gateway_compaction_failure_status(value: &Value, summary: &UpstreamErrorSumma
             .and_then(Value::as_u64)
             .filter(|status| (400..600).contains(status))
         {
-            return status as u16;
+            return Some(status as u16);
         }
+    }
+    None
+}
+
+/// HTTP 200 也可能携带失败事件；只从明确状态或已知错误标识推导下游状态。
+fn gateway_compaction_failure_status(value: &Value, summary: &UpstreamErrorSummary) -> u16 {
+    if let Some(status) = upstream_http_status_from_value(value) {
+        return status;
     }
     let identifiers = [summary.code.as_deref(), summary.error_type.as_deref()];
     for (status, names) in [
@@ -902,6 +908,14 @@ pub(crate) fn annotate_upstream_websocket_failure(
 #[cfg(test)]
 mod reasoning_fallback_tests {
     use super::*;
+    use crate::local_router::tests::router_config;
+
+    fn route() -> RouteTarget {
+        let (config, provider, _) = router_config("http://127.0.0.1:9/v1".into());
+        RouterSnapshot::from_config(&config).routes[&provider]
+            .as_ref()
+            .clone()
+    }
 
     #[test]
     fn structured_reasoning_error_ignores_unrelated_echoed_prompt_fields() {
@@ -911,5 +925,38 @@ mod reasoning_fallback_tests {
         // 上游把用户提示词回显在非错误字段里，不能误触发 64 MiB 请求重解析与重发。
         let unrelated_echo = br#"{"error":{"code":"rate_limit_exceeded","message":"too many requests"},"echoed_input":"please explain reasoning_content in DeepSeek"}"#;
         assert!(!requires_reasoning_text_fallback(unrelated_echo));
+    }
+
+    #[test]
+    fn sanitizing_error_text_never_exceeds_character_limit() {
+        let text = sanitize_upstream_error_text("abcdef", &route(), 3).unwrap();
+        assert_eq!(text.chars().count(), 3);
+        assert!(text.ends_with('…'));
+    }
+
+    #[test]
+    fn sanitizing_with_zero_character_limit_returns_no_text() {
+        assert_eq!(sanitize_upstream_error_text("upstream detail", &route(), 0), None);
+    }
+
+    #[test]
+    fn streaming_response_failure_reads_nested_and_snake_case_status_codes() {
+        for payload in [
+            json!({"status_code": 418, "error": {"message": "teapot"}}),
+            json!({"error": {"status_code": 418, "message": "teapot"}}),
+            json!({"response": {"error": {"status_code": 418, "message": "teapot"}}}),
+        ] {
+            let error = anyhow::Error::new(UpstreamStreamFailure(payload.clone()));
+            let failure = streaming_response_failure(&error, &route(), None);
+            assert_eq!(failure.status, 418, "{payload}");
+            assert_eq!(
+                failure.event["response"]["error"]["codey"]["httpStatus"],
+                418
+            );
+            assert_eq!(
+                failure.event["response"]["error"]["codey"]["upstreamHttp"],
+                true
+            );
+        }
     }
 }

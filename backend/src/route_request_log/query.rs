@@ -1,6 +1,7 @@
 //! 日志查询、统计与文件清理；查询连接保持只读并兼容历史 schema。
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,15 +9,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use rusqlite::{
-    Connection, OpenFlags, functions::FunctionFlags, params_from_iter, types::Value as SqlValue,
+    Connection, OpenFlags, params_from_iter,
+    types::{Value as SqlValue, ValueRef},
 };
 
 use super::{
     MAX_LOG_STRING_BYTES, NDJSON_FILE_NAME, RouteRequestLogAnalytics, RouteRequestLogClearResult,
     RouteRequestLogCursor, RouteRequestLogDailyTrend, RouteRequestLogGroup,
-    RouteRequestLogModelPage, RouteRequestLogModelQuery, RouteRequestLogQuery,
-    RouteRequestLogQueryItem, RouteRequestLogQueryPage, RouteRequestLogSummary,
-    RouteRequestLogTrend, SQLITE_BUSY_TIMEOUT, SQLITE_FILE_NAME, SessionGenerationTotals, to_i64,
+    RouteRequestLogGroupBy, RouteRequestLogGroupSort, RouteRequestLogModelPage,
+    RouteRequestLogModelQuery, RouteRequestLogQuery, RouteRequestLogQueryItem,
+    RouteRequestLogQueryPage, RouteRequestLogSummary, RouteRequestLogTrend, SQLITE_BUSY_TIMEOUT,
+    SQLITE_FILE_NAME, SessionGenerationTotals, to_i64,
     unix_timestamp_ms,
 };
 use crate::config::RouteRequestLogBackend;
@@ -62,32 +65,19 @@ impl RouteRequestLogModelAliases {
         Self { sources }
     }
 
-    fn source<'a>(&'a self, selector: &'a str) -> &'a str {
-        self.sources
-            .get(&crate::model_id::key(selector))
-            .map_or(selector, String::as_str)
-    }
-
-    fn register(self, connection: &Connection) -> rusqlite::Result<()> {
-        connection.create_scalar_function(
-            "route_request_log_model",
-            2,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-            move |context| {
-                let model = context.get::<Option<String>>(0)?;
-                let requested_model = context.get::<String>(1)?;
-                // 实际上游模型不能再次解别名。历史图片请求可能把选择器同时
-                // 写入两列，提前失败的请求则只有 requested_model。
-                if let Some(model) = &model
-                    && !crate::model_id::equal(model, &requested_model)
-                {
-                    return Ok(model.clone());
-                }
-                Ok(self
-                    .source(model.as_deref().unwrap_or(&requested_model))
-                    .to_owned())
-            },
-        )
+    /// 实际上游模型与请求选择器不同时保留上游原值，不再次解别名。
+    fn resolve<'a>(&'a self, model: Option<&'a str>, requested_model: &'a str) -> &'a str {
+        let selector = model.unwrap_or(requested_model);
+        if self.sources.is_empty() || !crate::model_id::equal(selector, requested_model) {
+            return selector;
+        }
+        let key = selector.trim();
+        let source = if key.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            self.sources.get(&key.to_ascii_lowercase())
+        } else {
+            self.sources.get(key)
+        };
+        source.map_or(selector, String::as_str)
     }
 }
 
@@ -116,13 +106,9 @@ macro_rules! qualified_generation_case {
 const OUTPUT_SPEED_SQL: &str = qualified_generation_case!(
     "output_tokens * 1000.0 / (total_duration_ms - router_pre_upstream_ms - upstream_first_byte_ms)"
 );
-const QUALIFIED_OUTPUT_TOKENS_SQL: &str = qualified_generation_case!("output_tokens");
-const QUALIFIED_GENERATION_MS_SQL: &str = qualified_generation_case!(
-    "total_duration_ms - router_pre_upstream_ms - upstream_first_byte_ms"
-);
-
 /// 汇总速度与单条速度口径一致，但按合格请求的输出总量除以生成总时长，
 /// 逐条取平均会被短请求带偏。
+#[cfg(test)]
 const OUTPUT_SPEED_SUM_SQL: &str = concat!(
     "SUM(",
     qualified_generation_case!("output_tokens"),
@@ -132,16 +118,6 @@ const OUTPUT_SPEED_SUM_SQL: &str = concat!(
     ),
     ")"
 );
-
-const SUMMARY_TIMINGS: [&str; 7] = [
-    "total_duration_ms",
-    "COALESCE(downstream_first_content_ms, ttft_ms)",
-    "router_pre_upstream_ms",
-    "upstream_header_ms",
-    "upstream_first_byte_ms",
-    "downstream_first_content_ms",
-    "queue_delay_ms",
-];
 
 impl Default for RouteRequestLogQuery {
     fn default() -> Self {
@@ -172,54 +148,35 @@ impl Default for RouteRequestLogQuery {
 impl RouteRequestLogQuery {
     fn normalize(mut self) -> anyhow::Result<Self> {
         if self.page == 0 || self.page > MAX_QUERY_PAGE {
-            anyhow::bail!("页码必须在 1 到 {MAX_QUERY_PAGE} 之间");
+            anyhow::bail!("page（页码）必须在 1 到 {MAX_QUERY_PAGE} 之间");
         }
         if self.page_size == 0 || self.page_size > MAX_QUERY_PAGE_SIZE {
-            anyhow::bail!("每页条数必须在 1 到 {MAX_QUERY_PAGE_SIZE} 之间");
+            anyhow::bail!("pageSize（每页条数）必须在 1 到 {MAX_QUERY_PAGE_SIZE} 之间");
         }
-        normalize_query_value(&mut self.search, MAX_QUERY_SEARCH_BYTES, "搜索内容")?;
-        normalize_query_value(&mut self.provider, MAX_QUERY_FILTER_BYTES, "供应商筛选")?;
-        normalize_query_value(&mut self.model, MAX_LOG_STRING_BYTES, "模型筛选")?;
-        normalize_query_value(&mut self.status, MAX_QUERY_FILTER_BYTES, "状态筛选")?;
-        normalize_query_value(&mut self.protocol, MAX_QUERY_FILTER_BYTES, "协议筛选")?;
-        normalize_query_value(&mut self.request_id, MAX_LOG_STRING_BYTES, "请求 ID")?;
-        normalize_query_value(&mut self.request_kind, MAX_QUERY_FILTER_BYTES, "请求类型")?;
-        normalize_query_value(&mut self.session_id, MAX_LOG_STRING_BYTES, "会话 ID")?;
+        normalize_query_value(&mut self.search, MAX_QUERY_SEARCH_BYTES, "search（搜索内容）")?;
+        normalize_query_value(&mut self.provider, MAX_QUERY_FILTER_BYTES, "provider（供应商）")?;
+        normalize_query_value(&mut self.model, MAX_LOG_STRING_BYTES, "model（模型）")?;
+        normalize_query_value(&mut self.request_id, MAX_LOG_STRING_BYTES, "requestId（请求 ID）")?;
+        normalize_query_value(
+            &mut self.request_kind,
+            MAX_QUERY_FILTER_BYTES,
+            "requestKind（请求类型）",
+        )?;
+        normalize_query_value(&mut self.session_id, MAX_LOG_STRING_BYTES, "sessionId（会话 ID）")?;
         normalize_query_value(
             &mut self.official_account_id,
             MAX_LOG_STRING_BYTES,
-            "官方账号",
+            "officialAccountId（官方账号）",
         )?;
-        normalize_query_value(&mut self.group_by, MAX_QUERY_FILTER_BYTES, "统计维度")?;
-        normalize_query_value(&mut self.group_sort, MAX_QUERY_FILTER_BYTES, "统计排序")?;
-        if self
-            .group_sort
-            .as_deref()
-            .is_some_and(|value| value != "tokens")
-        {
-            anyhow::bail!("统计排序无效");
-        }
-        if self.group_by.as_deref().is_some_and(|value| {
-            !matches!(
-                value,
-                "model"
-                    | "provider"
-                    | "status"
-                    | "protocol"
-                    | "request_kind"
-                    | "session"
-                    | "official_account"
-            )
-        }) {
-            anyhow::bail!("统计维度无效");
-        }
         if self.cursor_mode || self.from_unix_ms.is_some() || self.to_unix_ms.is_some() {
             let to = self.to_unix_ms.unwrap_or_else(unix_timestamp_ms);
             let from = self
                 .from_unix_ms
                 .unwrap_or_else(|| to.saturating_sub(DAY_MS));
             if from >= to || to > i64::MAX as u64 || to - from > 366 * DAY_MS {
-                anyhow::bail!("时间范围必须有效，且不能超过 366 天");
+                anyhow::bail!(
+                    "fromUnixMs 必须小于 toUnixMs，且时间范围不能超过 366 天（toUnixMs 不能超过 i64::MAX）"
+                );
             }
             self.from_unix_ms = Some(from);
             self.to_unix_ms = Some(to);
@@ -230,24 +187,86 @@ impl RouteRequestLogQuery {
                 || cursor.request_id.is_empty()
                 || cursor.request_id.len() > MAX_LOG_STRING_BYTES)
         {
-            anyhow::bail!("分页游标无效");
-        }
-        self.status = self.status.map(|status| status.to_ascii_lowercase());
-        self.protocol = self.protocol.map(|protocol| protocol.to_ascii_lowercase());
-        if self.status.as_deref().is_some_and(|status| {
-            !matches!(status, "succeeded" | "failed" | "incomplete" | "cancelled")
-        }) {
-            anyhow::bail!("状态筛选无效");
-        }
-        if self
-            .protocol
-            .as_deref()
-            .is_some_and(|protocol| !matches!(protocol, "http" | "http_sse" | "ws"))
-        {
-            anyhow::bail!("协议筛选无效");
+            anyhow::bail!(
+                "cursor（分页游标）无效：仅在 cursorMode 为 true 时可用，且 requestId 非空、timestampUnixMs 合法"
+            );
         }
         Ok(self)
     }
+}
+
+fn check_list_options(query: &RouteRequestLogQuery) -> anyhow::Result<()> {
+    if query.all_time || query.group_sort.is_some() || query.include_daily_trend {
+        anyhow::bail!(
+            "allTime、groupSort、includeDailyTrend 仅适用于用量统计接口 query_route_request_log_stats"
+        );
+    }
+    Ok(())
+}
+
+fn check_stats_options(query: &RouteRequestLogQuery) -> anyhow::Result<()> {
+    if query.all_time
+        && (query.from_unix_ms.is_some()
+            || query.to_unix_ms.is_some()
+            || query.cursor_mode
+            || query.cursor.is_some())
+    {
+        anyhow::bail!(
+            "allTime 为 true 时不能同时指定 fromUnixMs、toUnixMs 或 cursor/cursorMode"
+        );
+    }
+    Ok(())
+}
+
+fn normalize_list_query(query: RouteRequestLogQuery) -> anyhow::Result<RouteRequestLogQuery> {
+    check_list_options(&query)?;
+    query.normalize()
+}
+
+fn normalize_stats_query(mut query: RouteRequestLogQuery) -> anyhow::Result<RouteRequestLogQuery> {
+    check_stats_options(&query)?;
+    query.cursor_mode = !query.all_time;
+    query.cursor = None;
+    query.normalize()
+}
+
+fn normalize_model_query(
+    query: &RouteRequestLogModelQuery,
+) -> anyhow::Result<RouteRequestLogQuery> {
+    anyhow::ensure!(
+        query.after_model.as_ref().is_none_or(|value| value.len() <= 4096),
+        "afterModel（模型游标）长度不能超过 4096 字节"
+    );
+    RouteRequestLogQuery {
+        from_unix_ms: query.from_unix_ms,
+        to_unix_ms: query.to_unix_ms,
+        provider: query.provider.clone(),
+        official_account_id: query.official_account_id.clone(),
+        cursor_mode: true,
+        ..Default::default()
+    }
+    .normalize()
+}
+
+/// HTTP 入口在解析 JSON 后立即调用，使非法参数返回 400 与具体字段原因，而不是进入后台任务后报 500。
+pub(crate) fn validate_route_request_log_query(
+    query: &RouteRequestLogQuery,
+    statistics: bool,
+) -> Result<(), String> {
+    let result = if statistics {
+        normalize_stats_query(query.clone())
+    } else {
+        normalize_list_query(query.clone())
+    };
+    result.map(|_| ()).map_err(|error| format!("{error:#}"))
+}
+
+pub(crate) fn validate_route_request_log_model_query(
+    query: &RouteRequestLogModelQuery,
+) -> Result<(), String> {
+    normalize_model_query(query)
+        .map(|_| ())
+        .map_err(|error| format!("{error:#}"))
 }
 
 fn append_runtime_history_boundary(
@@ -408,10 +427,7 @@ pub(crate) fn query_route_request_logs(
     backend: RouteRequestLogBackend,
     query: RouteRequestLogQuery,
 ) -> anyhow::Result<RouteRequestLogQueryPage> {
-    if query.all_time || query.group_sort.is_some() || query.include_daily_trend {
-        anyhow::bail!("全部历史、统计排序和每日趋势仅适用于用量统计");
-    }
-    let query = query.normalize()?;
+    let query = normalize_list_query(query)?;
     if backend == RouteRequestLogBackend::Ndjson {
         return Ok(RouteRequestLogQueryPage {
             status: "unavailable",
@@ -650,11 +666,11 @@ fn sqlite_query_filters(
     }
     if let Some(status) = &query.status {
         clauses.push("status = ?".into());
-        values.push(SqlValue::Text(status.clone()));
+        values.push(SqlValue::Text(status.as_str().to_owned()));
     }
     if let Some(protocol) = &query.protocol {
         clauses.push("upstream_transport = ?".into());
-        values.push(SqlValue::Text(protocol.clone()));
+        values.push(SqlValue::Text(protocol.as_str().to_owned()));
     }
     if let Some(account_id) = &query.official_account_id {
         if has_official_account_column {
@@ -671,6 +687,7 @@ fn sqlite_query_filters(
     }
 }
 
+#[cfg(test)]
 fn summary_columns() -> String {
     format!(
         "COUNT(*),
@@ -690,6 +707,7 @@ fn summary_columns() -> String {
     )
 }
 
+#[cfg(test)]
 fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RouteRequestLogSummary> {
     let total = row_u64(row, 0)?;
     let succeeded_count = row_u64(row, 1)?;
@@ -721,80 +739,112 @@ fn optional_u64_from_i64(value: Option<i64>) -> Option<u64> {
     value.map(|value| u64::try_from(value).unwrap_or_default())
 }
 
-/// 每个时间桶同时保留原始总和与有效计数，汇总时由同一批值重建平均值。
-/// token 总和保持 SQLite 返回的有符号值，最终转换成公开字段时沿用
-/// `row_optional_u64` 对负数和 NULL 的历史语义。
-fn statistics_bucket_columns() -> String {
-    let timings = SUMMARY_TIMINGS
-        .map(|column| {
-            let value = format!("CASE WHEN {column} >= 0 THEN {column} END");
-            format!("TOTAL({value}), COUNT({value})")
+/// 单遍行扫描在栈上提取一次的统计输入，避免为每个聚合桶重复读取 SQLite 列。
+struct StatRow<'a> {
+    timestamp_ms: i64,
+    status: &'a str,
+    counts: [u64; 7],
+    timings: [Option<i64>; 7],
+    tokens: [Option<i64>; 6],
+}
+
+fn optional_text<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> anyhow::Result<Option<&'a str>> {
+    Ok(match row.get_ref(index)? {
+        ValueRef::Text(bytes) => Some(std::str::from_utf8(bytes)?),
+        _ => None,
+    })
+}
+
+impl<'a> StatRow<'a> {
+    fn read(row: &'a rusqlite::Row<'_>) -> anyhow::Result<Self> {
+        // 列顺序见统计查询 SELECT 列表。
+        let total_duration: Option<i64> = row.get(3)?;
+        let downstream: Option<i64> = row.get(4)?;
+        let ttft: Option<i64> = row.get(5)?;
+        let pre: Option<i64> = row.get(6)?;
+        let first_byte: Option<i64> = row.get(8)?;
+        let status = optional_text(row, 1)?.unwrap_or("");
+        let mut tokens = [
+            row.get(10)?,
+            row.get(11)?,
+            row.get(12)?,
+            row.get(13)?,
+            None,
+            None,
+        ];
+        if let (Some(total), Some(pre), Some(first_byte), Some(output)) =
+            (total_duration, pre, first_byte, tokens[1])
+            && pre >= 0
+            && first_byte >= 0
+            && pre <= total
+            && output >= 100
+            && total - pre - first_byte >= 100
+        {
+            tokens[4] = Some(output);
+            tokens[5] = Some(total - pre - first_byte);
+        }
+        Ok(Self {
+            timestamp_ms: row.get(0)?,
+            status,
+            counts: [
+                1,
+                u64::from(status == "succeeded"),
+                u64::from(status == "failed"),
+                u64::from(status == "incomplete"),
+                u64::from(status == "cancelled"),
+                u64::from(row.get::<_, i64>(2)? != 0),
+                u64::from(tokens[2].is_some()),
+            ],
+            timings: [
+                total_duration,
+                downstream.or(ttft),
+                pre,
+                row.get(7)?,
+                first_byte,
+                downstream,
+                row.get(9)?,
+            ]
+            .map(|timing| timing.filter(|&ms| ms >= 0)),
+            tokens,
         })
-        .join(", ");
-    format!(
-        "COUNT(*),
-        COALESCE(SUM(status = 'succeeded'), 0), COALESCE(SUM(status = 'failed'), 0),
-        COALESCE(SUM(status = 'incomplete'), 0), COALESCE(SUM(status = 'cancelled'), 0),
-        COALESCE(SUM(usage_reported != 0), 0), COUNT(total_tokens), {timings},
-        SUM(input_tokens), SUM(output_tokens), SUM(total_tokens), SUM(cached_input_tokens),
-        SUM({QUALIFIED_OUTPUT_TOKENS_SQL}), SUM({QUALIFIED_GENERATION_MS_SQL})"
-    )
+    }
+
+    fn bucket(&self, bucket_ms: i64) -> i64 {
+        self.timestamp_ms / bucket_ms * bucket_ms
+    }
+}
+
+fn add_tokens(sum: &mut Option<i64>, value: Option<i64>) -> anyhow::Result<()> {
+    if let Some(value) = value {
+        *sum = Some(
+            sum.unwrap_or(0)
+                .checked_add(value)
+                .context("请求日志 token 统计值超出 SQLite 整数上限")?,
+        );
+    }
+    Ok(())
 }
 
 #[derive(Default)]
 struct StatisticsAggregate {
     counts: [u64; 7],
-    timings: [(f64, u64); SUMMARY_TIMINGS.len()],
+    timings: [(i128, u64); 7],
     token_sums: [Option<i64>; 6],
 }
 
 impl StatisticsAggregate {
-    /// `statistics_bucket_columns` 的列数；时间桶列紧随其后。
-    const COLUMNS: usize = 7 + 2 * SUMMARY_TIMINGS.len() + 6;
-
-    fn total_tokens_known_count(&self) -> u64 {
-        self.counts[6]
-    }
-
-    fn total_tokens_sum(&self) -> Option<i64> {
-        self.token_sums[2]
-    }
-
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        let mut aggregate = Self::default();
-        let mut index = 0;
-        for count in &mut aggregate.counts {
-            *count = row_u64(row, index)?;
-            index += 1;
+    fn observe(&mut self, row: &StatRow<'_>) -> anyhow::Result<()> {
+        for (sum, value) in self.counts.iter_mut().zip(row.counts) {
+            *sum += value;
         }
-        for (sum, count) in &mut aggregate.timings {
-            *sum = row.get(index)?;
-            *count = row_u64(row, index + 1)?;
-            index += 2;
-        }
-        for sum in &mut aggregate.token_sums {
-            *sum = row.get(index)?;
-            index += 1;
-        }
-        debug_assert_eq!(index, Self::COLUMNS);
-        Ok(aggregate)
-    }
-
-    fn merge(&mut self, other: &Self) -> anyhow::Result<()> {
-        for (count, other_count) in self.counts.iter_mut().zip(other.counts) {
-            *count += other_count;
-        }
-        for ((sum, count), (other_sum, other_count)) in self.timings.iter_mut().zip(other.timings) {
-            *sum += other_sum;
-            *count += other_count;
-        }
-        for (sum, other_sum) in self.token_sums.iter_mut().zip(other.token_sums) {
-            if let Some(other_sum) = other_sum {
-                *sum =
-                    Some(sum.unwrap_or(0).checked_add(other_sum).ok_or_else(|| {
-                        anyhow::anyhow!("请求日志 token 统计值超出 SQLite 整数上限")
-                    })?);
+        for (slot, value) in self.timings.iter_mut().zip(row.timings) {
+            if let Some(value) = value {
+                slot.0 += i128::from(value);
+                slot.1 += 1;
             }
+        }
+        for (sum, value) in self.token_sums.iter_mut().zip(row.tokens) {
+            add_tokens(sum, value)?;
         }
         Ok(())
     }
@@ -819,7 +869,7 @@ impl StatisticsAggregate {
             avg_queue_delay,
         ] = self
             .timings
-            .map(|(sum, count)| (count > 0).then(|| sum / count as f64));
+            .map(|(sum, count)| (count > 0).then(|| sum as f64 / count as f64));
         let [
             input_tokens_sum,
             output_tokens_sum,
@@ -828,12 +878,11 @@ impl StatisticsAggregate {
             speed_tokens,
             speed_generation,
         ] = self.token_sums.map(optional_u64_from_i64);
-        let avg_output_tokens_per_second =
-            speed_tokens
-                .zip(speed_generation)
-                .and_then(|(tokens, generation)| {
-                    (generation > 0).then(|| tokens as f64 * 1_000.0 / generation as f64)
-                });
+        let avg_output_tokens_per_second = speed_tokens
+            .zip(speed_generation)
+            .and_then(|(tokens, generation)| {
+                (generation > 0).then(|| tokens as f64 * 1_000.0 / generation as f64)
+            });
         RouteRequestLogSummary {
             total,
             succeeded_count,
@@ -859,25 +908,20 @@ impl StatisticsAggregate {
     }
 }
 
+#[derive(Default)]
+struct DayAggregate {
+    total: u64,
+    total_tokens_sum: Option<i64>,
+    total_tokens_known_count: u64,
+}
+
 pub(crate) fn query_route_request_log_models(
     root: &Path,
     backend: RouteRequestLogBackend,
     query: RouteRequestLogModelQuery,
 ) -> anyhow::Result<RouteRequestLogModelPage> {
-    let after_model = query.after_model;
-    anyhow::ensure!(
-        after_model.as_ref().is_none_or(|value| value.len() <= 4096),
-        "模型游标过长"
-    );
-    let query = RouteRequestLogQuery {
-        from_unix_ms: query.from_unix_ms,
-        to_unix_ms: query.to_unix_ms,
-        provider: query.provider,
-        official_account_id: query.official_account_id,
-        cursor_mode: true,
-        ..Default::default()
-    }
-    .normalize()?;
+    let after_model = query.after_model.clone();
+    let query = normalize_model_query(&query)?;
     let mut result = RouteRequestLogModelPage {
         queryable: backend == RouteRequestLogBackend::Sqlite,
         models: Vec::new(),
@@ -965,25 +1009,10 @@ pub(crate) fn query_route_request_log_stats(
 pub(crate) fn query_route_request_log_stats_with_model_aliases(
     root: &Path,
     backend: RouteRequestLogBackend,
-    mut query: RouteRequestLogQuery,
+    query: RouteRequestLogQuery,
     model_aliases: RouteRequestLogModelAliases,
 ) -> anyhow::Result<RouteRequestLogAnalytics> {
-    if query.all_time
-        && (query.from_unix_ms.is_some()
-            || query.to_unix_ms.is_some()
-            || query.cursor_mode
-            || query.cursor.is_some())
-    {
-        anyhow::bail!("全部历史统计不能同时指定时间范围或分页游标");
-    }
-    query.cursor_mode = !query.all_time;
-    query.cursor = None;
-    let mut query = query.normalize()?;
-    let model_column = if model_aliases.sources.is_empty() {
-        "COALESCE(model, requested_model)"
-    } else {
-        "route_request_log_model(model, requested_model)"
-    };
+    let mut query = normalize_stats_query(query)?;
     let to = query.to_unix_ms.unwrap_or_else(unix_timestamp_ms);
     let from = query
         .from_unix_ms
@@ -1016,9 +1045,6 @@ pub(crate) fn query_route_request_log_stats_with_model_aliases(
         return Ok(result);
     }
     let mut connection = open_query_connection(&path)?;
-    if !model_aliases.sources.is_empty() {
-        model_aliases.register(&connection)?;
-    }
     let transaction = connection.transaction()?;
     let optional_columns = sqlite_optional_columns(&transaction)?;
     if query.official_account_id.is_some() && !optional_columns.official_account {
@@ -1046,118 +1072,136 @@ pub(crate) fn query_route_request_log_stats_with_model_aliases(
         };
     }
     let (where_clause, values) = sqlite_query_filters(&query, optional_columns.official_account);
-    let summary_columns = summary_columns();
-    let bucket_ms = result.bucket_ms;
-    let daily_from_bucket = query.include_daily_trend && bucket_ms <= DAY_MS;
-    let sql = format!(
-        "SELECT {}, timestamp_unix_ms / {bucket_ms} * {bucket_ms} AS bucket
-        FROM route_request_logs{where_clause} GROUP BY bucket ORDER BY bucket",
-        statistics_bucket_columns(),
-    );
-    let mut totals = StatisticsAggregate::default();
-    let mut daily_tokens_sum: Option<i64> = None;
-    {
+    let bucket_ms = to_i64(result.bucket_ms);
+    let group_kind = query.group_by.filter(|kind| {
+        *kind != RouteRequestLogGroupBy::OfficialAccount || optional_columns.official_account
+    });
+    // 固定列索引见 StatRow::read；分组列追加在索引 14 起，避免多趟 GROUP BY 排序与 UDF 调用。
+    let group_columns = match group_kind {
+        None | Some(RouteRequestLogGroupBy::Status) => "",
+        Some(RouteRequestLogGroupBy::Model) => ", model, requested_model",
+        Some(RouteRequestLogGroupBy::Provider) => ", provider",
+        Some(RouteRequestLogGroupBy::Protocol) => ", upstream_transport",
+        Some(RouteRequestLogGroupBy::RequestKind) => ", request_kind",
+        Some(RouteRequestLogGroupBy::Session) => ", codex_session_id",
+        Some(RouteRequestLogGroupBy::OfficialAccount) => ", official_account_id",
+    };
+    // 仅按时间查询且窗口覆盖整张表时，沿表顺序读，避免按时间索引逐条回表。
+    // 旧库没有时间索引时不额外扫描；其它筛选仍由 SQLite 选择索引。
+    let mut scan_table = values.len() == 2
+        && transaction.query_row(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM sqlite_schema
+                        WHERE type='index' AND name='idx_route_request_logs_time_id')
+                THEN NOT EXISTS (SELECT 1 FROM route_request_logs WHERE timestamp_unix_ms < ?)
+                 AND NOT EXISTS (SELECT 1 FROM route_request_logs WHERE timestamp_unix_ms >= ?)
+                ELSE 0 END",
+            params_from_iter(values.iter()),
+            |row| row.get::<_, bool>(0),
+        )?;
+    let (totals, buckets, days, groups) = 'scan: loop {
+        let hint = if scan_table { " NOT INDEXED" } else { "" };
+        let sql = format!(
+            "SELECT timestamp_unix_ms, status, usage_reported, total_duration_ms,
+                downstream_first_content_ms, ttft_ms, router_pre_upstream_ms, upstream_header_ms,
+                upstream_first_byte_ms, queue_delay_ms, input_tokens, output_tokens,
+                total_tokens, cached_input_tokens{group_columns}
+             FROM route_request_logs{hint}{where_clause}"
+        );
+        let mut totals = StatisticsAggregate::default();
+        let mut buckets: BTreeMap<i64, StatisticsAggregate> = BTreeMap::new();
+        let mut days: BTreeMap<i64, DayAggregate> = BTreeMap::new();
+        let mut groups: HashMap<String, StatisticsAggregate> = HashMap::new();
         let mut statement = transaction.prepare(&sql)?;
         let mut rows = statement.query(params_from_iter(values.iter()))?;
         while let Some(row) = rows.next()? {
-            let aggregate = StatisticsAggregate::from_row(row)?;
-            let trend = {
-                let summary = aggregate.summary();
-                RouteRequestLogTrend {
-                    timestamp_unix_ms: row_u64(row, StatisticsAggregate::COLUMNS)?,
-                    total: summary.total,
-                    total_tokens_sum: summary.total_tokens_sum,
-                    avg_duration: summary.avg_duration,
-                    avg_ttft: summary.avg_ttft,
-                    avg_output_tokens_per_second: summary.avg_output_tokens_per_second,
-                    avg_downstream_first_content: summary.avg_downstream_first_content,
-                }
-            };
-            totals.merge(&aggregate)?;
-            if daily_from_bucket {
-                let day_timestamp = trend.timestamp_unix_ms / DAY_MS * DAY_MS;
-                if result
-                    .daily_trend
-                    .last()
-                    .is_none_or(|day| day.timestamp_unix_ms != day_timestamp)
-                {
-                    result.daily_trend.push(RouteRequestLogDailyTrend {
-                        timestamp_unix_ms: day_timestamp,
-                        total: 0,
-                        total_tokens_sum: None,
-                        total_tokens_known_count: 0,
-                    });
-                    daily_tokens_sum = None;
-                }
-                let day = result.daily_trend.last_mut().unwrap();
-                day.total += trend.total;
-                day.total_tokens_known_count += aggregate.total_tokens_known_count();
-                if let Some(tokens) = aggregate.total_tokens_sum() {
-                    daily_tokens_sum = Some(
-                        daily_tokens_sum
-                            .unwrap_or(0)
-                            .checked_add(tokens)
-                            .ok_or_else(|| anyhow::anyhow!("每日 token 总数超出统计上限"))?,
-                    );
-                }
-                day.total_tokens_sum = optional_u64_from_i64(daily_tokens_sum);
+            let stat = StatRow::read(row)?;
+            let added = totals.observe(&stat);
+            // 历史负数可能抵消中间溢出。遇到负数或溢出，按原查询顺序在同一快照重算。
+            if scan_table && (added.is_err() || stat.tokens.iter().flatten().any(|&v| v < 0)) {
+                scan_table = false;
+                continue 'scan;
             }
-            result.trend.push(trend);
+            added?;
+            buckets
+                .entry(stat.bucket(bucket_ms))
+                .or_default()
+                .observe(&stat)?;
+            if query.include_daily_trend {
+                let day = days.entry(stat.bucket(DAY_MS as i64)).or_default();
+                day.total += 1;
+                day.total_tokens_known_count += stat.counts[6];
+                add_tokens(&mut day.total_tokens_sum, stat.tokens[2])?;
+            }
+            if let Some(kind) = group_kind {
+                let key: &str = match kind {
+                    RouteRequestLogGroupBy::Model => model_aliases.resolve(
+                        optional_text(row, 14)?,
+                        optional_text(row, 15)?.unwrap_or(""),
+                    ),
+                    RouteRequestLogGroupBy::Status => stat.status,
+                    _ => optional_text(row, 14)?.unwrap_or(""),
+                };
+                match groups.get_mut(key) {
+                    Some(aggregate) => aggregate,
+                    None => groups.entry(key.to_owned()).or_default(),
+                }
+                .observe(&stat)?;
+            }
         }
-    }
+        break (totals, buckets, days, groups);
+    };
     result.summary = totals.summary();
-    if let Some(group_by) = &query.group_by
-        && (group_by != "official_account" || optional_columns.official_account)
-    {
-        let column = match group_by.as_str() {
-            "model" => model_column,
-            "provider" => "provider",
-            "status" => "status",
-            "protocol" => "upstream_transport",
-            "request_kind" => "request_kind",
-            "session" => "codex_session_id",
-            "official_account" => "official_account_id",
-            _ => unreachable!("validated grouping"),
-        };
-        let order = if query.group_sort.as_deref() == Some("tokens") {
-            "SUM(total_tokens) IS NULL, SUM(total_tokens) DESC, group_key"
-        } else {
-            "COUNT(*) DESC, group_key"
-        };
-        let sql = format!(
-            "SELECT {summary_columns}, COALESCE({column}, '') AS group_key
-            FROM route_request_logs{where_clause} GROUP BY group_key
-            ORDER BY {order} LIMIT 51"
-        );
-        result.groups = transaction
-            .prepare(&sql)?
-            .query_map(params_from_iter(values.iter()), |row| {
-                Ok(RouteRequestLogGroup {
-                    key: row.get(19)?,
-                    summary: summary_from_row(row)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        result.groups_truncated = result.groups.len() > 50;
-        result.groups.truncate(50);
+    result.trend = buckets
+        .into_iter()
+        .map(|(bucket, aggregate)| {
+            let summary = aggregate.summary();
+            RouteRequestLogTrend {
+                timestamp_unix_ms: u64::try_from(bucket).unwrap_or_default(),
+                total: summary.total,
+                total_tokens_sum: summary.total_tokens_sum,
+                avg_duration: summary.avg_duration,
+                avg_ttft: summary.avg_ttft,
+                avg_output_tokens_per_second: summary.avg_output_tokens_per_second,
+                avg_downstream_first_content: summary.avg_downstream_first_content,
+            }
+        })
+        .collect();
+    if group_kind.is_some() {
+        let mut ranked = groups
+            .iter()
+            .map(|(key, group)| {
+                let value = if query.group_sort == Some(RouteRequestLogGroupSort::Tokens) {
+                    optional_u64_from_i64(group.token_sums[2])
+                } else {
+                    Some(group.counts[0])
+                };
+                (Reverse(value), key)
+            })
+            .collect::<Vec<_>>();
+        result.groups_truncated = ranked.len() > 50;
+        if result.groups_truncated {
+            ranked.select_nth_unstable(50);
+            ranked.truncate(50);
+        }
+        ranked.sort_unstable();
+        result.groups = ranked
+            .into_iter()
+            .map(|(_, key)| RouteRequestLogGroup {
+                key: key.clone(),
+                summary: groups[key].summary(),
+            })
+            .collect();
     }
-    if query.include_daily_trend && !daily_from_bucket {
-        let sql = format!(
-            "SELECT timestamp_unix_ms / {DAY_MS} * {DAY_MS} AS day,
-            COUNT(*), SUM(total_tokens), COUNT(total_tokens)
-            FROM route_request_logs{where_clause} GROUP BY day ORDER BY day"
-        );
-        result.daily_trend = transaction
-            .prepare(&sql)?
-            .query_map(params_from_iter(values.iter()), |row| {
-                Ok(RouteRequestLogDailyTrend {
-                    timestamp_unix_ms: row_u64(row, 0)?,
-                    total: row_u64(row, 1)?,
-                    total_tokens_sum: row_optional_u64(row, 2)?,
-                    total_tokens_known_count: row_u64(row, 3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+    if query.include_daily_trend {
+        result.daily_trend = days
+            .into_iter()
+            .map(|(day, aggregate)| RouteRequestLogDailyTrend {
+                timestamp_unix_ms: u64::try_from(day).unwrap_or_default(),
+                total: aggregate.total,
+                total_tokens_sum: optional_u64_from_i64(aggregate.total_tokens_sum),
+                total_tokens_known_count: aggregate.total_tokens_known_count,
+            })
+            .collect();
     }
     transaction.commit()?;
     Ok(result)

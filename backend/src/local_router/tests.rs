@@ -385,63 +385,59 @@ fn request_log_projector_preserves_terminal_status_and_error_metadata() {
 #[test]
 fn request_log_response_tap_accepts_one_large_upstream_chunk() {
     let probe = RouteRequestLogProbe::detached_test_probe();
-    let (sender, _receiver) =
-        mpsc::channel::<RequestLogObservedChunk>(REQUEST_LOG_TAP_QUEUE_CHUNKS);
-    let mut tap = RequestLogResponseTap {
-        sender: Some(sender),
-        queue_budget: Arc::new(Semaphore::new(REQUEST_LOG_TAP_QUEUE_CHUNKS)),
-        probe: probe.clone(),
-    };
-    let chunk = Bytes::from(vec![
-        b'x';
-        REQUEST_LOG_TAP_CHUNK_BYTES
-            * (REQUEST_LOG_TAP_QUEUE_CHUNKS + 1)
-    ]);
+    let mut tap = RequestLogResponseTap::new(probe.clone());
+    let chunk = Bytes::from(
+        format!(
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"output\":[{{\"text\":\"{}\"}}],\"usage\":{{\"input_tokens\":11,\"output_tokens\":7}}}}}}\n\n",
+            "x".repeat(3 * 1024 * 1024)
+        )
+        .into_bytes(),
+    );
 
     tap.observe(&chunk);
+    tap.finish();
 
+    assert_eq!(probe.token_usage_for_test().total_tokens, Some(18));
     let (_, _, unavailable_reason) = probe.projected_metadata_for_test();
     assert_eq!(unavailable_reason, None);
 }
 
 #[test]
-fn request_log_response_tap_drops_observation_without_backpressure_when_full() {
+fn request_log_response_tap_never_saturates_and_keeps_terminal_usage() {
     let probe = RouteRequestLogProbe::detached_test_probe();
-    let (sender, _receiver) =
-        mpsc::channel::<RequestLogObservedChunk>(REQUEST_LOG_TAP_QUEUE_CHUNKS);
-    let mut tap = RequestLogResponseTap {
-        sender: Some(sender),
-        queue_budget: Arc::new(Semaphore::new(REQUEST_LOG_TAP_QUEUE_CHUNKS)),
-        probe: probe.clone(),
-    };
-    let chunk = Bytes::from(vec![b'x'; REQUEST_LOG_TAP_CHUNK_BYTES]);
+    let mut tap = RequestLogResponseTap::new(probe.clone());
+    let delta = Bytes::from_static(
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+    );
 
-    for _ in 0..=REQUEST_LOG_TAP_QUEUE_CHUNKS {
-        tap.observe(&chunk);
+    for _ in 0..10_000 {
+        tap.observe(&delta);
     }
+    tap.observe(&Bytes::from_static(
+        b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}}\n\n",
+    ));
+    tap.finish();
+
+    assert_eq!(probe.token_usage_for_test().total_tokens, Some(18));
     let (_, _, unavailable_reason) = probe.projected_metadata_for_test();
-    assert_eq!(unavailable_reason.as_deref(), Some("observer_queue_full"));
+    assert_eq!(unavailable_reason, None);
 }
 
 #[test]
-fn request_log_response_tap_preserves_worker_reason_when_closed() {
+fn request_log_response_tap_preserves_first_failure_reason_after_finish() {
     let probe = RouteRequestLogProbe::detached_test_probe();
-    probe.mark_usage_unavailable("usage_projection_limit_exceeded");
-    let (sender, receiver) = mpsc::channel::<RequestLogObservedChunk>(1);
-    drop(receiver);
-    let mut tap = RequestLogResponseTap {
-        sender: Some(sender),
-        queue_budget: Arc::new(Semaphore::new(REQUEST_LOG_TAP_QUEUE_CHUNKS)),
-        probe: probe.clone(),
-    };
+    let mut tap = RequestLogResponseTap::new(probe.clone());
+    tap.observe(&Bytes::from_static(
+        b"data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":\"bad\"}}\n\n",
+    ));
+    tap.finish();
+    tap.observe(&Bytes::from_static(
+        b"data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":99,\"output_tokens\":1}}\n\n",
+    ));
 
-    tap.observe(&Bytes::from_static(b"x"));
-
+    assert_eq!(probe.token_usage_for_test().total_tokens, None);
     let (_, _, unavailable_reason) = probe.projected_metadata_for_test();
-    assert_eq!(
-        unavailable_reason.as_deref(),
-        Some("usage_projection_limit_exceeded")
-    );
+    assert_eq!(unavailable_reason.as_deref(), Some("invalid_token_usage"));
 }
 
 fn client_tool_search_definition() -> Value {
@@ -9639,6 +9635,40 @@ fn fragmented_chat_usage_merges_only_reported_counts_before_conversion() {
 }
 
 #[test]
+fn fragmented_chat_usage_uses_latest_count_across_aliases() {
+    let first = json!({
+        "choices": [{"delta": {"content": "ok"}}],
+        "usage": {
+            "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+            "prompt_tokens_details": {"cached_tokens": 5, "cache_write_tokens": 2},
+            "completion_tokens_details": {"reasoning_tokens": 2}
+        }
+    });
+    for (usage, total) in [
+        (json!({"input_tokens": 8, "output_tokens": 1}), 9),
+        (
+            json!({"inputTokens": 8, "outputTokens": 1, "totalTokens": 11}),
+            11,
+        ),
+    ] {
+        let mut last = json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": usage});
+        last["usage"]["cached_input_tokens"] = json!(0);
+        last["usage"]["reasoning_tokens"] = json!(1);
+        let body = format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n");
+        let chat = parse_chat_completion_sse_bytes(body.as_bytes(), "demo").unwrap();
+        let response = chat_completion_to_responses_body(chat, "demo").unwrap();
+        assert_eq!(
+            response["usage"],
+            json!({
+                "input_tokens": 8, "output_tokens": 1, "total_tokens": total,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 2},
+                "output_tokens_details": {"reasoning_tokens": 1}
+            })
+        );
+    }
+}
+
+#[test]
 fn request_log_adapters_preserve_cache_write_usage_and_missing_values() {
     for writes in [None, Some(0_u64), Some(7)] {
         for protocol in ["chat", "anthropic"] {
@@ -10259,7 +10289,7 @@ fn upstream_error_summary_explains_unsupported_image_validation_errors() {
     assert!(message.contains("请切换到支持图片的模型"));
     assert!(message.contains("会话历史中的图片或截图也可能导致此错误"));
     assert!(message.contains("Value error, Image inputs are not supported for this model"));
-    assert!(message.chars().count() <= 513);
+    assert!(message.chars().count() <= 512);
     assert_eq!(summary.error_type.as_deref(), Some("invalid_request_error"));
     assert_eq!(summary.code.as_deref(), Some("invalid_request_error"));
 }
@@ -10311,7 +10341,7 @@ fn upstream_error_summary_bounds_and_redacts_validation_messages_only() {
     );
     let message = summary.message.unwrap();
     assert!(message.starts_with("*** "));
-    assert_eq!(message.chars().count(), 513);
+    assert_eq!(message.chars().count(), 512);
     assert!(message.ends_with('…'));
     assert!(!message.contains("sk-upstream"));
     assert!(!message.contains("private-trailing-message"));
@@ -15462,6 +15492,84 @@ async fn request_log_excludes_non_model_paths_but_keeps_rejected_model_requests(
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn request_log_query_api_returns_400_with_field_reason_for_invalid_usage() {
+    let (config, _, _) = router_config("http://127.0.0.1:9/v1".to_string());
+    let router = LocalRouter::start(&config).await.unwrap();
+    let endpoint = router.endpoint();
+    let gateway_root = endpoint.base_url.trim_end_matches("/v1");
+    let client = test_http_client();
+
+    for path in [
+        "/codey/api/query_route_request_logs",
+        "/codey/api/query_route_request_log_stats",
+    ] {
+        let cases = [
+            (json!({"protocol": "ftp"}), vec!["http_sse", "ws", "invalid_request_log_query"]),
+            (json!({"status": "ok"}), vec!["succeeded", "failed", "invalid_request_log_query"]),
+            (json!({"groupby": "model"}), vec!["groupBy", "unknown field"]),
+            (json!({"pageSize": 0}), vec!["pageSize"]),
+            (json!({"page": 0}), vec!["page"]),
+            (
+                json!({"fromUnixMs": 10_000, "toUnixMs": 5_000, "cursorMode": true}),
+                vec!["fromUnixMs", "toUnixMs"],
+            ),
+        ];
+        for (body, needles) in &cases {
+            let response = client
+                .post(format!("{gateway_root}{path}"))
+                .header(ROUTER_AUTH_HEADER, &endpoint.token)
+                .json(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "{path} {body}");
+            let text = response.text().await.unwrap();
+            for needle in needles {
+                assert!(text.contains(needle), "{path} {body} -> {text} missing {needle}");
+            }
+        }
+    }
+
+    // 端点误用型语义错误同样必须在第一步 400 暴露，而不是 500。
+    let endpoint_misuse = [
+        (
+            "/codey/api/query_route_request_logs",
+            json!({"groupSort": "tokens"}),
+            "groupSort",
+        ),
+        (
+            "/codey/api/query_route_request_log_stats",
+            json!({"allTime": true, "fromUnixMs": 1, "toUnixMs": 2}),
+            "allTime",
+        ),
+        (
+            "/codey/api/query_route_request_log_models",
+            json!({"afterModel": "x".repeat(4097)}),
+            "afterModel",
+        ),
+        (
+            "/codey/api/query_route_request_log_models",
+            json!({"fromUnixMs": 500, "toUnixMs": 100}),
+            "fromUnixMs",
+        ),
+    ];
+    for (path, body, needle) in endpoint_misuse {
+        let response = client
+            .post(format!("{gateway_root}{path}"))
+            .header(ROUTER_AUTH_HEADER, &endpoint.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "{path} {body}");
+        let text = response.text().await.unwrap();
+        assert!(text.contains("invalid_request_log_query"), "{text}");
+        assert!(text.contains(needle), "{text} missing {needle}");
+    }
+    router.stop().await.unwrap();
 }
 
 #[tokio::test]

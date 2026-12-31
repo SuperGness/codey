@@ -6,6 +6,7 @@ use super::super::test_support::{queued, sample_entry};
 use super::super::writer::SqliteSink;
 use super::super::{
     NDJSON_FILE_NAME, RequestProtocol, RequestStatus, RequestTokenUsage, RouteRequestLogCursor,
+    RouteRequestLogGroupBy, RouteRequestLogGroupSort,
     RouteRequestLogModelQuery, RouteRequestLogQuery, RouteRequestLogQueryItem, SQLITE_FILE_NAME,
     UpstreamTransport, unix_timestamp_ms,
 };
@@ -118,7 +119,7 @@ fn sqlite_cursor_and_range_statistics_preserve_boundaries_and_unknown_usage() {
         page_size: 1,
         from_unix_ms: Some(100),
         to_unix_ms: Some(200),
-        group_by: Some("status".into()),
+        group_by: Some(RouteRequestLogGroupBy::Status),
         ..Default::default()
     };
     let first = query_route_request_logs(
@@ -649,7 +650,7 @@ fn sqlite_token_group_order_applies_before_truncation_and_preserves_unknowns() {
     sink.write_batch(&entries).unwrap();
     let query = RouteRequestLogQuery {
         all_time: true,
-        group_by: Some("model".into()),
+        group_by: Some(RouteRequestLogGroupBy::Model),
         ..Default::default()
     };
     let default_order = query_route_request_log_stats(
@@ -664,7 +665,7 @@ fn sqlite_token_group_order_applies_before_truncation_and_preserves_unknowns() {
         directory.path(),
         RouteRequestLogBackend::Sqlite,
         RouteRequestLogQuery {
-            group_sort: Some("tokens".into()),
+            group_sort: Some(RouteRequestLogGroupSort::Tokens),
             ..query.clone()
         },
     )
@@ -679,8 +680,8 @@ fn sqlite_token_group_order_applies_before_truncation_and_preserves_unknowns() {
         directory.path(),
         RouteRequestLogBackend::Sqlite,
         RouteRequestLogQuery {
-            group_sort: Some("tokens".into()),
-            status: Some("failed".into()),
+            group_sort: Some(RouteRequestLogGroupSort::Tokens),
+            status: Some(RequestStatus::Failed),
             ..query
         },
     )
@@ -688,6 +689,58 @@ fn sqlite_token_group_order_applies_before_truncation_and_preserves_unknowns() {
     assert_eq!(unknown.groups[0].key, "high");
     assert_eq!(unknown.groups[1].key, "unknown");
     assert_eq!(unknown.groups[1].summary.total_tokens_sum, None);
+}
+
+#[test]
+fn sqlite_token_group_order_normalizes_negative_sums_before_sorting() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(SQLITE_FILE_NAME);
+    let mut sink = SqliteSink::open(&path, 30).unwrap();
+    let entries = [
+        ("positive", "positive", Some(10_u64)),
+        ("zero", "zero", Some(0_u64)),
+        ("negative", "negative", Some(20_u64)),
+        ("unknown", "unknown", None),
+    ]
+    .map(|(id, model, total_tokens)| {
+        let mut entry = sample_entry(id);
+        entry.model = Some(model.into());
+        entry.token_usage.total_tokens = total_tokens;
+        entry.usage_reported = total_tokens.is_some();
+        queued(entry)
+    });
+    sink.write_batch(&entries).unwrap();
+    drop(sink);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE route_request_logs SET total_tokens = -20 WHERE request_id = 'negative'",
+            [],
+        )
+        .unwrap();
+
+    let stats = query_route_request_log_stats(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            all_time: true,
+            group_by: Some(RouteRequestLogGroupBy::Model),
+            group_sort: Some(RouteRequestLogGroupSort::Tokens),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        stats
+            .groups
+            .iter()
+            .map(|group| group.key.as_str())
+            .collect::<Vec<_>>(),
+        ["positive", "negative", "zero", "unknown"]
+    );
+    assert_eq!(stats.groups[1].summary.total_tokens_sum, Some(0));
+    assert_eq!(stats.groups[2].summary.total_tokens_sum, Some(0));
+    assert_eq!(stats.groups[3].summary.total_tokens_sum, None);
 }
 
 #[test]
@@ -731,8 +784,8 @@ fn sqlite_model_alias_groups_merge_failed_and_historical_image_requests() {
     let query = RouteRequestLogQuery {
         from_unix_ms: Some(0),
         to_unix_ms: Some(2000),
-        group_by: Some("model".into()),
-        group_sort: Some("tokens".into()),
+        group_by: Some(RouteRequestLogGroupBy::Model),
+        group_sort: Some(RouteRequestLogGroupSort::Tokens),
         include_daily_trend: true,
         ..Default::default()
     };
@@ -821,7 +874,7 @@ fn sqlite_model_alias_groups_merge_failed_and_historical_image_requests() {
         directory.path(),
         RouteRequestLogBackend::Sqlite,
         RouteRequestLogQuery {
-            status: Some("failed".into()),
+            status: Some(RequestStatus::Failed),
             ..query
         },
         aliases(),
@@ -871,7 +924,7 @@ fn sqlite_model_alias_groups_respect_raw_models_and_resolve_only_once() {
         RouteRequestLogBackend::Sqlite,
         RouteRequestLogQuery {
             all_time: true,
-            group_by: Some("model".into()),
+            group_by: Some(RouteRequestLogGroupBy::Model),
             ..Default::default()
         },
         RouteRequestLogModelAliases::new(
@@ -929,13 +982,13 @@ fn sqlite_model_alias_groups_merge_before_ordering_and_truncation() {
         entries.push(queued(entry));
     }
     sink.write_batch(&entries).unwrap();
-    for group_sort in [None, Some("tokens".into())] {
+    for group_sort in [None, Some(RouteRequestLogGroupSort::Tokens)] {
         let stats = query_route_request_log_stats_with_model_aliases(
             directory.path(),
             RouteRequestLogBackend::Sqlite,
             RouteRequestLogQuery {
                 all_time: true,
-                group_by: Some("model".into()),
+                group_by: Some(RouteRequestLogGroupBy::Model),
                 group_sort,
                 ..Default::default()
             },
@@ -1018,7 +1071,7 @@ fn all_time_statistics_validate_parameters_and_do_not_create_database() {
             ..Default::default()
         },
         RouteRequestLogQuery {
-            group_sort: Some("tokens".into()),
+            group_sort: Some(RouteRequestLogGroupSort::Tokens),
             ..Default::default()
         },
         RouteRequestLogQuery {
@@ -1049,10 +1102,6 @@ fn all_time_statistics_validate_parameters_and_do_not_create_database() {
                 timestamp_unix_ms: 1,
                 request_id: "one".into(),
             }),
-            ..query.clone()
-        },
-        RouteRequestLogQuery {
-            group_sort: Some("arbitrary".into()),
             ..query.clone()
         },
     ] {
@@ -1086,10 +1135,6 @@ fn sqlite_analytics_rejects_invalid_ranges_and_grouping() {
         RouteRequestLogQuery {
             from_unix_ms: Some(0),
             to_unix_ms: Some(367 * DAY_MS),
-            ..Default::default()
-        },
-        RouteRequestLogQuery {
-            group_by: Some("model; DROP TABLE route_request_logs".into()),
             ..Default::default()
         },
         RouteRequestLogQuery {
@@ -1342,8 +1387,8 @@ fn sqlite_query_uses_bound_search_and_combined_filters() {
             search: Some("matching".into()),
             provider: Some("PROVIDER-A".into()),
             model: Some("MODEL".into()),
-            status: Some("SUCCEEDED".into()),
-            protocol: Some("HTTP_SSE".into()),
+            status: Some(RequestStatus::Succeeded),
+            protocol: Some(UpstreamTransport::HttpSse),
             ..RouteRequestLogQuery::default()
         },
     )
@@ -1415,19 +1460,23 @@ fn sqlite_protocol_filter_uses_upstream_transport() {
     sink.finish().unwrap();
     drop(sink);
 
-    for protocol in ["http", "http_sse", "ws"] {
+    for (transport, wire) in [
+        (UpstreamTransport::Http, "http"),
+        (UpstreamTransport::HttpSse, "http_sse"),
+        (UpstreamTransport::WebSocket, "ws"),
+    ] {
         let page = query_route_request_logs(
             directory.path(),
             RouteRequestLogBackend::Sqlite,
             RouteRequestLogQuery {
-                protocol: Some(protocol.into()),
+                protocol: Some(transport),
                 ..RouteRequestLogQuery::default()
             },
         )
         .unwrap();
-        assert_eq!(page.total, 1, "{protocol}");
-        assert_eq!(page.items[0].request_id, protocol);
-        assert_eq!(page.items[0].upstream_transport.as_deref(), Some(protocol));
+        assert_eq!(page.total, 1, "{wire}");
+        assert_eq!(page.items[0].request_id, wire);
+        assert_eq!(page.items[0].upstream_transport.as_deref(), Some(wire));
     }
 }
 
@@ -1474,10 +1523,6 @@ fn query_rejects_unbounded_or_invalid_parameters() {
         },
         RouteRequestLogQuery {
             search: Some("x".repeat(MAX_QUERY_SEARCH_BYTES + 1)),
-            ..RouteRequestLogQuery::default()
-        },
-        RouteRequestLogQuery {
-            protocol: Some("ftp".into()),
             ..RouteRequestLogQuery::default()
         },
     ] {
@@ -1927,5 +1972,297 @@ fn indexed_and_legacy_model_pages_agree_across_case_range_and_cursor_boundaries(
         let last = query(first.next_cursor);
         assert_eq!(last.models, expected[200..]);
         assert!(last.next_cursor.is_none());
+    }
+}
+
+#[test]
+fn query_enums_fail_at_deserialization_with_valid_options_in_error() {
+    for (body, must_mention) in [
+        (r#"{"protocol":"ftp"}"#, "http_sse"),
+        (r#"{"protocol":"HTTP_SSE"}"#, "http"),
+        (r#"{"status":"SUCCEEDED"}"#, "succeeded"),
+        (r#"{"status":"unknown"}"#, "cancelled"),
+        (r#"{"groupBy":"model; DROP TABLE route_request_logs"}"#, "provider"),
+        (r#"{"groupBy":"modelName"}"#, "official_account"),
+        (r#"{"groupSort":"count"}"#, "tokens"),
+        (r#"{"groupSort":"arbitrary"}"#, "tokens"),
+        (r#"{"groupby":"model"}"#, "groupBy"),
+    ] {
+        let error = serde_json::from_str::<RouteRequestLogQuery>(body)
+            .expect_err(body)
+            .to_string();
+        assert!(
+            error.contains(must_mention),
+            "body={body} error={error} should mention {must_mention}"
+        );
+    }
+}
+
+#[test]
+fn stats_coalesce_negative_timing_and_token_overflow_match_sql_or_fail_loudly() {
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join(SQLITE_FILE_NAME);
+    let mut sink = SqliteSink::open(&db_path, 30).unwrap();
+    let base_ts = unix_timestamp_ms() - 10_000;
+    let entries: Vec<_> = (0..4)
+        .map(|i| {
+            let mut entry = sample_entry(&format!("coalesce-{i}"));
+            entry.timestamp_unix_ms = base_ts + i as u64;
+            entry.token_usage.total_tokens = Some(10);
+            entry.token_usage.input_tokens = Some(4);
+            entry.token_usage.output_tokens = Some(6);
+            entry.ttft_ms = Some(20);
+            entry.downstream_first_content_ms = None;
+            queued(entry)
+        })
+        .collect();
+    sink.write_batch(&entries).unwrap();
+    drop(sink);
+
+    let conn = Connection::open(&db_path).unwrap();
+    // 行 0：下游首内容时间为负但存在（非 NULL），COALESCE 选中 -5 后被 >= 0 排除；
+    // 若错误写成 COALESCE(NULLIF(...)) 或 Rust 先过滤负值再 or(ttft)，avg_ttft 会被偷偷算成 20。
+    conn.execute(
+        "UPDATE route_request_logs SET downstream_first_content_ms = -5, ttft_ms = 20 WHERE request_id = 'coalesce-0'",
+        [],
+    )
+    .unwrap();
+    // 行 1：downstream 为 NULL，应回退到 ttft=30。
+    conn.execute(
+        "UPDATE route_request_logs SET downstream_first_content_ms = NULL, ttft_ms = 30 WHERE request_id = 'coalesce-1'",
+        [],
+    )
+    .unwrap();
+    // 行 2：downstream = 0（合法零值，不能被 or/fallback 跳过）。
+    conn.execute(
+        "UPDATE route_request_logs SET downstream_first_content_ms = 0, ttft_ms = 99 WHERE request_id = 'coalesce-2'",
+        [],
+    )
+    .unwrap();
+
+    let query = RouteRequestLogQuery {
+        from_unix_ms: Some(base_ts - 1_000),
+        to_unix_ms: Some(base_ts + 1_000_000),
+        cursor_mode: true,
+        ..Default::default()
+    };
+    let stats = query_route_request_log_stats(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        query.clone(),
+    )
+    .unwrap();
+    let expected_avg: Option<f64> = conn
+        .query_row(
+            "SELECT AVG(CASE WHEN COALESCE(downstream_first_content_ms, ttft_ms) >= 0 \
+             THEN COALESCE(downstream_first_content_ms, ttft_ms) END) FROM route_request_logs",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let expected_avg = expected_avg.unwrap();
+    assert!((stats.summary.avg_ttft.unwrap() - expected_avg).abs() < 1e-9);
+    // 只有 coalesce-1 (30) 和 coalesce-2 (0) 参与；行 3 ttft=20 且无 downstream 也参与 -> (30 + 0 + 20) / 3。
+    assert!((stats.summary.avg_ttft.unwrap() - 50.0 / 3.0).abs() < 1e-9);
+    assert_eq!(stats.summary.total_tokens_sum, Some(40));
+    assert_eq!(stats.summary.input_tokens_sum, Some(16));
+
+    // SQL SUM 整数溢出：统计必须显式报错，不能回绕或截断。
+    conn.execute(
+        "UPDATE route_request_logs SET total_tokens = 9223372036854775807 WHERE request_id = 'coalesce-0'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE route_request_logs SET total_tokens = 1 WHERE request_id = 'coalesce-1'",
+        [],
+    )
+    .unwrap();
+    let read = || {
+        query_route_request_log_stats(
+            directory.path(),
+            RouteRequestLogBackend::Sqlite,
+            query.clone(),
+        )
+    };
+    let error = read().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("超出 SQLite 整数上限"),
+        "unexpected overflow error: {error:#}"
+    );
+
+    // 同毫秒按时间索引的请求 ID 倒序累加。表里的插入顺序恰好相反，
+    // 两种顺序的最终和相同，只有其中一种会在中途溢出。
+    conn.execute(
+        "UPDATE route_request_logs SET timestamp_unix_ms = ?, total_tokens = CASE request_id
+           WHEN 'coalesce-2' THEN -1 WHEN 'coalesce-3' THEN 0 ELSE total_tokens END",
+        [base_ts],
+    )
+    .unwrap();
+    let stats = read().unwrap();
+    assert_eq!(stats.summary.total_tokens_sum, Some(i64::MAX as u64));
+    conn.execute(
+        "UPDATE route_request_logs SET total_tokens = CASE request_id
+           WHEN 'coalesce-0' THEN -1 WHEN 'coalesce-2' THEN 9223372036854775807 ELSE total_tokens END",
+        [],
+    )
+    .unwrap();
+    let error = read().unwrap_err();
+    assert!(error.to_string().contains("超出 SQLite 整数上限"));
+}
+
+#[test]
+fn model_alias_groups_precedence_and_case_collision_without_udf() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut sink = SqliteSink::open(&directory.path().join(SQLITE_FILE_NAME), 30).unwrap();
+    let rows = [
+        // (id, requested_model, upstream model)
+        ("m-none", "Route/Org/Model", None),                       // model NULL -> requested_model 命中别名
+        ("m-case", "route/org/model", Some("ROUTE/ORG/MODEL")),    // 仅大小写差异 -> 视为选择器解析一次
+        ("m-chain", "route/org/model", Some("route/org/model")),   // 解析到 org/model 后不得二次命中历史别名 org/model->chained
+        ("m-raw-excl", "raw/hist", None),                          // raw_models 屏蔽同名历史别名（大小写不敏感）
+        ("m-priority", "shared/alias", None),                      // current 别名优先于历史别名与 raw_models
+        ("m-actual", "selector-a", Some("actual-selector")),       // 上游真实模型不同 -> 原样保留，即使它本身也是别名键
+        ("m-untrimmed", "u", Some("  Route/Org/Model  ")),        // trim+小写后能命中别名表
+        ("m-untrimmed-selector", "route/org/model", Some("  ROUTE/ORG/MODEL  ")), // equal 去空白后走 key 回退命中别名
+    ];
+    let entries: Vec<_> = rows
+        .into_iter()
+        .map(|(id, requested, model)| {
+            let mut entry = sample_entry(id);
+            entry.requested_model = requested.to_owned();
+            entry.model = model.map(str::to_owned);
+            queued(entry)
+        })
+        .collect();
+    sink.write_batch(&entries).unwrap();
+
+    let stats = query_route_request_log_stats_with_model_aliases(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            all_time: true,
+            group_by: Some(RouteRequestLogGroupBy::Model),
+            ..Default::default()
+        },
+        RouteRequestLogModelAliases::new(
+            [
+                ("shared/alias".into(), "current-target".into()),
+                ("actual-selector".into(), "must-not-rebind".into()),
+            ],
+            ["RAW/HIST".into(), "shared/alias".into()],
+            [
+                ("route/org/model".into(), "org/model".into()),
+                ("org/model".into(), "must-not-chain".into()),
+                ("raw/hist".into(), "must-not-use-historical".into()),
+                ("shared/alias".into(), "must-not-use-historical-either".into()),
+            ],
+        ),
+    )
+    .unwrap();
+    let mut groups: Vec<(String, u64)> = stats
+        .groups
+        .iter()
+        .map(|group| (group.key.clone(), group.summary.total))
+        .collect();
+    groups.sort();
+    assert_eq!(
+        groups,
+        vec![
+            ("  Route/Org/Model  ".to_owned(), 1), // m-untrimmed: model 与 requested "u" 完全不同 -> 上游原值保留
+            ("actual-selector".to_owned(), 1),
+            ("current-target".to_owned(), 1),
+            ("org/model".to_owned(), 4), // m-none + m-case + m-chain + m-untrimmed-selector
+            ("raw/hist".to_owned(), 1),
+        ]
+    );
+}
+
+#[test]
+fn stats_group_sort_binary_ties_and_top50_truncation_match_sql() {
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join(SQLITE_FILE_NAME);
+    let mut sink = SqliteSink::open(&db_path, 30).unwrap();
+    let base_ts = unix_timestamp_ms() - 10_000;
+    let mut entries = Vec::new();
+    let mut index = 0;
+    // 70 个模型，包含大小写混合、前导空格和重音字符，验证 BINARY 字节序与 SQL 完全一致。
+    let mut names = Vec::new();
+    for i in 0..70 {
+        names.push(match i % 5 {
+            0 => format!("model-{:02}", 70 - i),
+            1 => format!("Model-{:02}", 70 - i),
+            2 => format!("model_{:02}", i),
+            3 => format!("  spaced-{:02}", i),
+            _ => format!("é-model-{:02}", i),
+        });
+    }
+    names.sort();
+    for name in &names {
+        let count = (*name.as_bytes().last().unwrap() - b'0') as usize % 3 + 1;
+        for row_idx in 0..count {
+            let mut entry = sample_entry(&format!("g-{index}"));
+            let salt = index;
+            index += 1;
+            entry.timestamp_unix_ms = base_ts;
+            entry.model = Some(name.clone());
+            entry.token_usage.total_tokens = if row_idx == 1 && salt % 11 == 0 {
+                None
+            } else {
+                Some(10)
+            };
+            entry.usage_reported = entry.token_usage.total_tokens.is_some();
+            entries.push(queued(entry));
+        }
+    }
+    sink.write_batch(&entries).unwrap();
+    drop(sink);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        for i in (0..index).step_by(7) {
+            conn.execute(
+                "UPDATE route_request_logs SET total_tokens = -25 WHERE request_id = ?1",
+                rusqlite::params![format!("g-{i}")],
+            )
+            .unwrap();
+        }
+    }
+
+    for group_sort in [None, Some(RouteRequestLogGroupSort::Tokens)] {
+        let query = RouteRequestLogQuery {
+            from_unix_ms: Some(base_ts - 1_000),
+            to_unix_ms: Some(base_ts + 1_000_000),
+            group_by: Some(RouteRequestLogGroupBy::Model),
+            group_sort,
+            ..Default::default()
+        };
+        let stats = query_route_request_log_stats(
+            directory.path(),
+            RouteRequestLogBackend::Sqlite,
+            query,
+        )
+        .unwrap();
+        assert!(stats.groups_truncated, "70 groups must report truncation");
+        assert_eq!(stats.groups.len(), 50);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let order = if group_sort == Some(RouteRequestLogGroupSort::Tokens) {
+            "SUM(total_tokens) IS NULL, MAX(SUM(total_tokens), 0) DESC, group_key COLLATE BINARY"
+        } else {
+            "COUNT(*) DESC, group_key COLLATE BINARY"
+        };
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT COALESCE(model, requested_model) AS group_key FROM route_request_logs \
+                 GROUP BY group_key ORDER BY {order} LIMIT 50"
+            ))
+            .unwrap();
+        let expected: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let actual: Vec<String> = stats.groups.iter().map(|g| g.key.clone()).collect();
+        assert_eq!(actual, expected, "group sort mismatch for {group_sort:?}");
     }
 }

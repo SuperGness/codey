@@ -88,14 +88,8 @@ impl RouterServer {
                 return Ok(());
             }
             if crate::appserver_call::call_is_too_large(pending.content_length) {
-                write_error_response(
-                    &mut stream,
-                    413,
-                    "request_too_large",
-                    "app-server 请求过大",
-                    None,
-                )
-                .await?;
+                let (status, body) = crate::appserver_call::too_large_response();
+                write_json_response(&mut stream, status, &body).await?;
                 return Ok(());
             }
             let Some(request) = self
@@ -365,6 +359,19 @@ impl RouterServer {
                         return Ok(());
                     }
                 };
+                if let Err(reason) =
+                    crate::route_request_log::validate_route_request_log_model_query(&query)
+                {
+                    write_error_response(
+                        &mut stream,
+                        400,
+                        "invalid_request_log_query",
+                        format!("模型候选查询参数无效：{reason}"),
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 let backend = self
                     .snapshot
                     .read()
@@ -405,6 +412,19 @@ impl RouterServer {
                         return Ok(());
                     }
                 };
+                if let Err(reason) =
+                    crate::route_request_log::validate_route_request_log_query(&query, statistics)
+                {
+                    write_error_response(
+                        &mut stream,
+                        400,
+                        "invalid_request_log_query",
+                        format!("请求日志查询参数无效：{reason}"),
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 let (backend, model_aliases) = {
                     let snapshot = self
                         .snapshot

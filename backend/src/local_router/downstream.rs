@@ -573,6 +573,11 @@ impl HttpResponsesDownstream {
         self.write_pause = Some((bytes, resumed));
         resume
     }
+
+    async fn write_normalized_event(&mut self, event: &Value) -> Result<()> {
+        begin_compaction_delivery();
+        write_responses_sse_event(&mut self.stream, event).await
+    }
 }
 
 #[cfg(test)]
@@ -708,7 +713,7 @@ impl ResponsesDownstream for HttpResponsesDownstream {
             self.start_event_stream().await?;
             let event =
                 failure.normalized_event_with_status_codes(self.stream_retry_status_codes());
-            self.write_event(&event).await?;
+            self.write_normalized_event(&event).await?;
             self.finish_event_stream().await
         } else if failure.code == CONTEXT_LENGTH_EXCEEDED {
             write_json_response(
@@ -788,7 +793,7 @@ impl ResponsesDownstream for HttpResponsesDownstream {
         begin_compaction_delivery();
         let event =
             normalized_response_event_with_status_codes(event, self.stream_retry_status_codes());
-        write_responses_sse_event(&mut self.stream, &event).await
+        self.write_normalized_event(&event).await
     }
 
     async fn write_borrowed_delta(
@@ -852,42 +857,74 @@ pub(crate) struct WebSocketResponsesDownstream {
     pub(crate) stream_retry_status_codes: Arc<[u16]>,
 }
 
-/// Tool calls announce their payload in a separate event, so an item whose
-/// payload has not arrived yet is not replayable.
-fn streamed_item_arguments(item: &Value) -> Option<&str> {
-    let field = match item.get("type").and_then(Value::as_str)? {
-        "function_call" => "arguments",
-        "custom_tool_call" => "input",
-        _ => return Some(""),
-    };
-    item.get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+fn tool_payload_field(item: &Value) -> Option<&'static str> {
+    match item.get("type")?.as_str()? {
+        "function_call" => Some("arguments"),
+        "custom_tool_call" => Some("input"),
+        _ => None,
+    }
+}
+
+fn streamed_item_complete(item: &Value) -> bool {
+    item.get("type").is_some_and(Value::is_string)
+        && tool_payload_field(item).is_none_or(|field| {
+            item.get(field)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+        })
 }
 
 /// Items are the same history entry when they describe the same tool call, or
 /// failing that share an item id. Tool calls compare by call id first because
 /// an upstream may renumber an item id while keeping the call.
 fn same_history_item(left: &Value, right: &Value) -> bool {
-    fn identity(item: &Value) -> Option<(bool, &str)> {
-        item.get("call_id")
+    fn non_empty_str<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
+        item.get(key)
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
+    }
+    fn identity(item: &Value) -> Option<(bool, &str)> {
+        non_empty_str(item, "call_id")
             .map(|id| (true, id))
-            .or_else(|| {
-                item.get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .map(|id| (false, id))
-            })
+            .or_else(|| non_empty_str(item, "id").map(|id| (false, id)))
     }
     match (identity(left), identity(right)) {
         // Preserve the original prefixed-string comparison even when an item
         // id itself starts with `call_id:`.
-        (Some((true, left)), Some((false, right))) => right.strip_prefix("call_id:") == Some(left),
-        (Some((false, left)), Some((true, right))) => left.strip_prefix("call_id:") == Some(right),
+        (Some((true, left_call)), Some((false, right_id))) => {
+            right_id.strip_prefix("call_id:") == Some(left_call)
+                || non_empty_str(left, "id") == Some(right_id)
+        }
+        (Some((false, left_id)), Some((true, right_call))) => {
+            left_id.strip_prefix("call_id:") == Some(right_call)
+                || non_empty_str(right, "id") == Some(left_id)
+        }
         (Some((_, left)), Some((_, right))) => left == right,
         _ => false,
+    }
+}
+
+/// 同一调用可能在条目完成或响应完成时再次出现，空占位符不能覆盖已收到的参数。
+fn merge_streamed_tool_payload(later: &mut Value, earlier: &mut Value) {
+    let Some(field) = tool_payload_field(later) else {
+        return;
+    };
+    if tool_payload_field(earlier) != Some(field) {
+        return;
+    }
+    let placeholder = later.get(field).is_none_or(|value| {
+        value.is_null()
+            || value.as_str().is_some_and(|text| {
+                let trimmed = text.trim();
+                trimmed.is_empty()
+                    || trimmed
+                        .strip_prefix('{')
+                        .and_then(|rest| rest.strip_suffix('}'))
+                        .is_some_and(|inner| inner.trim().is_empty())
+            })
+    });
+    if placeholder && earlier[field].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        later[field] = earlier[field].take();
     }
 }
 
@@ -994,8 +1031,7 @@ impl AdaptedResponsesHistory {
                     return;
                 };
                 // A skeleton announced by `added` still needs its arguments.
-                let complete =
-                    kind == "response.output_item.done" || streamed_item_arguments(item).is_some();
+                let complete = kind == "response.output_item.done" || streamed_item_complete(item);
                 self.store_streamed_item(
                     index.unwrap_or(self.pending_output.len()),
                     item.clone(),
@@ -1030,13 +1066,16 @@ impl AdaptedResponsesHistory {
         }
     }
 
-    fn store_streamed_item(&mut self, index: usize, item: Value, complete: bool) {
+    fn store_streamed_item(&mut self, index: usize, mut item: Value, complete: bool) {
         if let Some(existing) = self
             .pending_output
             .iter_mut()
             .find(|(slot, _, _)| *slot == index)
         {
             if complete || !existing.2 {
+                if existing.2 && same_history_item(&item, &existing.1) {
+                    merge_streamed_tool_payload(&mut item, &mut existing.1);
+                }
                 existing.1 = item;
                 existing.2 = complete;
             }
@@ -1073,7 +1112,7 @@ impl AdaptedResponsesHistory {
         }
         streamed.sort_by_key(|(index, _, _)| *index);
         let mut merged = terminal.to_vec();
-        for (index, item, complete) in streamed {
+        for (index, mut item, complete) in streamed {
             if !complete {
                 continue;
             }
@@ -1086,6 +1125,7 @@ impl AdaptedResponsesHistory {
                 .iter_mut()
                 .find(|existing| same_history_item(existing, &item))
             {
+                merge_streamed_tool_payload(existing, &mut item);
                 // 终态有时只带推理 ID，保留同一条流式输出中可恢复的内容。
                 if existing["type"] == "reasoning"
                     && item["type"] == "reasoning"

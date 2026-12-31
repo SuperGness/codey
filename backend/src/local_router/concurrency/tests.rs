@@ -95,6 +95,25 @@ async fn fifo_and_cancelled_grants_release_exactly_once() {
 }
 
 #[tokio::test]
+async fn sequence_exhaustion_returns_route_unavailable_without_panicking() {
+    let registry = registry(1);
+    let first = ready(&registry);
+    {
+        let gates = registry.gates.lock().unwrap();
+        let mut state = gates["account:a"].state.lock().unwrap();
+        state.sequence = u64::MAX;
+    }
+    let error = match registry.acquire("account:a") {
+        Ok(_) => panic!("queue sequence exhaustion must reject admission"),
+        Err(error) => error,
+    };
+    assert!(error.is::<OfficialRouteUnavailable>());
+    assert_eq!(counts(&registry), (1, 0));
+    drop(first);
+    assert_eq!(counts(&registry), (0, 0));
+}
+
+#[tokio::test]
 async fn unlimited_tracks_inflight_and_limit_changes_wake_waiters() {
     let registry = registry(0);
     let a = ready(&registry);

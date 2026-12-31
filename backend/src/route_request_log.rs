@@ -17,8 +17,10 @@ mod test_support;
 mod writer;
 
 pub(crate) use collector::{
-    RouteRequestLogController, RouteRequestLogGuard, RouteRequestLogProbe,
-    RouteRequestLogReconfigure, is_output_delta_event, observe_upstream_response_model,
+    DETAIL_SCOPES, EventFields, RouteRequestLogController,
+    RouteRequestLogGuard, RouteRequestLogProbe, RouteRequestLogReconfigure, USAGE_INVALID, UsageMeta,
+    detail_scope_id, detail_target_slots, is_output_delta_event, observe_upstream_response_model,
+    usage_put, usage_scalar_mapping,
 };
 #[cfg(test)]
 pub(crate) use query::query_route_request_log_stats;
@@ -26,6 +28,7 @@ pub(crate) use query::{
     RouteRequestLogModelAliases, clear_route_request_log_files, inspect_route_request_log_files,
     last_turn_recorded_stats, query_route_request_log_models,
     query_route_request_log_stats_with_model_aliases, query_route_request_logs,
+    validate_route_request_log_model_query, validate_route_request_log_query,
 };
 
 const SCHEMA_VERSION: u8 = 14;
@@ -163,7 +166,7 @@ impl RequestBodySummary {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RequestStatus {
     Succeeded,
@@ -225,16 +228,20 @@ pub(crate) fn valid_usage(usage: &Value) -> bool {
         }
         let details = usage_fields(key);
         if details.is_empty() {
-            return value.is_u64();
+            return valid_token_count(value);
         }
         value.is_object()
             && details
                 .iter()
-                .all(|&field| value.get(field).is_none_or(|v| v.is_null() || v.is_u64()))
+                .all(|&field| value.get(field).is_none_or(|v| v.is_null() || valid_token_count(v)))
     })
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub(crate) fn valid_token_count(value: &Value) -> bool {
+    value.as_u64().is_some_and(|count| count <= i64::MAX as u64)
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RequestTokenUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,6 +390,24 @@ pub(crate) struct RouteRequestLogStart<'a> {
     pub codex_session_is_parent: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RouteRequestLogGroupBy {
+    Model,
+    Provider,
+    Status,
+    Protocol,
+    RequestKind,
+    Session,
+    OfficialAccount,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RouteRequestLogGroupSort {
+    Tokens,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct RouteRequestLogQuery {
@@ -391,8 +416,8 @@ pub(crate) struct RouteRequestLogQuery {
     pub search: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
-    pub status: Option<String>,
-    pub protocol: Option<String>,
+    pub status: Option<RequestStatus>,
+    pub protocol: Option<UpstreamTransport>,
     pub from_unix_ms: Option<u64>,
     pub to_unix_ms: Option<u64>,
     pub cursor_mode: bool,
@@ -401,9 +426,9 @@ pub(crate) struct RouteRequestLogQuery {
     pub request_kind: Option<String>,
     pub session_id: Option<String>,
     pub official_account_id: Option<String>,
-    pub group_by: Option<String>,
+    pub group_by: Option<RouteRequestLogGroupBy>,
     pub all_time: bool,
-    pub group_sort: Option<String>,
+    pub group_sort: Option<RouteRequestLogGroupSort>,
     pub include_daily_trend: bool,
 }
 

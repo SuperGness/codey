@@ -37,7 +37,7 @@ fn query_baseline(root: &Path, query: &RouteRequestLogQuery) -> BaselineStatisti
             summary_from_row,
         )
         .unwrap();
-    let groups = if query.group_by.as_deref() == Some("model") {
+    let groups = if query.group_by == Some(super::super::RouteRequestLogGroupBy::Model) {
         transaction
             .prepare(&format!(
                 "SELECT {columns}, COALESCE(model, requested_model) AS group_key
@@ -158,7 +158,7 @@ fn statistics_query(from: u64, to: u64) -> RouteRequestLogQuery {
     RouteRequestLogQuery {
         from_unix_ms: Some(from),
         to_unix_ms: Some(to),
-        group_by: Some("model".into()),
+        group_by: Some(super::super::RouteRequestLogGroupBy::Model),
         include_daily_trend: true,
         ..Default::default()
     }
@@ -196,10 +196,18 @@ fn statistics_match_independent_aggregates() {
 #[test]
 #[ignore = "opt-in request-log statistics benchmark"]
 fn statistics_performance() {
-    const ROWS: usize = 100_000;
+    const DEFAULT_ROWS: usize = 100_000;
     const RUNS: usize = 20;
+    let rows = match std::env::var("CODEY_STATS_BENCH_ROWS") {
+        Ok(value) => value
+            .parse::<std::num::NonZeroUsize>()
+            .expect("CODEY_STATS_BENCH_ROWS 必须是正整数")
+            .get(),
+        Err(std::env::VarError::NotPresent) => DEFAULT_ROWS,
+        Err(error) => panic!("无法读取 CODEY_STATS_BENCH_ROWS：{error}"),
+    };
 
-    let (directory, from, to) = seed(ROWS);
+    let (directory, from, to) = seed(rows);
     let query = statistics_query(from, to);
     assert_matches_baseline(directory.path(), &query);
     let current = || {
@@ -213,10 +221,12 @@ fn statistics_performance() {
     let baseline = || query_baseline(directory.path(), &query);
     let current_warmup = current();
     let baseline_warmup = baseline();
-    assert_eq!(current_warmup.summary.total, ROWS as u64);
-    assert_eq!(current_warmup.groups.len(), 20);
-    assert_eq!(baseline_warmup.0.total, ROWS as u64);
-    assert_eq!(baseline_warmup.1.len(), 20);
+    let expected_groups = rows.min(20);
+    assert_eq!(current_warmup.summary.total, rows as u64);
+    assert_eq!(current_warmup.groups.len(), expected_groups);
+    assert_eq!(baseline_warmup.0.total, rows as u64);
+    assert_eq!(baseline_warmup.1.len(), expected_groups);
+    let expected_daily_trend_len = baseline_warmup.3.len();
     let mut current_samples = Vec::with_capacity(RUNS);
     let mut baseline_samples = Vec::with_capacity(RUNS);
     for run in 0..RUNS {
@@ -225,21 +235,21 @@ fn statistics_performance() {
             let started = Instant::now();
             let stats = current();
             current_samples.push(started.elapsed().as_secs_f64() * 1_000.0);
-            assert_eq!(stats.summary.total, ROWS as u64);
-            assert_eq!(stats.daily_trend.len(), 7);
+            assert_eq!(stats.summary.total, rows as u64);
+            assert_eq!(stats.daily_trend.len(), expected_daily_trend_len);
             let started = Instant::now();
             let stats = baseline();
             baseline_samples.push(started.elapsed().as_secs_f64() * 1_000.0);
-            assert_eq!(stats.0.total, ROWS as u64);
+            assert_eq!(stats.0.total, rows as u64);
         } else {
             let started = Instant::now();
             let stats = baseline();
             baseline_samples.push(started.elapsed().as_secs_f64() * 1_000.0);
-            assert_eq!(stats.0.total, ROWS as u64);
+            assert_eq!(stats.0.total, rows as u64);
             let started = Instant::now();
             let stats = current();
             current_samples.push(started.elapsed().as_secs_f64() * 1_000.0);
-            assert_eq!(stats.summary.total, ROWS as u64);
+            assert_eq!(stats.summary.total, rows as u64);
         }
     }
     current_samples.sort_by(f64::total_cmp);
@@ -250,7 +260,7 @@ fn statistics_performance() {
     let current_median = percentile(&current_samples, 50);
     let baseline_median = percentile(&baseline_samples, 50);
     eprintln!(
-        "route-log stats benchmark: rows={ROWS}, runs={RUNS}, \
+        "route-log stats benchmark: rows={rows}, runs={RUNS}, \
          baseline_median_ms={baseline_median:.3}, current_median_ms={current_median:.3}, \
          median_reduction_pct={:.1}, baseline_p95_ms={:.3}, current_p95_ms={:.3}",
         (baseline_median - current_median) * 100.0 / baseline_median,
@@ -346,4 +356,93 @@ fn request_log_index_cost() {
             times[2], bytes[i]
         );
     }
+}
+
+#[test]
+#[ignore = "opt-in request log stats with aliases A/B benchmark"]
+fn stats_with_aliases_benchmark() {
+    use super::query_route_request_log_stats_with_model_aliases;
+    use super::super::RouteRequestLogModelAliases;
+    let (dir, from, to) = seed(100_000);
+    let query: RouteRequestLogQuery = serde_json::from_value(serde_json::json!({
+        "fromUnixMs": from,
+        "toUnixMs": to,
+        "groupBy": "model",
+        "includeDailyTrend": true,
+    }))
+    .unwrap();
+    let aliases = || {
+        RouteRequestLogModelAliases::new(
+            (0..20).map(|i| (format!("model-{i}"), format!("source-{}", i % 5))),
+            std::iter::empty(),
+            std::iter::empty(),
+        )
+    };
+    let mut samples = Vec::new();
+    let mut expected = None;
+    for run in 0..20 {
+        let start = Instant::now();
+        let stats = query_route_request_log_stats_with_model_aliases(
+            dir.path(),
+            RouteRequestLogBackend::Sqlite,
+            query.clone(),
+            aliases(),
+        )
+        .unwrap();
+        samples.push(start.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(stats.summary.total, 100_000);
+        if run == 0 {
+            expected = Some(serde_json::to_string(&stats).unwrap());
+        } else {
+            assert_eq!(serde_json::to_string(&stats).unwrap().as_str(), expected.as_ref().unwrap().as_str());
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    eprintln!(
+        "AB_BENCH case=stats_with_aliases rows=100000 median_ms={:.3} p95_ms={:.3}",
+        samples[10], samples[18]
+    );
+}
+
+#[test]
+#[ignore = "opt-in request log model candidates provider-filter A/B benchmark"]
+fn models_provider_candidates_benchmark() {
+    use super::query_route_request_log_models;
+    use super::super::RouteRequestLogModelQuery;
+    let (dir, from, to) = seed(100_000);
+    let db = rusqlite::Connection::open(dir.path().join(SQLITE_FILE_NAME)).unwrap();
+    db.execute_batch("UPDATE route_request_logs SET model = printf('model-%04d', rowid % 2000)")
+        .unwrap();
+    let mut samples = Vec::new();
+    for _ in 0..9 {
+        let start = Instant::now();
+        let mut after_model = None;
+        let mut total = 0;
+        loop {
+            let page = query_route_request_log_models(
+                dir.path(),
+                RouteRequestLogBackend::Sqlite,
+                RouteRequestLogModelQuery {
+                    from_unix_ms: Some(from),
+                    to_unix_ms: Some(to),
+                    provider: Some("provider-1".to_owned()),
+                    after_model,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            total += page.models.len();
+            after_model = page.next_cursor;
+            if after_model.is_none() {
+                break;
+            }
+        }
+        samples.push(start.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(total, 400);
+    }
+    samples.sort_by(f64::total_cmp);
+    eprintln!(
+        "AB_BENCH case=models_provider_filter models=400 rows=100000 median_ms={:.3}",
+        samples[4]
+    );
 }

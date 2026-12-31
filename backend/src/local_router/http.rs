@@ -117,7 +117,7 @@ where
     let header_text = std::str::from_utf8(&buffer[..header_end]).context("HTTP 头不是 UTF-8")?;
     let mut lines = header_text.split("\r\n");
     let request_line = lines.next().unwrap_or_default();
-    let mut request_parts = request_line.split_whitespace();
+    let mut request_parts = request_line.split(' ');
     let method = request_parts
         .next()
         .ok_or_else(|| anyhow::anyhow!("HTTP 请求缺少方法"))?;
@@ -129,7 +129,10 @@ where
         .ok_or_else(|| anyhow::anyhow!("HTTP 请求缺少版本"))?;
     anyhow::ensure!(request_parts.next().is_none(), "HTTP 请求行包含多余字段");
     anyhow::ensure!(is_http_token(method), "HTTP 请求方法无效");
-    anyhow::ensure!(!raw_path.is_empty(), "HTTP 请求路径不能为空");
+    anyhow::ensure!(
+        !raw_path.is_empty() && raw_path.bytes().all(|byte| (0x21..=0x7e).contains(&byte)),
+        "HTTP 请求路径无效"
+    );
     anyhow::ensure!(
         matches!(version, "HTTP/1.0" | "HTTP/1.1"),
         "HTTP 版本不受支持"
@@ -145,11 +148,14 @@ where
         let (raw_name, raw_value) = line
             .split_once(':')
             .ok_or_else(|| anyhow::anyhow!("HTTP 头字段格式无效"))?;
-        let name = raw_name.trim();
-        anyhow::ensure!(name == raw_name && is_http_token(name), "HTTP 头字段名无效");
-        let value = raw_value.trim();
+        anyhow::ensure!(is_http_token(raw_name), "HTTP 头字段名无效");
+        let value = raw_value.trim_matches(|ch| matches!(ch, ' ' | '\t'));
         anyhow::ensure!(is_http_header_value(value), "HTTP 头字段值无效");
-        if name.eq_ignore_ascii_case("content-length") {
+        if raw_name.eq_ignore_ascii_case("content-length") {
+            anyhow::ensure!(
+                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
+                "HTTP Content-Length 无效"
+            );
             let parsed = value.parse::<usize>().context("HTTP Content-Length 无效")?;
             if saw_content_length && parsed != content_length {
                 anyhow::bail!("HTTP 请求包含冲突的 Content-Length");
@@ -157,11 +163,12 @@ where
             saw_content_length = true;
             content_length = parsed;
         }
-        if name.eq_ignore_ascii_case("transfer-encoding") && !value.eq_ignore_ascii_case("identity")
+        if raw_name.eq_ignore_ascii_case("transfer-encoding")
+            && !value.eq_ignore_ascii_case("identity")
         {
             anyhow::bail!("Codey 本地路由不接受分块请求体");
         }
-        headers.push((name.to_string(), value.to_string()));
+        headers.push((raw_name.to_string(), value.to_string()));
     }
     if content_length > MAX_REQUEST_BYTES {
         return Err(RequestBodyTooLarge {

@@ -37,6 +37,48 @@ fn sse_rewrite_microbenchmark() {
     }
 }
 
+/// 构造路由快照和重复解析模型别名的本地基准，不访问上游网络。
+#[test]
+#[ignore = "opt-in local router snapshot microbenchmark"]
+fn local_router_snapshot_microbenchmark() {
+    let (config, _, _) = crate::local_router::tests::router_config(
+        "http://127.0.0.1:9/v1".to_string(),
+    );
+    let mut build_samples_us = Vec::new();
+    let mut lookup_samples_us = Vec::new();
+    for _ in 0..7 {
+        let started = Instant::now();
+        let snapshot = RouterSnapshot::from_config(&config);
+        build_samples_us.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+
+        let started = Instant::now();
+        let mut routes = 0usize;
+        for _ in 0..100_000 {
+            let selection = snapshot
+                .target_for_request("provider-model", None, None)
+                .unwrap();
+            routes += std::hint::black_box(selection.route.provider_id.len());
+        }
+        lookup_samples_us.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+        assert_eq!(routes, 100_000 * "route-a".len());
+    }
+    build_samples_us.sort_by(f64::total_cmp);
+    lookup_samples_us.sort_by(f64::total_cmp);
+    eprintln!(
+        "LOCAL_ROUTER_SNAPSHOT_BENCH {}",
+        json!({
+            "build_iterations": 7,
+            "lookup_iterations": 100_000,
+            "build_median_us": build_samples_us[3],
+            "build_min_us": build_samples_us[0],
+            "build_max_us": build_samples_us[6],
+            "lookup_median_us": lookup_samples_us[3],
+            "lookup_min_us": lookup_samples_us[0],
+            "lookup_max_us": lookup_samples_us[6],
+        })
+    );
+}
+
 #[test]
 #[ignore = "opt-in native SSE terminal microbenchmark"]
 fn native_sse_terminal_microbenchmark() {

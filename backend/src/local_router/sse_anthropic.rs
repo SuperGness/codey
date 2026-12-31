@@ -389,7 +389,7 @@ impl AnthropicSseAccumulator {
                 {
                     self.model = model.to_string();
                 }
-                self.usage.merge(message.get("usage"));
+                self.usage.merge(message.get("usage"), None);
                 if let Some(content) = message.get("content").and_then(Value::as_array) {
                     for (index, block) in content.iter().enumerate() {
                         self.start_block(index, block)?;
@@ -453,7 +453,7 @@ impl AnthropicSseAccumulator {
                 {
                     self.stop_reason = Some(stop_reason.to_string());
                 }
-                self.usage.merge(event.get("usage"));
+                self.usage.merge(event.get("usage"), None);
             }
             "message_stop" => self.stopped = true,
             _ => anyhow::bail!("Anthropic SSE 事件 type 不受支持"),

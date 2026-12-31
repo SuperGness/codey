@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::arc_swap::ArcSwapOption;
@@ -139,7 +139,6 @@ impl RouteRequestLogProducer {
                 downstream_first_content_micros: AtomicU64::new(0),
                 upstream_header_micros: AtomicU64::new(0),
                 finished: AtomicBool::new(false),
-                finish_gate: Mutex::new(ProbeFinishGate::default()),
                 session_request,
                 live_output: Mutex::new(LiveOutputProgress::default()),
                 entry: Mutex::new(entry),
@@ -150,8 +149,25 @@ impl RouteRequestLogProducer {
     fn catch_observer_panic<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
         match catch_unwind(AssertUnwindSafe(operation)) {
             Ok(value) => Some(value),
-            Err(_) => {
-                self.stats.observer_panics.fetch_add(1, Ordering::Relaxed);
+            Err(payload) => {
+                let panics = self.stats.observer_panics.fetch_add(1, Ordering::Relaxed) + 1;
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "non-string panic payload".to_owned());
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    crate::error_log::record_failure_with_metadata(
+                        "request_log_observer_panicked",
+                        "observe",
+                        message,
+                        crate::error_log::FailureMetadata {
+                            stage: Some("collect".to_owned()),
+                            recoverable: Some(true),
+                        },
+                        serde_json::json!({ "observerPanics": panics }),
+                    );
+                }));
                 None
             }
         }
@@ -192,6 +208,7 @@ impl RouteRequestLogProducer {
                 self.stats.accepted.fetch_add(1, Ordering::Relaxed);
             }
             Err(TryPushError::Full) => {
+                // 只计数，批量写入线程负责汇总告警。
                 self.stats.dropped_full.fetch_add(1, Ordering::Relaxed);
             }
             Err(TryPushError::Shutdown) => {
@@ -217,7 +234,6 @@ struct ProbeShared {
     downstream_first_content_micros: AtomicU64,
     upstream_header_micros: AtomicU64,
     finished: AtomicBool,
-    finish_gate: Mutex<ProbeFinishGate>,
     session_request: Option<(String, String)>,
     live_output: Mutex<LiveOutputProgress>,
     entry: Mutex<PendingEntry>,
@@ -294,32 +310,18 @@ pub(crate) fn is_output_delta_event(event_type: &str) -> bool {
 }
 
 /// ASCII 约四字符一个 Token，其他 Unicode 码点约一个；只用于标明的估算速度。
+/// UTF-8 延续字节（0x80..=0xbf）计 0，非 ASCII 首字节（>=0xc2）计 4，ASCII 计 1，
+/// 对合法 UTF-8 字节切片求和等价于逐码点计数，且便于 SIMD 向量化。
 fn estimated_token_quarters(text: &str) -> u64 {
-    text.chars().fold(0_u64, |total, ch| {
-        total.saturating_add(if ch.is_ascii() { 1 } else { 4 })
-    })
-}
-
-#[derive(Default)]
-struct ProbeFinishGate {
-    observers: usize,
-    pending: Option<(RequestStatus, &'static str)>,
-    response_duration_ms: Option<u64>,
-}
-
-pub(crate) struct RouteRequestLogFinishGuard {
-    probe: RouteRequestLogProbe,
-    active: bool,
-}
-
-impl Drop for RouteRequestLogFinishGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        self.probe.release_finish_observer();
-    }
+    text.as_bytes()
+        .chunks(256)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|&byte| u64::from(byte < 0x80) + 4 * u64::from(byte >= 0xc2))
+                .sum::<u64>()
+        })
+        .fold(0_u64, u64::saturating_add)
 }
 
 struct PendingEntry {
@@ -390,11 +392,15 @@ impl RouteRequestLogProbe {
         trigger: AttemptTrigger,
     ) {
         self.mark_upstream_send(transport);
-        if !self.records_diagnostics() {
-            return;
-        }
         self.shield(|| {
             let mut entry = lock_unpoisoned(&self.shared.entry);
+            // 新一次上游尝试必须独立计量：否则上一次失败尝试的部分 Token 会和
+            // 重试响应的增量拼在一起，伪造出总计与缓存用量。
+            entry.token_usage = RequestTokenUsage::default();
+            entry.usage_unavailable_reason = None;
+            if !self.records_diagnostics() {
+                return;
+            }
             finish_attempt(&mut entry, AttemptOutcome::Superseded, None);
             if entry.upstream_attempts.len() >= MAX_RECORDED_ATTEMPTS {
                 entry.attempts_omitted = entry.attempts_omitted.saturating_add(1);
@@ -515,32 +521,6 @@ impl RouteRequestLogProbe {
         });
     }
 
-    /// Defers final submission while a best-effort response observer drains.
-    /// The request path never waits for the observer; dropping the guard
-    /// releases the deferred exactly-once finish.
-    pub(crate) fn defer_finish(&self) -> Option<RouteRequestLogFinishGuard> {
-        let mut gate = lock_unpoisoned(&self.shared.finish_gate);
-        if self.shared.finished.load(Ordering::Acquire) {
-            return None;
-        }
-        gate.observers = gate.observers.saturating_add(1);
-        Some(RouteRequestLogFinishGuard {
-            probe: self.clone(),
-            active: true,
-        })
-    }
-
-    fn release_finish_observer(&self) {
-        let pending = {
-            let mut gate = lock_unpoisoned(&self.shared.finish_gate);
-            gate.observers = gate.observers.saturating_sub(1);
-            (gate.observers == 0).then(|| gate.pending.take()).flatten()
-        };
-        if let Some((status, reason)) = pending {
-            self.finish_inner(status, reason);
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn detached_test_probe() -> Self {
         RouteRequestLogProducer {
@@ -572,7 +552,7 @@ impl RouteRequestLogProbe {
 
     #[cfg(test)]
     pub(crate) fn token_usage_for_test(&self) -> RequestTokenUsage {
-        lock_unpoisoned(&self.shared.entry).token_usage.clone()
+        lock_unpoisoned(&self.shared.entry).token_usage
     }
 
     #[cfg(test)]
@@ -594,6 +574,16 @@ impl RouteRequestLogProbe {
             entry.error_code.clone(),
             entry.usage_unavailable_reason.clone(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_submitted_entry_for_test(&self) -> Option<RouteRequestLogEntry> {
+        self.shared
+            .producer
+            .queue
+            .as_ref()
+            .and_then(|queue| queue.try_pop())
+            .map(|queued| queued.entry)
     }
 
     #[cfg(test)]
@@ -868,7 +858,9 @@ impl RouteRequestLogProbe {
             } else {
                 0
             };
-            self.observe_live_output(quarters, None, Instant::now());
+            if quarters > 0 {
+                self.observe_live_output(quarters, None, Instant::now());
+            }
         });
     }
 
@@ -877,48 +869,44 @@ impl RouteRequestLogProbe {
     }
 
     pub(crate) fn observe_event_at(&self, event: &Value, observed_at: Instant) {
-        self.shield(|| {
-            let event_type = event.get("type").and_then(Value::as_str);
-            let usage = usage_value(event);
-            if self.tracks_live_output() {
-                let quarters = event_type
-                    .filter(|kind| is_output_delta_event(kind))
-                    .and_then(|_| event.get("delta").and_then(Value::as_str))
-                    .map(estimated_token_quarters)
-                    .unwrap_or(0);
-                let reported_output = usage.and_then(|usage| {
-                    usage
-                        .get("output_tokens")
-                        .or_else(|| usage.get("completion_tokens"))
-                        .or_else(|| usage.get("outputTokens"))
-                        .and_then(Value::as_u64)
-                });
-                self.observe_live_output(quarters, reported_output, observed_at);
-            }
-            if usage.is_none()
-                && event.get("status").is_none()
-                && event.get("error").is_none()
-                && event.pointer("/response/status").is_none()
-                && event.pointer("/response/error").is_none()
-                && response_service_tier(event).is_none()
-                && upstream_response_model(event).is_none()
-                && !matches!(
-                    event_type,
-                    Some(
-                        "response.completed" | "response.failed" | "response.incomplete" | "error"
-                    )
-                )
-            {
-                return;
-            }
-            let mut entry = lock_unpoisoned(&self.shared.entry);
-            observe_terminal_value(&mut entry, event);
+        let fields = extract_event_fields(event);
+        self.apply_observed_fields(&fields, observed_at, || {
+            object_field(event, "delta")
+                .and_then(Value::as_str)
+                .map(estimated_token_quarters)
+                .unwrap_or(0)
         });
     }
 
-    /// 原始 SSE 投影只传数字；written_at 保留真实接收时间，排除后台解析排队。
-    pub(crate) fn observe_output_delta_estimate(&self, quarters: u64, written_at: Instant) {
-        self.shield(|| self.observe_live_output(quarters, None, written_at));
+    pub(crate) fn observe_projected(&self, fields: &EventFields<'_>, quarters: u64, at: Instant) {
+        self.apply_observed_fields(fields, at, || quarters);
+    }
+
+    fn apply_observed_fields(
+        &self,
+        fields: &EventFields<'_>,
+        observed_at: Instant,
+        delta_quarters: impl FnOnce() -> u64,
+    ) {
+        if self.tracks_live_output() {
+            let quarters = if fields.event_type.is_some_and(is_output_delta_event) {
+                delta_quarters()
+            } else {
+                0
+            };
+            let reported = fields.usage.as_ref().and_then(UsageMeta::reported_output);
+            // 同一事件只发布一次，避免先发布估算值导致精确值被限频。
+            if quarters > 0 || reported.is_some_and(|tokens| tokens > 0) {
+                self.shield(|| self.observe_live_output(quarters, reported, observed_at));
+            }
+        }
+        if fields.nothing_to_merge() {
+            return;
+        }
+        self.shield(|| {
+            let mut entry = lock_unpoisoned(&self.shared.entry);
+            observe_terminal_fields(&mut entry, fields);
+        });
     }
 
     fn observe_live_output(
@@ -990,21 +978,10 @@ impl RouteRequestLogProbe {
     }
 
     fn finish_inner(&self, default_status: RequestStatus, default_reason: &'static str) {
-        let total_duration_ms = {
-            let mut gate = lock_unpoisoned(&self.shared.finish_gate);
-            // Background metadata parsing may finish later than the response.
-            let duration = *gate
-                .response_duration_ms
-                .get_or_insert_with(|| elapsed_millis(self.shared.started_at));
-            if gate.observers != 0 {
-                gate.pending.get_or_insert((default_status, default_reason));
-                return;
-            }
-            if self.shared.finished.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            duration
-        };
+        if self.shared.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let total_duration_ms = elapsed_millis(self.shared.started_at);
         let mut pending = lock_unpoisoned(&self.shared.entry);
         let status = pending.status.unwrap_or(default_status);
         let attempt_status = if default_status == RequestStatus::Failed
@@ -1161,6 +1138,19 @@ struct RouteRequestLogControllerState {
     runtime: Option<RouteRequestLogRuntime>,
 }
 
+impl RouteRequestLogControllerState {
+    // 超时或等待被取消时保留退出通知，后续重配置和清理仍须先确认旧线程已关闭文件。
+    async fn stop_runtime(&mut self) -> bool {
+        if let Some(runtime) = &mut self.runtime
+            && !runtime.stop().await
+        {
+            return false;
+        }
+        self.runtime = None;
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RouteRequestLogReconfigure {
     Unchanged,
@@ -1234,24 +1224,14 @@ impl RouteRequestLogController {
             return Ok(RouteRequestLogReconfigure::Unchanged);
         }
 
-        if !desired_active {
-            self.active.store(None);
-            let retiring = state.runtime.take();
-            state.config = Some(config.clone());
-            if let Some(retiring) = retiring {
-                retiring.stop().await;
-            }
-            return Ok(RouteRequestLogReconfigure::Disabled);
-        }
-
-        // Never leave two generations writing the same sink. SQLite can
-        // technically serialize two writers, but NDJSON rotation cannot, and
-        // a short best-effort observation gap is safer than file corruption.
         self.active.store(None);
-        if let Some(retiring) = state.runtime.take() {
-            retiring.stop().await;
+        if !state.stop_runtime().await {
+            anyhow::bail!("请求日志写入线程仍在退出，暂时无法切换配置");
         }
         state.config = Some(config.clone());
+        if !desired_active {
+            return Ok(RouteRequestLogReconfigure::Disabled);
+        }
 
         let worker_config = config.clone();
         let root = self.root.clone();
@@ -1279,9 +1259,7 @@ impl RouteRequestLogController {
         let desired_active = config.enabled && config.sample_rate_per_million > 0;
 
         self.active.store(None);
-        if let Some(retiring) = state.runtime.take()
-            && !retiring.stop().await
-        {
+        if !state.stop_runtime().await {
             let mut result = RouteRequestLogClearResult::empty(desired_active);
             result.error = Some(
                 "请求日志 writer 未能在配置的期限内停止；为避免与仍在退出的 writer 竞争，未删除日志文件"
@@ -1340,11 +1318,9 @@ impl RouteRequestLogController {
     pub(crate) async fn stop(&self) -> Option<RouteRequestLogStatsSnapshot> {
         let mut state = self.state.lock().await;
         self.active.store(None);
-        if let Some(runtime) = state.runtime.take() {
-            runtime.stop().await;
-            return Some(runtime.stats_snapshot());
-        }
-        None
+        let stats = Arc::clone(&state.runtime.as_ref()?.stats);
+        state.stop_runtime().await;
+        Some(stats.snapshot())
     }
 
     pub(crate) async fn health(&self) -> RouteRequestLogHealth {
@@ -1381,8 +1357,7 @@ impl Drop for RouteRequestLogController {
 }
 
 pub(crate) struct RouteRequestLogRuntime {
-    done: Mutex<Option<oneshot::Receiver<()>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    done: oneshot::Receiver<()>,
     queue: Arc<LogWriterQueue>,
     accepting: Arc<AtomicBool>,
     shutdown_timeout: Duration,
@@ -1426,20 +1401,40 @@ impl RouteRequestLogRuntime {
                         }
                         Err(error) => {
                             worker_stats.write_failures.fetch_add(1, Ordering::Relaxed);
-                            let _ = ready_tx.send(Err(error.to_string()));
+                            crate::error_log::record_failure_with_metadata(
+                                "request_log_storage_open_failed",
+                                "open_sink",
+                                "storage_open_error",
+                                crate::error_log::FailureMetadata {
+                                    stage: Some("writer_startup".to_owned()),
+                                    recoverable: Some(false),
+                                },
+                                serde_json::json!({
+                                    "backend": format!("{:?}", worker_config.backend),
+                                    "errorDetail": format!("{error:#}"),
+                                }),
+                            );
+                            let _ = ready_tx.send(Err(format!("{error:#}")));
                             return;
                         }
                     };
-                    writer_loop(
-                        worker_queue,
-                        sink,
-                        worker_config,
-                        &worker_accepting,
-                        &worker_stats,
-                    )
+                    writer_loop(worker_queue, sink, worker_config, &worker_stats)
                 }));
                 if outcome.is_err() {
                     worker_stats.writer_panics.fetch_add(1, Ordering::Relaxed);
+                    crate::error_log::record_failure_with_metadata(
+                        "request_log_writer_panicked",
+                        "writer_loop",
+                        "writer_thread_panic",
+                        crate::error_log::FailureMetadata {
+                            stage: Some("writer_loop".to_owned()),
+                            recoverable: Some(false),
+                        },
+                        serde_json::json!({
+                            "entriesWritten": worker_stats.entries_written.load(Ordering::Relaxed),
+                            "writeFailures": worker_stats.write_failures.load(Ordering::Relaxed),
+                        }),
+                    );
                 }
                 worker_accepting.store(false, Ordering::Release);
                 let _ = done_tx.send(());
@@ -1457,14 +1452,23 @@ impl RouteRequestLogRuntime {
             }
             Err(_) => {
                 let _ = worker.join();
-                anyhow::bail!("请求日志 writer 在就绪前异常退出");
+                crate::error_log::record_failure_with_metadata(
+                    "request_log_writer_exited_before_ready",
+                    "start_runtime",
+                    "writer_thread_closed_channel",
+                    crate::error_log::FailureMetadata {
+                        stage: Some("writer_startup".to_owned()),
+                        recoverable: Some(false),
+                    },
+                    serde_json::json!({"writerPanics": stats.writer_panics.load(Ordering::Relaxed)}),
+                );
+                anyhow::bail!("请求日志 writer 在就绪前异常退出（可能为 panic，详见 codey-errors.log）");
             }
         }
         Ok(Some((
             producer,
             Self {
-                done: Mutex::new(Some(done_rx)),
-                worker: Mutex::new(Some(worker)),
+                done: done_rx,
                 queue,
                 accepting,
                 shutdown_timeout: Duration::from_millis(config.shutdown_flush_timeout_ms),
@@ -1473,30 +1477,42 @@ impl RouteRequestLogRuntime {
         )))
     }
 
-    fn request_shutdown(&self) {
+    fn request_shutdown(&self) -> Instant {
         self.accepting.store(false, Ordering::Release);
-        self.queue.request_shutdown();
+        self.queue.request_shutdown()
     }
 
-    pub(crate) async fn stop(&self) -> bool {
-        self.request_shutdown();
-        let done = lock_unpoisoned(&self.done).take();
-        let completed = match done {
-            Some(done) => tokio::time::timeout(self.shutdown_timeout, done)
-                .await
-                .is_ok(),
-            None => true,
-        };
-        let worker = lock_unpoisoned(&self.worker).take();
-        if completed {
-            if let Some(worker) = worker {
-                let _ = worker.join();
-            }
-        } else {
-            self.stats.shutdown_timeouts.fetch_add(1, Ordering::Relaxed);
-            drop(worker);
+    async fn stop(&mut self) -> bool {
+        let deadline = self.request_shutdown() + self.shutdown_timeout;
+        // 线程释放存储句柄后才发出退出通知，无需在异步任务内 join。
+        if tokio::time::timeout_at(deadline.into(), &mut self.done)
+            .await
+            .is_ok()
+        {
+            return true;
         }
-        completed
+        if self.stats.shutdown_timeouts.swap(1, Ordering::Relaxed) == 0 {
+            let timeout = self.shutdown_timeout;
+            let stats = self.stats_snapshot();
+            tokio::task::spawn_blocking(move || {
+                crate::error_log::record_failure_with_metadata(
+                    "request_log_shutdown_timeout",
+                    "stop_runtime",
+                    "drain_deadline_exceeded",
+                    crate::error_log::FailureMetadata {
+                        stage: Some("shutdown".to_owned()),
+                        recoverable: Some(false),
+                    },
+                    serde_json::json!({
+                        "timeoutMs": timeout.as_millis(),
+                        "accepted": stats.accepted,
+                        "entriesWritten": stats.entries_written,
+                        "writeFailures": stats.write_failures,
+                    }),
+                );
+            });
+        }
+        false
     }
 
     pub(crate) fn stats_snapshot(&self) -> RouteRequestLogStatsSnapshot {
@@ -1510,31 +1526,337 @@ impl Drop for RouteRequestLogRuntime {
     }
 }
 
-fn response_service_tier(value: &Value) -> Option<&str> {
-    value
-        .get("response")
-        .and_then(|response| response.get("service_tier"))
-        .or_else(|| value.get("service_tier"))
-        .and_then(Value::as_str)
+pub(crate) const USAGE_INVALID: u64 = u64::MAX;
+pub(crate) const U_INPUT: usize = 0;
+pub(crate) const U_OUTPUT: usize = 1;
+pub(crate) const U_IN_CACHED: usize = 2;
+pub(crate) const U_PROMPT_CACHED: usize = 3;
+pub(crate) const U_FLAT_CACHED: usize = 4;
+pub(crate) const U_IN_WRITE: usize = 5;
+pub(crate) const U_PROMPT_WRITE: usize = 6;
+pub(crate) const U_FLAT_WRITE: usize = 7;
+pub(crate) const U_OUT_REASON: usize = 8;
+pub(crate) const U_COMP_REASON: usize = 9;
+pub(crate) const U_FLAT_REASON: usize = 10;
+pub(crate) const U_TOTAL: usize = 11;
+pub(crate) const USAGE_SLOT_COUNT: usize = 12;
+
+#[derive(Clone, Copy)]
+pub(crate) struct UsageMeta {
+    pub present: bool,
+    pub shape_invalid: bool,
+    pub slots: [Option<(u8, u64)>; USAGE_SLOT_COUNT],
 }
 
-/// 上游响应里报告的实际使用模型。Responses 事件放在 response 对象里，
-/// Chat Completions 放在根级，Anthropic Messages 放在 message 对象里。
+impl Default for UsageMeta {
+    fn default() -> Self {
+        Self { present: false, shape_invalid: false, slots: [None; USAGE_SLOT_COUNT] }
+    }
+}
+
+impl UsageMeta {
+    fn reported_output(&self) -> Option<u64> {
+        self.slot(U_OUTPUT).filter(|n| *n != USAGE_INVALID)
+    }
+
+    fn slot(&self, index: usize) -> Option<u64> {
+        self.slots[index].map(|(_, n)| n)
+    }
+
+    pub(crate) fn invalid_shape() -> Self {
+        Self { present: true, shape_invalid: true, ..Self::default() }
+    }
+
+    pub(crate) fn from_value(value: &Value) -> Self {
+        let Some(map) = value.as_object() else {
+            return Self::invalid_shape();
+        };
+        let mut usage = Self { present: true, ..Self::default() };
+        for (key, item) in map {
+            if item.is_null() {
+                continue;
+            }
+            if let Some(details_id) = detail_scope_id(key) {
+                let scope = DETAIL_SCOPES[details_id as usize];
+                let mut temp = [None; USAGE_SLOT_COUNT];
+                if let Some(details) = item.as_object() {
+                    for (dk, dv) in details {
+                        if dv.is_null() {
+                            continue;
+                        }
+                        if let Some((slot_id, rank)) = usage_scalar_mapping(scope, dk) {
+                            let n = token_count(dv).unwrap_or(USAGE_INVALID);
+                            put_ranked(&mut temp[slot_id as usize], rank, n);
+                        }
+                    }
+                    for &idx in detail_target_slots(details_id) {
+                        usage.slots[idx] = temp[idx];
+                    }
+                } else {
+                    for &idx in detail_target_slots(details_id) {
+                        usage.slots[idx] = Some((0, USAGE_INVALID));
+                    }
+                }
+                continue;
+            }
+            if let Some((slot_id, rank)) = usage_scalar_mapping("usage", key) {
+                let n = token_count(item).unwrap_or(USAGE_INVALID);
+                put_ranked(&mut usage.slots[slot_id as usize], rank, n);
+            }
+        }
+        usage
+    }
+
+    fn merge_into(&self, target: &mut RequestTokenUsage) -> Result<(), &'static str> {
+        if !self.present {
+            return Ok(());
+        }
+        if self.shape_invalid || self.slots.iter().flatten().any(|(_, n)| *n == USAGE_INVALID) {
+            return Err("invalid_token_usage");
+        }
+        let previous = (target.input_tokens, target.output_tokens);
+        let mut next = *target;
+        next.input_tokens = self.slot(U_INPUT).or(next.input_tokens);
+        next.output_tokens = self.slot(U_OUTPUT).or(next.output_tokens);
+        next.cached_input_tokens = self.slot(U_IN_CACHED)
+            .or(self.slot(U_PROMPT_CACHED))
+            .or(self.slot(U_FLAT_CACHED))
+            .or(next.cached_input_tokens);
+        next.cache_creation_input_tokens = self.slot(U_IN_WRITE)
+            .or(self.slot(U_PROMPT_WRITE))
+            .or(self.slot(U_FLAT_WRITE))
+            .or(next.cache_creation_input_tokens);
+        next.reasoning_output_tokens = self.slot(U_OUT_REASON)
+            .or(self.slot(U_COMP_REASON))
+            .or(self.slot(U_FLAT_REASON))
+            .or(next.reasoning_output_tokens);
+        if let Some(total) = self.slot(U_TOTAL) {
+            next.total_tokens = Some(total);
+        } else if previous != (next.input_tokens, next.output_tokens) {
+            next.total_tokens = match (next.input_tokens, next.output_tokens) {
+                (Some(input), Some(output)) => Some(
+                    input
+                        .checked_add(output)
+                        .filter(|total| *total <= i64::MAX as u64)
+                        .ok_or("invalid_token_usage")?,
+                ),
+                _ => None,
+            };
+        }
+        *target = next;
+        Ok(())
+    }
+}
+
+pub(crate) const DETAIL_SCOPES: [&str; 4] = [
+    "input_tokens_details",
+    "prompt_tokens_details",
+    "output_tokens_details",
+    "completion_tokens_details",
+];
+
+fn put_ranked(slot: &mut Option<(u8, u64)>, rank: u8, value: u64) {
+    if slot.is_none_or(|(best, _)| rank <= best) {
+        *slot = Some((rank, value));
+    }
+}
+
+pub(crate) fn usage_put(slot: &mut Option<(u8, u64)>, rank: u8, value: u64) {
+    put_ranked(slot, rank, value);
+}
+
+fn token_count(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|n| *n <= i64::MAX as u64)
+}
+
+pub(crate) fn detail_scope_id(usage_key: &str) -> Option<u8> {
+    match usage_key {
+        "input_tokens_details" => Some(0),
+        "prompt_tokens_details" => Some(1),
+        "output_tokens_details" => Some(2),
+        "completion_tokens_details" => Some(3),
+        _ => None,
+    }
+}
+
+pub(crate) fn detail_target_slots(details_id: u8) -> &'static [usize] {
+    match details_id {
+        0 => &[U_IN_CACHED, U_IN_WRITE],
+        1 => &[U_PROMPT_CACHED, U_PROMPT_WRITE],
+        2 => &[U_OUT_REASON],
+        _ => &[U_COMP_REASON],
+    }
+}
+
+pub(crate) fn usage_scalar_mapping(scope: &str, key: &str) -> Option<(u8, u8)> {
+    match scope {
+        "usage" => match key {
+            "input_tokens" => Some((U_INPUT as u8, 0)),
+            "prompt_tokens" => Some((U_INPUT as u8, 1)),
+            "inputTokens" => Some((U_INPUT as u8, 2)),
+            "output_tokens" => Some((U_OUTPUT as u8, 0)),
+            "completion_tokens" => Some((U_OUTPUT as u8, 1)),
+            "outputTokens" => Some((U_OUTPUT as u8, 2)),
+            "cache_read_input_tokens" => Some((U_FLAT_CACHED as u8, 0)),
+            "cache_read_tokens" => Some((U_FLAT_CACHED as u8, 1)),
+            "cached_input_tokens" => Some((U_FLAT_CACHED as u8, 2)),
+            "cache_creation_input_tokens" => Some((U_FLAT_WRITE as u8, 0)),
+            "cache_creation_tokens" => Some((U_FLAT_WRITE as u8, 1)),
+            "cache_write_input_tokens" => Some((U_FLAT_WRITE as u8, 2)),
+            "reasoning_tokens" => Some((U_FLAT_REASON as u8, 0)),
+            "total_tokens" => Some((U_TOTAL as u8, 0)),
+            "totalTokens" => Some((U_TOTAL as u8, 1)),
+            _ => None,
+        },
+        "input_tokens_details" => match key {
+            "cached_tokens" => Some((U_IN_CACHED as u8, 0)),
+            "cache_write_tokens" => Some((U_IN_WRITE as u8, 0)),
+            _ => None,
+        },
+        "prompt_tokens_details" => match key {
+            "cached_tokens" => Some((U_PROMPT_CACHED as u8, 0)),
+            "cache_write_tokens" => Some((U_PROMPT_WRITE as u8, 0)),
+            _ => None,
+        },
+        "output_tokens_details" | "completion_tokens_details" => {
+            if key == "reasoning_tokens" {
+                let id = if scope == "output_tokens_details" { U_OUT_REASON } else { U_COMP_REASON };
+                Some((id as u8, 0))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) struct EventFields<'a> {
+    pub event_type: Option<&'a str>,
+    pub usage: Option<UsageMeta>,
+    pub service_tier: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub error_code: Option<&'a str>,
+    /// usage、status 或 error 键存在，即使其值为 null。
+    pub metadata_present: bool,
+}
+
+impl EventFields<'_> {
+    fn nothing_to_merge(&self) -> bool {
+        !self.metadata_present
+            && self.service_tier.is_none()
+            && self.model.is_none()
+            && !matches!(
+                self.event_type,
+                Some("response.completed" | "response.failed" | "response.incomplete" | "error")
+            )
+    }
+}
+
+fn object_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.as_object()?.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v)
+}
+
+fn error_codes(error: Option<&Value>) -> (Option<&Value>, Option<&Value>) {
+    let mut code = None;
+    let mut kind = None;
+    if let Some(map) = error.and_then(Value::as_object) {
+        for (key, value) in map {
+            match key.as_str() {
+                "code" => code = Some(value),
+                "type" => kind = Some(value),
+                _ => {}
+            }
+        }
+    }
+    (code, kind)
+}
+
+fn extract_event_fields(value: &Value) -> EventFields<'_> {
+    let mut root_usage = None;
+    let mut root_tier = None;
+    let mut root_model = None;
+    let mut root_status = None;
+    let mut root_error = None;
+    let mut root_code = None;
+    let mut response_map = None;
+    let mut message_map = None;
+    let mut event_type = None;
+    if let Some(map) = value.as_object() {
+        for (key, item) in map {
+            match key.as_str() {
+                "type" => event_type = item.as_str(),
+                "usage" => root_usage = Some(item),
+                "service_tier" => root_tier = Some(item),
+                "model" => root_model = Some(item),
+                "status" => root_status = Some(item),
+                "error" => root_error = Some(item),
+                "code" => root_code = Some(item),
+                "response" => response_map = item.as_object(),
+                "message" => message_map = item.as_object(),
+                _ => {}
+            }
+        }
+    }
+    let mut resp_usage = None;
+    let mut resp_tier = None;
+    let mut resp_model = None;
+    let mut resp_status = None;
+    let mut resp_error = None;
+    if let Some(map) = response_map {
+        for (key, item) in map {
+            match key.as_str() {
+                "usage" => resp_usage = Some(item),
+                "service_tier" => resp_tier = Some(item),
+                "model" => resp_model = Some(item),
+                "status" => resp_status = Some(item),
+                "error" => resp_error = Some(item),
+                _ => {}
+            }
+        }
+    }
+    let mut msg_usage = None;
+    let mut msg_model = None;
+    if ((resp_usage.is_none() && root_usage.is_none()) || resp_model.is_none())
+        && let Some(map) = message_map
+    {
+        for (key, item) in map {
+            match key.as_str() {
+                "usage" => msg_usage = Some(item),
+                "model" => msg_model = Some(item),
+                _ => {}
+            }
+        }
+    }
+    let (resp_ecode, resp_etype) = error_codes(resp_error);
+    let (root_ecode, root_etype) = error_codes(root_error);
+    let error_code = [resp_ecode, resp_etype, root_ecode, root_etype, root_code]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|text| !text.is_empty());
+
+    let raw_usage = resp_usage.or(root_usage).or(msg_usage);
+    EventFields {
+        event_type,
+        usage: raw_usage.filter(|v| !v.is_null()).map(UsageMeta::from_value),
+        service_tier: resp_tier.or(root_tier).and_then(Value::as_str),
+        model: resp_model.or(msg_model).or(root_model).and_then(Value::as_str),
+        status: resp_status.or(root_status).and_then(Value::as_str),
+        error_code,
+        metadata_present: raw_usage.is_some()
+            || root_status.is_some()
+            || resp_status.is_some()
+            || root_error.is_some()
+            || resp_error.is_some(),
+    }
+}
+
 pub(crate) fn upstream_response_model(value: &Value) -> Option<&str> {
-    value
-        .get("response")
-        .and_then(|response| response.get("model"))
-        .or_else(|| {
-            value
-                .get("message")
-                .and_then(|message| message.get("model"))
-        })
-        .or_else(|| value.get("model"))
-        .and_then(Value::as_str)
+    extract_event_fields(value).model
 }
 
-/// 记录上游原始响应里出现的实际使用模型。桥接线路不经过原始字节投影，
-/// 由各适配器在解析上游响应时直接调用。
 pub(crate) fn observe_upstream_response_model(probe: Option<&RouteRequestLogProbe>, value: &Value) {
     if let Some(probe) = probe
         && let Some(model) = upstream_response_model(value)
@@ -1544,49 +1866,52 @@ pub(crate) fn observe_upstream_response_model(probe: Option<&RouteRequestLogProb
 }
 
 fn observe_terminal_value(entry: &mut PendingEntry, value: &Value) {
-    if let Err(reason) = merge_usage(&mut entry.token_usage, value) {
+    observe_terminal_fields(entry, &extract_event_fields(value));
+}
+
+fn observe_terminal_fields(entry: &mut PendingEntry, fields: &EventFields<'_>) {
+    if let Err(reason) = fields.usage.as_ref().map_or(Ok(()), |u| u.merge_into(&mut entry.token_usage)) {
         entry.token_usage = RequestTokenUsage::default();
         entry.usage_unavailable_reason = Some(reason.to_owned());
     } else if entry.token_usage.reported() {
         entry.usage_unavailable_reason = None;
     }
-    if let Some(tier) = response_service_tier(value) {
-        entry.service_tier = Some(bounded_string(tier));
+    if let Some(tier) = fields.service_tier {
+        set_bounded_once(&mut entry.service_tier, tier);
     }
     if entry.downstream_response_model.is_none()
-        && let Some(model) = upstream_response_model(value)
+        && let Some(model) = fields.model
     {
         let model = bounded_string(model);
         if !model.is_empty() {
             entry.downstream_response_model = Some(model);
         }
     }
-    let event_type = value.get("type").and_then(Value::as_str);
-    let response_status = value
-        .pointer("/response/status")
-        .or_else(|| value.get("status"))
-        .and_then(Value::as_str);
     apply_terminal_status(
         entry,
-        match event_type {
+        match fields.event_type {
             Some("response.completed" | "response.failed" | "response.incomplete" | "error") => {
-                event_type
+                fields.event_type
             }
-            _ => response_status.or(event_type),
+            _ => fields.status.or(fields.event_type),
         },
     );
     if entry.error_code.is_none() {
-        entry.error_code = first_string(
-            value,
-            &[
-                "/response/error/code",
-                "/response/error/type",
-                "/error/code",
-                "/error/type",
-                "/code",
-            ],
-        )
-        .map(bounded_string);
+        entry.error_code = fields.error_code.map(bounded_string);
+    }
+}
+
+fn set_bounded_once(slot: &mut Option<String>, value: &str) {
+    let trimmed = value.trim();
+    if trimmed.len() <= MAX_LOG_STRING_BYTES {
+        if slot.as_deref() != Some(trimmed) {
+            *slot = Some(trimmed.to_owned());
+        }
+    } else {
+        let bounded = bounded_string(trimmed);
+        if slot.as_deref() != Some(bounded.as_str()) {
+            *slot = Some(bounded);
+        }
     }
 }
 
@@ -1645,101 +1970,16 @@ fn apply_terminal_status(entry: &mut PendingEntry, terminal: Option<&str>) {
             };
         }
         entry.status = Some(status);
-        entry.completion_reason = Some(
-            match status {
-                RequestStatus::Succeeded => "completed",
-                RequestStatus::Failed => "failed",
-                RequestStatus::Incomplete => "incomplete",
-                RequestStatus::Cancelled => "cancelled",
-            }
-            .to_string(),
-        );
-    }
-}
-
-fn merge_usage(target: &mut RequestTokenUsage, value: &Value) -> Result<(), &'static str> {
-    let Some(usage) = usage_value(value).filter(|v| !v.is_null()) else {
-        return Ok(());
-    };
-    if !super::valid_usage(usage) {
-        return Err("invalid_token_usage");
-    }
-    // 写入 SQLite 前校验外部计数，避免截断成 i64::MAX 或沿用旧帧的数值。
-    let count = |pointers: &[&str]| {
-        pointers
-            .iter()
-            .filter_map(|path| usage.pointer(path))
-            .find(|v| !v.is_null())
-            .map(|v| {
-                v.as_i64()
-                    .filter(|n| *n >= 0)
-                    .map(|n| n as u64)
-                    .ok_or("invalid_token_usage")
-            })
-            .transpose()
-    };
-    let previous = (target.input_tokens, target.output_tokens);
-    target.input_tokens =
-        count(&["/input_tokens", "/prompt_tokens", "/inputTokens"])?.or(target.input_tokens);
-    target.output_tokens =
-        count(&["/output_tokens", "/completion_tokens", "/outputTokens"])?.or(target.output_tokens);
-    target.cached_input_tokens = count(&[
-        "/input_tokens_details/cached_tokens",
-        "/prompt_tokens_details/cached_tokens",
-        "/cache_read_input_tokens",
-        "/cache_read_tokens",
-        "/cached_input_tokens",
-    ])?
-    .or(target.cached_input_tokens);
-    target.cache_creation_input_tokens = count(&[
-        "/input_tokens_details/cache_write_tokens",
-        "/prompt_tokens_details/cache_write_tokens",
-        "/cache_creation_input_tokens",
-        "/cache_creation_tokens",
-        "/cache_write_input_tokens",
-    ])?
-    .or(target.cache_creation_input_tokens);
-    target.reasoning_output_tokens = count(&[
-        "/output_tokens_details/reasoning_tokens",
-        "/completion_tokens_details/reasoning_tokens",
-        "/reasoning_tokens",
-    ])?
-    .or(target.reasoning_output_tokens);
-    if let Some(total) = count(&["/total_tokens", "/totalTokens"])? {
-        target.total_tokens = Some(total);
-    } else if previous != (target.input_tokens, target.output_tokens) {
-        target.total_tokens = match (target.input_tokens, target.output_tokens) {
-            (Some(input), Some(output)) => {
-                let total = input + output;
-                if total > i64::MAX as u64 {
-                    return Err("invalid_token_usage");
-                }
-                Some(total)
-            }
-            _ => None,
+        let reason = match status {
+            RequestStatus::Succeeded => "completed",
+            RequestStatus::Failed => "failed",
+            RequestStatus::Incomplete => "incomplete",
+            RequestStatus::Cancelled => "cancelled",
         };
+        if entry.completion_reason.as_deref() != Some(reason) {
+            entry.completion_reason = Some(reason.to_owned());
+        }
     }
-    Ok(())
-}
-
-fn usage_value(value: &Value) -> Option<&Value> {
-    value
-        .get("response")
-        .and_then(|response| response.get("usage"))
-        .or_else(|| value.get("usage"))
-        .or_else(|| {
-            value
-                .get("message")
-                .and_then(|message| message.get("usage"))
-        })
-}
-
-fn first_string<'a>(value: &'a Value, pointers: &[&str]) -> Option<&'a str> {
-    pointers
-        .iter()
-        .find_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
 }
 
 fn bounded_string(value: &str) -> String {

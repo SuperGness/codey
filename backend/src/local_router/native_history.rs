@@ -2645,6 +2645,82 @@ mod tests {
     }
 
     #[test]
+    fn streamed_tool_arguments_win_over_empty_terminal_payload() {
+        for (custom, with_item_done) in [(false, false), (false, true), (true, false), (true, true)] {
+            let tool_type = if custom { "custom_tool_call" } else { "function_call" };
+            let payload_field = if custom { "input" } else { "arguments" };
+            let arguments = r#"{"threadId":"thread-1"}"#;
+            let mut history = NativeResponsesHistory::default();
+            let key = [1; 32];
+            history.prepare(key, &mut json!({"input":"task"}));
+            history.observe(&json!({
+                "type":"response.output_item.added",
+                "output_index":0,
+                "item":{"id":"item-streamed","type":tool_type,
+                        "call_id":"call-1","name":"run", payload_field:""}
+            }));
+            history.observe(&json!({
+                "type":if custom {"response.custom_tool_call_input.done"} else {"response.function_call_arguments.done"},
+                "output_index":0,
+                "item_id":"item-streamed",
+                payload_field:arguments
+            }));
+            if with_item_done {
+                history.observe(&json!({
+                    "type":"response.output_item.done", "output_index":0,
+                    "item":{"id":"item-streamed","type":tool_type,
+                            "call_id":"call-1","name":"run", payload_field:""}
+                }));
+            }
+            history.observe(&completed(
+                "resp-conflict",
+                vec![json!({
+                    "id":"item-terminal",
+                    "type":tool_type,
+                    "call_id":"call-1","name":"run", payload_field:"{}"
+                })],
+            ));
+            let mut next = json!({
+                "previous_response_id":"resp-conflict",
+                "input":[result(custom, "call-1")]
+            });
+            history.prepare(key, &mut next);
+            history.restore(key, &mut next).unwrap();
+            assert_eq!(next["input"][1][payload_field], arguments, "{next}");
+            assert_eq!(next["input"][1]["id"], "item-terminal");
+        }
+    }
+
+    #[test]
+    fn streamed_tool_merge_respects_call_identity_and_final_arguments() {
+        let updated = r#"{"updated":true}"#;
+        for (call_id, done, terminal, expected) in [
+            ("other-call", "{}", "{}", "{}"),
+            ("call-1", updated, "{}", updated),
+            ("call-1", "", updated, updated),
+        ] {
+            let mut history = NativeResponsesHistory::default();
+            let key = [1; 32];
+            history.prepare(key, &mut json!({"input":"task"}));
+            for (id, call, arguments) in [("first", "call-1", r#"{"old":true}"#), ("last", call_id, done)] {
+                history.observe(&json!({
+                    "type":"response.output_item.done", "output_index":0,
+                    "item":{"id":id,"type":"function_call","call_id":call,"name":"run","arguments":arguments}
+                }));
+            }
+            history.observe(&completed(
+                "resp-merge",
+                vec![json!({"id":"final","type":"function_call","call_id":call_id,"name":"run","arguments":terminal})],
+            ));
+            let mut next = json!({"previous_response_id":"resp-merge","input":[result(false, call_id)]});
+            history.prepare(key, &mut next);
+            history.restore(key, &mut next).unwrap();
+            assert_eq!(next["input"][1]["arguments"], expected, "{next}");
+            assert_eq!(next["input"][1]["call_id"], call_id);
+        }
+    }
+
+    #[test]
     fn streamed_anonymous_output_preserves_distinct_positions_without_duplicates() {
         let message = json!({
             "type":"message","role":"assistant",
@@ -3245,5 +3321,52 @@ mod tests {
         assert!(!history.requires_http());
         history.prepare(owner, &mut next);
         assert!(history.requires_http());
+    }
+
+    #[test]
+    fn streamed_tool_payload_survives_null_or_call_id_enriched_done_events() {
+        let mut history = NativeResponsesHistory::default();
+        history.prepare([2; 32], &mut json!({"input": "run"}));
+        history.observe(&json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"id": "fc_1", "type": "function_call", "name": "shell", "arguments": ""}
+        }));
+        history.observe(&json!({
+            "type": "response.function_call_arguments.done",
+            "output_index": 0,
+            "item_id": "fc_1",
+            "arguments": "{\"cmd\":\"pwd\"}"
+        }));
+        history.observe(&json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "fc_1",
+                "call_id": "call_1",
+                "type": "function_call",
+                "name": "shell",
+                "arguments": ""
+            }
+        }));
+        history.observe(&completed(
+            "resp-tool-1",
+            vec![json!({
+                "id": "fc_1",
+                "call_id": "call_1",
+                "type": "function_call",
+                "name": "shell",
+                "arguments": Value::Null
+            })],
+        ));
+        let mut next = json!({"previous_response_id": "resp-tool-1", "input": "next"});
+        history.prepare([2; 32], &mut next);
+        history.restore_for_http([2; 32], &mut next, true).unwrap();
+        let input = next["input"].as_array().unwrap();
+        let call = input
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("function_call preserved");
+        assert_eq!(call["arguments"], "{\"cmd\":\"pwd\"}");
     }
 }

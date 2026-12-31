@@ -347,9 +347,16 @@ async fn malformed_http_request_head_is_rejected_before_routing() {
     for head in [
         "GET /healthz\r\nHost: localhost\r\n\r\n",
         "GET /healthz HTTP/1.1 extra\r\nHost: localhost\r\n\r\n",
+        "GET /healthz\rHTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET\n/healthz\tHTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "  GET  /healthz  HTTP/1.1  \r\nHost: localhost\r\n\r\n",
+        "GET /healthz\x01 HTTP/1.1\r\nHost: localhost\r\n\r\n",
         "GET /healthz HTTP/2.0\r\nHost: localhost\r\n\r\n",
         "GET /healthz HTTP/1.1\r\nBrokenHeader\r\n\r\n",
         "GET /healthz HTTP/1.1\r\n Host: localhost\r\n\r\n",
+        "GET /healthz HTTP/1.1\r\nHost:\nlocalhost\r\n\r\n",
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\r\n\r\n",
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: +0\r\n\r\n",
     ] {
         let mut stream = TcpStream::connect((url.host_str().unwrap(), url.port().unwrap()))
             .await

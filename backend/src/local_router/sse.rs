@@ -20,7 +20,7 @@ impl StreamUsage {
     }
 
     // 只合并计费字段，防止长流中每个分块的自定义属性不断累积。
-    pub(super) fn merge(&mut self, usage: Option<&Value>) {
+    pub(super) fn merge(&mut self, usage: Option<&Value>, normalize: Option<fn(&Value) -> Value>) {
         let Some(part) = usage.filter(|value| !value.is_null()) else {
             return;
         };
@@ -32,6 +32,8 @@ impl StreamUsage {
             self.counts = Value::Null;
             return;
         }
+        let normalized = normalize.map(|normalize| normalize(part));
+        let part = normalized.as_ref().unwrap_or(part);
         let target = &mut self.counts;
         let changed = [
             "input_tokens",

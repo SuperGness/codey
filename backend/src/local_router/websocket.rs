@@ -1899,6 +1899,41 @@ impl WebSocketResponsesDownstream {
             }
         }
     }
+    async fn write_normalized_event(&mut self, event: &Value) -> Result<()> {
+        begin_compaction_delivery();
+        let mut owned = None;
+        let event_ref = if self.steering.controls_sent {
+            let target = owned.insert(event.clone());
+            self.steering.sequence_response_event(target);
+            &*target
+        } else {
+            event
+        };
+        if responses_event_is_terminal(event_ref) {
+            if self.terminal_started {
+                return Ok(());
+            }
+            self.terminal_started = true;
+        }
+        let encoded = encode_responses_websocket_event(
+            event_ref,
+            self.event_needs_stream_id(event_ref).then(|| {
+                self.stream_id
+                    .as_deref()
+                    .expect("stream id must exist when insertion is required")
+            }),
+        )?;
+        self.write_text(encoded).await?;
+        if self.native_history.observe(event_ref)
+            && !event_ref["response"]["id"]
+                .as_str()
+                .is_some_and(is_codey_synthetic_response_id)
+        {
+            self.adapted_history.clear_all();
+        }
+        self.steering.observe(event_ref);
+        Ok(())
+    }
 }
 
 impl ResponsesDownstream for WebSocketResponsesDownstream {
@@ -1981,7 +2016,7 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
 
     async fn write_response_failure(&mut self, failure: &ResponsesFailure) -> Result<()> {
         let event = failure.normalized_event_with_status_codes(self.stream_retry_status_codes());
-        self.write_event(&event).await
+        self.write_normalized_event(&event).await
     }
 
     async fn write_json(&mut self, status: u16, value: &Value) -> Result<()> {
@@ -2001,35 +2036,9 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
 
     async fn write_event(&mut self, event: &Value) -> Result<()> {
         begin_compaction_delivery();
-        let mut event =
+        let event =
             normalized_response_event_with_status_codes(event, self.stream_retry_status_codes());
-        if self.steering.controls_sent {
-            self.steering.sequence_response_event(event.to_mut());
-        }
-        if responses_event_is_terminal(&event) {
-            if self.terminal_started {
-                return Ok(());
-            }
-            self.terminal_started = true;
-        }
-        let encoded = encode_responses_websocket_event(
-            &event,
-            self.event_needs_stream_id(&event).then(|| {
-                self.stream_id
-                    .as_deref()
-                    .expect("stream id must exist when insertion is required")
-            }),
-        )?;
-        self.write_text(encoded).await?;
-        if self.native_history.observe(&event)
-            && !event["response"]["id"]
-                .as_str()
-                .is_some_and(is_codey_synthetic_response_id)
-        {
-            self.adapted_history.clear_all();
-        }
-        self.steering.observe(&event);
-        Ok(())
+        self.write_normalized_event(&event).await
     }
 
     async fn write_borrowed_delta(
@@ -2312,17 +2321,14 @@ async fn write_probed_websocket_failure(
     failure: &ResponsesFailure,
     probe: Option<&RouteRequestLogProbe>,
 ) -> Result<()> {
+    let normalized =
+        failure.normalized_event_with_status_codes(downstream.stream_retry_status_codes());
     // 内部下游直接写出错误时，外层观察器看不到 write_error 调用。
     if let Some(probe) = probe {
         probe.mark_error(failure.status, &failure.code);
-        probe.observe_event(
-            &failure.normalized_event_with_status_codes(downstream.stream_retry_status_codes()),
-        );
+        probe.observe_event(&normalized);
     }
-    let normalized =
-        failure.normalized_event_with_status_codes(downstream.stream_retry_status_codes());
-    observe_lifecycle_response_failure(&normalized);
-    downstream.write_response_failure(failure).await
+    downstream.write_normalized_event(&normalized).await
 }
 
 pub(crate) fn responses_body_looks_like_sse(text: &str) -> bool {

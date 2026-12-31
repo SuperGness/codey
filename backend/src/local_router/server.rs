@@ -1203,10 +1203,7 @@ impl RouterSnapshot {
     pub(crate) fn from_config(config: &CodeyConfig) -> Self {
         let stream_retry_status_codes: Arc<[u16]> = if config.local_router_enabled {
             let mut statuses = config.stream_retry_status_codes.clone();
-            statuses.sort_unstable();
-            statuses.dedup();
-            statuses.retain(|status| (400..=599).contains(status));
-            statuses.truncate(crate::config::MAX_STREAM_RETRY_STATUS_CODES);
+            crate::config::normalize_stream_retry_status_codes(&mut statuses);
             statuses.into()
         } else {
             Arc::from([])
@@ -2071,6 +2068,16 @@ mod decision_tests {
             .unwrap();
         assert_eq!(decision.reason, Reason::DefaultOfficial);
         assert_eq!(decision.rejected_binding, None);
+    }
+
+    #[test]
+    fn retry_status_codes_are_normalized_even_for_direct_snapshots() {
+        let (mut config, _, _) = super::super::tests::router_config("http://127.0.0.1:9/v1".into());
+        config.stream_retry_status_codes = vec![599, 399, 502, 502, 400, 600];
+        let snapshot = RouterSnapshot::from_config(&config);
+        assert_eq!(snapshot.stream_retry_status_codes.as_ref(), [400, 502, 599]);
+        config.local_router_enabled = false;
+        assert!(RouterSnapshot::from_config(&config).stream_retry_status_codes.is_empty());
     }
 
     #[tokio::test]

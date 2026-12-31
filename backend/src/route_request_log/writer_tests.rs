@@ -10,9 +10,10 @@ use rusqlite::Connection;
 
 use super::super::test_support::{queued, sample_entry};
 use super::super::{
-    RequestInputState, RouteRequestLogModelQuery, RouteRequestLogQuery, RouteRequestLogStats,
-    SQLITE_FILE_NAME, output_tokens_per_second, query_route_request_log_models,
-    query_route_request_log_stats, query_route_request_logs, unix_timestamp_ms,
+    RequestInputState, RouteRequestLogGroupBy, RouteRequestLogModelQuery, RouteRequestLogQuery,
+    RouteRequestLogStats, SQLITE_FILE_NAME, output_tokens_per_second,
+    query_route_request_log_models, query_route_request_log_stats, query_route_request_logs,
+    unix_timestamp_ms,
 };
 use super::{BatchSink, NdjsonSink, SqliteSink, flush_batch, prune_sqlite_logs, rotated_path};
 use crate::config::RouteRequestLogBackend;
@@ -484,7 +485,7 @@ fn sqlite_output_speed_uses_upstream_timing_and_rejects_invalid_history() {
     let query = RouteRequestLogQuery {
         from_unix_ms: Some(100),
         to_unix_ms: Some(200),
-        group_by: Some("provider".into()),
+        group_by: Some(RouteRequestLogGroupBy::Provider),
         ..Default::default()
     };
     let page = query_route_request_logs(
@@ -535,7 +536,8 @@ fn sqlite_retry_keeps_the_batch_and_retention_deletes_bounded_chunks() {
     });
     let mut sink = BatchSink::Sqlite(sqlite);
     let mut batch = vec![queued(sample_entry("retry"))];
-    assert!(flush_batch(&mut sink, &mut batch, &stats, &mut 0));
+    let queue = super::LogWriterQueue::new(16);
+    assert!(flush_batch(&queue, &mut sink, &mut batch, &stats, None));
     release.join().unwrap();
     assert!(stats.snapshot().write_failures >= 1);
     assert_eq!(stats.snapshot().entries_written, 1);
@@ -584,7 +586,114 @@ fn ndjson_rotation_closes_and_reopens_the_active_file() {
 
     assert!(path.exists());
     assert!(rotated_path(&path, 1).exists());
-    assert!(fs::read_to_string(path).unwrap().contains("\"two\""));
+    assert!(fs::read_to_string(&path).unwrap().contains("\"two\""));
+    sink.write_batch(&[queued(sample_entry("three"))]).unwrap();
+    sink.write_batch(&[queued(sample_entry("four"))]).unwrap();
+    for (index, id) in [(1, "three"), (2, "two")] {
+        let line = fs::read(rotated_path(&path, index)).unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(row["requestId"], id);
+    }
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn ndjson_failed_rotation_preserves_current_and_every_backup() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(super::NDJSON_FILE_NAME);
+    let mut sink = NdjsonSink::open(path.clone(), 1, 3).unwrap();
+    let first = rotated_path(&path, 1);
+    let second = rotated_path(&path, 2);
+    let third = rotated_path(&path, 3);
+    fs::write(&first, b"one\n").unwrap();
+    fs::write(&second, b"two\n").unwrap();
+    fs::write(&third, b"three\n").unwrap();
+
+    sink.file = None;
+    fs::remove_file(&path).unwrap();
+    for _ in 0..3 {
+        assert!(sink.rotate_files().is_err());
+        assert_eq!(fs::read(&first).unwrap(), b"one\n");
+        assert_eq!(fs::read(&second).unwrap(), b"two\n");
+        assert_eq!(fs::read(&third).unwrap(), b"three\n");
+    }
+
+    // 移动较旧备份后遇到不可轮转的路径，也要完整还原。
+    fs::remove_file(&first).unwrap();
+    fs::create_dir(&first).unwrap();
+    fs::write(&path, b"current\n").unwrap();
+    assert!(sink.rotate_files().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"current\n");
+    assert_eq!(fs::read(&second).unwrap(), b"two\n");
+    assert_eq!(fs::read(&third).unwrap(), b"three\n");
+    assert!(first.is_dir());
+    for id in ["four", "five"] {
+        sink.write_batch(&[queued(sample_entry(id))]).unwrap();
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 3);
+    assert_eq!(fs::read(&third).unwrap(), b"three\n");
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 4);
+}
+
+#[test]
+fn ndjson_rollback_never_extends_a_shortened_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(super::NDJSON_FILE_NAME);
+    let mut sink = NdjsonSink::open(path.clone(), 1_000_000, 3).unwrap();
+    sink.write_batch(&[queued(sample_entry("before"))]).unwrap();
+    fs::write(&path, b"{}\ntorn").unwrap();
+    sink.rollback_pending = true;
+    sink.prepare_current().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"{}\n");
+    assert_eq!(sink.written_bytes, 3);
+
+    fs::write(&path, b"").unwrap();
+    sink.write_batch(&[queued(sample_entry("after"))]).unwrap();
+    let line: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(line["requestId"], "after");
+}
+
+#[test]
+fn ndjson_retries_rollback_before_replaying_even_complete_uncommitted_lines() {
+    use std::io::Write;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(super::NDJSON_FILE_NAME);
+    let mut sink = NdjsonSink::open(path.clone(), 1_000_000, 3).unwrap();
+    sink.write_batch(&[queued(sample_entry("previous"))]).unwrap();
+    let batch = [queued(sample_entry("one")), queued(sample_entry("two"))];
+    let file = sink.file.as_mut().unwrap();
+    serde_json::to_writer(&mut *file, &batch[0].entry).unwrap();
+    file.write_all(b"\n{\"request").unwrap();
+    sink.rollback_pending = true;
+    sink.file = Some(fs::File::open(&path).unwrap());
+    assert!(sink.write_batch(&batch).is_err());
+    assert!(sink.rollback_pending);
+    sink.file = Some(super::open_private_file(&path).unwrap());
+    sink.write_batch(&batch).unwrap();
+    let ids = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["requestId"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["previous", "one", "two"]);
+}
+
+#[test]
+fn ndjson_never_repairs_a_linked_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("unrelated");
+    let path = directory.path().join(super::NDJSON_FILE_NAME);
+    fs::write(&target, b"not a log").unwrap();
+    fs::hard_link(&target, &path).unwrap();
+    assert!(NdjsonSink::open(path.clone(), 1, 2).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"not a log");
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(NdjsonSink::open(path, 1, 2).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"not a log");
+    }
 }
 
 #[test]
@@ -685,9 +794,68 @@ fn sqlite_sink_prunes_expired_rows_during_normal_writes() {
 }
 
 #[test]
-fn full_queue_shuts_down_and_drains_promptly_without_polling() {
-    use std::sync::atomic::AtomicBool;
+fn enqueue_notifications_do_not_end_retry_backoff() {
+    let queue = super::LogWriterQueue::new(16);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(5));
+                assert!(queue.try_push(queued(sample_entry("queued"))).is_ok());
+            }
+        });
+        let started = Instant::now();
+        let backoff = Duration::from_millis(80);
+        assert!(!queue.wait_retry(backoff));
+        assert!(started.elapsed() >= backoff);
+    });
+}
 
+#[test]
+fn queue_full_reports_are_throttled_without_losing_drop_counts() {
+    let stats = RouteRequestLogStats::default();
+    let mut report = super::QueueOverflowReport::default();
+    stats.dropped_full.store(1, Ordering::Relaxed);
+    report.report_if_due(8, &stats);
+    assert_eq!(report.reported, 1);
+    stats.dropped_full.store(999, Ordering::Relaxed);
+    report.report_if_due(8, &stats);
+    assert_eq!(report.reported, 1);
+    report.next_report_at = Some(Instant::now());
+    report.report_if_due(8, &stats);
+    assert_eq!(report.reported, 999);
+}
+
+#[test]
+fn zero_batch_size_still_flushes_one_entry_before_shutdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = crate::config::RouteRequestLogConfig {
+        enabled: true,
+        batch_size: 0,
+        flush_interval_ms: 60_000,
+        ..Default::default()
+    };
+    let config = super::WorkerConfig::new(&config, directory.path().to_path_buf());
+    let sink = BatchSink::open(&config).unwrap();
+    let queue = Arc::new(super::LogWriterQueue::new(1));
+    let stats = Arc::new(RouteRequestLogStats::default());
+    assert!(queue.try_push(queued(sample_entry("one"))).is_ok());
+    let worker_queue = Arc::clone(&queue);
+    let worker_stats = Arc::clone(&stats);
+    let worker = thread::spawn(move || {
+        super::writer_loop(worker_queue, sink, config, &worker_stats);
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stats.snapshot().entries_written == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let written = stats.snapshot().entries_written;
+    queue.request_shutdown();
+    worker.join().unwrap();
+    assert_eq!(written, 1);
+}
+
+#[test]
+fn full_queue_shuts_down_and_drains_promptly_without_polling() {
     let directory = tempfile::tempdir().unwrap();
     let config = crate::config::RouteRequestLogConfig {
         enabled: true,
@@ -700,7 +868,6 @@ fn full_queue_shuts_down_and_drains_promptly_without_polling() {
     let worker_config = super::WorkerConfig::new(&config, directory.path().to_path_buf());
     let sink = BatchSink::open(&worker_config).unwrap();
     let queue = Arc::new(super::LogWriterQueue::new(config.queue_capacity));
-    let accepting = Arc::new(AtomicBool::new(true));
     let stats = Arc::new(RouteRequestLogStats::default());
 
     for id in ["r1", "r2", "r3"] {
@@ -712,16 +879,9 @@ fn full_queue_shuts_down_and_drains_promptly_without_polling() {
     ));
 
     let worker_queue = Arc::clone(&queue);
-    let worker_accepting = Arc::clone(&accepting);
     let worker_stats = Arc::clone(&stats);
     let handle = thread::spawn(move || {
-        super::writer_loop(
-            worker_queue,
-            sink,
-            worker_config,
-            &worker_accepting,
-            &worker_stats,
-        );
+        super::writer_loop(worker_queue, sink, worker_config, &worker_stats);
     });
 
     queue.request_shutdown();
@@ -735,7 +895,6 @@ fn full_queue_shuts_down_and_drains_promptly_without_polling() {
 
 #[test]
 fn concurrent_shutdown_flushes_exactly_the_accepted_entries() {
-    use std::sync::atomic::AtomicBool;
     use std::sync::{Barrier, mpsc};
 
     const PRODUCERS: usize = 4;
@@ -758,13 +917,7 @@ fn concurrent_shutdown_flushes_exactly_the_accepted_entries() {
     let worker_queue = Arc::clone(&queue);
     let worker_stats = Arc::clone(&stats);
     let worker = thread::spawn(move || {
-        super::writer_loop(
-            worker_queue,
-            sink,
-            worker_config,
-            &AtomicBool::new(true),
-            &worker_stats,
-        );
+        super::writer_loop(worker_queue, sink, worker_config, &worker_stats);
         done_tx.send(()).unwrap();
     });
 
@@ -822,4 +975,252 @@ fn concurrent_shutdown_flushes_exactly_the_accepted_entries() {
         accepted.len() as u64
     );
     assert_eq!(stats.write_dropped.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn sqlite_contention_recovers_without_loss_duplicates_or_self_kill() {
+    use std::sync::mpsc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = crate::config::RouteRequestLogConfig {
+        enabled: true,
+        backend: RouteRequestLogBackend::Sqlite,
+        batch_size: 4,
+        queue_capacity: 512,
+        flush_interval_ms: 20,
+        ..Default::default()
+    };
+    let worker_config = super::WorkerConfig::new(&config, directory.path().to_path_buf());
+    let sink = BatchSink::open(&worker_config).unwrap();
+    let queue = Arc::new(super::LogWriterQueue::new(config.queue_capacity));
+    let stats = Arc::new(RouteRequestLogStats::default());
+
+    let db_path = directory.path().join(SQLITE_FILE_NAME);
+    let locker = Connection::open(&db_path).unwrap();
+    locker.busy_timeout(Duration::from_millis(50)).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let worker_queue = Arc::clone(&queue);
+    let worker_stats = Arc::clone(&stats);
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        super::writer_loop(worker_queue, sink, worker_config, &worker_stats);
+        done_tx.send(()).unwrap();
+    });
+
+    for index in 0..40 {
+        let mut entry = sample_entry(&format!("locked-{index}"));
+        entry.timestamp_unix_ms = unix_timestamp_ms();
+        assert!(queue.try_push(queued(entry)).is_ok());
+    }
+    thread::sleep(Duration::from_millis(900));
+    assert!(
+        stats.write_failures.load(Ordering::Relaxed) > 0,
+        "external write lock held past SQLITE_BUSY_TIMEOUT must trigger real busy retries"
+    );
+    assert!(
+        done_rx.try_recv().is_err(),
+        "writer thread must survive transient SQLite lock contention"
+    );
+
+    for index in 40..60 {
+        let mut entry = sample_entry(&format!("locked-{index}"));
+        entry.timestamp_unix_ms = unix_timestamp_ms();
+        assert!(queue.try_push(queued(entry)).is_ok());
+    }
+    locker.execute_batch("COMMIT").unwrap();
+    drop(locker);
+    queue.request_shutdown();
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer must drain within 5s after lock release");
+    handle.join().unwrap();
+
+    assert_eq!(stats.entries_written.load(Ordering::Relaxed), 60);
+    assert_eq!(stats.write_dropped.load(Ordering::Relaxed), 0);
+    let reader = Connection::open(&db_path).unwrap();
+    let (rows, distinct): (i64, i64) = reader
+        .query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT request_id) FROM route_request_logs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((rows, distinct), (60, 60));
+}
+
+#[test]
+fn shutdown_drain_budget_accounts_every_dropped_entry_and_finishes_promptly() {
+    use std::sync::mpsc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = crate::config::RouteRequestLogConfig {
+        enabled: true,
+        backend: RouteRequestLogBackend::Sqlite,
+        batch_size: 4,
+        queue_capacity: 128,
+        flush_interval_ms: 60_000,
+        ..Default::default()
+    };
+    let worker_config = super::WorkerConfig::new(&config, directory.path().to_path_buf());
+    let sink = BatchSink::open(&worker_config).unwrap();
+    match &sink {
+        BatchSink::Sqlite(sqlite) => sqlite
+            .connection
+            .execute_batch("ALTER TABLE route_request_logs RENAME TO broken_route_request_logs")
+            .unwrap(),
+        BatchSink::Ndjson(_) => unreachable!(),
+    }
+
+    let queue = Arc::new(super::LogWriterQueue::new(config.queue_capacity));
+    let stats = Arc::new(RouteRequestLogStats::default());
+    for index in 0..37 {
+        assert!(
+            queue
+                .try_push(queued(sample_entry(&format!("doomed-{index}"))))
+                .is_ok()
+        );
+    }
+    queue.request_shutdown();
+
+    let started = Instant::now();
+    let worker_queue = Arc::clone(&queue);
+    let worker_stats = Arc::clone(&stats);
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        super::writer_loop(worker_queue, sink, worker_config, &worker_stats);
+        done_tx.send(()).unwrap();
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown drain must respect its retry budget instead of hanging");
+    handle.join().unwrap();
+
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(stats.entries_written.load(Ordering::Relaxed), 0);
+    assert_eq!(stats.write_failures.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        stats.write_dropped.load(Ordering::Relaxed),
+        37,
+        "every accepted entry must be written or explicitly counted in write_dropped"
+    );
+}
+
+#[test]
+fn expired_shutdown_deadline_drops_pending_entries_without_fictitious_write_failures() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = crate::config::RouteRequestLogConfig {
+        enabled: true,
+        batch_size: 1,
+        shutdown_flush_timeout_ms: 1,
+        ..Default::default()
+    };
+    let config = super::WorkerConfig::new(&config, directory.path().to_path_buf());
+    let sink = BatchSink::open(&config).unwrap();
+    let queue = Arc::new(super::LogWriterQueue::new(3));
+    for id in ["one", "two", "three"] {
+        assert!(queue.try_push(queued(sample_entry(id))).is_ok());
+    }
+    let started = queue.request_shutdown();
+    thread::sleep(Duration::from_millis(5));
+    assert_eq!(queue.request_shutdown(), started);
+    let stats = RouteRequestLogStats::default();
+    super::writer_loop(queue, sink, config, &stats);
+    assert_eq!(stats.snapshot().write_dropped, 3);
+    assert_eq!(stats.snapshot().entries_written, 0);
+    assert_eq!(stats.snapshot().write_failures, 0);
+}
+
+#[test]
+fn normal_mode_flush_retry_wakes_on_shutdown_and_preserves_batch_for_drain() {
+    use std::sync::mpsc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = crate::config::RouteRequestLogConfig {
+        enabled: true,
+        backend: RouteRequestLogBackend::Sqlite,
+        batch_size: 5,
+        queue_capacity: 64,
+        flush_interval_ms: 5,
+        ..Default::default()
+    };
+    let worker_config = super::WorkerConfig::new(&config, directory.path().to_path_buf());
+    let sink = BatchSink::open(&worker_config).unwrap();
+    match &sink {
+        BatchSink::Sqlite(sqlite) => sqlite
+            .connection
+            .execute_batch("ALTER TABLE route_request_logs RENAME TO broken_route_request_logs")
+            .unwrap(),
+        BatchSink::Ndjson(_) => unreachable!(),
+    }
+    let queue = Arc::new(super::LogWriterQueue::new(config.queue_capacity));
+    let stats = Arc::new(RouteRequestLogStats::default());
+
+    let worker_queue = Arc::clone(&queue);
+    let worker_stats = Arc::clone(&stats);
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let mut batch: Vec<_> = (0..5)
+            .map(|i| queued(sample_entry(&format!("keep-{i}"))))
+            .collect();
+        let mut sink = sink;
+        let written = flush_batch(&worker_queue, &mut sink, &mut batch, &worker_stats, None);
+        done_tx.send(()).unwrap();
+        (written, batch.len())
+    });
+
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        done_rx.try_recv().is_err(),
+        "normal-mode flush must keep retrying rather than self-killing"
+    );
+    assert!(stats.write_failures.load(Ordering::Relaxed) >= 2);
+    queue.request_shutdown();
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("shutdown signal must interrupt retry backoff promptly");
+    let (written, remaining) = handle.join().unwrap();
+    assert!(!written);
+    assert_eq!(remaining, 5, "failed batch is handed intact to shutdown drain");
+    assert_eq!(stats.write_dropped.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn ndjson_reopen_truncates_torn_tail_instead_of_sealing_garbage() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(super::NDJSON_FILE_NAME);
+
+    let mut seed = Vec::new();
+    serde_json::to_writer(&mut seed, &sample_entry("complete-1")).unwrap();
+    seed.push(b'\n');
+    let torn_line = b"{\"request_id\":\"torn-half-unterminated\"";
+    seed.extend_from_slice(torn_line);
+    fs::write(&path, &seed).unwrap();
+
+    let mut sink = NdjsonSink::open(path.clone(), 10_000_000, 3).unwrap();
+    let batch = [
+        queued(sample_entry("complete-2")),
+        queued(sample_entry("complete-3")),
+    ];
+    sink.write_batch(&batch).unwrap();
+    drop(sink);
+
+    let content = fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 3);
+    for line in &lines {
+        assert!(serde_json::from_str::<serde_json::Value>(line).is_ok(), "{line}");
+    }
+
+    // 跨 64KB 分块边界的残行截断 + 全文无换行的纯垃圾文件清零。
+    let mut big_torn = fs::read(&path).unwrap();
+    big_torn.extend(std::iter::repeat_n(b'x', 100_000));
+    fs::write(&path, &big_torn).unwrap();
+    drop(NdjsonSink::open(path.clone(), 10_000_000, 3).unwrap());
+    let content = fs::read_to_string(&path).unwrap();
+    assert_eq!(content.lines().count(), 3);
+
+    fs::write(&path, b"{\"no_newline_at_all\":").unwrap();
+    drop(NdjsonSink::open(path.clone(), 10_000_000, 3).unwrap());
+    assert!(fs::metadata(&path).unwrap().len() == 0);
 }

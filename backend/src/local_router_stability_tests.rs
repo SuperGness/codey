@@ -258,7 +258,6 @@ async fn observed_websocket_close_is_logged_as_cancelled() {
     let (server, mut client) = local_websocket_pair().await;
     let mut downstream = WebSocketResponsesDownstream::new(server);
     let probe = RouteRequestLogProbe::detached_test_probe();
-    let _observer = probe.defer_finish().unwrap();
     client.close(None).await.unwrap();
     let mut observed = ObservedResponsesDownstream::new(&mut downstream, Some(probe.clone()));
     let error = tokio::time::timeout(
@@ -269,9 +268,18 @@ async fn observed_websocket_close_is_logged_as_cancelled() {
     .unwrap()
     .unwrap_err();
     assert!(error.is::<DownstreamClosed>());
-    let (status, code, _) = probe.projected_metadata_for_test();
-    assert_eq!(status.as_deref(), Some("cancelled"));
-    assert_eq!(code.as_deref(), Some("downstream_websocket_closed"));
+    let submitted = probe
+        .take_submitted_entry_for_test()
+        .expect("cancelled request must be submitted without an observer guard");
+    assert_eq!(
+        submitted.status,
+        crate::route_request_log::RequestStatus::Cancelled
+    );
+    assert_eq!(
+        submitted.error_code.as_deref(),
+        Some("downstream_websocket_closed")
+    );
+    assert!(probe.take_submitted_entry_for_test().is_none());
 }
 
 #[tokio::test]

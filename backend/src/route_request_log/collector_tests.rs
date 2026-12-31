@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -12,12 +12,12 @@ use super::super::writer::LogWriterQueue;
 use super::super::{
     FirstByteSource, MAX_LOG_ERROR_BYTES, RequestBodySummary, RequestInputState, RequestProtocol,
     RequestStatus, RequestTokenUsage, RouteRequestLogQuery, RouteRequestLogStart,
-    RouteRequestLogStats, SQLITE_FILE_NAME, UpstreamTransport, duration_millis, lock_unpoisoned,
+    RouteRequestLogStats, SQLITE_FILE_NAME, UpstreamTransport, lock_unpoisoned,
     output_tokens_per_second, query_route_request_logs,
 };
 use super::{
     RouteRequestLogController, RouteRequestLogProbe, RouteRequestLogProducer,
-    RouteRequestLogReconfigure, RouteRequestLogRuntime, elapsed_millis, merge_usage,
+    RouteRequestLogReconfigure, RouteRequestLogRuntime,
 };
 use crate::config::{RouteRequestLogBackend, RouteRequestLogConfig};
 
@@ -217,6 +217,49 @@ fn live_speed_updates_before_finish_and_reconciles_reported_usage() {
         registry.snapshot("live-session").unwrap().in_flight,
         Some(0)
     );
+}
+
+#[test]
+fn projected_delta_publishes_reported_usage_in_the_same_sample() {
+    let controller = RouteRequestLogController::with_root(PathBuf::new());
+    let now = Instant::now();
+    let probe = controller
+        .begin(|producer| {
+            producer.begin(RouteRequestLogStart {
+                request_id: "projected",
+                started_at: now - Duration::from_secs(6),
+                request_protocol: RequestProtocol::Sse,
+                request_kind: "responses",
+                requested_model: "model",
+                reasoning_effort: None,
+                thinking_budget_tokens: None,
+                codex_session_id: Some("session"),
+                codex_session_is_parent: false,
+            })
+        })
+        .unwrap();
+    probe
+        .shared
+        .upstream_started_at
+        .set(now - Duration::from_secs(5))
+        .unwrap();
+    probe.shared.first_byte_micros.store(1, Ordering::Relaxed);
+
+    let empty = serde_json::json!({"type":"response.created","usage":{"output_tokens":0}});
+    probe.observe_projected(&super::extract_event_fields(&empty), 400, now);
+    assert!(lock_unpoisoned(&probe.shared.live_output).first_output_at.is_none());
+    let event = serde_json::json!({
+        "type":"response.output_text.delta",
+        "usage":{"output_tokens":150}
+    });
+    probe.observe_projected(&super::extract_event_fields(&event), 400, now);
+    let sample = controller.session_stats().snapshot("session").unwrap();
+    assert!(!sample.speed_is_estimate);
+    assert!((sample.output_tokens_per_second.unwrap() - 30.0).abs() < 0.1);
+    assert_eq!(probe.token_usage_for_test().output_tokens, Some(150));
+    let progress = lock_unpoisoned(&probe.shared.live_output);
+    assert_eq!(progress.estimated_quarters, 400);
+    assert_eq!(progress.reported_baseline, Some((150, 400)));
 }
 
 #[test]
@@ -575,8 +618,10 @@ fn extracts_responses_usage_and_terminal_status() {
             }
         }
     });
-    let mut usage = RequestTokenUsage::default();
-    merge_usage(&mut usage, &value).unwrap();
+    let probe = RouteRequestLogProbe::detached_test_probe();
+    probe.observe_event(&value);
+    let usage = probe.token_usage_for_test();
+    assert_eq!(lock_unpoisoned(&probe.shared.entry).status, Some(RequestStatus::Succeeded));
     assert_eq!(usage.input_tokens, Some(10));
     assert_eq!(usage.output_tokens, Some(5));
     assert_eq!(usage.cached_input_tokens, Some(2));
@@ -1011,16 +1056,16 @@ fn probe_submits_exactly_once_with_timing_and_usage() {
 }
 
 #[test]
-fn deferred_finish_waits_for_observer_and_still_submits_exactly_once() {
+fn concurrent_terminal_finish_submits_at_most_once() {
     let (producer, queue) = test_producer_with_queue(
-        2,
+        4,
         1_000_000,
         Arc::new(RouteRequestLogStats::default()),
         None,
     );
     let probe = producer
         .begin(RouteRequestLogStart {
-            request_id: "deferred-finish",
+            request_id: "concurrent-finish",
             started_at: Instant::now(),
             request_protocol: RequestProtocol::Sse,
             request_kind: "responses",
@@ -1031,32 +1076,242 @@ fn deferred_finish_waits_for_observer_and_still_submits_exactly_once() {
             codex_session_is_parent: false,
         })
         .unwrap();
-    let observer = probe.defer_finish().unwrap();
-
-    let written_at = Instant::now();
-    probe.finish_success();
-    let completed_duration_ms = elapsed_millis(probe.shared.started_at);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for index in 0..8 {
+            let probe = probe.clone();
+            let done_tx = done_tx.clone();
+            scope.spawn(move || {
+                match index % 3 {
+                    0 => probe.finish_success(),
+                    1 => probe.finish_failed(),
+                    _ => probe.finish_cancelled(),
+                }
+                done_tx.send(()).unwrap();
+            });
+        }
+    });
+    drop(done_tx);
+    for _ in 0..8 {
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("concurrent finish must not deadlock");
+    }
+    let entry = queue
+        .try_pop()
+        .expect("exactly one terminal entry must be submitted")
+        .entry;
+    assert!(matches!(
+        entry.status,
+        RequestStatus::Succeeded | RequestStatus::Failed | RequestStatus::Cancelled
+    ));
     assert!(queue.try_pop().is_none());
-    std::thread::sleep(Duration::from_millis(20));
-    probe.mark_first_downstream_content_at(written_at);
-    probe.observe_event(&serde_json::json!({
-        "type":"response.completed",
-        "response":{"usage":{"input_tokens":9,"output_tokens":4,"total_tokens":13}}
-    }));
-    drop(observer);
+}
 
-    let entry = queue.try_pop().unwrap().entry;
-    assert!(entry.total_duration_ms <= completed_duration_ms);
-    assert_eq!(
-        entry.downstream_first_content_ms,
-        Some(duration_millis(
-            written_at.duration_since(probe.shared.started_at)
-        ))
+#[test]
+fn retry_attempt_isolates_usage_from_failed_attempt() {
+    use super::super::AttemptTrigger;
+    let (producer, queue) = test_producer_with_queue(
+        4,
+        1_000_000,
+        Arc::new(RouteRequestLogStats::default()),
+        None,
     );
-    assert_eq!(entry.status, RequestStatus::Succeeded);
-    assert_eq!(entry.token_usage.total_tokens, Some(13));
-    probe.finish_cancelled();
-    assert!(queue.try_pop().is_none());
+    let probe = producer
+        .begin(RouteRequestLogStart {
+            request_id: "retry-usage-isolation",
+            started_at: Instant::now(),
+            request_protocol: RequestProtocol::Sse,
+            request_kind: "responses",
+            requested_model: "model",
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+            codex_session_id: None,
+            codex_session_is_parent: false,
+        })
+        .unwrap();
+    probe.begin_upstream_attempt(UpstreamTransport::HttpSse, AttemptTrigger::Initial);
+    probe.observe_event_at(
+        &serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "total_tokens": 150,
+                    "input_tokens_details": {"cached_tokens": 80}
+                }
+            }
+        }),
+        Instant::now(),
+    );
+    assert_eq!(probe.token_usage_for_test().total_tokens, Some(150));
+
+    probe.begin_upstream_attempt(UpstreamTransport::HttpSse, AttemptTrigger::PluginRetry);
+    assert_eq!(probe.token_usage_for_test(), RequestTokenUsage::default());
+    assert_eq!(probe.projected_metadata_for_test().2, None);
+
+    probe.observe_event_at(
+        &serde_json::json!({
+            "type": "response.completed",
+            "response": {"usage": {"input_tokens": "corrupted"}}
+        }),
+        Instant::now(),
+    );
+    assert_eq!(
+        probe.projected_metadata_for_test().2.as_deref(),
+        Some("invalid_token_usage")
+    );
+
+    probe.begin_upstream_attempt(UpstreamTransport::HttpSse, AttemptTrigger::PluginRetry);
+    assert_eq!(
+        probe.projected_metadata_for_test().2,
+        None,
+        "retry must clear previous attempt usage failure reason"
+    );
+    probe.observe_event_at(
+        &serde_json::json!({
+            "type": "response.completed",
+            "response": {"usage": {"input_tokens": 10, "output_tokens": 7}}
+        }),
+        Instant::now(),
+    );
+    probe.finish_success();
+    let entry = queue.try_pop().unwrap().entry;
+    assert_eq!(entry.token_usage.input_tokens, Some(10));
+    assert_eq!(entry.token_usage.output_tokens, Some(7));
+    assert_eq!(entry.token_usage.total_tokens, Some(17));
+    assert_eq!(entry.token_usage.cached_input_tokens, None);
+    assert_eq!(entry.usage_unavailable_reason, None);
+    assert_eq!(probe.shared.producer.stats.observer_panics.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn usage_overflow_and_invalid_detail_reset_atomically_without_partial_state() {
+    let probe = RouteRequestLogProbe::detached_test_probe();
+    let at = Instant::now();
+    let observe = |body: serde_json::Value| probe.observe_event_at(&body, at);
+    let assert_clean_usage = || {
+        let usage = probe.token_usage_for_test();
+        assert_eq!(usage, RequestTokenUsage::default(), "no partial fields survive invalid usage");
+        assert_eq!(
+            probe.projected_metadata_for_test().2.as_deref(),
+            Some("invalid_token_usage")
+        );
+    };
+
+    observe(serde_json::json!({"usage": {"input_tokens": 10, "output_tokens": 5}}));
+    assert_eq!(probe.token_usage_for_test().total_tokens, Some(15));
+
+    // i64::MAX + 1 计算 total_tokens 时 checked_add 溢出：必须整体回滚，不能留下半合并的 input_tokens。
+    observe(serde_json::json!({
+        "type": "response.completed",
+        "response": {"usage": {"input_tokens": i64::MAX, "output_tokens": 1}}
+    }));
+    assert_clean_usage();
+
+    // 负数缓存明细与非整数 count 不能被静默丢弃。
+    for bad in [
+        serde_json::json!({"input_tokens": 20, "input_tokens_details": {"cached_tokens": -3}}),
+        serde_json::json!({"input_tokens": 20, "output_tokens": 1.5}),
+        serde_json::json!({"input_tokens": u64::MAX, "output_tokens": 1}),
+        serde_json::json!({"input_tokens": 5, "prompt_tokens_details": []}),
+    ] {
+        observe(serde_json::json!({"usage": bad}));
+        assert_clean_usage();
+    }
+
+    // 未知扩展字段即使携带对象/字符串也不能误判为 usage 损坏，合法重发后清除失败原因。
+    observe(serde_json::json!({
+        "usage": {
+            "input_tokens": 7,
+            "output_tokens": 3,
+            "cost": {"currency": "USD", "amount": 0.01},
+            "audio_tokens": null
+        }
+    }));
+    let usage = probe.token_usage_for_test();
+    assert_eq!(usage.input_tokens, Some(7));
+    assert_eq!(usage.total_tokens, Some(10));
+    assert_eq!(probe.projected_metadata_for_test().2, None);
+    assert_eq!(probe.shared.producer.stats.observer_panics.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn concurrent_observe_attempts_and_finish_never_panic_or_lose_accounting() {
+    use super::super::AttemptTrigger;
+    let stats = Arc::new(RouteRequestLogStats::default());
+    let (producer, queue) = test_producer_with_queue(8, 1_000_000, Arc::clone(&stats), None);
+    let probe = producer
+        .begin(RouteRequestLogStart {
+            request_id: "chaos-concurrency",
+            started_at: Instant::now(),
+            request_protocol: RequestProtocol::Sse,
+            request_kind: "responses",
+            requested_model: "model",
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+            codex_session_id: None,
+            codex_session_is_parent: false,
+        })
+        .unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for worker in 0..8 {
+            let probe = probe.clone();
+            let done_tx = done_tx.clone();
+            scope.spawn(move || {
+                for round in 0..200_u64 {
+                    match worker % 4 {
+                        0 => {
+                            probe.begin_upstream_attempt(
+                                UpstreamTransport::HttpSse,
+                                AttemptTrigger::PluginRetry,
+                            );
+                        }
+                        1 => probe.observe_event_at(
+                            &serde_json::json!({
+                                "type": "response.output_text.delta",
+                                "delta": format!("chunk-{worker}-{round}-中😀"),
+                                "response": {"usage": {"input_tokens": round, "output_tokens": round + 1}}
+                            }),
+                            Instant::now(),
+                        ),
+                        2 => probe.observe_event_at(
+                            &serde_json::json!({
+                                "type": "response.completed",
+                                "response": {
+                                    "model": format!("upstream-{worker}"),
+                                    "usage": {"input_tokens": round, "output_tokens": round, "total_tokens": 2 * round}
+                                }
+                            }),
+                            Instant::now(),
+                        ),
+                        _ => probe.mark_first_downstream_content_at(Instant::now()),
+                    }
+                    if round % 40 == 39 {
+                        match worker % 3 {
+                            0 => probe.finish_success(),
+                            1 => probe.finish_failed(),
+                            _ => probe.finish_cancelled(),
+                        }
+                    }
+                }
+                done_tx.send(()).unwrap();
+            });
+        }
+    });
+    drop(done_tx);
+    for _ in 0..8 {
+        done_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("concurrent observe/finish stress deadlocked");
+    }
+    probe.finish_success();
+    let first = queue.try_pop();
+    assert!(first.is_some(), "terminal finish must submit one entry");
+    assert!(queue.try_pop().is_none(), "at most one entry may ever be submitted");
+    assert_eq!(stats.observer_panics.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -1169,18 +1424,53 @@ fn observer_panic_is_caught_and_counted() {
 async fn shutdown_flush_timeout_is_bounded() {
     let (done_tx, done_rx) = oneshot::channel();
     let stats = Arc::new(RouteRequestLogStats::default());
-    let runtime = RouteRequestLogRuntime {
-        done: Mutex::new(Some(done_rx)),
-        worker: Mutex::new(None),
+    let mut runtime = RouteRequestLogRuntime {
+        done: done_rx,
         queue: Arc::new(LogWriterQueue::new(1)),
         accepting: Arc::new(AtomicBool::new(true)),
         shutdown_timeout: Duration::from_millis(20),
         stats: Arc::clone(&stats),
     };
     let started_at = Instant::now();
-    runtime.stop().await;
+    assert!(!runtime.stop().await);
     drop(done_tx);
 
     assert!(started_at.elapsed() < Duration::from_millis(250));
     assert_eq!(stats.shutdown_timeouts.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn timed_out_writer_blocks_restart_and_clear_until_it_exits() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(super::super::NDJSON_FILE_NAME);
+    std::fs::write(&path, b"preserve until stopped\n").unwrap();
+    let controller = RouteRequestLogController::with_root(directory.path().to_path_buf());
+    let config = RouteRequestLogConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let (done_tx, done_rx) = oneshot::channel();
+    let stats = Arc::new(RouteRequestLogStats::default());
+    controller.state.lock().await.runtime = Some(RouteRequestLogRuntime {
+        done: done_rx,
+        queue: Arc::new(LogWriterQueue::new(1)),
+        accepting: Arc::new(AtomicBool::new(true)),
+        shutdown_timeout: Duration::from_millis(10),
+        stats: Arc::clone(&stats),
+    });
+
+    assert!(controller.reconfigure(&config).await.is_err());
+    assert!(!controller.health().await.active);
+    assert!(controller.clear().await.error.is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), b"preserve until stopped\n");
+    assert!(controller.reconfigure(&config).await.is_err());
+    assert_eq!(stats.snapshot().shutdown_timeouts, 1);
+
+    done_tx.send(()).unwrap();
+    assert_eq!(
+        controller.reconfigure(&config).await.unwrap(),
+        RouteRequestLogReconfigure::Enabled
+    );
+    assert!(controller.health().await.active);
+    assert_eq!(controller.stop().await.unwrap().shutdown_timeouts, 0);
 }

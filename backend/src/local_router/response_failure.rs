@@ -104,7 +104,6 @@ impl ResponsesFailure {
             .unwrap_or_default()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn normalized_event(&self) -> Value {
         self.normalized_event_with_status_codes(&[])
     }
@@ -130,7 +129,7 @@ impl ResponsesFailure {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn normalized_response_event(event: &Value) -> Cow<'_, Value> {
     normalized_response_event_with_status_codes(event, &[])
 }
@@ -151,6 +150,7 @@ pub(crate) fn normalized_response_event_with_status_codes<'a>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn normalize_response_failure(
     event: &mut Value,
     retry_advice: Option<&ResponseRetryAdvice>,
@@ -251,7 +251,8 @@ pub(crate) fn normalize_response_failure_with_status_codes(
     let status = metadata
         .get("httpStatus")
         .and_then(Value::as_u64)
-        .or_else(|| error.get("status").and_then(Value::as_u64));
+        .or_else(|| error.get("status").and_then(Value::as_u64))
+        .or_else(|| error.get("status_code").and_then(Value::as_u64));
     let quota = [source_code, source_type].iter().any(|code| {
         matches!(
             *code,
@@ -303,7 +304,7 @@ pub(crate) fn normalize_response_failure_with_status_codes(
     let configured_retry = is_upstream_failure
         && status
             .and_then(|status| u16::try_from(status).ok())
-            .is_some_and(|status| retry_status_codes.binary_search(&status).is_ok())
+            .is_some_and(|status| retry_status_codes.contains(&status))
         && !context_exceeded;
     let code = if context_exceeded {
         CONTEXT_LENGTH_EXCEEDED
@@ -622,6 +623,21 @@ mod tests {
         assert_eq!(event["response"]["error"]["code"], "server_error");
         assert_eq!(event["response"]["error"]["codey"]["retryForcedByStatus"], true);
         assert_eq!(event["response"]["error"]["codey"]["retryStatusCode"], 404);
+    }
+
+    #[test]
+    fn configured_statuses_accept_unsorted_slices_and_inner_status_code() {
+        let mut event = json!({
+            "type": "error",
+            "error": {"code": "upstream_failed", "status_code": 418, "message": "teapot"}
+        });
+        normalize_response_failure_with_status_codes(&mut event, None, &[503, 418, 429]);
+        assert_eq!(event["response"]["error"]["code"], "server_error");
+        assert_eq!(event["response"]["error"]["codey"]["retryStatusCode"], 418);
+        assert_eq!(
+            event["response"]["error"]["codey"]["retryForcedByStatus"],
+            true
+        );
     }
 
     #[test]
