@@ -517,6 +517,22 @@ impl ConfigManager {
     where
         F: FnOnce(&mut ConfigEditor) -> Result<()>,
     {
+        self.save_with(expected_revision, reason, caller, |mut editor| {
+            mutate(&mut editor)?;
+            let (document, base_url_changed) = editor.finish()?;
+            let raw = render_document(&document);
+            let candidate = build_snapshot(&self.inner.path, true, raw.into_bytes())?;
+            Ok((candidate, base_url_changed))
+        })
+    }
+
+    fn save_with(
+        &self,
+        expected_revision: Option<&ConfigRevision>,
+        reason: impl Into<String>,
+        caller: impl Into<String>,
+        prepare: impl FnOnce(ConfigEditor) -> Result<(ConfigSnapshot, bool)>,
+    ) -> Result<Arc<ConfigSnapshot>> {
         let reason = reason.into();
         let caller = caller.into();
         validate_audit_metadata(&reason, &caller)?;
@@ -525,11 +541,8 @@ impl ConfigManager {
             if expected_revision.is_some_and(|expected| expected != current.revision()) {
                 bail!("config.toml 已被其他写者修改；请 reload 后重试");
             }
-            let mut editor = ConfigEditor::new((*current.document).clone());
-            mutate(&mut editor)?;
-            let (document, base_url_changed) = editor.finish()?;
-            let raw = render_document(&document);
-            let candidate = build_snapshot(&self.inner.path, true, raw.into_bytes())?;
+            let (candidate, base_url_changed) =
+                prepare(ConfigEditor::new((*current.document).clone()))?;
             self.commit_locked(&current, &candidate)?;
             let candidate = Arc::new(candidate);
             let metadata = self
@@ -584,8 +597,13 @@ impl ConfigManager {
         reason: impl Into<String>,
         caller: impl Into<String>,
     ) -> Result<Arc<ConfigSnapshot>> {
-        let document = parse_document_text(text, &self.inner.path)?;
-        self.replace_document(expected_revision, document, reason, caller)
+        // 校验和审计沿用整份文档的规则。直接提交原文，让回滚保留 BOM、换行和末尾空白。
+        let candidate = build_snapshot(&self.inner.path, true, text.as_bytes().to_vec())?;
+        self.save_with(expected_revision, reason, caller, |mut editor| {
+            editor.set_complete_document(candidate.document().clone())?;
+            let (_, base_url_changed) = editor.finish()?;
+            Ok((candidate, base_url_changed))
+        })
     }
 
     pub fn set_root_base_url(
@@ -1117,6 +1135,29 @@ mod tests {
                 .iter()
                 .any(|event| event.operation == "base_url_change" && event.base_url_changed)
         );
+    }
+
+    #[test]
+    fn replace_text_keeps_original_bytes_and_validates_endpoint_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let (manager, audit) = manager(&path, 3);
+        let text = "\u{feff}# saved\r\nbase_url = 'https://old.example/v1'  ";
+        let saved = manager.replace_text(None, text, "restore", "test").unwrap();
+        assert_eq!(saved.raw(), text.as_bytes());
+        assert_eq!(fs::read(&path).unwrap(), saved.raw());
+        assert!(audit.0.lock().unwrap().last().unwrap().base_url_changed);
+        assert!(
+            manager
+                .replace_text(
+                    Some(saved.revision()),
+                    "base_url = 'bad'",
+                    "restore",
+                    "test"
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), saved.raw());
     }
 
     #[test]
