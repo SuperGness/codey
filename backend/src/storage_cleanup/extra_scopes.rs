@@ -523,16 +523,26 @@ pub(super) fn scan_legacy_residues(
     );
 }
 
+/// 与会话 ID 相关且在按会话清理范围内的命名规则，与普通缓存扫描严格互补。
+fn is_session_named(name: &str) -> bool {
+    !uuids_in(name).is_empty() && name.len() <= 64
+}
+
 /// 以会话 ID 命名、但会话已不存在的附属文件或目录。
 fn orphan_session_paths(dir: &Path, known: &KnownThreads) -> Vec<PathBuf> {
     list_children(dir, |name| {
-        let ids = uuids_in(name);
-        !ids.is_empty() && name.len() <= 64 && ids.iter().all(|id| !known.contains(id))
+        is_session_named(name) && uuids_in(name).iter().all(|id| !known.contains(id))
     })
 }
 
 fn orphan_session_dirs(dir: &Path, known: &KnownThreads) -> Vec<PathBuf> {
     list_children(dir, |name| is_uuid(name) && !known.contains(name))
+        .into_iter()
+        .filter(|path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.is_dir() && !is_symlink_or_reparse_point(&meta))
+        })
+        .collect()
 }
 
 fn is_empty_real_dir(path: &Path) -> bool {
@@ -1356,9 +1366,7 @@ pub(super) fn scan_codex_caches(
             "browser-sessions",
             "内置浏览器历史会话缓存",
             codex,
-            list_children(&codex.join("browser/sessions"), |name| {
-                uuids_in(name).is_empty()
-            }),
+            list_children(&codex.join("browser/sessions"), |name| !is_session_named(name)),
             "项",
             Some(APP_LOG_IDLE),
         ),
@@ -1374,9 +1382,7 @@ pub(super) fn scan_codex_caches(
             "generated-images",
             "生成图片缓存",
             codex,
-            list_children(&codex.join("generated_images"), |name| {
-                uuids_in(name).is_empty()
-            }),
+            list_children(&codex.join("generated_images"), |name| !is_session_named(name)),
             "项",
             Some(APP_LOG_IDLE),
         ),
@@ -1384,9 +1390,7 @@ pub(super) fn scan_codex_caches(
             "visualizations",
             "可视化产物缓存",
             codex,
-            list_children(&codex.join("visualizations"), |name| {
-                uuids_in(name).is_empty()
-            }),
+            list_children(&codex.join("visualizations"), |name| !is_session_named(name)),
             "项",
             Some(APP_LOG_IDLE),
         ),
@@ -1407,84 +1411,36 @@ pub(super) fn scan_codex_caches(
     );
 }
 
-#[cfg(windows)]
-fn active_runtime_copy_keys() -> Result<HashSet<String>, String> {
-    let processes = codey_runtime_core::windows_enumerate_processes()
-        .map_err(|error| format!("无法检查 Codex 运行副本占用情况：{error}"))?;
-    Ok(processes
-        .into_iter()
-        .filter_map(|process| process.executable_path)
-        .filter_map(|path| path.parent().map(|parent| parent.to_path_buf()))
-        .map(|path| crate::fs_util::windows_path_comparison_key(&path))
-        .collect())
-}
-
-#[cfg(not(windows))]
-fn active_runtime_copy_keys() -> Result<HashSet<String>, String> {
-    Ok(HashSet::new())
-}
-
-fn is_runtime_copy(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let mut parts = name.splitn(2, '-');
-    let hash = parts.next().unwrap_or_default();
-    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return false;
-    }
-    if let Some(suffix) = parts.next()
-        && (suffix.len() != 8 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return false;
-    }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.is_dir() || is_symlink_or_reparse_point(&meta) {
-        return false;
-    }
-    let Ok(manifest) = crate::fs_util::read_bounded(&path.join(".codey-staged.json"), 64 * 1024)
-    else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&manifest) else {
-        return false;
-    };
-    let Some(files) = value.get("files").and_then(serde_json::Value::as_array) else {
-        return false;
-    };
-    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) || files.len() != 4 {
-        return false;
-    }
-    [
-        "codex.exe",
-        "codex-code-mode-host.exe",
-        "codex-windows-sandbox-setup.exe",
-        "codex-command-runner.exe",
-    ]
-    .iter()
-    .all(|name| {
-        files
-            .iter()
-            .find(|file| file.get("name").and_then(serde_json::Value::as_str) == Some(*name))
-            .and_then(|file| file.get("len").and_then(serde_json::Value::as_u64))
-            .is_some_and(|len| {
-                fs::symlink_metadata(path.join(name)).is_ok_and(|meta| {
-                    meta.is_file() && meta.len() == len && !is_symlink_or_reparse_point(&meta)
-                })
-            })
-    })
-}
-
 pub(super) fn scan_codex_runtime(
     c: &mut ScanCollector,
     roots: &StorageCleanupRoots,
     cancel: &CancelFlag,
 ) {
+    use crate::launcher::runtime_copy::{
+        STAGED_RUNTIME_MANIFEST, active_runtime_copy_keys, is_complete_runtime_copy,
+    };
+
     let Some(runtime_root) = roots.codey_runtime_dir.as_ref() else {
         return;
     };
+    let mut copies = list_children(runtime_root, |_| true)
+        .into_iter()
+        .filter(|path| is_complete_runtime_copy(path))
+        .map(|path| {
+            let modified = fs::symlink_metadata(path.join(STAGED_RUNTIME_MANIFEST))
+                .or_else(|_| fs::symlink_metadata(&path))
+                .and_then(|meta| meta.modified())
+                .ok();
+            (path, modified)
+        })
+        .collect::<Vec<_>>();
+    if copies.len() <= 1 {
+        return;
+    }
+    copies.sort_by(|(a_path, a_modified), (b_path, b_modified)| {
+        b_modified.cmp(a_modified).then_with(|| a_path.cmp(b_path))
+    });
+    copies.remove(0);
     let active_copies = match active_runtime_copy_keys() {
         Ok(active_copies) => active_copies,
         Err(reason) => {
@@ -1492,26 +1448,11 @@ pub(super) fn scan_codex_runtime(
             return;
         }
     };
-    let mut copies = list_children(runtime_root, |_| true)
+    let copies = copies
         .into_iter()
-        .filter(|path| is_runtime_copy(path))
+        .map(|(path, _)| path)
+        .filter(|path| !active_copies.contains(&crate::fs_util::windows_path_comparison_key(path)))
         .collect::<Vec<_>>();
-    copies.sort_by(|a, b| {
-        let a_modified = fs::symlink_metadata(a.join(".codey-staged.json"))
-            .or_else(|_| fs::symlink_metadata(a))
-            .and_then(|meta| meta.modified())
-            .ok();
-        let b_modified = fs::symlink_metadata(b.join(".codey-staged.json"))
-            .or_else(|_| fs::symlink_metadata(b))
-            .and_then(|meta| meta.modified())
-            .ok();
-        b_modified.cmp(&a_modified).then_with(|| a.cmp(b))
-    });
-    if copies.len() <= 1 {
-        return;
-    }
-    copies.remove(0);
-    copies.retain(|path| !active_copies.contains(&crate::fs_util::windows_path_comparison_key(path)));
     let parent = ParentSpec {
         id: "codex-runtime",
         group: CleanupGroupKind::Recommended,

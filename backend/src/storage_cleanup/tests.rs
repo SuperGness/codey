@@ -180,7 +180,7 @@ fn scenario_1_scan_cancel_and_preview_return_have_zero_side_effects() {
     );
 }
 
-fn write_runtime_copy(root: &Path, name: &str, age: Duration) -> PathBuf {
+pub(crate) fn write_runtime_copy(root: &Path, name: &str, age: Duration) -> PathBuf {
     let dir = root.join(name);
     fs::create_dir_all(&dir).unwrap();
     let names = [
@@ -199,7 +199,7 @@ fn write_runtime_copy(root: &Path, name: &str, age: Duration) -> PathBuf {
             "files": names.iter().map(|name| json!({
                 "name": name,
                 "len": fs::metadata(dir.join(name)).unwrap().len(),
-                "sourceModifiedMs": 1,
+                "source_modified_ms": 1,
                 "sha256": "0".repeat(64),
             })).collect::<Vec<_>>(),
         })
@@ -210,6 +210,82 @@ fn write_runtime_copy(root: &Path, name: &str, age: Duration) -> PathBuf {
         set_file_age(&entry.unwrap().path(), age);
     }
     dir
+}
+
+#[test]
+fn runtime_cleanup_preserves_the_whole_copy_when_the_snapshot_changes_or_staging_holds_the_lock() {
+    let mut sb = TestSandbox::new("0.5.0");
+    let root = sb._temp.path().join("codey-runtime");
+    sb.roots.codey_runtime_dir = Some(root.clone());
+    let old = Duration::from_secs(3 * 24 * 3600);
+    let changed = write_runtime_copy(&root, "1111111111111111", old);
+    let added = write_runtime_copy(&root, "2222222222222222", old);
+    let nested = write_runtime_copy(&root, "3333333333333333", old);
+    let touched = write_runtime_copy(&root, "4444444444444444", old);
+    write_runtime_copy(&root, "5555555555555555", Duration::from_secs(1));
+    let scan = || {
+        scan_storage_cleanup("runtime".into(), sb.roots.clone(), &CancelFlag::new())
+            .unwrap()
+            .1
+    };
+    let clean = |snapshot| {
+        execute_storage_cleanup(
+            snapshot,
+            &["codex-runtime".to_string()],
+            &DirectRequestLogBackend {
+                recording_enabled: false,
+            },
+        )
+    };
+    let locked_scan = scan();
+    assert!(!root.join(".runtime.lock").exists());
+    let lock = crate::launcher::runtime_copy::lock_runtime_cache(&root, Duration::ZERO).unwrap();
+    let locked = clean(locked_scan);
+    assert_eq!(locked.skipped[0].affected_count, 4);
+    assert!(locked.cleaned.is_empty() && locked.failed.is_empty());
+    drop(lock);
+
+    let snapshot = scan();
+    let file = changed.join("codex.exe");
+    let bytes = fs::read(&file).unwrap();
+    fs::write(file, vec![b'X'; bytes.len()]).unwrap();
+    fs::write(added.join("user.txt"), b"keep").unwrap();
+    fs::create_dir(nested.join("empty")).unwrap();
+    crate::launcher::runtime_copy::touch_manifest_mtime(&touched);
+    let before = snapshot_tree_bytes(&root);
+    let result = clean(snapshot);
+    assert!(result.cleaned.is_empty() && result.failed.is_empty());
+    assert_eq!(result.skipped[0].affected_count, 4);
+    assert_eq!(snapshot_tree_bytes(&root), before);
+    assert!(nested.join("empty").is_dir());
+}
+
+#[test]
+fn runtime_cleanup_restores_post_rename_changes_and_reports_an_occupied_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let old = write_runtime_copy(root, "1111111111111111", Duration::from_secs(10));
+    let target = tree::collect_tree(root, &old, &CancelFlag::new(), false)
+        .ok()
+        .unwrap()
+        .target;
+    let isolated = root.join(".cleanup-test");
+    fs::rename(&old, &isolated).unwrap();
+    fs::write(isolated.join("new"), b"keep").unwrap();
+    let result = executor::delete_isolated_runtime(root, &target, &isolated);
+    assert!(result.is_err());
+    assert!(!isolated.exists());
+    assert_eq!(fs::read(old.join("new")).unwrap(), b"keep");
+    assert!(old.join("codex.exe").exists());
+
+    fs::rename(&old, &isolated).unwrap();
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("other"), b"occupied").unwrap();
+    let outcome = executor::delete_isolated_runtime(root, &target, &isolated).unwrap();
+    assert_eq!(outcome.failed_files, 1);
+    assert!(outcome.failure.unwrap().contains(".cleanup-test"));
+    assert_eq!(fs::read(isolated.join("new")).unwrap(), b"keep");
+    assert_eq!(fs::read(old.join("other")).unwrap(), b"occupied");
 }
 
 #[test]
@@ -2761,5 +2837,239 @@ fn malformed_pasted_attachment_index_cannot_authorize_deletion() {
                 .iter()
                 .any(|scope| scope.reason.contains("attachmentPaths"))
         );
+    }
+}
+
+#[test]
+fn overview_counts_overlapping_members_once_per_row_and_roots_independently() {
+    let sb = TestSandbox::new("1.0");
+    let home = &sb.roots.codex_home;
+    let cache = home.join("cache");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("file"), [0; 32]).unwrap();
+    fs::write(home.join("state.db"), [0; 32]).unwrap();
+    fs::write(home.join("state.db-wal"), [0; 32]).unwrap();
+    let (mut roots, errors) = overview::scan_storage_overview(&sb.roots, &CancelFlag::new());
+    assert!(errors.is_empty());
+    roots.retain(|root| root.id == "codex-home");
+    let mut nested = roots[0].clone();
+    nested.path = cache.display().to_string();
+    nested.entries.clear();
+    nested.total_bytes = 9;
+    roots.push(nested);
+    let entries = &mut roots[0].entries;
+    assert_eq!(entries[0].name, "state.db");
+    assert_eq!(entries[1].name, "cache");
+    entries[1]
+        .members
+        .extend([cache.join("file"), cache.clone()]);
+    let paths = [
+        (home.clone(), 2),
+        (home.join("cache//./file"), 5),
+        (home.join("cache//./file"), 5),
+        (home.join("cache-more"), 3),
+        (home.join("state.db"), 7),
+        (home.join("state.db-wal"), 11),
+        (home.with_file_name("codex-home-other").join("cache"), 13),
+    ];
+    overview::attribute_cleanable_bytes(&mut roots, &paths);
+    assert_eq!(roots[0].cleanable_bytes, 33);
+    assert_eq!(roots[0].entries[0].cleanable_bytes, 18);
+    assert_eq!(roots[0].entries[1].cleanable_bytes, 10);
+    assert_eq!(roots[1].cleanable_bytes, 9);
+    let overflow = [(cache.clone(), 1), (cache, u64::MAX), (home.clone(), 0)];
+    for rows in [&overflow[..2], &overflow[..]] {
+        overview::attribute_cleanable_bytes(&mut roots, rows);
+        assert_eq!(roots[0].cleanable_bytes, 96);
+        assert_eq!(roots[0].entries[0].cleanable_bytes, 0);
+        assert_eq!(roots[0].entries[1].cleanable_bytes, 32);
+    }
+}
+
+#[test]
+fn history_delete_respects_restored_sessions_and_rolls_back_a_partial_batch_on_trigger() {
+    let sb = TestSandbox::new("1.0");
+    let home = &sb.roots.codex_home;
+    let path = home.join("thread_history_1.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TABLE thread_items(thread_id TEXT);
+         CREATE TABLE thread_turns(thread_id TEXT);
+         CREATE TRIGGER protect_turn BEFORE DELETE ON thread_turns
+         WHEN OLD.thread_id = '{DELETED_ID}' BEGIN SELECT RAISE(ABORT, 'protected'); END;"
+    ))
+    .unwrap();
+    let mut ids = vec![LIVE_ID.to_owned()];
+    ids.extend((0..16).map(|_| Uuid::new_v4().to_string()));
+    ids.push(DELETED_ID.to_owned());
+    for id in &ids {
+        db.execute("INSERT INTO thread_items VALUES (?1)", [id])
+            .unwrap();
+    }
+    db.execute_batch("INSERT INTO thread_turns SELECT * FROM thread_items")
+        .unwrap();
+    let identity = crate::fs_util::FileFingerprint::from_metadata(&fs::metadata(&path).unwrap());
+    fs::write(
+        home.join("session_index.jsonl"),
+        json!({"id": LIVE_ID}).to_string(),
+    )
+    .unwrap();
+    let err = codex_threads::delete_orphan_history(home, &path, &identity, &ids)
+        .err()
+        .unwrap();
+    assert!(err.contains("protected"), "{err}");
+    for table in ["thread_items", "thread_turns"] {
+        let rows: Vec<String> = db
+            .prepare(&format!("SELECT thread_id FROM {table} ORDER BY rowid"))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, [LIVE_ID, DELETED_ID]);
+    }
+}
+
+#[test]
+fn state_delete_preserves_live_relations_and_rolls_back_only_the_failed_batch() {
+    let sb = TestSandbox::new("1.0");
+    let home = &sb.roots.codex_home;
+    fs::write(
+        home.join("session_index.jsonl"),
+        json!({"id": LIVE_ID}).to_string(),
+    )
+    .unwrap();
+    let path = home.join("state_5.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT);
+         CREATE TABLE thread_spawn_edges(parent_thread_id TEXT REFERENCES threads(id),
+                                         child_thread_id TEXT REFERENCES threads(id));
+         CREATE TABLE queued_items(thread_id TEXT REFERENCES threads(id));
+         CREATE TABLE future_table(thread_id TEXT REFERENCES threads(id));",
+    )
+    .unwrap();
+    let mut ids: Vec<_> = (0..34).map(|_| Uuid::new_v4().to_string()).collect();
+    ids.extend([LIVE_ID.to_string(), INDEXED_ID.to_string()]);
+    for id in &ids {
+        db.execute("INSERT INTO threads VALUES (?1, 'missing')", [id])
+            .unwrap();
+        db.execute("INSERT INTO queued_items VALUES (?1)", [id])
+            .unwrap();
+    }
+    for (parent, child) in [(0, 32), (33, 1), (32, 33), (34, 35)] {
+        db.execute(
+            "INSERT INTO thread_spawn_edges VALUES (?1, ?2)",
+            [&ids[parent], &ids[child]],
+        )
+        .unwrap();
+    }
+    db.execute("INSERT INTO future_table VALUES (?1)", [&ids[33]])
+        .unwrap();
+    let identity = crate::fs_util::FileFingerprint::from_metadata(&fs::metadata(&path).unwrap());
+    let error = codex_threads::delete_orphan_state_threads(home, &path, &identity, &ids)
+        .err()
+        .unwrap();
+    assert!(error.contains("删除 threads"), "{error}");
+    assert!(!error.contains(&ids[33]));
+    let counts = || {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM threads), (SELECT count(*) FROM queued_items),
+                    (SELECT count(*) FROM thread_spawn_edges)",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(counts(), (4, 4, 2));
+    db.execute("DELETE FROM future_table", []).unwrap();
+    let result =
+        codex_threads::delete_orphan_state_threads(home, &path, &identity, &ids[32..]).unwrap();
+    assert_eq!((result.affected, result.skipped), (2, 2));
+    assert_eq!(counts(), (2, 2, 1));
+    let remaining: String = db
+        .query_row("SELECT parent_thread_id FROM thread_spawn_edges", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(remaining, LIVE_ID);
+}
+
+#[test]
+#[ignore = "测量完整清理清单归属到空间概览的耗时"]
+fn storage_attribution_scale_bench() {
+    let sb = TestSandbox::new("1.0");
+    for root in [&sb.roots.codex_home, &sb.roots.codey_state_dir, &sb.roots.codey_config_dir] {
+        for i in 0..16 {
+            fs::write(root.join(format!("dir{i:02}")), vec![0; 8192]).unwrap();
+        }
+    }
+    let (mut roots, errors) = overview::scan_storage_overview(&sb.roots, &CancelFlag::new());
+    assert!(errors.is_empty());
+    assert_eq!(roots.len(), 3);
+    for n in [96, 9_600, 96_000] {
+        let paths: Vec<_> = (0..n).map(|i| {
+            let entry = &roots[i % 3].entries[i % 16];
+            (entry.members[0].join(format!("child/{i}")), 1)
+        }).collect();
+        let mut samples = vec![];
+        for _ in 0..11 {
+            let start = std::time::Instant::now();
+            overview::attribute_cleanable_bytes(&mut roots, &paths);
+            samples.push(start.elapsed());
+            for root in &roots {
+                assert_eq!(root.cleanable_bytes, n as u64 / 3);
+                assert!(root.entries.iter().all(|e| e.cleanable_bytes == n as u64 / 48));
+            }
+        }
+        samples[1..].sort();
+        println!("attribute paths={n} first={:?} p50={:?} p95={:?}", samples[0], samples[5], samples[10]);
+    }
+}
+
+#[test]
+#[ignore = "在临时数据库中测量孤立会话清理，含来源核对与数据库整理"]
+fn orphan_delete_scale_bench() {
+    use crate::fs_util::FileFingerprint;
+    let live = "01b00000-0000-7000-8000-000000000000";
+    for (n, indexed) in [(32, false), (512, false), (512, true)] {
+        let ids: Vec<_> = (1..=n).map(|i| format!("01b00000-0000-7000-8000-{i:012}")).collect();
+        let mut samples = vec![];
+        for _ in 0..11 {
+            let sb = TestSandbox::new("1.0");
+            let home = &sb.roots.codex_home;
+            fs::write(home.join("session_index.jsonl"), json!({"id": live}).to_string()).unwrap();
+            let db = home.join("state_5.sqlite");
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT);
+                CREATE TABLE thread_attachments(thread_id TEXT REFERENCES threads(id));
+                BEGIN;").unwrap();
+            for id in ids.iter().map(String::as_str).chain([live]) {
+                conn.execute("INSERT INTO threads VALUES (?1, 'missing')", [id]).unwrap();
+                conn.execute("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 32)
+                    INSERT INTO thread_attachments SELECT ?1 FROM seq", [id]).unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            if indexed {
+                conn.execute_batch("CREATE INDEX by_thread ON thread_attachments(thread_id)").unwrap();
+            }
+            drop(conn);
+            let identity = FileFingerprint::from_metadata(&fs::metadata(&db).unwrap());
+            let start = std::time::Instant::now();
+            let result = codex_threads::delete_orphan_state_threads(home, &db, &identity, &ids).unwrap();
+            samples.push(start.elapsed());
+            assert_eq!((result.affected, result.skipped), (n, 0));
+            let conn = codex_threads::open_read_only(&db).unwrap();
+            let remaining: (i64, i64) = conn.query_row("SELECT COUNT(*), SUM(thread_id = ?1) FROM thread_attachments", [live], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(remaining, (32, 32));
+        }
+        samples[1..].sort();
+        println!("delete ids={n} indexed={indexed} first={:?} p50={:?} p95={:?}", samples[0], samples[5], samples[10]);
     }
 }

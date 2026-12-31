@@ -10,6 +10,8 @@ mod scanner;
 mod session_audit;
 #[cfg(all(test, feature = "unit-tests"))]
 mod tests;
+#[cfg(all(test, feature = "unit-tests"))]
+pub(crate) use tests::write_runtime_copy;
 mod tree;
 mod updates_cleaner;
 

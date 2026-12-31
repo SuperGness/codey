@@ -840,8 +840,18 @@ fn execute_tree_action(
             .map(|t| t.path.display().to_string())
             .collect::<Vec<_>>()
     };
-    let _guard = match lock_file.map(lock_for_cleanup).transpose() {
-        Ok(guard) => guard.flatten(),
+    let guard = if entry.category == super::CleanupCategory::CodexRuntime {
+        crate::launcher::runtime_copy::lock_runtime_cache(root, std::time::Duration::ZERO)
+            .map(Some)
+            .map_err(|error| format!("{error:#}"))
+    } else {
+        lock_file
+            .map(lock_for_cleanup)
+            .transpose()
+            .map(Option::flatten)
+    };
+    let _guard = match guard {
+        Ok(guard) => guard,
         Err(reason) => {
             skipped.push(ExecutionItemOutcome {
                 id: format!("{}:skipped", entry.id),
@@ -867,11 +877,28 @@ fn execute_tree_action(
     } else {
         HashSet::new()
     };
+    let active_runtime_keys = if entry.category == super::CleanupCategory::CodexRuntime {
+        match crate::launcher::runtime_copy::active_runtime_copy_keys() {
+            Ok(keys) => Some(keys),
+            Err(reason) => {
+                push_root_verify_skipped(entry, targets.len(), all_paths(), reason, skipped);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     run_tree_targets(
         entry,
         targets.iter().map(|target| {
             let result = if protected.contains(target.path.as_path()) {
                 Err("扫描后会话或附件已重新被引用，已保留".to_string())
+            } else if active_runtime_keys.as_ref().is_some_and(|keys| {
+                keys.contains(&crate::fs_util::windows_path_comparison_key(&target.path))
+            }) {
+                Err("扫描后运行副本已重新被占用，已保留".to_string())
+            } else if active_runtime_keys.is_some() {
+                delete_runtime_copy(root, target)
             } else {
                 delete_tree(root, target)
             };
@@ -881,6 +908,97 @@ fn execute_tree_action(
         skipped,
         failed,
     );
+}
+
+// 运行副本必须整体核对。隔离前后各检查一次，避免先删掉未变化的文件才发现有新增或替换。
+fn verify_runtime_copy(
+    root: &Path,
+    path: &Path,
+    target: &TreeTarget,
+) -> Result<TreeTarget, String> {
+    use super::tree::{TreeScanError, collect_tree};
+
+    let current = collect_tree(root, path, &super::CancelFlag::new(), false)
+        .map_err(|error| match error {
+            TreeScanError::Missing => "运行副本已不存在".to_string(),
+            TreeScanError::Rejected(reason) => reason,
+            TreeScanError::Cancelled => "运行副本核验已取消".to_string(),
+        })?
+        .target;
+    if !current.is_dir
+        || !target.is_dir
+        || !current.dirs.is_empty()
+        || !target.dirs.is_empty()
+        || current.files.len() != target.files.len()
+        || !current.files.iter().all(|(file, fp)| {
+            target
+                .files
+                .iter()
+                .any(|(old, expected)| old.file_name() == file.file_name() && expected == fp)
+        })
+    {
+        return Err("扫描后运行副本内容已变化，已整体保留".to_string());
+    }
+    Ok(current)
+}
+
+fn delete_runtime_copy(root: &Path, target: &TreeTarget) -> Result<TreeDeleteOutcome, String> {
+    if target.path.parent() != Some(root)
+        || !crate::launcher::runtime_copy::is_complete_runtime_copy(&target.path)
+    {
+        return Err("运行副本已变化或路径核验未通过，已保留".to_string());
+    }
+    verify_runtime_copy(root, &target.path, target)?;
+    // 手动清理使用独立名称。若还原失败，启动器也不能把剩余文件当作自动清理的垃圾。
+    let isolated = root.join(format!(".cleanup-{}", crate::uuid::Uuid::new_v4().simple()));
+    fs::rename(&target.path, &isolated)
+        .map_err(|error| format!("运行副本正被占用或无法隔离，已保留：{error}"))?;
+    delete_isolated_runtime(root, target, &isolated)
+}
+
+pub(super) fn delete_isolated_runtime(
+    root: &Path,
+    target: &TreeTarget,
+    isolated: &Path,
+) -> Result<TreeDeleteOutcome, String> {
+    let mut result =
+        verify_runtime_copy(root, isolated, target).and_then(|current| delete_tree(root, &current));
+    if matches!(fs::symlink_metadata(isolated), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return result;
+    }
+    // 即使部分文件已删除，也必须还原余下内容。目录只剩下复核期间新增的文件时同样报告保留。
+    let restore = match fs::symlink_metadata(&target.path) {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::rename(isolated, &target.path)
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = restore {
+        let mut outcome = result.unwrap_or_else(|reason| TreeDeleteOutcome {
+            failure: Some(reason),
+            ..TreeDeleteOutcome::default()
+        });
+        outcome.failed_files += 1;
+        let restore_error = format!(
+            "无法还原运行副本，剩余文件已保留在 {}：{error}",
+            isolated.display()
+        );
+        outcome.failure = Some(match outcome.failure {
+            Some(reason) => format!("{reason}；{restore_error}"),
+            None => restore_error,
+        });
+        return Ok(outcome);
+    }
+    if let Ok(out) = &mut result
+        && out.kept_files == 0
+        && out.failed_files == 0
+        && out.busy_files == 0
+    {
+        out.kept_files = 1;
+    }
+    result
 }
 
 /// 强制删除前按目标重新检查保护条件；条件不再满足（例如更新开始安装、备份被恢复流程引用）时跳过。

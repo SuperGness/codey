@@ -1,8 +1,8 @@
 //! 空间占用概览：只读统计受管根目录下每个顶层条目的大小，不跟随链接。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{
     CancelFlag, StorageCleanupRoots, StorageOverviewEntry, StorageOverviewRoot, UnscannedScope,
@@ -155,9 +155,7 @@ fn describe(root_id: &str, name: &str) -> Option<&'static str> {
             _ if starts("BrowserMetrics") => "运行指标缓存",
             _ => return None,
         },
-        "codey-runtime" => match stem {
-            _ => "Codex 运行副本",
-        },
+        "codey-runtime" => "Codex 运行副本",
         "codey-state" => match stem {
             "renderer-patch-cache" => "页面补丁缓存",
             "route-requests.sqlite3" => "本地请求日志",
@@ -379,24 +377,112 @@ pub(super) fn scan_storage_overview(
     (result, unscanned)
 }
 
+/// 只索引概览中展示的路径。每个节点可以对应多个根目录或条目。
+#[derive(Default)]
+struct OverviewPrefixes<'a> {
+    children: HashMap<Component<'a>, Self>,
+    targets: Vec<usize>,
+}
+
+impl<'a> OverviewPrefixes<'a> {
+    fn insert(&mut self, path: &'a Path, target: usize) {
+        let mut node = self;
+        for component in path.components() {
+            node = node.children.entry(component).or_default();
+        }
+        node.targets.push(target);
+    }
+
+    #[cfg(unix)]
+    fn common_prefix(&self) -> (PathBuf, &Self) {
+        let mut prefix = PathBuf::new();
+        let mut node = self;
+        while node.targets.is_empty()
+            && node.children.len() == 1
+            && let Some((component, next)) = node.children.iter().next()
+        {
+            prefix.push(component);
+            node = next;
+        }
+        (prefix, node)
+    }
+}
+
 /// 把可清理条目的完整路径归属到概览条目，用于标出每个条目中可以释放的部分。
 pub(super) fn attribute_cleanable_bytes(
     overview: &mut [StorageOverviewRoot],
     footprint: &[(PathBuf, u64)],
 ) {
-    for root in overview {
-        let root_path = PathBuf::from(&root.path);
-        root.cleanable_bytes = footprint
-            .iter()
-            .filter(|(path, _)| path.starts_with(&root_path))
-            .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
-            .min(root.total_bytes);
-        for entry in &mut root.entries {
-            entry.cleanable_bytes = footprint
+    // 只有一两行时直接核对更省时，也避免为空清单建立索引。
+    if footprint.len() <= 2 || overview.is_empty() {
+        let sum = |members: &[PathBuf]| {
+            footprint
                 .iter()
-                .filter(|(path, _)| entry.members.iter().any(|member| path.starts_with(member)))
+                .filter(|(path, _)| members.iter().any(|member| path.starts_with(member)))
                 .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
-                .min(entry.size_bytes);
+        };
+        for root in overview {
+            root.cleanable_bytes = sum(&[PathBuf::from(&root.path)]).min(root.total_bytes);
+            for entry in &mut root.entries {
+                entry.cleanable_bytes = sum(&entry.members).min(entry.size_bytes);
+            }
+        }
+        return;
+    }
+
+    let mut prefixes = OverviewPrefixes::default();
+    let mut targets = Vec::new();
+    for root in overview {
+        prefixes.insert(Path::new(&root.path), targets.len());
+        root.cleanable_bytes = 0;
+        targets.push((&mut root.cleanable_bytes, root.total_bytes, None));
+        for entry in &mut root.entries {
+            for member in &entry.members {
+                prefixes.insert(member, targets.len());
+            }
+            entry.cleanable_bytes = 0;
+            targets.push((&mut entry.cleanable_bytes, entry.size_bytes, None));
+        }
+    }
+
+    #[cfg(unix)]
+    let (common, branch) = prefixes.common_prefix();
+    for (row, (path, size)) in footprint.iter().enumerate() {
+        let mut node = &prefixes;
+        let mut parts = path.components();
+        // Unix 下可一次跳过完全一致的公共目录。保留分隔符，让 components 处理 ./ 和重复斜杠。
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            if !common.as_os_str().is_empty()
+                && let Some(tail) = path
+                    .as_os_str()
+                    .as_bytes()
+                    .strip_prefix(common.as_os_str().as_bytes())
+                && tail.first() == Some(&b'/')
+            {
+                node = branch;
+                parts = Path::new(std::ffi::OsStr::from_bytes(tail)).components();
+                parts.next();
+            }
+        }
+        loop {
+            for &target in &node.targets {
+                let (bytes, limit, last_row) = &mut targets[target];
+                // 同一条目中的多个成员可能互相包含。相同路径的不同行仍需逐行累计。
+                if *last_row != Some(row) {
+                    **bytes = bytes.saturating_add(*size).min(*limit);
+                    *last_row = Some(row);
+                }
+            }
+            if node.children.is_empty() {
+                break;
+            }
+            let Some(part) = parts.next() else { break };
+            let Some(child) = node.children.get(&part) else {
+                break;
+            };
+            node = child;
         }
     }
 }

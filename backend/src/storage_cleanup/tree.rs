@@ -168,7 +168,11 @@ fn remove_verified_leaf(
         outcome.kept_files += 1;
         return;
     }
-    match fs::remove_file(file) {
+    #[cfg(windows)]
+    let remove_result = crate::fs_util::remove_file_clearing_readonly(file, &meta, is_link);
+    #[cfg(not(windows))]
+    let remove_result = fs::remove_file(file);
+    match remove_result {
         Ok(()) => {
             outcome.freed_bytes =
                 outcome

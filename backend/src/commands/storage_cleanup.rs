@@ -8,8 +8,8 @@ use super::{AppShutdownReason, AppState, argument, optional_argument, string_arg
 use crate::codex_config::codex_home;
 use crate::route_request_log::RouteRequestLogClearResult;
 use crate::storage_cleanup::{
-    CancelFlag, RequestLogClearBackend, ScanProgress, StorageCleanupRoots, default_codex_app_dirs,
-    execute_storage_cleanup_with_options, reveal_verified_storage_path,
+    CancelFlag, CleanupCategory, RequestLogClearBackend, ScanProgress, StorageCleanupRoots,
+    default_codex_app_dirs, execute_storage_cleanup_with_options, reveal_verified_storage_path,
     scan_storage_cleanup_with_progress,
 };
 
@@ -82,16 +82,8 @@ async fn build_roots_from_state(state: &AppState) -> Result<StorageCleanupRoots,
         .and_then(|base| distinct_real_dir(base.home_dir().join(".codey")));
     let codey_runtime_dir = cfg!(windows)
         .then(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(std::path::PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .or_else(|| {
-                    crate::directories::BaseDirs::new()
-                        .map(|base| base.data_local_dir().to_path_buf())
-                })
-                .and_then(|local_app_data| {
-                    distinct_real_dir(local_app_data.join("Codey").join("codex-runtime"))
-                })
+            crate::launcher::runtime_copy::windows_cli_runtime_cache_root()
+                .and_then(distinct_real_dir)
         })
         .flatten();
     Ok(StorageCleanupRoots {
@@ -225,16 +217,33 @@ async fn execute_cleanup(state: &Arc<AppState>, args: &Value) -> Result<Value, S
     snapshot.roots.shutting_down_for_update = fresh_roots.shutting_down_for_update;
     snapshot.roots.available_update_version = fresh_roots.available_update_version;
 
+    // 日志清理会自行取得运行锁，先完成这一步，再为运行副本加锁。
     let wants_request_logs = selected_item_ids.iter().any(|id| id == "request-logs")
         && snapshot.actions.contains_key("request-logs");
     let precomputed_request_logs = if wants_request_logs {
         match snapshot.verify_root(&snapshot.roots.codey_state_dir) {
-            Ok(()) => Some(super::clear_route_request_logs_raw(state).await),
+            Ok(()) => Some(
+                super::clear_route_request_logs_raw(state, snapshot.roots.codey_state_dir.clone())
+                    .await,
+            ),
             Err(reason) => Some(RouteRequestLogClearResult::failed(
                 false,
                 format!("路径安全核验未通过：{reason}"),
             )),
         }
+    } else {
+        None
+    };
+
+    // 清理运行副本时阻塞并发启动/重启，避免刚核验为空闲的目录在删除期间被 Codex 启用。
+    let wants_codex_runtime = selected_item_ids.iter().any(|id| {
+        snapshot
+            .actions
+            .get(id)
+            .is_some_and(|entry| entry.category == CleanupCategory::CodexRuntime)
+    });
+    let _runtime_operation = if wants_codex_runtime {
+        Some(state.runtime_operation.lock().await)
     } else {
         None
     };
@@ -270,4 +279,54 @@ async fn reveal_path(state: &Arc<AppState>, args: &Value) -> Result<Value, Strin
         .await
         .map_err(|error| format!("打开目录位置任务异常退出：{error}"))??;
     Ok(json!({ "status": "ok" }))
+}
+
+#[cfg(all(test, feature = "unit-tests"))]
+#[tokio::test]
+async fn combined_runtime_and_request_log_cleanup_releases_the_runtime_lock() {
+    use crate::storage_cleanup::{scan_storage_cleanup, write_runtime_copy};
+    use std::{fs, time::Duration};
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState::with_store(crate::config::ConfigStore::new(
+        temp.path().join("config.json"),
+    )));
+    let runtime = temp.path().join("runtime");
+    let roots = StorageCleanupRoots {
+        codex_home: temp.path().join("home"),
+        codey_config_dir: temp.path().join("config"),
+        codey_state_dir: temp.path().join("state"),
+        codey_runtime_dir: Some(runtime.clone()),
+        codex_app_data_dir: None,
+        codex_app_cache_dir: None,
+        codex_bundle_cache_dir: None,
+        codex_app_logs_dir: None,
+        legacy_codey_dir: None,
+        current_version: env!("CARGO_PKG_VERSION").into(),
+        available_update_version: None,
+        shutting_down_for_update: false,
+    };
+    for root in roots.managed_roots() {
+        fs::create_dir_all(root).unwrap();
+    }
+    let log = roots.codey_state_dir.join("route-requests.ndjson");
+    fs::write(&log, b"{}\n").unwrap();
+    let old = write_runtime_copy(&runtime, "1111111111111111", Duration::from_secs(3 * 86400));
+    let recent = write_runtime_copy(&runtime, "2222222222222222", Duration::from_secs(1));
+    let (_, snapshot) = scan_storage_cleanup("both".into(), roots, &CancelFlag::new()).unwrap();
+    *state.storage_cleanup_snapshot.lock().await = Some(snapshot);
+    let args = json!({
+        "confirmed": true, "scanId": "both",
+        "selectedItemIds": ["codex-runtime", "request-logs"],
+    });
+    let report = tokio::time::timeout(Duration::from_secs(5), execute_cleanup(&state, &args))
+        .await
+        .expect("组合清理重复等待运行锁")
+        .unwrap();
+    assert_eq!(report["failed"], json!([]));
+    assert!(
+        !log.exists() && !old.exists() && recent.exists(),
+        "{report}"
+    );
+    assert!(state.runtime_operation.try_lock().is_ok());
 }

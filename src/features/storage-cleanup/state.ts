@@ -182,6 +182,7 @@ export function computeSelectionSummary(
     if (!selectedIds.has(item.id)) continue;
     payloadIds.push(item.id);
     estimatedBytes += item.sizeBytes;
+    if (CODEX_CACHE_CATEGORIES.has(item.category)) includesCodexCache = true;
     const isRequestLogs = item.category === "requestLogs" || item.id === "request-logs";
     if (isRequestLogs) includesRequestLogs = true;
     selectedItems.push({
