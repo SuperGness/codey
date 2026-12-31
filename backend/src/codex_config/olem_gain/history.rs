@@ -94,6 +94,7 @@ pub(super) fn read(
             "olem_impact" => &mut history.calls.impact,
             "olem_verify" => &mut history.calls.verify,
             "olem_code_mode" => &mut history.calls.code_mode,
+            "olem_exec" => &mut history.calls.exec,
             _ => continue,
         };
         let id = row.get_ref(0)?.as_str()?;

@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(info.version, "0.1.16");
         assert!(info.compatible);
         assert!(
-            !binary_version(&b"Staged Olem v0.2.0 binary at "[..])
+            binary_version(&b"Staged Olem v0.2.0 binary at "[..])
                 .unwrap()
                 .compatible
         );
@@ -231,7 +231,8 @@ mod tests {
     #[test]
     fn checks_stable_versions_using_the_installation_policy() {
         assert!(parse_output(b"olem 0.1.14\r\n").unwrap().compatible);
-        for text in ["olem 0.1.13", "olem 0.2.0", "olem 0.1.17-beta.1"] {
+        assert!(parse_output(b"olem 0.2.0\n").unwrap().compatible);
+        for text in ["olem 0.1.13", "olem 0.3.0", "olem 0.2.1-beta.1"] {
             assert!(!parse_output(text.as_bytes()).unwrap().compatible);
         }
         for text in ["other 0.1.16", "0.1.16", "olem 0.1.16\noutput", "olem vbad"] {

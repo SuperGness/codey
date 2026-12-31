@@ -36,6 +36,7 @@ struct ToolCalls {
     impact: u64,
     verify: u64,
     code_mode: u64,
+    exec: u64,
 }
 
 pub(crate) fn query_olem_gain(home: &Path) -> Result<OlemGain> {
@@ -387,11 +388,14 @@ mod tests {
             "olem_impact",
             "olem_verify",
             "olem_code_mode",
+            "olem_exec",
             "other",
         ] {
             add(tool, "olem", tool, "completed", &repo)?;
         }
         add("olem_apply", "olem", "olem_apply", "completed", &repo)?;
+        add("olem_exec", "olem", "olem_exec", "completed", &repo)?;
+        add("failed-exec", "olem", "olem_exec", "failed", &repo)?;
         add(
             "subdir",
             "olem",
@@ -411,7 +415,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(gain.tool_calls)?,
             serde_json::json!({
-                "explore": 2, "apply": 1, "impact": 1, "verify": 1, "codeMode": 1,
+                "explore": 2, "apply": 1, "impact": 1, "verify": 1, "codeMode": 1, "exec": 1,
             })
         );
         Ok(())

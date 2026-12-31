@@ -14,6 +14,10 @@ spec.loader.exec_module(compat)
 TOOLS = {"olem_explore", "olem_impact", "olem_apply", "olem_verify", "olem_code_mode"}
 
 
+def expected_tools(version):
+    return TOOLS | {"olem_exec"} if version.startswith("0.2.") else TOOLS
+
+
 def project(root, env, value):
     (root / "src").mkdir(parents=True)
     subprocess.run(["git", "init", "-q"], env=env, cwd=root, check=True)
@@ -32,12 +36,13 @@ class Mcp(compat.Client):
 
     def initialize(self, roots=()):
         capabilities = {"roots": {"listChanged": True}} if roots else {}
-        self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": capabilities,
-                                "clientInfo": {"name": "codex", "version": "1.0"}})
+        info = self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": capabilities,
+                                       "clientInfo": {"name": "codex", "version": "1.0"}})
+        self.tools = expected_tools(info["serverInfo"]["version"])
         self.send({"method": "notifications/initialized"})
         if roots:
             self.provide_roots(roots)
-        assert {tool["name"] for tool in self.rpc("tools/list", {})["tools"]} == TOOLS
+        assert {tool["name"] for tool in self.rpc("tools/list", {})["tools"]} == self.tools
 
     def provide_roots(self, roots):
         request = self.until(lambda msg: msg.get("method") == "roots/list")
@@ -70,7 +75,9 @@ def check_codex(overrides, repo, env, project_server=False):
         mode = cfg["features"]["code_mode"]
         assert mode["enabled"] and mode["direct_only_tool_namespaces"] == ["mcp__olem"], mode
         servers = client.rpc("mcpServerStatus/list", {})["data"]
-        assert [set(s["tools"]) for s in servers if s["name"] == "olem"] == [TOOLS]
+        binary = cfg["mcp_servers"]["olem"]["command"]
+        version = subprocess.check_output([binary, "--version"], env=env, text=True, timeout=8).split()[-1]
+        assert [set(s["tools"]) for s in servers if s["name"] == "olem"] == [expected_tools(version)]
         thread = client.rpc("thread/start", {"cwd": str(repo), "ephemeral": True})["thread"]
         result = client.rpc("mcpServer/tool/call", {"threadId": thread["id"], "server": "olem",
                             "tool": "olem_explore", "arguments": {"cwd": str(repo), "read_files": ["src/a.rs:1-3"]}})
@@ -115,6 +122,8 @@ def exercise(server, hooks, repo, other, env):
             assert expected in result["content"][0]["text"], result
         assert "first" in mcp.call(repo, "A", "impact", paths=["src/a.rs"], symbols=["first"])
         assert "first" in mcp.call(repo, "A", "code_mode", code="return olem.outline(['src/a.rs'])")
+        if "olem_exec" in mcp.tools:
+            assert "fn first" in mcp.call(repo, "A", "exec", command=["cat", "src/a.rs"])
         for agent, name, file, value in [("A", "first", "a", 3), ("B", "second", "b", 4)]:
             target = f"pub fn {name}() -> i32 {{ 1 }}"
             replacement = f"pub fn {name}() -> i32 {{ {value} }}"

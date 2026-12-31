@@ -160,7 +160,7 @@ async fn requires_verified_choice_blocks_conflicts_and_never_uses_changed_binary
     );
     assert!(
         validated_path(&LocalOlem {
-            version: "0.2.0".into(),
+            version: "0.3.0".into(),
             ..local.clone()
         })
         .is_err()

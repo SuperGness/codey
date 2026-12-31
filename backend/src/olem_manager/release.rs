@@ -337,9 +337,10 @@ mod tests {
                 .to_string(),
             "0.1.14"
         );
+        assert!(stable_tag(&format!("{TAG}0.2.0")).unwrap().is_some());
         for tag in [
             "0.1.13",
-            "0.2.0",
+            "0.3.0",
             "0.1.16-beta.1",
             "0.1.14+build",
             "0.1.14/extra",
@@ -414,8 +415,8 @@ mod tests {
         };
         let mut list = [
             "0.1.14",
-            "0.1.21",
             "0.2.0",
+            "0.3.0",
             "0.1.23",
             "0.1.25-beta.2",
             "0.1.13",
@@ -434,7 +435,7 @@ mod tests {
                 .unwrap()
                 .version
                 .to_string(),
-            "0.1.21"
+            "0.2.0"
         );
         assert!(
             choose(parse(&list), "different-platform")
