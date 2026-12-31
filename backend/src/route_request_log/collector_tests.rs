@@ -1421,6 +1421,50 @@ fn retry_updates_effective_transport_without_resetting_ttft_origin() {
 }
 
 #[test]
+fn retry_measures_first_byte_from_the_attempt_that_answers() {
+    use super::super::AttemptTrigger;
+
+    let (producer, queue) = test_producer_with_queue(
+        1,
+        1_000_000,
+        Arc::new(RouteRequestLogStats::default()),
+        None,
+    );
+    let probe = producer
+        .begin(RouteRequestLogStart {
+            request_id: "first-byte-after-retry",
+            started_at: Instant::now(),
+            request_protocol: RequestProtocol::Sse,
+            request_kind: "responses",
+            requested_model: "model",
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+            codex_session_id: None,
+            codex_session_is_parent: false,
+        })
+        .unwrap();
+    // 首次尝试只收到拒绝事件，随后改用 HTTP 重发并得到回答。
+    probe.begin_upstream_attempt(UpstreamTransport::WebSocket, AttemptTrigger::Initial);
+    probe.mark_first_upstream_data(FirstByteSource::UpstreamWebSocketEvent);
+    probe.begin_upstream_attempt(
+        UpstreamTransport::HttpSse,
+        AttemptTrigger::TransportFallback,
+    );
+    let upstream_started = *probe.shared.upstream_started_at.get().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let before_answer = upstream_started.elapsed().as_millis() as u64;
+    probe.mark_first_upstream_data(FirstByteSource::UpstreamHttpBody);
+    probe.finish_success();
+
+    let entry = queue.try_pop().unwrap().entry;
+    assert_eq!(
+        entry.first_byte_source,
+        Some(FirstByteSource::UpstreamHttpBody)
+    );
+    assert!(entry.upstream_first_byte_ms.unwrap() >= before_answer);
+}
+
+#[test]
 fn unavailable_usage_has_an_explicit_reason() {
     let (producer, queue) = test_producer_with_queue(
         1,

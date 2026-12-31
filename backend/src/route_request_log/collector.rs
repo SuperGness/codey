@@ -398,6 +398,9 @@ impl RouteRequestLogProbe {
             // 重试响应的增量拼在一起，伪造出总计与缓存用量。
             entry.token_usage = RequestTokenUsage::default();
             entry.usage_unavailable_reason = None;
+            // 首包同样取自产生回答的尝试，否则输出速度会把重试等待算进生成时间。
+            self.shared.first_byte_micros.store(0, Ordering::Relaxed);
+            entry.first_byte_source = None;
             if !self.records_diagnostics() {
                 return;
             }
