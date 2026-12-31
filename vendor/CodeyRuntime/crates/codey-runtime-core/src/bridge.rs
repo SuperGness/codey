@@ -822,6 +822,10 @@ fn bridge_path_can_run_concurrently(path: &str) -> bool {
             | "/internal/codey/settings-overlay/load"
             | "/internal/codey/session-tools/load"
             | "/api/check_for_updates"
+            // 扫描耗时长，不能挡住其他请求；进度和取消与它同走并发通道，取消也不会先于扫描登记。
+            | "/api/scan_storage_cleanup"
+            | "/api/get_storage_cleanup_scan_progress"
+            | "/api/cancel_storage_cleanup_scan"
             | "/session/wake-watcher"
             | "/plugins/list"
     )
@@ -1457,6 +1461,42 @@ mod tests {
             path: path.to_string(),
             payload: json!({}),
         })
+    }
+
+    #[test]
+    fn storage_scan_progress_and_cancel_do_not_wait_for_the_scan() {
+        let mut pending_concurrent = VecDeque::new();
+        let mut pending_serial = VecDeque::new();
+        let mut ready = VecDeque::new();
+        for path in [
+            "/api/scan_storage_cleanup",
+            "/api/get_storage_cleanup_scan_progress",
+            "/api/cancel_storage_cleanup_scan",
+            "/api/execute_storage_cleanup",
+        ] {
+            queue_bridge_dispatch(
+                Some(bridge_call(path, path)),
+                &mut pending_concurrent,
+                &mut pending_serial,
+                &mut ready,
+            );
+        }
+
+        let paths = |calls: &VecDeque<BridgeCall>| {
+            calls
+                .iter()
+                .map(|call| call.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(&pending_concurrent),
+            [
+                "/api/scan_storage_cleanup",
+                "/api/get_storage_cleanup_scan_progress",
+                "/api/cancel_storage_cleanup_scan",
+            ]
+        );
+        assert_eq!(paths(&pending_serial), ["/api/execute_storage_cleanup"]);
     }
 
     #[test]
