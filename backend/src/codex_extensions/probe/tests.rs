@@ -439,3 +439,21 @@ async fn cancelled_http_session_attempts_delete() {
     let requests = server.await.unwrap();
     assert!(requests[0].starts_with("DELETE "));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cleanup_owned_process_reaps_exited_and_running_children() {
+    let mut exited = OwnedProcess {
+        child: Some(Command::new("true").spawn().unwrap()),
+        group: 0,
+    };
+    cleanup_owned_process(&mut exited).await.unwrap();
+    assert!(exited.child.is_none());
+
+    let mut running = OwnedProcess {
+        child: Some(Command::new("sleep").arg("10").spawn().unwrap()),
+        group: 0,
+    };
+    cleanup_owned_process(&mut running).await.unwrap();
+    assert!(running.child.is_none());
+}

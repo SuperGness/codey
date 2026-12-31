@@ -69,8 +69,10 @@ pub(super) fn executable_hash(path: &Path) -> Result<String> {
 
 pub(crate) fn current(root: &Path) -> Result<Option<Installed>> {
     let pointer = root.join(CURRENT);
-    if !pointer.try_exists()? {
-        return Ok(None);
+    match fs::symlink_metadata(&pointer) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
     }
     ensure_managed_non_symlink_path(root.parent().context("Olem 目录无效")?, &pointer)?;
     let receipt: Receipt =
@@ -129,8 +131,12 @@ pub(super) fn prepare_root(root: &Path) -> Result<()> {
 pub(super) fn install_lock(root: &Path) -> Result<File> {
     prepare_root(root)?;
     let path = root.join("install.lock");
-    if path.try_exists()? {
-        ensure_managed_non_symlink_path(root, &path)?;
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            ensure_managed_non_symlink_path(root, &path)?;
+        }
     }
     let lock = OpenOptions::new()
         .create(true)
@@ -145,7 +151,16 @@ pub(super) fn install_lock(root: &Path) -> Result<File> {
 /// Removes every Codey-managed installation entry while retaining the lock
 /// file used to serialize future installs. User-selected binaries live outside
 /// this directory and are never touched here.
-pub(super) fn remove_managed(root: &Path) -> Result<()> {
+#[cfg(test)]
+pub(super) fn remove_managed(root: &Path, status: &super::OlemStatus) -> Result<()> {
+    ensure!(
+        status.configuration_allows_registration(),
+        "存在外部 Olem 配置或无法确认配置，已取消移除"
+    );
+    ensure!(
+        status.component.running_version.is_none(),
+        "当前 Codex 仍在使用 Olem，请先重启 Codex"
+    );
     let metadata = match fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -156,10 +171,25 @@ pub(super) fn remove_managed(root: &Path) -> Result<()> {
         "Olem 安装目录不能是链接或普通文件"
     );
     let _lock = install_lock(root)?;
+    remove_managed_locked(root, status)
+}
+
+pub(super) fn remove_managed_locked(root: &Path, status: &super::OlemStatus) -> Result<()> {
+    ensure!(
+        status.configuration_allows_registration(),
+        "存在外部 Olem 配置或无法确认配置，已取消移除"
+    );
+    ensure!(
+        status.component.running_version.is_none(),
+        "当前 Codex 仍在使用 Olem，请先重启 Codex"
+    );
+    let mut metadata_files = Vec::new();
+    let mut other_entries = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
-        if path.file_name().and_then(|name| name.to_str()) == Some("install.lock") {
+        let file_name = path.file_name().and_then(|name| name.to_str());
+        if file_name == Some("install.lock") {
             continue;
         }
         let metadata = fs::symlink_metadata(&path)?;
@@ -168,7 +198,15 @@ pub(super) fn remove_managed(root: &Path) -> Result<()> {
             "Olem 安装目录包含链接，已停止移除：{}",
             path.display()
         );
-        if metadata.is_dir() {
+        if matches!(file_name, Some(CURRENT) | Some("check.json")) {
+            metadata_files.push((path, metadata.is_dir()));
+        } else {
+            other_entries.push((path, metadata.is_dir()));
+        }
+    }
+    // 先移除指向文件再删版本目录，避免中途失败留下悬空记录。
+    for (path, is_dir) in metadata_files.into_iter().chain(other_entries) {
+        if is_dir {
             fs::remove_dir_all(&path)?;
         } else {
             fs::remove_file(&path)?;

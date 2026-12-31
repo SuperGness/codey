@@ -682,6 +682,18 @@ fn linked_content_inside_managed_skill_keeps_list_and_uninstall_available() {
 }
 
 #[test]
+fn malformed_toml_errors_do_not_echo_credentials_in_the_error_chain() {
+    let f = Fixture::new("[mcp_servers.test.env]\nTOKEN = 'private-token\n");
+    let error = f.service.inventory(&Scope::User).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(!message.contains("private-token"), "{message}");
+    assert!(
+        message.contains("TOML") && message.contains("第 2 行"),
+        "{message}"
+    );
+}
+
+#[test]
 fn malformed_and_stale_configs_are_not_overwritten() {
     let f = Fixture::new("[mcp_servers.test]\ncommand = 'node'\n");
     let revision = f.list()["revision"].clone();
@@ -1125,6 +1137,9 @@ fn project_skill_toggle_uses_user_path_rule_and_preserves_project_config() {
     let inv = &installed["inventory"];
     f.service.dispatch(json!({"action":"set_skill_enabled","scope":scope,"revision":inv["revision"],"id":inv["skills"][0]["id"],"enabled":false})).unwrap();
     assert!(!project.join(".codex/config.toml").exists());
+    assert!(!project.join(".codex/config.toml.lock").exists());
+    assert!(f.home.join("config.toml.lock").is_file());
+    assert_eq!(fs::read_dir(f.data.join("locks")).unwrap().count(), 2);
     let config = fs::read_to_string(f.home.join("config.toml")).unwrap();
     assert!(config.contains("model='keep'"));
     assert!(
@@ -1907,4 +1922,118 @@ fn deeply_nested_flow_input_is_rejected_before_recursive_parsing() {
     let yaml = format!("items: {}0{}", "[".repeat(15_000), "]".repeat(15_000));
     let err = crate::simple_yaml::parse_yaml_to_json(&yaml).unwrap_err();
     assert!(err.to_string().contains("嵌套"));
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_rejects_a_linked_parent_even_if_the_external_file_matches() {
+    let f = Fixture::new("");
+    fs::create_dir(f.source.join("scripts")).unwrap();
+    fs::write(f.source.join("scripts/helper"), b"same content").unwrap();
+    let installed = f
+        .mutate(json!({"action":"install_skill","sourcePath":f.source}))
+        .unwrap();
+    let skill = f.home.join("skills/demo");
+    let outside = f.home.join("outside");
+    fs::rename(skill.join("scripts"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, skill.join("scripts")).unwrap();
+    let registry = fs::read(f.service.registry_path()).unwrap();
+    let error = f
+        .mutate(json!({"action":"uninstall_skill","id":installed["inventory"]["skills"][0]["id"]}))
+        .unwrap_err();
+    assert!(error.to_string().contains("符号链接"), "{error:#}");
+    assert_eq!(fs::read(outside.join("helper")).unwrap(), b"same content");
+    assert!(skill.join("SKILL.md").is_file());
+    assert_eq!(fs::read(f.service.registry_path()).unwrap(), registry);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_uninstall_keeps_existing_empty_directories_and_reports_unrecoverable_removals() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new("");
+    fs::create_dir(f.source.join("assets")).unwrap();
+    fs::write(f.source.join("assets/link"), b"helper").unwrap();
+    fs::write(f.source.join("z-dir"), b"resource").unwrap();
+    let installed = f
+        .mutate(json!({"action":"install_skill","sourcePath":f.source}))
+        .unwrap();
+    let skill = f.home.join("skills/demo");
+    let link = skill.join("assets/link");
+    fs::remove_file(&link).unwrap();
+    symlink(f.source.join("assets/link"), &link).unwrap();
+    let directory = skill.join("z-dir");
+    fs::remove_file(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o600)).unwrap();
+    let error = f
+        .mutate(json!({"action":"uninstall_skill","id":installed["inventory"]["skills"][0]["id"]}))
+        .unwrap_err();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("无法自动恢复") && message.contains("z-dir"),
+        "{message}"
+    );
+    assert!(!message.contains("外部修改"), "{message}");
+    assert!(skill.join("SKILL.md").is_file());
+    assert!(skill.join("assets").is_dir());
+    assert!(fs::symlink_metadata(link).is_err());
+    assert_eq!(fs::read(f.source.join("assets/link")).unwrap(), b"helper");
+    let audit = fs::read_to_string(f.data.join("audit.jsonl")).unwrap();
+    assert!(audit.lines().last().unwrap().contains("recovery-required"));
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstalling_managed_skill_removes_replaced_registered_symlink() {
+    let f = Fixture::new("");
+    fs::write(f.source.join("helper.txt"), b"helper").unwrap();
+    let initial = f.service.inventory(&Scope::User).unwrap();
+    let installed = f
+        .service
+        .dispatch(json!({
+            "action": "install_skill",
+            "sourcePath": f.source,
+            "revision": initial["revision"],
+            "confirmed": true
+        }))
+        .unwrap();
+    let skill_id = installed["inventory"]["skills"][0]["id"].as_str().unwrap();
+    let helper = f.home.join("skills/demo/helper.txt");
+    let outside = f._temp.path().join("outside-secret.md");
+    fs::write(&outside, b"keep-me").unwrap();
+    fs::remove_file(&helper).unwrap();
+    std::os::unix::fs::symlink(&outside, &helper).unwrap();
+
+    let inventory = f.service.inventory(&Scope::User).unwrap();
+    let uninstalled = f
+        .service
+        .dispatch(json!({
+            "action": "uninstall_skill",
+            "id": skill_id,
+            "revision": inventory["revision"],
+            "confirmed": true
+        }))
+        .unwrap();
+    assert_eq!(uninstalled["inventory"]["skills"].as_array().unwrap().len(), 0);
+    assert!(fs::symlink_metadata(&helper).is_err());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-me");
+}
+
+#[test]
+fn inventory_degrades_oversized_skill_manifest_without_failing() {
+    let f = Fixture::new("");
+    let big_dir = f.home.join("skills/oversized");
+    fs::create_dir_all(&big_dir).unwrap();
+    fs::write(
+        big_dir.join("SKILL.md"),
+        vec![b'a'; (fsutil::MAX_FILE + 16) as usize],
+    )
+    .unwrap();
+    let inventory = f.service.inventory(&Scope::User).unwrap();
+    let skills = inventory["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0]["canEdit"], false);
+    assert_eq!(skills[0]["canToggle"], false);
 }

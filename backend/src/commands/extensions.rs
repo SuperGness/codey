@@ -30,7 +30,7 @@ pub(super) async fn invoke(state: &Arc<AppState>, args: &Value) -> Result<Value,
         request,
     )
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| format!("{error:#}"))?;
     if reload_mcp
         && (result["applyStatus"] == "reload-required" || result["applyStatus"] == "unchanged")
     {
@@ -56,4 +56,21 @@ pub(super) async fn invoke(state: &Arc<AppState>, args: &Value) -> Result<Value,
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn extension_errors_include_the_underlying_cause() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState::with_store(super::ConfigStore::new(
+        temp.path().join("config.json"),
+    )));
+    let error = invoke(
+        &state,
+        &json!({"request":{"action":"test_mcp","confirmed":true,"scope":{"kind":"invalid-scope"}}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("MCP 作用域无效"), "{error}");
+    assert!(error.contains("invalid-scope"), "{error}");
 }

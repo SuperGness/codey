@@ -13,6 +13,9 @@ tempfile.workspace = true
 toml_edit = { workspace = true, features = ["serde"] }
 zip.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", default-features = false, features = [
   "Win32_Foundation",

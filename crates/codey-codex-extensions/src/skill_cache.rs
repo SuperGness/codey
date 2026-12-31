@@ -8,8 +8,7 @@ use std::{
 
 // 目录必须位于插件的 skills 目录内，不能把插件根或缓存根作为删除目标。
 fn removable_files(root: &Path, directory: &Path) -> Result<Vec<PathBuf>> {
-    fsutil::safe_path(root)?;
-    fsutil::safe_path(directory)?;
+    fsutil::safe_path_under(root, directory)?;
     let relative = directory
         .strip_prefix(root)
         .context("Skill 不属于插件缓存")?;
@@ -107,17 +106,20 @@ fn clean_empty_dirs(directory: &Path, depth: usize) -> Vec<String> {
 
 impl ExtensionService {
     fn skill_cache_inventory(&self) -> Result<Value> {
+        self.scan_skill_cache(&mut fsutil::ReadCache::default())
+    }
+
+    fn scan_skill_cache(&self, cache: &mut fsutil::ReadCache) -> Result<Value> {
         let root = self.codex_home.join("plugins/cache");
         let mut warnings =
             vec!["插件缓存可能仍被已安装插件引用，删除后插件可能需要重新下载。".to_owned()];
-        let mut cache = fsutil::ReadCache::default();
         let mut entries = skills::entries(
             &root,
             "plugin",
             &Default::default(),
             &[],
             &mut warnings,
-            &mut cache,
+            cache,
         );
         let mut fingerprints = Vec::new();
         for entry in &mut entries {
@@ -166,33 +168,43 @@ impl ExtensionService {
         Ok(json!({"revision":revision,"skills":entries,"warnings":warnings}))
     }
 
+    fn read_skill_cache(&self, id: &str, cache: &mut fsutil::ReadCache) -> Result<Value> {
+        let inventory = self.scan_skill_cache(cache)?;
+        let entry = self.entry(&inventory, id)?;
+        let manifest_path = Path::new(entry["manifestPath"].as_str().unwrap());
+        // 正文与版本必须来自同一次清单读取。
+        let bytes = cache.cached(manifest_path).with_context(|| {
+            entry["error"]
+                .as_str()
+                .unwrap_or("Skill 缓存文件不存在")
+                .to_owned()
+        })?;
+        Ok(
+            json!({"id":id,"content":std::str::from_utf8(bytes)?,"revision":inventory["revision"],"readOnly":true}),
+        )
+    }
+
     pub(crate) fn dispatch_skill_cache(&self, request: &Value, action: &str) -> Result<Value> {
         if action == "list_skill_cache" {
             return self.skill_cache_inventory();
         }
         let id = Self::required(request, "id")?;
         if action == "read_skill_cache" {
-            let inventory = self.skill_cache_inventory()?;
-            let entry = self.entry(&inventory, id)?;
-            let bytes = fsutil::read(Path::new(entry["manifestPath"].as_str().unwrap()))?
-                .context("Skill 缓存文件不存在")?;
-            ensure!(
-                self.skill_cache_inventory()?["revision"] == inventory["revision"],
-                "缓存内容已变化，请刷新后重试"
-            );
-            return Ok(
-                json!({"id":id,"content":String::from_utf8(bytes)?,"revision":inventory["revision"],"readOnly":true}),
-            );
+            return self.read_skill_cache(id, &mut fsutil::ReadCache::default());
         }
         ensure!(
             request.get("confirmed").and_then(Value::as_bool) == Some(true),
             "请先确认删除缓存的影响"
         );
         Self::required(request, "revision")?;
-        let _locks = transaction::lock(&[
-            self.data_dir.join("extensions.lock"),
-            self.codex_home.join("plugins/skill-cache.lock"),
-        ])?;
+        let _locks = transaction::lock(
+            &self.data_dir,
+            None,
+            &[
+                self.data_dir.join("extensions.lock"),
+                self.codex_home.join("plugins/skill-cache.lock"),
+            ],
+        )?;
         let inventory = self.skill_cache_inventory()?;
         ensure!(
             request["revision"] == inventory["revision"],
@@ -228,8 +240,39 @@ impl ExtensionService {
 }
 
 #[cfg(test)]
-mod cleanup_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn cache_read_uses_the_manifest_bytes_that_were_fingerprinted() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let service = ExtensionService::new(root.clone(), root.join("data"), root.clone());
+        let dir = root.join("plugins/cache/vendor/plugin/skills/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("SKILL.md");
+        let original = "---\nname: demo\ndescription: test\n---\noriginal";
+        fs::write(&manifest, original).unwrap();
+        let mut cache = fsutil::ReadCache::default();
+        let inventory = service.scan_skill_cache(&mut cache).unwrap();
+        let modified = fs::metadata(&manifest).unwrap().modified().unwrap();
+        fs::write(&manifest, original.replace("original", "modified")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&manifest)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let read = service
+            .read_skill_cache(&skills::id(&manifest), &mut cache)
+            .unwrap();
+        assert_eq!(read["content"], original);
+        assert_eq!(read["revision"], inventory["revision"]);
+        assert_ne!(
+            service.skill_cache_inventory().unwrap()["revision"],
+            read["revision"]
+        );
+    }
 
     #[test]
     fn empty_cache_directory_cleanup_reports_unexpected_filesystem_errors() {

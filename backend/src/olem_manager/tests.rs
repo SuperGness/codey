@@ -19,13 +19,43 @@ fn removes_managed_files_without_touching_user_paths() -> Result<()> {
     let user_path = tmp.path().join("user-olem");
     fs::write(&user_path, b"untouched")?;
 
-    install::remove_managed(&root)?;
+    install::remove_managed(&root, &OlemStatus::default())?;
 
     assert!(!root.join("current.json").exists());
     assert!(!root.join("check.json").exists());
     assert!(!version.exists());
     assert!(root.join("install.lock").is_file());
     assert_eq!(fs::read(&user_path)?, b"untouched");
+    Ok(())
+}
+
+#[test]
+fn removal_preserves_installation_on_conflicting_unknown_or_running_config() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("olem");
+    install::prepare_root(&root)?;
+    let file = root.join("current.json");
+    fs::write(&file, b"managed")?;
+    for status in [
+        OlemStatus {
+            user_configured: true,
+            ..Default::default()
+        },
+        OlemStatus {
+            detection_failed: true,
+            ..Default::default()
+        },
+        OlemStatus {
+            component: ComponentStatus {
+                running_version: Some("0.1.15".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ] {
+        assert!(install::remove_managed(&root, &status).is_err());
+        assert_eq!(fs::read(&file)?, b"managed");
+    }
     Ok(())
 }
 
@@ -182,6 +212,110 @@ fn disabled_and_conflicting_configurations_do_not_start_downloads() {
         .is_err()
     );
     assert!(state.olem.activity().active.is_none());
+}
+
+#[test]
+fn unmanage_olem_excludes_manual_and_automatic_component_operations() -> Result<()> {
+    let state = Arc::new(AppState::default());
+    let guard = state.olem.begin_removal()?;
+    assert!(state.olem.begin_removal().is_err());
+    for automatic in [false, true] {
+        let installed = OlemStatus {
+            available: true,
+            ..Default::default()
+        };
+        assert!(begin(&state, installed, Action::Check, automatic).is_err());
+        assert!(
+            begin(
+                &state,
+                OlemStatus::default(),
+                Action::Install(None),
+                automatic
+            )
+            .is_err()
+        );
+        assert!(state.olem.activity().active.is_none());
+    }
+    drop(guard);
+    assert!(state.olem.begin_removal().is_ok());
+    state.olem.activity().active = Some(OlemStatus::default());
+    assert!(state.olem.begin_removal().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmanage_olem_requires_restart_until_next_launch() -> Result<()> {
+    use crate::commands::{invoke_api, runtime_status, save_codey_config};
+    use crate::launcher::CodeyRuntime;
+
+    // codex_home 在进程内只初始化一次，子进程隔离配置、租约和组件目录。
+    const CHILD: &str = "CODEY_UNMANAGE_TEST_HOME";
+    let Some(home) = std::env::var_os(CHILD) else {
+        let temp = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "olem_manager::tests::unmanage_olem_requires_restart_until_next_launch",
+            ])
+            .env(CHILD, temp.path())
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .env_remove("APPDATA")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("CODEX_HOME", temp.path().join("codex"))
+            .env("CODEY_APP_STATE_DIR", temp.path().join("state"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(temp.path().join("codex/config.toml.bak").is_file());
+        return Ok(());
+    };
+    let home = PathBuf::from(home);
+    assert_eq!(codex_home(), home.join("codex"));
+    assert_eq!(root(), home.join("state/olem"));
+    assert!(crate::config::default_config_path().starts_with(&home));
+    fs::create_dir_all(codex_home())?;
+    let path = codex_home().join("config.toml");
+    let external = "[mcp_servers.external]\ncommand = 'olem'\n";
+    fs::write(&path, external)?;
+    let state = Arc::new(AppState::default());
+    let config = crate::config::CodeyConfig {
+        olem_enabled: false,
+        local_router_enabled: false,
+        ..Default::default()
+    };
+    *state.config.write().await = config.clone();
+    let stopped = invoke_api(&state, "unmanage_olem", json!({})).await;
+    assert_eq!(stopped["restartRequired"], false, "{stopped}");
+    assert!(!state.olem.requires_restart(false));
+
+    *state.runtime.lock().await = Some(Arc::new(CodeyRuntime::for_model_delivery_test(
+        config.clone(),
+        "",
+        None,
+    )));
+    let refresh = || async { runtime_status(&state).await.unwrap()["restartRequired"].clone() };
+    assert_eq!(refresh().await, false);
+    let missing = invoke_api(&state, "unmanage_olem", json!({})).await;
+    assert_eq!(missing["status"], "failed");
+    assert_eq!(refresh().await, false);
+    fs::write(&path, external)?;
+    let result = invoke_api(&state, "unmanage_olem", json!({})).await;
+    assert_eq!(result["restartRequired"], true, "{result}");
+    assert_eq!(result["status"]["externalOlem"], false);
+    assert_eq!(refresh().await, true);
+    let saved = save_codey_config(&state, config)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(saved["restartRequired"], true);
+    assert_eq!(refresh().await, true);
+    after_launch(&state, false, 1);
+    assert_eq!(refresh().await, false);
+    Ok(())
 }
 
 fn check_test_home() -> Result<()> {

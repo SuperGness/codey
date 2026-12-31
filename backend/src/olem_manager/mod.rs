@@ -113,7 +113,15 @@ struct Activity {
     error: Option<String>,
 }
 
-struct RemoveGuard<'a>(&'a Manager);
+pub(crate) struct RemoveGuard<'a>(&'a Manager);
+
+impl RemoveGuard<'_> {
+    pub(crate) fn mark_external_config_changed(&self) {
+        self.0
+            .external_config_changed
+            .store(true, Ordering::Release);
+    }
+}
 
 impl Drop for RemoveGuard<'_> {
     fn drop(&mut self) {
@@ -125,6 +133,7 @@ impl Drop for RemoveGuard<'_> {
 pub(crate) struct Manager {
     activity: Mutex<Activity>,
     pending_restart: AtomicBool,
+    external_config_changed: AtomicBool,
     local: Mutex<local::Selection>,
     local_probe: tokio::sync::Mutex<()>,
 }
@@ -135,13 +144,29 @@ pub(crate) enum Action {
 }
 
 impl Manager {
+    pub(crate) fn begin_removal(&self) -> Result<RemoveGuard<'_>> {
+        let mut task = self.activity();
+        ensure!(
+            task.active.is_none() && !task.removing,
+            "Olem 操作正在进行中，请等待当前操作完成"
+        );
+        task.removing = true;
+        Ok(RemoveGuard(self))
+    }
+
     fn activity(&self) -> std::sync::MutexGuard<'_, Activity> {
         self.activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn pending_restart(&self) -> bool {
+    pub(crate) fn requires_restart(&self, managed_enabled: bool) -> bool {
+        // 外部配置由 Codex 在启动时加载，与 Codey 管理的组件是否启用无关。
+        self.external_config_changed.load(Ordering::Acquire)
+            || (managed_enabled && self.pending_restart())
+    }
+
+    fn pending_restart(&self) -> bool {
         self.pending_restart.load(Ordering::Acquire)
     }
 
@@ -180,27 +205,27 @@ pub(crate) async fn status(state: &AppState) -> Result<OlemStatus> {
 }
 
 pub(crate) async fn remove(state: &Arc<AppState>) -> Result<OlemStatus> {
-    let _remove_guard = {
-        let mut task = state.olem.activity();
-        ensure!(
-            task.active.is_none() && !task.removing,
-            "Olem 操作正在进行中，请等待当前操作完成"
-        );
-        task.removing = true;
-        RemoveGuard(&state.olem)
-    };
-    let config = state.config.read().await.clone();
+    let _remove_guard = state.olem.begin_removal()?;
     ensure!(
-        !config.managed_olem_enabled(),
+        !state.config.read().await.managed_olem_enabled(),
         "请先关闭 Codey 管理的 Olem 并保存设置"
     );
-    let status = inspect().await?;
-    ensure!(
-        status.component.running_version.is_none(),
-        "当前 Codex 仍在使用 Olem，请先重启 Codex"
-    );
-    let dir = root();
-    tokio::task::spawn_blocking(move || install::remove_managed(&dir)).await??;
+    tokio::task::spawn_blocking(|| {
+        let root = root();
+        let metadata = match std::fs::symlink_metadata(&root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            metadata.is_dir() && !crate::fs_util::is_symlink_or_reparse_point(&metadata),
+            "Olem 安装目录不能是链接或普通文件"
+        );
+        let _lock = install::install_lock(&root)?;
+        let status = olem_status(codex_home())?;
+        install::remove_managed_locked(&root, &status)
+    })
+    .await??;
     state.olem.clear_pending_restart();
     state.olem.activity().error = None;
     Ok(state.olem.decorate(inspect().await?))
@@ -226,7 +251,7 @@ fn begin(
 ) -> Result<OlemStatus> {
     let target = release::target().context("当前平台不支持 Olem")?;
     ensure!(
-        !status.user_configured && !status.detection_failed,
+        status.configuration_allows_registration(),
         "存在外部 Olem 配置或无法确认配置，请检查 Codex 设置"
     );
     match &action {
@@ -242,7 +267,7 @@ fn begin(
     status.component.checking = matches!(action, Action::Check);
     {
         let mut task = state.olem.activity();
-        ensure!(!task.removing, "正在移除 Olem，请稍候");
+        ensure!(!task.removing, "Olem 操作正在进行中，请稍候");
         ensure!(task.active.is_none(), "Olem 操作正在进行中");
         task.active = Some(status.clone());
         task.error = None;
@@ -321,7 +346,7 @@ async fn run(
     }
     let now = inspect().await?;
     ensure!(
-        !now.user_configured && !now.detection_failed,
+        now.configuration_allows_registration(),
         "Olem 配置已变化，已取消安装"
     );
     if let Some(installed) = now.version {
@@ -351,7 +376,11 @@ async fn run(
 
 // 升级前已启用的用户可能还没有独立组件。启动后再准备，离线时不阻塞 Codex。
 pub(crate) fn after_launch(state: &Arc<AppState>, enabled: bool, generation: u64) {
-    state.olem.pending_restart.store(false, Ordering::Release);
+    state.olem.clear_pending_restart();
+    state
+        .olem
+        .external_config_changed
+        .store(false, Ordering::Release);
     if !enabled || release::target().is_none() {
         return;
     }
@@ -365,7 +394,7 @@ pub(crate) fn after_launch(state: &Arc<AppState>, enabled: bool, generation: u64
                 return;
             }
             let Ok(status) = inspect().await else { return };
-            if status.user_configured || status.detection_failed {
+            if !status.configuration_allows_registration() {
                 return;
             }
             let mut delay = CHECK_INTERVAL;

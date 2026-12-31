@@ -217,14 +217,14 @@ impl DesktopEvidence {
 pub fn parse(bytes: &[u8]) -> Result<Call, String> {
     // 保留旧版 Option<Map> 对显式 null 的兼容，仅在桌面证据分支区分它。
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| schema_error())?;
-    let request: Request = serde_json::from_value(raw.clone()).map_err(|_| schema_error())?;
+    let params_was_null = raw.get("params").is_some_and(Value::is_null);
+    let request: Request = serde_json::from_value(raw).map_err(|_| schema_error())?;
     if request.schema != SCHEMA {
         return Err(schema_error());
     }
     let Some(uri) = request.call.strip_prefix("codey://") else {
         return Err(schema_error());
     };
-    let params_was_null = raw.get("params").is_some_and(Value::is_null);
     parse_uri(uri, request.params, params_was_null)
 }
 

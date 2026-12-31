@@ -240,6 +240,73 @@ fn unmanage_preserves_running_codey_olem_hooks() -> Result<()> {
 }
 
 #[test]
+fn unmanage_uses_one_global_snapshot_and_rolls_back_through_config_manager() -> Result<()> {
+    let fixture = Fixture::new();
+    let manager = ConfigManager::for_home(&fixture.home);
+    let path = manager.path();
+    fs::write(path, "[mcp_servers.external]\ncommand = 'olem'\n")?;
+    let stale = manager.reload()?;
+    let original = "\u{feff}# 用户修改\r\nmodel = 'latest'\r\n[mcp_servers.external]\r\ncommand = 'olem'";
+    fs::write(path, original)?;
+
+    let mut backups = Vec::new();
+    assert!(olem::remove_global_olem_config(&stale, &mut backups).is_err());
+    assert!(backups.is_empty());
+    assert_eq!(fs::read_to_string(path)?, original);
+
+    let current = manager.reload()?;
+    assert!(olem::remove_global_olem_config(&current, &mut backups)?);
+    let written = fs::read(path)?;
+    assert_ne!(written, current.raw());
+    assert!(olem::restore_unmanage_backups(backups).is_empty());
+    assert_eq!(fs::read_to_string(path)?, original);
+    assert_eq!(fs::read(path.with_file_name("config.toml.bak"))?, written);
+    assert_eq!(manager.reload()?.revision(), current.revision());
+    Ok(())
+}
+
+#[test]
+fn unmanage_rollback_preserves_later_edits_and_deletions() -> Result<()> {
+    let fixture = Fixture::new();
+    let global = fixture.home.join("config.toml");
+    let project = fixture.home.with_file_name("project.toml");
+    let hooks = fixture.home.join("hooks.json");
+    let unchanged = fixture.home.with_file_name("other-project.toml");
+    let original = "[mcp_servers.external]\ncommand = 'olem'\n";
+    for path in [&global, &project, &unchanged] {
+        fs::write(path, original)?;
+    }
+    fs::write(
+        &hooks,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"command":"olem hook session-start"}]}]}}"#,
+    )?;
+    let mut backups = Vec::new();
+    let snapshot = ConfigManager::new(&global).reload()?;
+    assert!(olem::remove_global_olem_config(&snapshot, &mut backups)?);
+    assert!(olem::remove_project_olem_config(&unchanged, &mut backups)?);
+    assert!(olem::remove_project_olem_config(&project, &mut backups)?);
+    assert!(olem::remove_olem_hooks_file(&hooks, None, &mut backups)?);
+    fs::write(&global, "model = 'user'\n")?;
+    fs::write(&project, "model = 'project'\n")?;
+    fs::remove_file(&hooks)?;
+
+    let failed = olem::restore_unmanage_backups(backups);
+    assert_eq!(failed.len(), 3);
+    for path in [&global, &project, &hooks] {
+        assert!(
+            failed
+                .iter()
+                .any(|message| message.starts_with(&path.display().to_string()))
+        );
+    }
+    assert_eq!(fs::read_to_string(&global)?, "model = 'user'\n");
+    assert_eq!(fs::read_to_string(&project)?, "model = 'project'\n");
+    assert!(!hooks.exists());
+    assert_eq!(fs::read_to_string(&unchanged)?, original);
+    Ok(())
+}
+
+#[test]
 fn unmanage_preserves_unrelated_same_name_server() -> Result<()> {
     let fixture = Fixture::new();
     fs::write(
@@ -285,6 +352,7 @@ features = { code_mode = { direct_only_tool_namespaces = ["mcp__other"] } }
         fs::write(f.home.join("config.toml"), config).unwrap();
         for enabled in [false, true, false] {
             let applied = f.apply(router, enabled, false).unwrap();
+            assert_eq!(applied.olem_startup_error, None);
             assert_eq!(
                 fs::read_to_string(f.home.join("config.toml")).unwrap(),
                 config
@@ -432,6 +500,7 @@ args = ["/opt/olem.cjs", "mcp"]"#,
         assert!(status.user_configured);
         let applied = f.apply(false, true, false).unwrap();
         assert_inactive(&applied);
+        assert!(applied.olem_startup_error.as_deref().unwrap().contains(id));
         assert!(!f.home.join("hooks.json").exists());
         f.restore();
         assert_eq!(
@@ -465,7 +534,9 @@ command = "'/my tools/olem' hook session-start --host codex"
         fs::write(f.home.join("config.toml"), config).unwrap();
         fs::write(f.home.join("hooks.json"), hooks.to_string()).unwrap();
         assert!(f.status().unwrap().user_configured);
-        assert_inactive(&f.apply(false, true, true).unwrap());
+        let applied = f.apply(false, true, true).unwrap();
+        assert_inactive(&applied);
+        assert!(applied.olem_startup_error.unwrap().contains("会话钩子"));
         f.restore();
         assert_eq!(
             fs::read_to_string(f.home.join("hooks.json")).unwrap(),
@@ -587,7 +658,9 @@ fn malformed_olem_inputs_leave_original_files_unmodified() {
     let original = br#"{"hooks":{"PreCompact":"custom"}}"#;
     fs::write(f.home.join("hooks.json"), original).unwrap();
     assert!(f.status().is_err());
-    assert_inactive(&f.apply(false, true, false).unwrap());
+    let applied = f.apply(false, true, false).unwrap();
+    assert_inactive(&applied);
+    assert!(applied.olem_startup_error.unwrap().contains("PreCompact"));
     f.restore();
     assert!(!f.marker.exists());
     assert_inactive(&f.apply(false, false, false).unwrap());
@@ -1182,5 +1255,50 @@ fn unsafe_project_files_block_only_embedded_olem() {
         verify();
         assert!(dir.join("hooks.json").is_symlink());
         assert_eq!(fs::read_to_string(outside).unwrap(), "{}");
+    }
+}
+
+#[test]
+fn unmanage_olem_preserves_empty_untouched_hooks_and_project_dir_cleanliness() {
+    let f = Fixture::new();
+    let project = f.home.with_file_name("clean-repo");
+    let dir = project.join(".codex");
+    register_project(&f, &project, "trusted");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        "[mcp_servers.olem]\ncommand = 'olem'\nargs = ['mcp']\n",
+    )
+    .unwrap();
+    fs::write(
+        f.home.join("hooks.json"),
+        serde_json::json!({
+            "hooks": {
+                "SessionStart": [],
+                "PreCompact": [{"hooks": [{"type": "command", "command": "olem hook pre-compact"}]}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let report = unmanage_olem_at(&f.home, &f.marker).unwrap();
+    assert!(report.changed());
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.home.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(hooks["hooks"]["SessionStart"], serde_json::json!([]));
+    assert!(hooks["hooks"].get("PreCompact").is_none());
+    assert!(!dir.join("config.toml.lock").exists());
+    assert!(!dir.join("config.toml.bak").exists());
+
+    #[cfg(unix)]
+    {
+        let outside = project.join("outside.toml");
+        fs::write(&outside, "[mcp_servers.olem]\ncommand = 'olem'\n").unwrap();
+        fs::remove_file(dir.join("config.toml")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("config.toml")).unwrap();
+        assert!(unmanage_olem_at(&f.home, &f.marker).is_err());
+        assert!(dir.join("config.toml").is_symlink());
+        assert!(fs::read_to_string(&outside).unwrap().contains("olem"));
     }
 }

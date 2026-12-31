@@ -1,5 +1,6 @@
 use super::*;
 use crate::subagent_gate::{HookCommands, hook_commands_for_executable};
+use codey_runtime_core::config_manager::{ConfigRevision, ConfigSnapshot};
 
 pub(super) const NAMESPACE: &str = "mcp__olem";
 const HOOKS: [(&str, &str, &str); 2] = [
@@ -35,8 +36,25 @@ impl OlemStatus {
         self.available && !self.component.unsupported && self.configuration_allows_registration()
     }
 
-    pub(super) fn configuration_allows_registration(&self) -> bool {
+    pub(crate) fn configuration_allows_registration(&self) -> bool {
         !self.user_configured && !self.detection_failed
+    }
+
+    pub(super) fn registration_blocker(&self) -> Option<String> {
+        if self.configuration_allows_registration() {
+            return None;
+        }
+        let scope = self
+            .project_name
+            .as_ref()
+            .map_or_else(|| "Codex".to_owned(), |name| format!("项目 {name}"));
+        Some(if self.detection_failed {
+            format!("无法读取 {scope} 的配置")
+        } else if let Some(id) = &self.server_id {
+            format!("{scope} 已配置 MCP 服务 {id}，Codey 已跳过注册")
+        } else {
+            format!("{scope} 已配置 Olem 会话钩子，Codey 已跳过注册")
+        })
     }
 }
 
@@ -456,10 +474,10 @@ fn table_has_olem_hook(table: &dyn TableLike, event: &str) -> bool {
         .any(|command| is_olem_hook(command, event))
 }
 
-fn remove_olem_handler_array(item: &mut Item, event: &str) -> Result<bool> {
+fn remove_olem_handler_array(item: &mut Item, event: &str, verb: &str) -> Result<bool> {
     if let Some(handlers) = item.as_array_of_tables_mut() {
         let before = handlers.len();
-        handlers.retain(|handler| !table_has_olem_hook(handler, event));
+        handlers.retain(|handler| !table_has_olem_hook(handler, verb));
         return Ok(before != handlers.len());
     }
     if let Some(handlers) = item.as_array_mut() {
@@ -473,14 +491,14 @@ fn remove_olem_handler_array(item: &mut Item, event: &str) -> Result<bool> {
         handlers.retain(|handler| {
             handler
                 .as_inline_table()
-                .is_none_or(|table| !table_has_olem_hook(table, event))
+                .is_none_or(|table| !table_has_olem_hook(table, verb))
         });
         return Ok(before != handlers.len());
     }
     anyhow::bail!("hooks.{event} 的处理项必须是数组")
 }
 
-fn remove_olem_handler_value(value: &mut Value, event: &str) -> Result<bool> {
+fn remove_olem_handler_value(value: &mut Value, event: &str, verb: &str) -> Result<bool> {
     let handlers = value
         .as_array_mut()
         .with_context(|| format!("hooks.{event} 的处理项必须是数组"))?;
@@ -494,7 +512,7 @@ fn remove_olem_handler_value(value: &mut Value, event: &str) -> Result<bool> {
     handlers.retain(|handler| {
         handler
             .as_inline_table()
-            .is_none_or(|table| !table_has_olem_hook(table, event))
+            .is_none_or(|table| !table_has_olem_hook(table, verb))
     });
     Ok(before != handlers.len())
 }
@@ -508,7 +526,7 @@ fn item_is_empty_array(item: &Item) -> bool {
         || item.as_array().is_some_and(|array| array.is_empty())
 }
 
-fn remove_olem_hook_groups(item: &mut Item, event: &str) -> Result<bool> {
+fn remove_olem_hook_groups(item: &mut Item, event: &str, verb: &str) -> Result<bool> {
     if let Some(groups) = item.as_array_of_tables_mut() {
         let mut changed = false;
         let mut remove = Vec::new();
@@ -516,7 +534,7 @@ fn remove_olem_hook_groups(item: &mut Item, event: &str) -> Result<bool> {
             let handlers = group
                 .get_mut("hooks")
                 .with_context(|| format!("hooks.{event} 缺少 hooks 数组"))?;
-            let group_changed = remove_olem_handler_array(handlers, event)?;
+            let group_changed = remove_olem_handler_array(handlers, event, verb)?;
             if group_changed {
                 changed = true;
                 if item_is_empty_array(handlers) {
@@ -540,7 +558,7 @@ fn remove_olem_hook_groups(item: &mut Item, event: &str) -> Result<bool> {
             let handlers = group
                 .get_mut("hooks")
                 .with_context(|| format!("hooks.{event} 缺少 hooks 数组"))?;
-            let group_changed = remove_olem_handler_value(handlers, event)?;
+            let group_changed = remove_olem_handler_value(handlers, event, verb)?;
             if group_changed {
                 changed = true;
                 if value_is_empty_array(handlers) {
@@ -565,11 +583,11 @@ fn remove_olem_hooks_from_document(doc: &mut DocumentMut) -> Result<bool> {
         .as_table_like_mut()
         .context("hooks 必须是 TOML 表")?;
     let mut changed = false;
-    for (event, verb) in [("SessionStart", "session-start"), ("PreCompact", "pre-compact")] {
+    for (event, _, verb) in HOOKS {
         let Some(groups) = hooks.get_mut(event) else {
             continue;
         };
-        let event_changed = remove_olem_hook_groups(groups, verb)?;
+        let event_changed = remove_olem_hook_groups(groups, event, verb)?;
         if event_changed {
             changed = true;
             if item_is_empty_array(groups) {
@@ -652,7 +670,7 @@ fn remove_olem_hooks_json(
         .as_object_mut()
         .context("Codex hooks.json 的 hooks 必须是 JSON object")?;
     let mut changed = false;
-    for (event, verb) in [("SessionStart", "session-start"), ("PreCompact", "pre-compact")] {
+    for (event, _, verb) in HOOKS {
         let Some(groups) = hooks.get_mut(event) else {
             continue;
         };
@@ -661,6 +679,7 @@ fn remove_olem_hooks_json(
             .with_context(|| format!("hooks.json 的 {event} 必须是数组"))?;
         let mut ours = running.map(|path| hook_command(path, verb));
         let mut error = None;
+        let mut event_changed = false;
         groups.retain_mut(|group| {
             if error.is_some() {
                 return true;
@@ -677,6 +696,13 @@ fn remove_olem_hooks_json(
             };
             let before = handlers.len();
             handlers.retain(|handler| {
+                if error.is_some() {
+                    return true;
+                }
+                if !handler.is_object() {
+                    error = Some(anyhow::anyhow!("hooks.json 的 {event} 处理项必须是对象"));
+                    return true;
+                }
                 // 与 has_user_hooks 对齐：仅一次性保留全局 hooks.json 中无 matcher 且完全匹配的托管钩子。
                 if !has_matcher
                     && ours
@@ -689,13 +715,14 @@ fn remove_olem_hooks_json(
                 !json_handler_has_olem_hook(handler, verb)
             });
             let group_changed = before != handlers.len();
+            event_changed |= group_changed;
             changed |= group_changed;
             !(group_changed && handlers.is_empty())
         });
         if let Some(error) = error {
             return Err(error);
         }
-        if groups.is_empty() {
+        if event_changed && groups.is_empty() {
             hooks.remove(event);
         }
     }
@@ -710,39 +737,154 @@ fn remove_olem_hooks_json(
     Ok(Some(rendered))
 }
 
-fn remove_olem_hooks_file(path: &Path, running: Option<&Path>) -> Result<bool> {
-    let Some(original) = read_hook_file(path)? else {
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+fn regular_config_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.is_file() && !crate::fs_util::is_symlink_or_reparse_point(&meta),
+                "配置文件必须是普通文件且不能是符号链接：{}",
+                path.display()
+            );
+            anyhow::ensure!(
+                meta.len() <= MAX_CONFIG_BYTES,
+                "文件超过 {MAX_CONFIG_BYTES} 字节上限：{}",
+                path.display()
+            );
+            Ok(true)
+        }
+    }
+}
+
+fn read_bounded_regular_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    regular_config_exists(path)?
+        .then(|| crate::fs_util::read_bounded(path, MAX_CONFIG_BYTES))
+        .transpose()
+}
+
+enum WrittenVersion {
+    Global(ConfigRevision),
+    File(String),
+}
+
+pub(super) struct UnmanageBackup {
+    path: PathBuf,
+    original: Vec<u8>,
+    written: WrittenVersion,
+}
+
+impl UnmanageBackup {
+    // 项目配置和钩子文件不创建锁或备份文件，回滚前核对本次写入的内容。
+    fn write_file(path: &Path, original: Vec<u8>, rendered: &[u8]) -> Result<Self> {
+        anyhow::ensure!(
+            read_bounded_regular_optional(path)?.as_deref() == Some(original.as_slice()),
+            "配置文件在取消纳管期间发生变化，请重试：{}",
+            path.display()
+        );
+        crate::fs_util::atomic_write_private(path, rendered)?;
+        Ok(Self {
+            path: path.to_owned(),
+            original,
+            written: WrittenVersion::File(crate::fs_util::sha256_hex(rendered)),
+        })
+    }
+
+    fn restore(&self) -> Result<()> {
+        match &self.written {
+            WrittenVersion::Global(revision) => {
+                anyhow::ensure!(regular_config_exists(&self.path)?, "全局配置已移除");
+                ConfigManager::new(&self.path).replace_text(
+                    Some(revision),
+                    std::str::from_utf8(&self.original)?,
+                    "restore external Olem configuration",
+                    "codex_config.unmanage_olem",
+                )?;
+            }
+            WrittenVersion::File(digest) => {
+                let current =
+                    read_bounded_regular_optional(&self.path)?.context("配置文件已移除")?;
+                anyhow::ensure!(
+                    crate::fs_util::sha256_hex(&current) == *digest,
+                    "配置文件已被其他程序修改"
+                );
+                crate::fs_util::atomic_write_private(&self.path, &self.original)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn remove_olem_hooks_file(
+    path: &Path,
+    running: Option<&Path>,
+    backups: &mut Vec<UnmanageBackup>,
+) -> Result<bool> {
+    let Some(original) = read_bounded_regular_optional(path)? else {
         return Ok(false);
     };
     let Some(rendered) = remove_olem_hooks_json(&original, running)? else {
         return Ok(false);
     };
-    let current = read_hook_file(path)?;
-    anyhow::ensure!(
-        current.as_deref() == Some(original.as_slice()),
-        "Codex hooks.json 在取消纳管期间发生变化，请重试：{}",
-        path.display()
-    );
-    atomic_write(path, &rendered)?;
+    backups.push(UnmanageBackup::write_file(path, original, &rendered)?);
     Ok(true)
 }
 
-fn remove_olem_config_file(path: &Path) -> Result<bool> {
-    let manager = ConfigManager::new(path);
-    let snapshot = manager.load()?;
-    if !snapshot.exists() {
-        return Ok(false);
-    }
+pub(super) fn remove_global_olem_config(
+    snapshot: &ConfigSnapshot,
+    backups: &mut Vec<UnmanageBackup>,
+) -> Result<bool> {
+    let path = snapshot.path();
     let mut document = snapshot.document().clone();
     if !remove_from_document(&mut document)? {
+        // 即使全局配置无需修改，也不能按已经失效的信任列表修改项目。
+        anyhow::ensure!(
+            read_bounded_regular_optional(path)?.as_deref()
+                == snapshot.exists().then(|| snapshot.raw()),
+            "全局配置在取消纳管期间发生变化，请重试"
+        );
         return Ok(false);
     }
-    manager.replace_document(
+    anyhow::ensure!(regular_config_exists(path)?, "全局配置已移除，请重试");
+    let committed = ConfigManager::new(path).replace_document(
         Some(snapshot.revision()),
         document,
         "remove external Olem configuration",
         "codex_config.unmanage_olem",
     )?;
+    backups.push(UnmanageBackup {
+        path: path.to_owned(),
+        original: snapshot.raw().to_vec(),
+        written: WrittenVersion::Global(committed.revision().clone()),
+    });
+    Ok(true)
+}
+
+pub(super) fn remove_project_olem_config(
+    path: &Path,
+    backups: &mut Vec<UnmanageBackup>,
+) -> Result<bool> {
+    let Some(original) = read_bounded_regular_optional(path)? else {
+        return Ok(false);
+    };
+    // 受信任项目的 config.toml 直接原子替换，避免在用户仓库留下 .lock/.bak 或改写 .codex 目录权限。
+    let text = std::str::from_utf8(&original).context("项目 Codex 配置不是有效 UTF-8")?;
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    };
+    let mut document = parse_document(body)?;
+    if !remove_from_document(&mut document)? {
+        return Ok(false);
+    }
+    let rendered = format!("{bom}{document}");
+    backups.push(UnmanageBackup::write_file(
+        path,
+        original,
+        rendered.as_bytes(),
+    )?);
     Ok(true)
 }
 
@@ -786,21 +928,31 @@ fn running_olem_command(home: &Path, marker: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn validate_olem_config_file(path: &Path) -> Result<()> {
-    let manager = ConfigManager::new(path);
-    let snapshot = manager.load()?;
-    if snapshot.exists() {
-        let mut document = snapshot.document().clone();
-        let _ = remove_from_document(&mut document)?;
-    }
+fn validate_project_olem_config(path: &Path) -> Result<()> {
+    let Some(bytes) = read_bounded_regular_optional(path)? else {
+        return Ok(());
+    };
+    let text = std::str::from_utf8(&bytes).context("项目 Codex 配置不是有效 UTF-8")?;
+    let mut document = parse_document(text.trim_start_matches('\u{feff}'))?;
+    let _ = remove_from_document(&mut document)?;
     Ok(())
 }
 
 fn validate_olem_hooks_file(path: &Path, running: Option<&Path>) -> Result<()> {
-    if let Some(bytes) = read_hook_file(path)? {
+    if let Some(bytes) = read_bounded_regular_optional(path)? {
         let _ = remove_olem_hooks_json(&bytes, running)?;
     }
     Ok(())
+}
+
+pub(super) fn restore_unmanage_backups(backups: Vec<UnmanageBackup>) -> Vec<String> {
+    let mut failed = Vec::new();
+    for backup in backups.into_iter().rev() {
+        if let Err(error) = backup.restore() {
+            failed.push(format!("{}（{error:#}）", backup.path.display()));
+        }
+    }
+    failed
 }
 
 fn changed_paths(report: &OlemUnmanageReport) -> String {
@@ -822,12 +974,13 @@ fn unmanage_olem_locked(home: &Path, marker: &Path) -> Result<OlemUnmanageReport
     let _runtime_config_lock = RuntimeConfigLock::acquire(marker)?;
     let running = running_olem_command(home, marker)?;
     let config_path = home.join("config.toml");
-    let snapshot = ConfigManager::new(&config_path).load()?;
+    regular_config_exists(&config_path)?;
+    let snapshot = ConfigManager::new(&config_path).reload()?;
     let project_roots = project_trust(snapshot.document())
         .filter_map(|(root, trusted)| trusted.then_some(root.to_owned()))
         .collect::<Vec<_>>();
     let global_hooks = home.join("hooks.json");
-    let mut config_paths = vec![config_path.clone()];
+    let mut project_configs = Vec::new();
     let mut hooks_paths = vec![global_hooks.clone()];
 
     for project in project_roots {
@@ -845,46 +998,50 @@ fn unmanage_olem_locked(home: &Path, marker: &Path) -> Result<OlemUnmanageReport
             "无法确认项目的 .codex 目录：{}",
             directory.display()
         );
-        push_unique(&mut config_paths, directory.join("config.toml"));
+        push_unique(&mut project_configs, directory.join("config.toml"));
         push_unique(&mut hooks_paths, directory.join("hooks.json"));
     }
 
-    // Preflight every target before the first write. This keeps malformed or
-    // unreadable trusted-project files from leaving only the global config
-    // partially updated.
-    for path in &config_paths {
-        validate_olem_config_file(path)?;
+    // 在首次写入前检查项目配置和钩子，避免因文件损坏而只修改了全局配置。
+    for path in &project_configs {
+        validate_project_olem_config(path)?;
     }
     for path in &hooks_paths {
-        let scoped_running = (path == &global_hooks).then_some(running.as_deref()).flatten();
+        let scoped_running = (path == &global_hooks)
+            .then_some(running.as_deref())
+            .flatten();
         validate_olem_hooks_file(path, scoped_running)?;
     }
 
     let mut report = OlemUnmanageReport::default();
-    for path in config_paths {
-        match remove_olem_config_file(&path) {
-            Ok(true) => push_unique(&mut report.config_files, path),
-            Ok(false) => {}
-            Err(error) => {
-                return Err(error.context(format!(
-                    "取消外部 Olem 时部分文件可能已修改：{}",
-                    changed_paths(&report)
-                )));
-            }
-        }
+    let mut backups = Vec::new();
+    if remove_global_olem_config(&snapshot, &mut backups)? {
+        report.config_files.push(config_path);
     }
-    for path in hooks_paths {
-        let scoped_running = (path == global_hooks).then_some(running.as_deref()).flatten();
-        match remove_olem_hooks_file(&path, scoped_running) {
-            Ok(true) => push_unique(&mut report.hooks_files, path),
-            Ok(false) => {}
-            Err(error) => {
-                return Err(error.context(format!(
-                    "取消外部 Olem 时部分文件可能已修改：{}",
-                    changed_paths(&report)
-                )));
+    let result = (|| -> Result<()> {
+        for path in project_configs {
+            if remove_project_olem_config(&path, &mut backups)? {
+                report.config_files.push(path);
             }
         }
+        for path in hooks_paths {
+            let scoped_running = (path == global_hooks)
+                .then_some(running.as_deref())
+                .flatten();
+            if remove_olem_hooks_file(&path, scoped_running, &mut backups)? {
+                report.hooks_files.push(path);
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let failed = restore_unmanage_backups(backups);
+        let detail = if failed.is_empty() {
+            format!("已回滚先前的修改：{}", changed_paths(&report))
+        } else {
+            format!("部分文件未能回滚：{}", failed.join("、"))
+        };
+        return Err(error.context(format!("取消外部 Olem 失败，{detail}")));
     }
     Ok(report)
 }

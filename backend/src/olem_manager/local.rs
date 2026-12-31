@@ -366,7 +366,7 @@ pub(crate) async fn verify(state: &AppState, path: PathBuf) -> Result<LocalOlem>
     let _guard = authorize_probe(state, &path).await?;
     let status = super::inspect().await?;
     ensure!(
-        !status.user_configured && !status.detection_failed && !status.component.unsupported,
+        status.configuration_allows_registration() && !status.component.unsupported,
         "请先检查 Codex 中的 Olem 配置及系统支持情况"
     );
     let (path, binary, sha256) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -432,9 +432,7 @@ impl Manager {
         }
         if next.olem_enabled {
             ensure!(
-                !status.user_configured
-                    && !status.detection_failed
-                    && !status.component.unsupported,
+                status.configuration_allows_registration() && !status.component.unsupported,
                 "Codex 的 Olem 配置已变化，请重新检查"
             );
         }

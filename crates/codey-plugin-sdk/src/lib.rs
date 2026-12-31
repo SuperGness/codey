@@ -600,10 +600,7 @@ mod tests {
         let current = temp.path().join("plugin.log");
         fs::write(&current, vec![b'x'; 1024 * 1024]).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&current, fs::Permissions::from_mode(0o644)).unwrap();
-        }
+        fs::set_permissions(&current, fs::Permissions::from_mode(0o644)).unwrap();
         append_log(temp.path(), "plugin.log", "rotated\nentry").unwrap();
         let backup = temp.path().join("plugin.log.1");
         assert_eq!(fs::metadata(&backup).unwrap().len(), 1024 * 1024);

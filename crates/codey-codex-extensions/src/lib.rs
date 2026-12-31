@@ -44,15 +44,18 @@ impl ExtensionService {
     }
 
     fn config_path(&self, scope: &Scope) -> Result<PathBuf> {
-        let path = match scope {
-            Scope::User => self.codex_home.join("config.toml"),
+        let (root, path) = match scope {
+            Scope::User => (self.codex_home.clone(), self.codex_home.join("config.toml")),
             Scope::Project { project_path } => {
                 fsutil::safe_path(project_path)?;
                 ensure!(project_path.is_dir(), "项目必须为存在的绝对目录");
-                project_path.join(".codex/config.toml")
+                (
+                    project_path.clone(),
+                    project_path.join(".codex/config.toml"),
+                )
             }
         };
-        fsutil::safe_path(&path)?;
+        fsutil::safe_path_under(&root, &path)?;
         Ok(path)
     }
 
@@ -178,31 +181,45 @@ impl ExtensionService {
         }
         for entry in &mut entries {
             let manifest = PathBuf::from(entry["manifestPath"].as_str().unwrap());
-            fingerprints.push((
-                manifest.to_string_lossy().into_owned(),
-                cache.read(&manifest)?.map(fsutil::digest),
-            ));
+            let manifest_digest = cache.read(&manifest).map(|bytes| bytes.map(fsutil::digest));
+            cache.ensure_complete()?;
+            match manifest_digest {
+                Ok(digest) => {
+                    fingerprints.push((manifest.to_string_lossy().into_owned(), digest));
+                }
+                Err(error) => {
+                    entry["canEdit"] = json!(false);
+                    entry["canToggle"] = json!(false);
+                    entry["reason"] = json!(format!("清单无法读取，已暂停编辑与启停：{error}"));
+                    skill_warnings.push(format!(
+                        "{} 无法读取，已暂停编辑与启停：{error}",
+                        manifest.to_string_lossy()
+                    ));
+                }
+            }
             let dependencies = manifest.parent().unwrap().join("agents/openai.yaml");
             fingerprints.push((
                 dependencies.to_string_lossy().into_owned(),
                 cache.read(&dependencies).ok().flatten().map(fsutil::digest),
             ));
             if entry["ownership"] == "managed" {
-                match fsutil::walk(manifest.parent().unwrap()) {
-                    Ok(paths) => {
-                        for path in paths {
-                            fingerprints.push((
-                                path.to_string_lossy().into_owned(),
-                                cache.read(&path)?.map(|b| {
-                                    format!(
-                                        "{}:{:?}",
-                                        fsutil::digest(b),
-                                        fsutil::file_mode(&path).ok().flatten()
-                                    )
-                                }),
-                            ));
-                        }
+                let managed_check = (|| -> Result<Vec<(String, Option<String>)>> {
+                    let mut items = Vec::new();
+                    for path in fsutil::walk(manifest.parent().unwrap())? {
+                        let value = cache.read(&path)?.map(|b| {
+                            format!(
+                                "{}:{:?}",
+                                fsutil::digest(b),
+                                fsutil::file_mode(&path).ok().flatten()
+                            )
+                        });
+                        items.push((path.to_string_lossy().into_owned(), value));
                     }
+                    Ok(items)
+                })();
+                cache.ensure_complete()?;
+                match managed_check {
+                    Ok(items) => fingerprints.extend(items),
                     Err(error) => {
                         // 目录里一个符号链接或超限文件就让整页失效会把用户挡在外面，
                         // 因此降级为「暂停编辑与启停」。卸载保持可用：它是清除该问题
@@ -409,11 +426,11 @@ impl ExtensionService {
             );
         }
         Self::required(&request, "revision")?;
-        let _locks = transaction::lock(&[
-            self.data_dir.join("extensions.lock"),
-            config_path.with_extension("toml.lock"),
-            self.codex_home.join("config.toml.lock"),
-        ])?;
+        let mut private_locks = vec![self.data_dir.join("extensions.lock")];
+        if matches!(scope, Scope::Project { .. }) {
+            private_locks.push(config_path.with_extension("toml.lock"));
+        }
+        let _locks = transaction::lock(&self.data_dir, Some(&self.codex_home), &private_locks)?;
         let inventory = self.inventory(&scope)?;
         ensure!(
             request["revision"] == inventory["revision"],
@@ -587,30 +604,28 @@ impl ExtensionService {
                         "Skill 文件集合已被外部修改，请保留原文件并重新导入"
                     );
                     for p in actual {
+                        if uninstalling {
+                            let digest = managed
+                                .files
+                                .get(&p)
+                                .context("Skill 文件已被外部修改，拒绝覆盖或删除")?;
+                            let mode = managed.modes.get(&p).copied();
+                            changes.push(Change::remove_managed(p, &path, digest, mode)?);
+                            continue;
+                        }
                         // 覆盖写入的目标内容由请求决定，但权限必须保持与登记一致。
-                        let skip_content = action == "save_skill" && p == path.join("SKILL.md");
-                        if !skip_content {
-                            match fsutil::read(&p) {
-                                Ok(bytes) => ensure!(
-                                    managed.files.get(&p)
-                                        == bytes.map(|b| fsutil::digest(&b)).as_ref(),
-                                    "Skill 文件已被外部修改，拒绝覆盖或删除"
-                                ),
-                                // 登记项被替换成链接或不可读内容时，删除它本身不会跟随链接，
-                                // 是用户清除该 Skill 的出口；编辑必须拒绝。
-                                Err(_) if uninstalling => {}
-                                Err(error) => return Err(error),
-                            }
+                        if p != path.join("SKILL.md") {
+                            ensure!(
+                                managed.files.get(&p)
+                                    == fsutil::read(&p)?.map(|b| fsutil::digest(&b)).as_ref(),
+                                "Skill 文件已被外部修改，拒绝覆盖或删除"
+                            );
                         }
                         if let Some(expected) = managed.modes.get(&p) {
-                            match fsutil::file_mode(&p) {
-                                Ok(mode) => ensure!(
-                                    mode == Some(*expected),
-                                    "Skill 文件权限已被外部修改，拒绝覆盖或删除"
-                                ),
-                                Err(_) if uninstalling => {}
-                                Err(error) => return Err(error),
-                            }
+                            ensure!(
+                                fsutil::file_mode(&p)? == Some(*expected),
+                                "Skill 文件权限已被外部修改，拒绝覆盖或删除"
+                            );
                         }
                     }
                     if action == "save_skill" {
@@ -633,9 +648,6 @@ impl ExtensionService {
                             .insert(target.clone(), fsutil::digest(&content));
                         changes.push(Change::new(target, Some(content))?);
                     } else {
-                        for target in managed.files.keys() {
-                            changes.push(Change::new(target.clone(), None)?);
-                        }
                         registry.remove(&path);
                     }
                     changes.push(Change::new(
@@ -681,12 +693,14 @@ impl ExtensionService {
                     !self.disabled_skills()?.1.contains(&name),
                     "存在同名 Skill 规则，无法保证新安装默认禁用；请先处理冲突规则"
                 );
-                let root = match &scope {
-                    Scope::User => self.codex_home.join("skills"),
-                    Scope::Project { project_path } => project_path.join(".agents/skills"),
+                let (scope_root, root) = match &scope {
+                    Scope::User => (self.codex_home.clone(), self.codex_home.join("skills")),
+                    Scope::Project { project_path } => {
+                        (project_path.clone(), project_path.join(".agents/skills"))
+                    }
                 };
                 let target = root.join(&name);
-                fsutil::safe_path(&target)?;
+                fsutil::safe_path_under(&scope_root, &target)?;
                 ensure!(
                     fsutil::writable(&target)
                         && fsutil::writable(&self.codex_home.join("config.toml")),
@@ -735,7 +749,9 @@ impl ExtensionService {
             }
             _ => unreachable!(),
         }
-        changes.retain(|c| c.before != c.after || c.before_mode != c.after_mode);
+        changes.retain(|c| {
+            c.removal_root.is_some() || c.before != c.after || c.before_mode != c.after_mode
+        });
         if changes.is_empty() {
             return Ok(
                 json!({"inventory":inventory,"applyStatus":"unchanged","message":"配置未变化"}),
@@ -753,7 +769,7 @@ impl ExtensionService {
             .collect();
         let created: Vec<_> = changes
             .iter()
-            .filter(|c| c.before.is_none())
+            .filter(|c| c.before.is_none() && c.after.is_some())
             .map(|c| c.path.clone())
             .collect();
         match transaction::commit(&self.data_dir, action, changes) {
@@ -763,10 +779,7 @@ impl ExtensionService {
                 if cleanup_warnings.is_empty() {
                     return Err(error);
                 }
-                let context = format!(
-                    "配置事务失败：{error:#}；清理失败：{}",
-                    cleanup_warnings.join("；")
-                );
+                let context = format!("配置事务失败；清理失败：{}", cleanup_warnings.join("；"));
                 return Err(error.context(context));
             }
         }
@@ -815,7 +828,7 @@ impl ExtensionService {
                 if path == root || !path.starts_with(root) {
                     break;
                 }
-                if let Err(error) = fsutil::safe_path(path) {
+                if let Err(error) = fsutil::safe_path_under(root, path) {
                     warnings.push(format!("无法检查待清理目录 {}：{error:#}", path.display()));
                     break;
                 }

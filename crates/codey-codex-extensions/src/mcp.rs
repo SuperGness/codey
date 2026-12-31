@@ -77,10 +77,24 @@ pub fn json_table(value: &Value) -> Result<Table> {
         .map_err(|_| anyhow::anyhow!("MCP JSON 配置包含无法保存为 TOML 的值"))
 }
 
+// TOML 解析器的错误包含整行原文。宿主展示错误链时只能带出位置，避免泄露凭证。
+fn toml_error(message: &str, text: &str, span: Option<std::ops::Range<usize>>) -> anyhow::Error {
+    let Some(span) = span else {
+        return anyhow::anyhow!("{message}");
+    };
+    let line = text
+        .bytes()
+        .take(span.start)
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1;
+    anyhow::anyhow!("{message}（第 {line} 行）")
+}
+
 pub fn parse(bytes: Option<&[u8]>) -> Result<DocumentMut> {
     let text = std::str::from_utf8(bytes.unwrap_or_default()).context("配置不是 UTF-8")?;
     text.parse::<DocumentMut>()
-        .context("Codex 配置 TOML 无效，未执行修改")
+        .map_err(|error| toml_error("Codex 配置 TOML 无效，未执行修改", text, error.span()))
 }
 
 fn owned_table(item: &Item) -> Result<Table> {
@@ -103,7 +117,8 @@ fn document_text(table: Table) -> String {
 
 pub fn object(table: &Item) -> Result<Value> {
     let text = document_text(owned_table(table)?);
-    toml_edit::de::from_str(&text).context("MCP 配置解析失败")
+    toml_edit::de::from_str(&text)
+        .map_err(|error| toml_error("MCP 配置解析失败", &text, error.span()))
 }
 
 pub fn table(doc: &DocumentMut, id: &str) -> Result<Item> {

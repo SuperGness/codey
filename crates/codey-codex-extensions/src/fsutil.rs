@@ -27,15 +27,21 @@ impl ReadCache {
             let remaining = MAX_INVENTORY_BYTES.saturating_sub(self.bytes_read);
             let bytes = read_limited(path, MAX_FILE.min(remaining))?;
             let size = bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            if size > MAX_FILE {
+                anyhow::bail!("文件超过大小限制");
+            }
             if size > remaining {
                 self.budget_exceeded = true;
                 self.ensure_complete()?;
             }
             self.bytes_read += size;
-            ensure!(size <= MAX_FILE, "文件超过大小限制");
             self.files.insert(path.to_path_buf(), bytes);
         }
-        Ok(self.files.get(path).and_then(|value| value.as_deref()))
+        Ok(self.cached(path))
+    }
+
+    pub fn cached(&self, path: &Path) -> Option<&[u8]> {
+        self.files.get(path).and_then(|value| value.as_deref())
     }
 
     // 部分条目允许降级展示，但预算耗尽不得被这类错误恢复掩盖。
@@ -94,20 +100,37 @@ fn format_rfc3339_utc(time: SystemTime) -> String {
 
 pub fn writable(path: &Path) -> bool {
     for parent in path.ancestors() {
-        if let Ok(meta) = fs::metadata(parent) {
-            if meta.permissions().readonly() {
+        let meta = match fs::metadata(parent) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        if parent != path && !meta.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let Ok(cpath) = CString::new(parent.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // 原子替换需要在父目录中创建临时文件并重命名。
+            let access = if meta.is_dir() {
+                libc::W_OK | libc::X_OK
+            } else {
+                libc::W_OK
+            };
+            if unsafe { libc::access(cpath.as_ptr(), access) } != 0 {
                 return false;
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o222 == 0 {
-                    return false;
-                }
-            }
-            if parent != path || meta.is_dir() {
-                return true;
-            }
+        }
+        #[cfg(not(unix))]
+        if !meta.is_dir() && meta.permissions().readonly() {
+            return false;
+        }
+        if meta.is_dir() {
+            return true;
         }
     }
     false
@@ -203,20 +226,13 @@ fn safe_path_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     // CODEX_HOME 落在这些路径下时整个模块不可用，而它并不增加任何防护。
     match fs::symlink_metadata(path) {
         Ok(meta) => {
+            // Rust 标准库的 is_symlink 在 Windows 上按 Name Surrogate 判定，
+            // 不会把 OneDrive 云占位文件或 WOF 压缩文件误判为符号链接。
             ensure!(
                 !meta.file_type().is_symlink(),
                 "拒绝符号链接目标: {}",
                 path.display()
             );
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(
-                    meta.file_attributes() & 0x400 == 0,
-                    "拒绝重解析点: {}",
-                    path.display()
-                );
-            }
             Ok(Some(meta))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -227,6 +243,32 @@ fn safe_path_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 pub fn safe_path(path: &Path) -> Result<()> {
     safe_path_metadata(path)?;
     Ok(())
+}
+
+/// 校验 `path` 位于 `root` 内：允许 `root` 以上的系统级链接，但拒绝 `root` 及
+/// 其之下每一级已存在路径分量中的符号链接或目录联接。
+pub fn safe_path_under(root: &Path, path: &Path) -> Result<Option<fs::Metadata>> {
+    ensure!(root.is_absolute() && path.is_absolute(), "必须使用绝对路径");
+    ensure!(
+        !root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            && !path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir)),
+        "路径不能包含相对跳转"
+    );
+    let rel = path.strip_prefix(root).context("目标超出受管理目录范围")?;
+    let mut last = safe_path_metadata(root)?;
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        current.push(component);
+        match safe_path_metadata(&current)? {
+            Some(meta) => last = Some(meta),
+            None => return Ok(None),
+        }
+    }
+    Ok(last)
 }
 
 fn ensure_opened_file_matches_path(path: &Path, opened: &fs::File) -> Result<()> {
@@ -246,7 +288,6 @@ fn ensure_opened_file_matches_path(path: &Path, opened: &fs::File) -> Result<()>
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::{
@@ -266,8 +307,8 @@ fn ensure_opened_file_matches_path(path: &Path, opened: &fs::File) -> Result<()>
         let current_after_open = fs::symlink_metadata(path)
             .with_context(|| format!("读取期间目标消失或无法检查: {}", path.display()))?;
         ensure!(
-            current.file_attributes() & 0x400 == 0
-                && current_after_open.file_attributes() & 0x400 == 0
+            !current.file_type().is_symlink()
+                && !current_after_open.file_type().is_symlink()
                 && file_identity(opened)? == file_identity(&current_file)?,
             "目标在读取期间发生变化: {}",
             path.display()
@@ -279,21 +320,6 @@ fn ensure_opened_file_matches_path(path: &Path, opened: &fs::File) -> Result<()>
         safe_path(path)?;
     }
     Ok(())
-}
-
-pub fn is_symlink_target(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let is_symlink = meta.file_type().is_symlink();
-            #[cfg(windows)]
-            let is_symlink = {
-                use std::os::windows::fs::MetadataExt;
-                is_symlink || meta.file_attributes() & 0x400 != 0
-            };
-            is_symlink
-        }
-        Err(_) => false,
-    }
 }
 
 pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -310,7 +336,14 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 // 多读一个字节以检测文件增长及预算超限，避免依赖读取前的元数据。
 fn read_limited(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     safe_path(path)?;
-    let mut f = match fs::File::open(path) {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut f = match options.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("读取失败: {}", path.display())),
@@ -398,6 +431,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn writable_requires_parent_write_and_search_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("config");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.toml");
+        fs::write(&file, b"").unwrap();
+        let missing = dir.join("new/entry");
+        assert!(writable(&file) && writable(&missing));
+        for mode in [0o555, 0o600] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!writable(&file));
+            assert!(!writable(&dir));
+            assert!(!writable(&missing));
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(!writable(&file));
+    }
+
+    #[test]
     fn opened_file_identity_rejects_a_replaced_path() {
         let root = tempfile::tempdir().unwrap();
         let first = root.path().join("first");
@@ -411,11 +468,10 @@ mod tests {
 }
 
 pub fn walk(root: &Path) -> Result<Vec<PathBuf>> {
-    safe_path(root)?;
-    if !root.exists() {
+    let Some(meta) = safe_path_metadata(root)? else {
         return Ok(vec![]);
-    }
-    ensure!(root.is_dir(), "目标不是目录");
+    };
+    ensure!(meta.is_dir(), "目标不是目录");
     let mut files = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0usize)];
     let mut total = 0u64;

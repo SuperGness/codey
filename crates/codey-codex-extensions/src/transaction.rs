@@ -70,6 +70,7 @@ pub struct Change {
     pub after: Option<Vec<u8>>,
     pub before_mode: Option<u32>,
     pub after_mode: Option<u32>,
+    pub removal_root: Option<PathBuf>,
 }
 
 impl Change {
@@ -87,14 +88,83 @@ impl Change {
             after_mode: after.as_ref().and(before_mode.map(|m| 0o600 | (m & 0o100))),
             path,
             after,
+            removal_root: None,
         })
     }
 
+    /// 托管文件的摘要校验和事务快照使用同一次读取。只允许末级目标是链接。
+    pub fn remove_managed(
+        path: PathBuf,
+        root: &Path,
+        digest: &str,
+        expected_mode: Option<u32>,
+    ) -> Result<Self> {
+        let parent = path.parent().context("待删除目标缺少父目录")?;
+        fsutil::safe_path_under(root, parent)?;
+        let content = fsutil::read(&path);
+        if let Ok(bytes) = &content {
+            ensure!(
+                bytes
+                    .as_deref()
+                    .is_some_and(|bytes| fsutil::digest(bytes) == digest),
+                "Skill 文件已被外部修改，拒绝覆盖或删除"
+            );
+        }
+        let mode = fsutil::file_mode(&path);
+        if let (Some(expected), Ok(actual)) = (expected_mode, &mode) {
+            ensure!(
+                *actual == Some(expected),
+                "Skill 文件权限已被外部修改，拒绝覆盖或删除"
+            );
+        }
+        // 登记项变为链接或不可读文件时只移除该路径，无法为它保留恢复副本。
+        let (before, before_mode) = match (content, mode) {
+            (Ok(bytes), Ok(mode)) => (bytes, mode),
+            _ => (None, None),
+        };
+        Ok(Self {
+            path,
+            before,
+            after: None,
+            before_mode,
+            after_mode: None,
+            removal_root: Some(root.to_path_buf()),
+        })
+    }
+
+    fn check_removal_parent(&self) -> Result<()> {
+        if let Some(root) = &self.removal_root {
+            let parent = self.path.parent().context("待删除目标缺少父目录")?;
+            fsutil::safe_path_under(root, parent)?;
+        }
+        Ok(())
+    }
+
+    fn unverified_removal(&self) -> bool {
+        self.removal_root.is_some() && self.before.is_none()
+    }
+
     pub fn matches_before(&self) -> Result<bool> {
+        self.check_removal_parent()?;
+        if self.unverified_removal() {
+            return match fs::symlink_metadata(&self.path) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e.into()),
+            };
+        }
         self.matches(&self.before, self.before_mode)
     }
 
     pub fn matches_after(&self) -> Result<bool> {
+        self.check_removal_parent()?;
+        if self.unverified_removal() {
+            return match fs::symlink_metadata(&self.path) {
+                Ok(_) => Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Err(e) => Err(e.into()),
+            };
+        }
         self.matches(&self.after, self.after_mode)
     }
 
@@ -107,14 +177,60 @@ impl Change {
 pub struct Locks {
     _files: Vec<fs::File>,
 }
-pub fn lock(paths: &[PathBuf]) -> Result<Locks> {
-    let mut paths = paths.to_vec();
+
+fn lock_key(path: &Path) -> String {
+    let mut existing = path;
+    let mut tail = Vec::new();
+    let canonical = loop {
+        match fs::canonicalize(existing) {
+            Ok(base) => {
+                let mut full = base;
+                for part in tail.iter().rev() {
+                    full.push(part);
+                }
+                break full;
+            }
+            Err(_) => {
+                let Some(parent) = existing.parent() else {
+                    break path.to_path_buf();
+                };
+                if let Some(name) = existing.file_name() {
+                    tail.push(name);
+                }
+                existing = parent;
+            }
+        }
+    };
+    let raw = canonical.to_string_lossy();
+    #[cfg(any(windows, target_os = "macos"))]
+    let normalized = raw.to_lowercase();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let normalized = raw.into_owned();
+    fsutil::digest(normalized.as_bytes())
+}
+
+pub fn lock(
+    data_dir: &Path,
+    codex_home: Option<&Path>,
+    private_paths: &[PathBuf],
+) -> Result<Locks> {
+    let lock_dir = data_dir.join("locks");
+    fsutil::private_dir(&lock_dir)?;
+    let mut paths = private_paths
+        .iter()
+        .map(|path| lock_dir.join(format!("{}.lock", lock_key(path))))
+        .collect::<Vec<_>>();
     paths.sort();
     paths.dedup();
-    let mut files = Vec::new();
+    // 先按固定顺序取得私有锁，再与运行时共用配置文件旁的独占锁。
+    if let Some(home) = codex_home {
+        fsutil::private_dir(home)?;
+        paths.push(home.join("config.toml.lock"));
+    }
+    let mut files = Vec::with_capacity(paths.len());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     for path in paths {
-        fsutil::safe_path(&path)?;
-        fsutil::private_dir(path.parent().context("锁文件缺少父目录")?)?;
+        fsutil::safe_path_under(path.parent().context("配置锁缺少父目录")?, &path)?;
         let mut options = fs::OpenOptions::new();
         options.create(true).read(true).write(true);
         #[cfg(unix)]
@@ -122,8 +238,19 @@ pub fn lock(paths: &[PathBuf]) -> Result<Locks> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(path)?;
-        file.lock()?;
+        let file = options.open(&path)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    anyhow::bail!("等待配置锁超时，请稍后重试");
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
         files.push(file);
     }
     Ok(Locks { _files: files })
@@ -155,6 +282,7 @@ pub fn commit(data: &Path, operation: &str, changes: Vec<Change>) -> Result<()> 
 enum CompensationOutcome {
     Restored,
     AlreadyRestored,
+    RemovedWithoutBackup,
     ExternalChange,
     VerificationFailed,
 }
@@ -163,10 +291,14 @@ fn compensate_change(
     change: &Change,
     apply: &mut impl FnMut(&Path, &Option<Vec<u8>>, Option<u32>) -> Result<()>,
 ) -> Result<CompensationOutcome> {
+    if change.unverified_removal() {
+        return Ok(CompensationOutcome::RemovedWithoutBackup);
+    }
     if change
         .matches_after()
         .with_context(|| format!("检查 {} 当前内容失败", change.path.display()))?
     {
+        change.check_removal_parent()?;
         apply(&change.path, &change.before, change.before_mode)
             .with_context(|| format!("恢复 {} 失败", change.path.display()))?;
         return Ok(
@@ -190,6 +322,18 @@ fn compensate_change(
             CompensationOutcome::ExternalChange
         },
     )
+}
+
+fn remove_unverified(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        // Windows 用 RemoveDirectory 删除目录符号链接和联接点，保留其目标。
+        if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
 }
 
 fn commit_with_apply(
@@ -224,8 +368,16 @@ fn commit_with_apply(
     let result = (|| -> Result<()> {
         for c in &changes {
             ensure!(c.matches_before()?, "提交期间文件被其他程序修改");
-            applied += 1;
-            apply(&c.path, &c.after, c.after_mode)?;
+            c.check_removal_parent()?;
+            if c.unverified_removal() {
+                remove_unverified(&c.path)
+                    .with_context(|| format!("删除 {} 失败", c.path.display()))?;
+                applied += 1;
+            } else {
+                // 原子替换可能在写入后同步目录失败，仍需检查本项能否恢复。
+                applied += 1;
+                apply(&c.path, &c.after, c.after_mode)?;
+            }
         }
         for c in &changes {
             ensure!(c.matches_after()?, "提交后文件校验失败");
@@ -239,6 +391,13 @@ fn commit_with_apply(
         for change in changes[..applied].iter().rev() {
             match compensate_change(change, &mut apply) {
                 Ok(CompensationOutcome::Restored | CompensationOutcome::AlreadyRestored) => {}
+                Ok(CompensationOutcome::RemovedWithoutBackup) => {
+                    recovered = false;
+                    recovery_errors.push(format!(
+                        "{} 已删除，原内容无法读取，无法自动恢复",
+                        change.path.display()
+                    ));
+                }
                 Ok(CompensationOutcome::ExternalChange) => {
                     recovered = false;
                     recovery_errors.push(format!(
@@ -271,14 +430,12 @@ fn commit_with_apply(
         let mut context = if recovered {
             "操作失败，本次已写入的文件已恢复".to_string()
         } else {
-            "操作失败，部分文件无法恢复；为避免覆盖外部修改已停止补偿，请检查当前配置".to_string()
+            "操作失败，部分文件无法恢复，请检查当前配置".to_string()
         };
         if !recovery_errors.is_empty() {
             context.push_str("；恢复检查详情：");
             context.push_str(&recovery_errors.join("；"));
         }
-        context.push_str("；原始错误：");
-        context.push_str(&format!("{error:#}"));
         if let Some(audit_error) = audit_error {
             context.push_str("；写入恢复审计记录失败：");
             context.push_str(&format!("{audit_error:#}"));
@@ -291,6 +448,114 @@ fn commit_with_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_lock_excludes_runtime_writers_and_keeps_private_locks_in_data_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("codex");
+        let data = root.join("data");
+        let project_lock = root.join("project/.codex/config.toml.lock");
+        let private_lock = data.join("extensions.lock");
+        let locks = lock(
+            &data,
+            Some(&home),
+            &[
+                project_lock.clone(),
+                private_lock.clone(),
+                project_lock.clone(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(fs::read_dir(data.join("locks")).unwrap().count(), 2);
+        assert!(!private_lock.exists() && !project_lock.exists());
+        let runtime = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(home.join("config.toml.lock"))
+            .unwrap();
+        assert!(matches!(
+            runtime.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(locks);
+        runtime.try_lock().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_removal_rechecks_the_parent_chain_during_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let skill = root.join("skill");
+        let dir = skill.join("scripts");
+        let outside = root.join("outside");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("helper");
+        fs::write(&path, b"original").unwrap();
+        let first = root.join("first");
+        let changes = vec![
+            Change::new(first.clone(), Some(b"first".to_vec())).unwrap(),
+            Change::remove_managed(path, &skill, &fsutil::digest(b"original"), None).unwrap(),
+        ];
+        let error = commit_with_apply(&root, "test", changes, |path, data, mode| {
+            fsutil::apply(path, data, mode)?;
+            if data.is_some() {
+                fs::rename(&dir, &outside)?;
+                std::os::unix::fs::symlink(&outside, &dir)?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("符号链接"));
+        assert_eq!(fs::read(outside.join("helper")).unwrap(), b"original");
+        assert!(!first.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removing_a_registered_junction_preserves_its_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("outside")).unwrap();
+        fs::write(root.join("outside/helper"), b"keep").unwrap();
+        let result = std::process::Command::new("cmd.exe")
+            .current_dir(root)
+            .args(["/D", "/C", "mklink", "/J", "link", "outside"])
+            .status()
+            .unwrap();
+        assert!(result.success());
+        let link = root.join("link");
+        let removal = Change::remove_managed(link.clone(), root, "", None).unwrap();
+        commit(root, "test", vec![removal]).unwrap();
+        assert!(fs::symlink_metadata(link).is_err());
+        assert_eq!(fs::read(root.join("outside/helper")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn failed_unverified_removal_does_not_report_an_external_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join("ordinary-directory");
+        fs::create_dir(&directory).unwrap();
+        let removal = Change::remove_managed(directory.clone(), &root, "", None).unwrap();
+        let error = commit(&root, "test", vec![removal]).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("删除") && message.contains("ordinary-directory"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("外部修改") && !message.contains("无法恢复"),
+            "{message}"
+        );
+        assert!(directory.is_dir());
+        assert!(
+            fs::read_to_string(root.join("audit.jsonl"))
+                .unwrap()
+                .contains("compensated")
+        );
+    }
 
     #[test]
     fn failure_compensates_in_reverse_order_and_preserves_modes() {
@@ -453,7 +718,7 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        let text = error.to_string();
+        let text = format!("{error:#}");
         assert!(text.contains("injected write failure"));
         assert!(text.contains("已写入的文件已恢复"), "{text}");
         assert!(text.contains("写入恢复审计记录失败"), "{text}");

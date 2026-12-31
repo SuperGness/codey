@@ -291,12 +291,9 @@ async fn cleanup_owned_process(process: &mut OwnedProcess) -> Result<()> {
     {
         // 先关闭 Job 句柄以利用 KILL_ON_JOB_CLOSE 终止整棵子进程树，再等待主进程退出。
         if !process.job.is_invalid() {
-            let job = std::mem::replace(
-                &mut process.job,
-                windows::Win32::Foundation::HANDLE::default(),
-            );
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(job);
+            let job = std::mem::take(&mut process.job);
+            if let Err(error) = unsafe { windows::Win32::Foundation::CloseHandle(job) } {
+                errors.push(format!("关闭 MCP 检查进程组句柄失败：{error}"));
             }
         }
     }
@@ -323,25 +320,22 @@ async fn cleanup_owned_process(process: &mut OwnedProcess) -> Result<()> {
     }
     if let Some(child) = process.child.as_mut() {
         let mut exited = false;
-        match child.try_wait() {
-            Ok(Some(_)) => exited = true,
-            Ok(None) => {
-                if let Err(error) = child.start_kill() {
-                    // Windows 上进程在 try_wait 与 TerminateProcess 之间退出可能返回 AccessDenied。
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        exited = true;
-                    } else {
-                        errors.push(format!("终止 MCP 检查进程失败：{error}"));
+        // Job/进程组信号已发起异步终止；先限时等待自然退出，避免 Windows 退出竞态返回 AccessDenied。
+        match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+            Ok(Ok(_)) => exited = true,
+            Ok(Err(error)) => errors.push(format!("等待 MCP 检查进程退出失败：{error}")),
+            Err(_) => {
+                let kill_error = child.start_kill().err();
+                match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                    Ok(Ok(_)) => exited = true,
+                    Ok(Err(error)) => errors.push(format!("等待 MCP 检查进程退出失败：{error}")),
+                    Err(_) => {
+                        if let Some(kill_error) = kill_error {
+                            errors.push(format!("终止 MCP 检查进程失败：{kill_error}"));
+                        }
+                        errors.push("等待 MCP 检查进程退出超时".to_owned());
                     }
                 }
-            }
-            Err(error) => errors.push(format!("检查 MCP 进程状态失败：{error}")),
-        }
-        if !exited {
-            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-                Ok(Ok(_)) => exited = true,
-                Ok(Err(error)) => errors.push(format!("等待 MCP 检查进程退出失败：{error}")),
-                Err(_) => errors.push("等待 MCP 检查进程退出超时".to_owned()),
             }
         }
         if exited {

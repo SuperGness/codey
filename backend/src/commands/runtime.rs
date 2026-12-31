@@ -62,11 +62,13 @@ pub(super) struct CodexAppVersionCache {
 
 fn runtime_feature_status_value(
     olem_active: bool,
+    olem_startup_error: Option<&str>,
     subagent_optimization_active: bool,
     active_notification_channel_count: usize,
 ) -> Value {
     json!({
         "olemActive": olem_active,
+        "olemStartupError": olem_startup_error,
         "subagentOptimizationActive": subagent_optimization_active,
         "notificationChannelsActive": active_notification_channel_count > 0,
         "activeNotificationChannelCount": active_notification_channel_count,
@@ -116,7 +118,7 @@ pub(super) async fn runtime_status_with_options(
         .map(|runtime| runtime.codex_app_path.clone());
     let apply_status = super::config_apply::status(state);
     let restart_required = runtime.as_ref().is_some_and(|runtime| {
-        (config.managed_olem_enabled() && state.olem.pending_restart())
+        state.olem.requires_restart(config.managed_olem_enabled())
             || runtime_requires_restart(runtime, subagent_restart_config.as_ref(), &config)
     });
     let olem_active = runtime.as_ref().is_some_and(|runtime| runtime.olem_active);
@@ -161,6 +163,9 @@ pub(super) async fn runtime_status_with_options(
         status.as_object_mut(),
         runtime_feature_status_value(
             olem_active,
+            runtime
+                .as_ref()
+                .and_then(|r| r.olem_startup_error.as_deref()),
             subagent_optimization_active,
             active_notification_channel_count,
         )
@@ -892,16 +897,20 @@ mod tests {
     #[test]
     fn runtime_feature_status_has_a_stable_public_json_contract() {
         assert_eq!(
-            runtime_feature_status_value(true, false, 2),
+            runtime_feature_status_value(true, None, false, 2),
             serde_json::json!({
                 "olemActive": true,
+                "olemStartupError": null,
                 "subagentOptimizationActive": false,
                 "notificationChannelsActive": true,
                 "activeNotificationChannelCount": 2,
             })
         );
+        let skipped = runtime_feature_status_value(false, Some("本地 Olem 文件已更改"), true, 0);
+        assert_eq!(skipped["olemActive"], false);
+        assert_eq!(skipped["olemStartupError"], "本地 Olem 文件已更改");
         assert_eq!(
-            runtime_feature_status_value(false, true, 0)["notificationChannelsActive"],
+            skipped["notificationChannelsActive"],
             serde_json::Value::Bool(false)
         );
     }

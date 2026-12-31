@@ -129,7 +129,7 @@ pub fn entries(
 }
 
 /// 列出一个根目录下所有 Skill 的名称与清单路径，用于同范围重名检查。
-/// 名称检查必须完整，无法读取或解析的清单会阻止继续变更，避免漏掉冲突项。
+/// 目录扫描错误必须阻止继续变更；单个清单无法解析时忽略该项。
 pub fn named_manifests(root: &Path, target: Option<&Path>) -> Result<Vec<(String, PathBuf)>> {
     let mut warnings = Vec::new();
     let (manifests, scan_errors) = discover_with_report(root, &mut warnings);
@@ -253,21 +253,21 @@ fn discover(root: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
 
 fn discover_with_report(root: &Path, warnings: &mut Vec<String>) -> (Vec<PathBuf>, Vec<String>) {
     let mut scan_errors = Vec::new();
-    if !root.exists() {
-        return (vec![], scan_errors);
-    }
-    if let Err(e) = fsutil::safe_path(root) {
-        let skipped_symlink = fsutil::is_symlink_target(root);
-        let message = if skipped_symlink {
-            format!("已跳过符号链接: {}", root.display())
-        } else {
-            e.to_string()
-        };
-        push_unique_warning(warnings, message.clone());
-        if !skipped_symlink {
-            push_unique_warning(&mut scan_errors, message);
+    match fs::symlink_metadata(root) {
+        Ok(meta) if !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            push_unique_warning(warnings, format!("已跳过符号链接: {}", root.display()));
+            return (vec![], scan_errors);
         }
-        return (vec![], scan_errors);
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (vec![], scan_errors);
+        }
+        Err(error) => {
+            let message = format!("无法检查 Skill 目录 {}: {error}", root.display());
+            push_unique_warning(warnings, message.clone());
+            push_unique_warning(&mut scan_errors, message);
+            return (vec![], scan_errors);
+        }
     }
     let mut pending = vec![(root.to_path_buf(), 0)];
     let mut found = Vec::new();
@@ -309,20 +309,20 @@ fn discover_with_report(root: &Path, warnings: &mut Vec<String>) -> (Vec<PathBuf
         }
         child_paths.sort();
         for path in child_paths {
-            if let Err(e) = fsutil::safe_path(&path) {
-                let skipped_symlink = fsutil::is_symlink_target(&path);
-                let message = if skipped_symlink {
-                    format!("已跳过符号链接: {}", path.display())
-                } else {
-                    e.to_string()
-                };
-                push_unique_warning(warnings, message.clone());
-                if !skipped_symlink {
-                    push_unique_warning(&mut scan_errors, message);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.file_type().is_symlink() => meta,
+                Ok(_) => {
+                    push_unique_warning(warnings, format!("已跳过符号链接: {}", path.display()));
+                    continue;
                 }
-                continue;
-            }
-            if path.is_dir() {
+                Err(error) => {
+                    let message = format!("无法读取 Skill 条目 {}: {error}", path.display());
+                    push_unique_warning(warnings, message.clone());
+                    push_unique_warning(&mut scan_errors, message);
+                    continue;
+                }
+            };
+            if meta.is_dir() {
                 if depth + 1 > 20 {
                     let message = "部分 Skill 目录超过层级限制".to_owned();
                     push_unique_warning(warnings, message.clone());

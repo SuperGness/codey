@@ -1203,9 +1203,20 @@ async fn invoke_command(
     match command {
         "load_codey_config" => load_codey_config(state).await,
         "get_olem_status" => component_result(olem_manager::status(state).await),
-        "remove_olem" => component_result(olem_manager::remove(state).await),
+        "remove_olem" => {
+            // 复核到删除之间不能启动 Codex 或保存重新启用受管程序的配置。
+            let _runtime_operation = state.runtime_operation.lock().await;
+            let _config_write_guard = state.config_write_lock.lock().await;
+            component_result(olem_manager::remove(state).await)
+        }
         "unmanage_olem" => {
-            let status = current_olem_status(state);
+            let _runtime_operation = state.runtime_operation.lock().await;
+            let _config_write_guard = state.config_write_lock.lock().await;
+            let removal = state
+                .olem
+                .begin_removal()
+                .map_err(|error| error.to_string())?;
+            let status = current_olem_status_async(state).await;
             if status.detection_failed {
                 return Err("无法确认 Codex 配置，已取消外部 Olem 纳管操作".to_string());
             }
@@ -1219,8 +1230,11 @@ async fn invoke_command(
             if !report.changed() {
                 return Err("外部 Olem 配置已发生变化，请重新检查后重试".to_string());
             }
-            let status = current_olem_status(state);
             let restart_required = state.runtime.lock().await.is_some();
+            if restart_required {
+                removal.mark_external_config_changed();
+            }
+            let status = current_olem_status_async(state).await;
             Ok(json!({
                 "configFiles": report.config_files,
                 "hooksFiles": report.hooks_files,
@@ -1549,8 +1563,9 @@ async fn query_route_request_log_stats(
     Ok(value)
 }
 
-pub(crate) async fn clear_route_request_logs_raw(
+async fn clear_route_request_logs_raw(
     state: &Arc<AppState>,
+    root: PathBuf,
 ) -> crate::route_request_log::RouteRequestLogClearResult {
     // Keep the runtime decision stable while the controller serializes the
     // writer shutdown/delete/restart sequence. This does not stop or lock the
@@ -1568,7 +1583,6 @@ pub(crate) async fn clear_route_request_logs_raw(
     {
         result
     } else {
-        let root = codey_runtime_core::paths::default_app_state_dir();
         match tokio::task::spawn_blocking(move || {
             crate::route_request_log::clear_route_request_log_files(&root, recording_enabled)
         })
@@ -1588,7 +1602,8 @@ pub(crate) async fn clear_route_request_logs_raw(
 }
 
 pub async fn clear_route_request_logs(state: &Arc<AppState>) -> Result<Value, String> {
-    let result = clear_route_request_logs_raw(state).await;
+    let result =
+        clear_route_request_logs_raw(state, codey_runtime_core::paths::default_app_state_dir()).await;
     serde_json::to_value(result).map_err(|error| format!("请求日志清理结果序列化失败：{error}"))
 }
 
@@ -2443,6 +2458,20 @@ fn current_olem_status(state: &AppState) -> OlemStatus {
     state
         .olem
         .decorate(olem_status_or_blocked(olem_status(codex_home())))
+}
+
+async fn current_olem_status_async(state: &AppState) -> OlemStatus {
+    let result = tokio::task::spawn_blocking(|| olem_status(codex_home()))
+        .await
+        .map_err(|_| ());
+    let status = match result {
+        Ok(inner) => olem_status_or_blocked(inner),
+        Err(()) => OlemStatus {
+            detection_failed: true,
+            ..Default::default()
+        },
+    };
+    state.olem.decorate(status)
 }
 
 fn olem_status_or_blocked<E>(status: Result<OlemStatus, E>) -> OlemStatus {
@@ -3334,7 +3363,7 @@ async fn runtime_config_requires_restart(state: &Arc<AppState>, current: &CodeyC
         return false;
     };
     let pending_subagent = runtime.subagent_restart_config().await;
-    (current.managed_olem_enabled() && state.olem.pending_restart())
+    state.olem.requires_restart(current.managed_olem_enabled())
         || runtime_requires_restart(&runtime, pending_subagent.as_ref(), current)
 }
 

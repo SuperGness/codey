@@ -471,18 +471,33 @@ pub(crate) fn preserve_selected_third_party_models_except(
     selected_models: &[String],
     deleted_model_keys: &HashSet<String>,
 ) {
-    for model in selected_models {
+    if selected_models.is_empty() {
+        return;
+    }
+    if let [model] = selected_models {
         let model = model.trim();
-        let key = model_id::key(model);
-        if model.is_empty()
-            || deleted_model_keys.contains(key.as_str())
-            || upstream_models
+        if !model.is_empty()
+            && !deleted_model_keys.contains(&model_id::key(model))
+            && !upstream_models
                 .iter()
                 .any(|existing| model_id::equal(existing, model))
         {
+            upstream_models.push(model.to_string());
+        }
+        return;
+    }
+
+    let mut existing_keys = HashSet::with_capacity(upstream_models.len() + selected_models.len());
+    existing_keys.extend(upstream_models.iter().map(|model| model_id::key(model)));
+    for model in selected_models {
+        let model = model.trim();
+        if model.is_empty() {
             continue;
         }
-        upstream_models.push(model.to_string());
+        let key = model_id::key(model);
+        if !deleted_model_keys.contains(&key) && existing_keys.insert(key) {
+            upstream_models.push(model.to_string());
+        }
     }
 }
 

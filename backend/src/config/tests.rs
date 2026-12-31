@@ -1682,8 +1682,10 @@ fn legacy_diagnostic_guard_fields_are_ignored_on_load() {
 
 #[test]
 fn stream_retry_status_codes_are_normalized() {
-    let mut config = CodeyConfig::default();
-    config.stream_retry_status_codes = vec![599, 503, 503, 399, 600, 400, 429];
+    let config = CodeyConfig {
+        stream_retry_status_codes: vec![599, 503, 503, 399, 600, 400, 429],
+        ..CodeyConfig::default()
+    };
     let normalized = config.normalize();
     assert_eq!(normalized.stream_retry_status_codes, [400, 429, 503, 599]);
 
@@ -1693,8 +1695,10 @@ fn stream_retry_status_codes_are_normalized() {
         serde_json::json!([400, 429, 503, 599])
     );
 
-    let mut capped = CodeyConfig::default();
-    capped.stream_retry_status_codes = (400..=599).collect();
+    let capped = CodeyConfig {
+        stream_retry_status_codes: (400..=599).collect(),
+        ..CodeyConfig::default()
+    };
     let capped = capped.normalize();
     assert_eq!(
         capped.stream_retry_status_codes.len(),

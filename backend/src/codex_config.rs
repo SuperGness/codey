@@ -226,6 +226,7 @@ pub(crate) struct RuntimeRouterConfigOptions<'a> {
 pub(crate) struct AppliedRuntimeRouterConfig {
     pub runtime_config_overrides: Vec<String>,
     pub olem_active: bool,
+    pub olem_startup_error: Option<String>,
     pub model_catalog_path: Option<PathBuf>,
     pub global_context_budget: GlobalContextBudget,
     pub context_budget_lease_active: bool,
@@ -278,9 +279,13 @@ pub(crate) fn apply_runtime_router_config(
     let marker = lease_marker_path();
     let _runtime_config_lock = RuntimeConfigLock::acquire(&marker)?;
     let backup_root = marker.with_file_name("codex-backups");
-    let olem_command = if options.olem_enabled {
+    let (olem_command, binary_error) = if options.olem_enabled {
         match crate::olem_manager::launch_path(options.olem_local) {
-            Ok(path) => path,
+            Ok(Some(path)) => (Some(path), None),
+            Ok(None) => (
+                None,
+                Some("找不到 Codey 管理的 Olem，请重新安装".to_owned()),
+            ),
             Err(error) => {
                 crate::error_log::record_failure(
                     "olem_binary_invalid",
@@ -288,11 +293,11 @@ pub(crate) fn apply_runtime_router_config(
                     format!("Olem 验证失败，本次未启用：{error:#}"),
                     serde_json::json!({}),
                 );
-                None
+                (None, Some(format!("{error:#}")))
             }
         }
     } else {
-        None
+        (None, None)
     };
     let use_official_catalog = options.use_official_catalog;
     let default_model = options.default_model;
@@ -307,7 +312,7 @@ pub(crate) fn apply_runtime_router_config(
     // Most runtime values stay command-local `-c` overlays. Codex Desktop still
     // looks up a thread's saved `model_provider` from disk, so persist only the
     // live loopback `codey_router` table after the isolated overlay is ready.
-    let applied = apply_isolated_runtime_router_config(
+    let mut applied = apply_isolated_runtime_router_config(
         home,
         RouterApplyOptions {
             local_router: options.local_router,
@@ -327,6 +332,7 @@ pub(crate) fn apply_runtime_router_config(
             backup_root: &backup_root,
         },
     )?;
+    applied.olem_startup_error = binary_error.or(applied.olem_startup_error);
     if let Some(local_router) = options.local_router {
         persist_runtime_router_disk_provider_or_rollback(home, &marker, local_router)?;
     }
@@ -397,9 +403,9 @@ fn apply_isolated_runtime_router_config(
     let original_config = snapshot.exists().then(|| snapshot.raw().to_vec());
     // 旧版异常退出时可能只留下 PreToolUse。即使关闭所有功能也要检查遗留项。
     // 只启用 Olem 时可以跳过不确定的配置。门禁和编程规则所需的钩子不能静默跳过。
-    let (hooks_snapshot, olem_command) = match read_hook_file(&hooks_path) {
-        Ok(contents) => (contents, olem_command),
-        Err(_) if !subagent_optimization && !scope_guard => (None, None),
+    let (hooks_snapshot, hooks_error) = match read_hook_file(&hooks_path) {
+        Ok(contents) => (contents, None),
+        Err(error) if !subagent_optimization && !scope_guard => (None, Some(error)),
         Err(error) => return Err(error),
     };
     let migrated_hooks = hooks_snapshot
@@ -407,10 +413,16 @@ fn apply_isolated_runtime_router_config(
         .and_then(retired_tools::clean_hooks);
     let original_hooks = migrated_hooks.as_deref().or(hooks_snapshot.as_deref());
     // 保存开关后用户仍可能另行配置服务，以本次启动读到的文件为准。
-    let olem_command = olem_command.filter(|_| {
-        olem::configuration_status(home, &persistent, original_hooks, None)
-            .is_ok_and(|status| status.configuration_allows_registration())
+    let olem_startup_error = olem_command.and_then(|_| {
+        if let Some(error) = hooks_error {
+            return Some(format!("读取 Codex 钩子失败，{error:#}"));
+        }
+        match olem::configuration_status(home, &persistent, original_hooks, None) {
+            Ok(status) => status.registration_blocker(),
+            Err(error) => Some(format!("检查 Codex 配置失败，{error:#}")),
+        }
     });
+    let olem_command = olem_command.filter(|_| olem_startup_error.is_none());
     // Codex resolves this path from the app-server working directory, which is
     // `/` for the packaged macOS app, rather than from CODEX_HOME.
     let model_catalog_path =
@@ -657,6 +669,7 @@ fn apply_isolated_runtime_router_config(
     Ok(AppliedRuntimeRouterConfig {
         runtime_config_overrides,
         olem_active: olem_command.is_some(),
+        olem_startup_error,
         model_catalog_path: resolved_model_catalog_path(&effective_document, home),
         global_context_budget: GlobalContextBudget::from_document(&persistent),
         context_budget_lease_active: state.context_budget.is_some(),

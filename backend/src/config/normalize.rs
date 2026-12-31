@@ -191,17 +191,20 @@ pub(super) fn normalize_model_reasoning_effort_values(efforts: &mut Vec<ModelRea
     });
     efforts.truncate(MAX_MODEL_REASONING_EFFORTS);
 }
+
+pub(crate) fn normalize_stream_retry_status_codes(statuses: &mut Vec<u16>) {
+    statuses.retain(|status| (400..=599).contains(status));
+    statuses.sort_unstable();
+    statuses.dedup();
+    statuses.truncate(MAX_STREAM_RETRY_STATUS_CODES);
+}
+
 impl CodeyConfig {
     pub fn normalize(mut self) -> Self {
         self.update_manifest_url = default_update_manifest_url();
         self.release_admin_url = default_release_admin_url();
         self.stream_max_retries = self.stream_max_retries.min(100);
-        self.stream_retry_status_codes.sort_unstable();
-        self.stream_retry_status_codes.dedup();
-        self.stream_retry_status_codes
-            .retain(|status| (400..=599).contains(status));
-        self.stream_retry_status_codes
-            .truncate(MAX_STREAM_RETRY_STATUS_CODES);
+        normalize_stream_retry_status_codes(&mut self.stream_retry_status_codes);
         self.route_request_log.normalize();
         self.profiles
             .retain(|profile| !profile.id.trim().is_empty());
