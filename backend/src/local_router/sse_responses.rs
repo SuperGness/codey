@@ -263,6 +263,10 @@ impl<'a> ResponsesSseState<'a> {
     }
 
     pub(crate) fn reasoning_delta(&mut self, delta: &str) -> Result<Vec<Value>> {
+        // 部分上游在每个增量里都附带空的 reasoning_content；只有开头的空值代表推理项。
+        if delta.is_empty() && !self.output_order.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut events = if !delta.is_empty() {
             self.flush_pending_named_tools()?
         } else {

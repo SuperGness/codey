@@ -17547,6 +17547,28 @@ async fn sse_interleaved_reasoning_text_and_tools_finish_each_item_once() {
     assert_eq!(done, [0, 2, 4, 5, 1, 3, 6]);
 }
 
+// 【自动化测试】本地路由 - 正文和工具增量附带的空 reasoning_content 不得拆分回答或追加输出项
+#[tokio::test]
+async fn sse_empty_reasoning_delta_does_not_split_later_output() {
+    let chunks = [
+        json!({"content":"Hello", "reasoning_content":""}),
+        json!({"content":" world", "reasoning_content":""}),
+        json!({"reasoning_content":"", "tool_calls":[{"id":"call","index":0,"function":{"name":"lookup","arguments":"{"}}]}),
+        json!({"reasoning_content":"", "tool_calls":[{"index":0,"function":{"arguments":"}"}}]}),
+        json!({"content":"", "reasoning_content":""}),
+    ]
+    .map(|delta| json!({"choices":[{"delta":delta}]}));
+    let events = collect_responses_events_from_chat_stream(&chunks).await;
+    let output = response_output(&events);
+    let kinds = output
+        .iter()
+        .map(|item| item["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["reasoning", "message", "function_call"]);
+    assert_eq!(output[1]["content"][0]["text"], "Hello world");
+    assert_eq!(output[2]["arguments"], "{}");
+}
+
 #[tokio::test]
 async fn sse_tool_invalid_fields_cannot_overwrite_or_append_to_slot_zero() {
     let bridge = ResponsesToolBridge::default();
