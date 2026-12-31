@@ -797,7 +797,8 @@ fn delete_turns_from_rollout(
         {
             continue;
         }
-        if !removing_turn {
+        // 会话头不属于任何一轮；分叉会话靠再次写入的头区分继承历史，删掉会使后续轮次被当成历史。
+        if !removing_turn || is_session_meta(json_line) {
             output.push_str(line);
         }
     }
@@ -884,6 +885,12 @@ fn terminal_turn_id_from_value(value: &Value) -> Option<String> {
             .map(str::to_string),
         _ => None,
     }
+}
+
+fn is_session_meta(line: &str) -> bool {
+    line.contains("session_meta")
+        && serde_json::from_str::<Value>(line)
+            .is_ok_and(|value| value.get("type").and_then(Value::as_str) == Some("session_meta"))
 }
 
 fn is_compacted_summary(line: &str) -> bool {
@@ -1755,6 +1762,70 @@ mod tests {
         assert_eq!(result.deleted, 1);
         assert!(result.unsupported_databases.is_empty());
         assert!(!fs::read_to_string(&rollout).unwrap().contains("t1"));
+    }
+
+    #[test]
+    fn deleting_a_forked_turn_keeps_the_session_header_that_ends_inherited_history() {
+        let home = tempdir().unwrap();
+        let rollout = home.path().join("rollout-fork.jsonl");
+        let fork = r#"{"type":"session_meta","payload":{"id":"fork","forked_from_id":"parent"}}"#;
+        let parent = r#"{"type":"session_meta","payload":{"id":"parent"}}"#;
+        let turn = |id: &str| {
+            [
+                format!(
+                    r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{id}"}}}}"#
+                ),
+                format!(
+                    r#"{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{id} \"type\":\"session_meta\""}}]}}}}"#
+                ),
+                format!(
+                    r#"{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"{id}"}}}}"#
+                ),
+            ]
+        };
+        let (inherited, live1, live2) = (turn("inherited"), turn("live1"), turn("live2"));
+        let render = |lines: &[&str]| {
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+        };
+        // 分叉记录会再次写入本会话的头，标记继承历史到此为止；它可能落在相邻任一轮的记录区间内。
+        fs::write(
+            &rollout,
+            render(&[
+                fork,
+                parent,
+                &inherited[0],
+                &inherited[1],
+                &inherited[2],
+                &live1[0],
+                fork,
+                &live1[1],
+                &live1[2],
+                &live2[0],
+                &live2[1],
+                &live2[2],
+            ]),
+        )
+        .unwrap();
+
+        delete_turns_from_rollout(home.path(), &rollout, &HashSet::from(["live1".into()])).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&rollout).unwrap(),
+            render(&[
+                fork,
+                parent,
+                &inherited[0],
+                &inherited[1],
+                &inherited[2],
+                fork,
+                &live2[0],
+                &live2[1],
+                &live2[2],
+            ])
+        );
     }
 
     #[test]
