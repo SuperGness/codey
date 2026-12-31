@@ -8,12 +8,12 @@ const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function harness(enabled, installReport = null) {
+function harness(enabled, installReport = null, { options: initialOptions = {}, availability } = {}) {
   const hooks = [], effects = [], timers = new Map(), requests = [];
   let cursor = 0, timerId = 0, result;
   const options = {
     embedded: !enabled, configLoaded: true, codeyUpdatePolicy: "stable",
-    isBusy: false, setBusy() {}, setNotice() {}, setConfirmation() {}, beforeInstall: async () => {},
+    isBusy: false, setBusy() {}, setNotice() {}, setConfirmation() {}, beforeInstall: async () => {}, ...initialOptions,
   };
   const react = {
     useState(initial) {
@@ -33,6 +33,7 @@ function harness(enabled, installReport = null) {
     },
   };
   const window = new EventTarget();
+  if (availability) window.__codeyUpdateAvailability = availability;
   window.setTimeout = callback => { timers.set(++timerId, callback); return timerId; };
   window.clearTimeout = id => timers.delete(id);
   const storage = new Map();
@@ -521,6 +522,33 @@ test("切换频道丢弃进行中的旧请求并清除已发现的更新", async
   fixture.render();
   assert.equal(fixture.requests.length, 2);
 });
+
+for (const [policy, latestVersion] of [
+  ["experimental", "1.2.0-beta.1"],
+  ["experimental", "1.2.0"],
+  ["stable", "1.2.0"],
+]) {
+  test(`配置首次载入 ${policy} 频道时保留已发现的 v${latestVersion}`, async () => {
+    const update = { ...available, latestVersion };
+    const h = harness(false, null, {
+      options: { configLoaded: false },
+      availability: update,
+    });
+    const published = [];
+    h.window.addEventListener("codey-update-availability-changed", event => published.push(event.detail));
+    h.options.configLoaded = true;
+    h.options.codeyUpdatePolicy = policy;
+    h.render();
+    assert.deepEqual(h.render().updateCheck, update);
+    assert.deepEqual(h.window.__codeyUpdateAvailability, update);
+    assert.deepEqual(published, []);
+
+    h.options.codeyUpdatePolicy = "off";
+    h.render();
+    assert.equal(h.render().updateCheck, null);
+    assert.equal(h.window.__codeyUpdateAvailability, null);
+  });
+}
 
 test("不可见预加载阶段延迟读取更新安装报告，首次可见后只提示一次", async () => {
   const notices = [];
