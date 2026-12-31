@@ -3482,6 +3482,7 @@ mod tests {
                 Some(json!({"edits": [], "verify": "affected"})),
             ),
             ("mcp__olem__olem_verify", Some(json!({"scope": "affected"}))),
+            ("mcp__olem__olem_exec", Some(json!({"command": ["pwd"]}))),
             (
                 "mcp__olem__olem_code_mode",
                 Some(json!({"code": "return 1;"})),
@@ -3540,6 +3541,7 @@ mod tests {
             ),
             ("mcp__olem__olem_impact", json!({"run_checks": true}), true),
             ("mcp__olem__olem_verify", json!({}), true),
+            ("mcp__olem__olem_exec", json!({"command": ["pwd"]}), true),
             (
                 "mcp__olem__olem_code_mode",
                 json!({"code": "return 1"}),

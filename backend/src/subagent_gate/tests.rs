@@ -3095,7 +3095,7 @@ fn root_keeps_writing_while_only_explorers_run() {
     ] {
         assert!(reason.contains(allowed), "{reason}");
     }
-    for blocked in ["olem_apply", "olem_code_mode", "olem_verify"] {
+    for blocked in ["olem_apply", "olem_code_mode", "olem_verify", "olem_exec"] {
         assert!(!reason.contains(blocked), "{reason}");
     }
 }
@@ -3225,6 +3225,7 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
     );
     for tool_name in [
         "mcp__olem__olem_verify",
+        "mcp__olem__olem_exec",
         "mcp__olem__olem_code_mode",
         "mcp__olem__olem_apply",
     ] {

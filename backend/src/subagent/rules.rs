@@ -523,7 +523,9 @@ pub(crate) fn olem_tool_class(tool_name: &str, input: Option<&Value>) -> Option<
     Some(match tool_name.trim() {
         "mcp__olem__olem_explore" => ToolClass::Read,
         "mcp__olem__olem_apply" => ToolClass::Write,
-        "mcp__olem__olem_verify" | "mcp__olem__olem_code_mode" => ToolClass::Command,
+        "mcp__olem__olem_verify" | "mcp__olem__olem_code_mode" | "mcp__olem__olem_exec" => {
+            ToolClass::Command
+        }
         "mcp__olem__olem_impact" => match input.and_then(Value::as_object) {
             Some(args) if matches!(args.get("run_checks"), None | Some(Value::Bool(false))) => {
                 ToolClass::Read
