@@ -77,6 +77,7 @@
   let settingsOpenPending = false;
   let accountUsageTimer = 0;
   let accountUsageCheckInFlight = false;
+  let accountUsageGeneration = 0;
   let accountUsagePollingEnabled = true;
   let accountUsageLastResult = null;
   let sessionToolsInteractionArmed = false;
@@ -1090,6 +1091,7 @@
   const checkAccountUsage = async () => {
     if (accountUsageCheckInFlight || document.visibilityState === "hidden") return null;
     accountUsageCheckInFlight = true;
+    const generation = accountUsageGeneration;
     try {
       let result = await withTimeout(
         callBridge(accountUsagePath, {}, { timeoutMs: accountUsageTimeoutMs }),
@@ -1109,9 +1111,12 @@
           // when the current Codex asset does not expose AppServerManager yet.
         }
       }
+      // 查询期间配置或账号已变化时，结果可能属于旧账号，不能再显示。
+      if (generation !== accountUsageGeneration) return null;
       renderAccountUsage(result);
       return result;
     } catch (error) {
+      if (generation !== accountUsageGeneration) return null;
       renderAccountUsage({
         status: "error",
         message: typeof error?.message === "string" && error.message
@@ -1121,7 +1126,8 @@
       return null;
     } finally {
       accountUsageCheckInFlight = false;
-      if (accountUsagePollingEnabled) scheduleAccountUsageCheck();
+      if (generation !== accountUsageGeneration) scheduleAccountUsageCheck(0);
+      else if (accountUsagePollingEnabled) scheduleAccountUsageCheck();
     }
   };
 
@@ -1761,6 +1767,7 @@
       setAutomaticUpdateChecks(policy);
       if (policy !== "off") scheduleUpdateCheck(0);
     }
+    accountUsageGeneration += 1;
     accountUsageLastResult = null;
     accountUsagePollingEnabled = true;
     scheduleAccountUsageCheck(0);

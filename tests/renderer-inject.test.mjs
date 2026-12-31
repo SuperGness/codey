@@ -37,10 +37,11 @@ const createRuntime = ({ styleSheets = [] } = {}) => {
       return documentElement.querySelector(`#${id}`) || body.querySelector(`#${id}`);
     },
   };
+  const windowListeners = new Map();
   const window = {
     __codeyNativeModelSelectionOnly: false,
     __codeySessionToolsInjectLoaded: true,
-    addEventListener() {},
+    addEventListener(name, listener) { windowListeners.set(name, listener); },
     clearTimeout(id) {
       timers.delete(id);
     },
@@ -102,7 +103,7 @@ const createRuntime = ({ styleSheets = [] } = {}) => {
     bootstrap.options.attributeFilter.includes("data-state"),
     "renderer bootstrap should include data-state in attributeFilter",
   );
-  return { body, bootstrap, disposeSymbol, document, documentElement, subscribers, timers, window };
+  return { body, bootstrap, disposeSymbol, document, documentElement, subscribers, timers, window, windowListeners };
 };
 
 const attributeMutation = (target, attributeName) => ({
@@ -649,6 +650,42 @@ test("stale account usage with credential_rejected reason surfaces credential wa
   assert.equal(usage.hasAttribute("title"), false);
   assert.doesNotMatch(usage.getAttribute("aria-label"), /凭据|失效|上次结果/);
   assert.doesNotMatch(usage.innerHTML, /codey-usage-details-notice|凭据/);
+});
+
+test("config change discards the quota request started for the previous account and rechecks at once", async () => {
+  const runtime = createRuntime();
+  mountAccountUsageSidebar(runtime);
+  const resetsAt = Math.floor(Date.now() / 1000) + 3 * 24 * 3600;
+  const pending = [];
+  runtime.window.__codexSessionDeleteBridge = async (path) => (path === "/account/usage"
+    ? new Promise((resolve, reject) => pending.push({ resolve, reject }))
+    : { status: "ok" });
+  const quota = (usedPercent) => ({
+    status: "ok",
+    planType: "plus",
+    primary: { usedPercent, windowMinutes: 10080, resetsAt },
+  });
+  const label = () => runtime.document.getElementById("codey-account-usage")?.getAttribute("aria-label") || "";
+  const changeConfig = () => runtime.windowListeners.get("codey:config-changed")({ detail: { config: {} } });
+
+  for (const settleOldRequest of [
+    ({ resolve }) => resolve(quota(35)),
+    ({ reject }) => reject(new Error("previous account failed")),
+  ]) {
+    runtime.document.getElementById("codey-account-usage")?.remove();
+    const previous = runtime.window.__codeyRefreshAccountUsage();
+    changeConfig();
+    runtime.timers.clear();
+    settleOldRequest(pending.shift());
+    assert.equal(await previous, null);
+    assert.equal(label(), "", "the previous account's result must not be shown");
+    assert.ok([...runtime.timers.values()].some(({ delay }) => delay === 0), "the current account should be checked at once");
+
+    const current = runtime.window.__codeyRefreshAccountUsage();
+    pending.shift().resolve(quota(20));
+    await current;
+    assert.match(label(), /周额度剩余 80%/);
+  }
 });
 
 test("error after fresh ok keeps stale state across sidebar DOM removal and syncAccountUsageMount remounts", async () => {
