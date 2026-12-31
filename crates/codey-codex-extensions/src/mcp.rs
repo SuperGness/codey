@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use toml_edit::{DocumentMut, Item, Table};
 
 pub const MASK: &str = "__CODEY_SECRET_UNCHANGED__";
@@ -313,7 +314,7 @@ fn redact_value(value: &mut toml_edit::Value) {
         }
     } else if let Some(array) = value.as_array_mut() {
         let mut secret_follows = false;
-        for value in array.iter_mut() {
+        for (index, value) in array.iter_mut().enumerate() {
             let text = value.as_str().unwrap_or_default();
             let flag = text.trim_start_matches('-');
             let next_secret = text.starts_with('-') && !text.contains('=') && sensitive(flag);
@@ -325,6 +326,10 @@ fn redact_value(value: &mut toml_edit::Value) {
                 *value = toml_edit::Value::from(MASK);
             } else {
                 redact_value(value);
+            }
+            // 数组元素没有键，占位符带上原下标，增删其他参数后仍能找回对应的原值。
+            if value.as_str() == Some(MASK) {
+                *value = toml_edit::Value::from(format!("{MASK}:{index}"));
             }
             secret_follows = next_secret;
         }
@@ -361,14 +366,40 @@ fn restore_value(value: &mut toml_edit::Value, old: Option<&toml_edit::Value>) -
             )?;
         }
     } else if let Some(array) = value.as_array_mut() {
+        let old = old.and_then(|o| o.as_array());
+        let secrets = masked_elements(old);
         for (index, value) in array.iter_mut().enumerate() {
-            restore_value(
-                value,
-                old.and_then(|o| o.as_array()).and_then(|o| o.get(index)),
-            )?;
+            match value.as_str().filter(|text| text.starts_with(MASK)) {
+                Some(placeholder) => {
+                    *value = secrets
+                        .get(placeholder)
+                        .cloned()
+                        .context("凭证占位符与原有参数不对应，请重新填写该参数")?;
+                }
+                None => restore_value(value, old.and_then(|o| o.get(index)))?,
+            }
         }
     }
     Ok(())
+}
+
+// 只收录确实被脱敏的元素：原配置变化后下标可能指向普通参数，不能当作凭证取回。
+fn masked_elements(old: Option<&toml_edit::Array>) -> BTreeMap<String, toml_edit::Value> {
+    let Some(old) = old else {
+        return BTreeMap::new();
+    };
+    let mut redacted = toml_edit::Value::Array(old.clone());
+    redact_value(&mut redacted);
+    redacted
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(old)
+        .filter_map(|(shown, value)| {
+            let placeholder = shown.as_str().filter(|text| text.starts_with(MASK))?;
+            Some((placeholder.to_owned(), value.clone()))
+        })
+        .collect()
 }
 
 fn restore_item(item: &mut Item, old: Option<&Item>) -> Result<()> {
