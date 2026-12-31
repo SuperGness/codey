@@ -351,6 +351,7 @@ function loadInjection({
       while (timers.length) timers.shift()();
     },
     getReloadCount: () => reloadCount,
+    removeTurnRows: () => rows.splice(0),
     getTurnRow: (index = 0) => rows[index] || null,
     getVisibleTurnIds: () => rows
       .filter((row) => !row.removed)
@@ -362,6 +363,7 @@ function loadInjection({
       const row = rows[index];
       if (row) row.textContent = String(value);
     },
+    toolbar,
     window,
   };
 }
@@ -944,6 +946,29 @@ test("switching retained conversations never copies selections into another sess
     sessionId: "second-session", messageIds: ["second-turn"],
   });
   assert.equal(runtime.getTurnRow(0).removed, false);
+});
+
+test("hides the selection toolbar when leaving for a page without turns", () => {
+  const runtime = loadInjection({ turnIds: ["turn-1"], selectedTurnIds: ["turn-1"] });
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, false);
+
+  // 同一会话的行被虚拟列表暂时移除时仍保留已选轮次。
+  const [row] = runtime.removeTurnRows();
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, false);
+
+  runtime.setSessionId("client-new-thread:draft");
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, true);
+
+  // 返回原对话时可能先扫描到没有轮次的区域，已选轮次仍在，工具条要重新出现。
+  runtime.setSessionId("session-1");
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, false);
+  runtime.appendExistingRow(row);
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, false);
 });
 
 test("serializes concurrent partial deletion requests", async () => {

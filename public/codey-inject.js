@@ -4571,7 +4571,12 @@
     mountToolbar();
     if (lastSelectedRow?.isConnected === false) lastSelectedRow = null;
     let rows = messageSelectionRowsWithin(root);
-    if (!rows.length) return;
+    if (!rows.length) {
+      // 离开或返回对话时可能只扫描到没有轮次的区域，已有选择时仍需同步工具条。
+      if (selectedLogicalMessageIdsByKey.size
+        || document.getElementById(toolbarId)?.hidden === false) updateToolbar();
+      return;
+    }
     let installed = false;
     const directCanonicalRow = rows.length === 1 && rows[0] === root;
     let sessionId = "";
