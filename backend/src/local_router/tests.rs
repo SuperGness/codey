@@ -7246,6 +7246,61 @@ fn additional_tools_reject_conflicting_function_definitions() {
 }
 
 #[test]
+fn loaded_namespace_tools_merge_across_search_outputs() {
+    let child = |name: &str, kind: &str| {
+        json!({"type":"function", "name":name,
+            "parameters":{"type":"object","properties":{"id":{"type":kind}}}})
+    };
+    let search = |call_id: &str, tools: Value| {
+        [
+            json!({"type":"tool_search_call","execution":"client","call_id":call_id,
+                "status":"completed","arguments":{"goal":"github"}}),
+            json!({"type":"tool_search_output","execution":"client","call_id":call_id,
+                "status":"completed",
+                "tools":[{"type":"namespace","name":"mcp__gh","tools":tools}]}),
+        ]
+    };
+    let body = |last: Value| {
+        let mut input = vec![json!({"type":"message","role":"user","content":"hello"})];
+        input.extend(search("call-1", json!([child("issue", "string")])));
+        input.extend(search("call-2", last));
+        json!({"model":"provider-model","tools":[client_tool_search_definition()],"input":input})
+    };
+
+    // 第二次搜索返回同一命名空间的其他工具，以及一个已经加载过的工具。
+    let request = body(json!([child("pr", "string"), child("issue", "string")]));
+    let chat = responses_to_chat_completions_body(&request).unwrap();
+    let anthropic = responses_to_anthropic_messages_body(&request).unwrap();
+    let expected = [
+        TOOL_SEARCH_UPSTREAM_TOOL_NAME.to_string(),
+        namespaced_upstream_tool_name(&["mcp__gh".to_string()], "issue"),
+        namespaced_upstream_tool_name(&["mcp__gh".to_string()], "pr"),
+    ];
+    let names = |tools: &Value, pointer: &str| {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool.pointer(pointer).unwrap().as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&chat["tools"], "/function/name"), expected);
+    assert_eq!(names(&anthropic["tools"], "/name"), expected);
+
+    // 同名工具的定义确实不同时仍然拒绝。
+    let conflict = body(json!([child("issue", "number")]));
+    for error in [
+        responses_to_chat_completions_body(&conflict).unwrap_err(),
+        responses_to_anthropic_messages_body(&conflict).unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("mcp__gh.issue 存在定义冲突"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn additional_tools_require_the_developer_role() {
     let error = responses_to_chat_completions_body(&json!({
         "model":"provider-model",
