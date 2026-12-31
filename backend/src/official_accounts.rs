@@ -1973,11 +1973,11 @@ fn credential_from_refresh_token(raw: &str) -> Result<ManualOfficialCredential> 
 
 fn normalize_bare_token(raw: &str) -> String {
     let mut text = raw.trim();
-    if text.len() >= 6 && text[..6].eq_ignore_ascii_case("bearer") {
-        let rest = &text[6..];
-        if rest.chars().next().is_some_and(char::is_whitespace) {
-            text = rest.trim();
-        }
+    if let Some((scheme, rest)) = text.split_at_checked(6)
+        && scheme.eq_ignore_ascii_case("bearer")
+        && rest.starts_with(char::is_whitespace)
+    {
+        text = rest.trim();
     }
     let compact: String = text
         .chars()
@@ -5301,6 +5301,7 @@ mod tests {
         let jwt = unsigned_jwt(json!({"sub": "user"}));
         assert!(manual_error(&jwt).contains("Access Token"));
         assert!(manual_error("sk-abcdefghijklmnopqrstuvwxyz").contains("API Key"));
+        assert!(manual_error("token：短").contains("Refresh Token 无效"));
         assert!(manual_error("[]").contains("对象"));
         assert!(manual_error("   ").contains("请粘贴"));
         assert!(manual_error(&"x".repeat(MAX_MANUAL_CREDENTIAL_BYTES + 1)).contains("过长"));
