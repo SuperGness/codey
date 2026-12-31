@@ -71,6 +71,7 @@ impl CodeyRuntime {
                 &config,
             ))),
             olem_active: config.olem_enabled,
+            olem_startup_error: None,
             applied_config: config,
             subagent_restart_config: RwLock::new(None),
             subagent_route_catalog_installed: true,

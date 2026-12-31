@@ -108,14 +108,31 @@ async fn check_frames(home: &Path) {
     idle.view = None;
     assert_eq!(query(Some(&single)).await, idle);
     assert_eq!(query(None).await, probe);
-    let observer = pipe::test_relay().lock().unwrap();
-    assert_eq!(observer.attempts.len(), 3);
-    for attempt in observer.attempts.values() {
-        assert_eq!(
-            (attempt.calls.thread_start, attempt.calls.turn_start),
-            (1, 1)
-        );
+    {
+        let observer = pipe::test_relay().lock().unwrap();
+        assert_eq!(observer.attempts.len(), 3);
+        for attempt in observer.attempts.values() {
+            assert_eq!(
+                (attempt.calls.thread_start, attempt.calls.turn_start),
+                (1, 1)
+            );
+        }
     }
+    forward(
+        home,
+        [(
+            true,
+            json!({"id": "turn/start:codey:wrong-method", "method": "turn/steer", "params": {"threadId": "t"}}),
+        )],
+    );
+    assert!(
+        pipe::test_relay()
+            .lock()
+            .unwrap()
+            .read("wrong-method")
+            .conflict,
+        "relay must forward marked non-turn/start requests to the observer"
+    );
 }
 
 pub(super) async fn check() {

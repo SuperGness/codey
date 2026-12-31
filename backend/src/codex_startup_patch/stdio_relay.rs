@@ -680,7 +680,8 @@ pub(super) fn forward_app_server_input_with_catalog_file(
         }
         // 大部分高频请求（如流式增量与工具确认）既不改写也不影响活跃会话索引，跳过 JSON 解析。
         let may_track_or_rewrite = memmem::find(&line, b"\"thread/").is_some()
-            || memmem::find(&line, b"\"turn/start\"").is_some();
+            || memmem::find(&line, b"\"turn/start\"").is_some()
+            || memmem::find(&line, b":codey:").is_some();
         if !may_track_or_rewrite {
             output.write_all(&line)?;
             output.flush()?;
@@ -823,7 +824,11 @@ pub(super) fn forward_app_server_input_with_catalog_file(
             line.push(b'\n');
         }
         #[cfg(windows)]
-        crate::desktop_evidence::pipe::observe(&line, true);
+        if line.len() > PREDICTION_RESUME_LINE_LIMIT {
+            crate::desktop_evidence::pipe::observation_gap();
+        } else {
+            crate::desktop_evidence::pipe::observe(&line, true);
+        }
         output.write_all(&line)?;
         output.flush()?;
     }

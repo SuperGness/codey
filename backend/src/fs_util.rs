@@ -335,15 +335,73 @@ pub(crate) fn is_directory_symlink(metadata: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn remove_file_clearing_readonly(
+    path: &Path,
+    meta: &fs::Metadata,
+    is_link: bool,
+) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && !is_link
+                && meta.permissions().readonly() =>
+        {
+            let original = meta.permissions();
+            let mut writable = original.clone();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "仅在 Windows 清除只读属性，不改变访问控制列表"
+            )]
+            writable.set_readonly(false);
+            if fs::set_permissions(path, writable).is_err() {
+                return Err(error);
+            }
+            match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(retry_error) => {
+                    let _ = fs::set_permissions(path, original);
+                    Err(retry_error)
+                }
+            }
+        }
+        other => other,
+    }
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn normalize_windows_path_key(raw: &str) -> String {
-    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+    let replaced = raw.replace('/', r"\");
+    let lower = replaced.to_lowercase();
+    let stripped = if let Some(rest) = lower.strip_prefix(r"\\?\unc\") {
         format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+    } else if let Some(rest) = lower.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = lower.strip_prefix(r"\\.\") {
         rest.to_string()
     } else {
-        raw.to_string()
+        lower
     };
-    let mut normalized = stripped.replace('/', r"\");
+    let mut normalized = String::with_capacity(stripped.len());
+    let is_unc = stripped.starts_with(r"\\");
+    let body = if is_unc {
+        normalized.push_str(r"\\");
+        &stripped[2..]
+    } else {
+        stripped.as_str()
+    };
+    let mut prev_sep = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                normalized.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_sep = false;
+        }
+    }
     // 去掉非根目录（例如 `c:\`）末尾的分隔符，保证不同写法生成一致键。
     while normalized.len() > 1 && normalized.ends_with('\\') {
         let bytes = normalized.as_bytes();
@@ -352,12 +410,19 @@ pub(crate) fn normalize_windows_path_key(raw: &str) -> String {
         }
         normalized.pop();
     }
-    normalized.to_ascii_lowercase()
+    normalized
 }
 
 pub(crate) fn windows_path_comparison_key(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    normalize_windows_path_key(&resolved.to_string_lossy())
+    #[cfg(windows)]
+    {
+        normalize_windows_path_key(&resolved.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved.to_string_lossy().into_owned()
+    }
 }
 
 /// 判断两个受管目录路径是否指向同一目录（优先词法比较，必要时按规范路径比较）。
@@ -368,6 +433,12 @@ pub(crate) fn same_managed_dir(a: &Path, b: &Path) -> bool {
     if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
         return ca == cb;
     }
+    #[cfg(windows)]
+    {
+        normalize_windows_path_key(&a.to_string_lossy())
+            == normalize_windows_path_key(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
     false
 }
 
@@ -379,6 +450,19 @@ pub(crate) fn managed_paths_overlap(a: &Path, b: &Path) -> bool {
     if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
         return ca.starts_with(&cb) || cb.starts_with(&ca);
     }
+    #[cfg(windows)]
+    {
+        let ka = normalize_windows_path_key(&a.to_string_lossy());
+        let kb = normalize_windows_path_key(&b.to_string_lossy());
+        let is_prefix = |parent: &str, child: &str| {
+            child == parent
+                || (child.starts_with(parent)
+                    && (parent.ends_with('\\')
+                        || child.as_bytes().get(parent.len()) == Some(&b'\\')))
+        };
+        is_prefix(&ka, &kb) || is_prefix(&kb, &ka)
+    }
+    #[cfg(not(windows))]
     false
 }
 
@@ -723,5 +807,9 @@ mod tests {
             r"\\server\share\codey"
         );
         assert_eq!(normalize_windows_path_key(r"\\?\C:\"), r"c:\");
+        assert_eq!(
+            normalize_windows_path_key(r"//?/unc/Server//Share\Üser\"),
+            r"\\server\share\üser"
+        );
     }
 }

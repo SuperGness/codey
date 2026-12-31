@@ -1,4 +1,5 @@
 //! 只观察受管桌面中继。请求只提供关联键，执行上下文只能来自子进程输出。
+mod exchange;
 #[cfg(windows)]
 pub(crate) mod pipe;
 #[cfg(test)]
@@ -14,6 +15,8 @@ use std::collections::HashMap;
 
 // 仅保留显式标记的受控尝试。满后不再分配，也不淘汰冲突记录让同一 ID 再次生效。
 const MAX_ATTEMPTS: usize = 64;
+const MAX_PENDING_READS: usize = 64;
+const MAX_PENDING_ID_BYTES: usize = 256 * 1024;
 const CREATE: &str = "thread/start:codey:";
 const FIRST: &str = "turn/start:codey:";
 
@@ -37,6 +40,7 @@ struct Attempt {
     started: Option<ExecutionContext>,
     execution: Option<u64>,
     pending_reads: HashMap<Value, PendingRead>,
+    pending_id_bytes: usize,
     // 按请求发出顺序确定可发布的快照，不让迟到的 active 回包越过更新的读取或失败。
     view_floor: u64,
     view: Option<DesktopView>,
@@ -109,6 +113,25 @@ impl Observer {
             match method {
                 Some("turn/start") if marked != Some(key.as_str()) => a.conflict = true,
                 Some("thread/read") if msg["id"].is_string() || msg["id"].is_number() => {
+                    if rpc.starts_with(CREATE) || rpc.starts_with(FIRST) {
+                        a.conflict = true;
+                        a.observation_gap();
+                        continue;
+                    }
+                    // 同一请求 ID 有两个在途读取，已无法证明下一条回执的时序。
+                    // 必须在配额检查之前检测重复 ID，避免超限时掩盖冲突标记。
+                    if a.pending_reads.contains_key(&msg["id"]) {
+                        a.conflict = true;
+                        a.observation_gap();
+                        continue;
+                    }
+                    // 回执可能丢失。超限后无法安全淘汰旧 ID，否则迟到的回执可能匹配新请求。
+                    if a.pending_reads.len() >= MAX_PENDING_READS
+                        || a.pending_id_bytes.saturating_add(rpc.len()) > MAX_PENDING_ID_BYTES
+                    {
+                        a.observation_gap();
+                        continue;
+                    }
                     self.sequence += 1;
                     let read = PendingRead {
                         issued: self.sequence,
@@ -117,8 +140,8 @@ impl Observer {
                     if read.with_turns {
                         a.invalidate_view(read.issued);
                     }
-                    // 同一请求 ID 有两个在途读取，已无法证明下一条回执的时序。
-                    a.conflict |= a.pending_reads.insert(msg["id"].clone(), read).is_some();
+                    a.pending_reads.insert(msg["id"].clone(), read);
+                    a.pending_id_bytes = a.pending_id_bytes.saturating_add(rpc.len());
                 }
                 Some("thread/archive" | "thread/unsubscribe" | "thread/resume") => a.ended = true,
                 _ => {}
@@ -138,7 +161,7 @@ impl Observer {
                 for (key, a) in &mut self.attempts {
                     if a.thread.as_deref() != Some(thread) {
                         a.conflict |= p["attemptId"] == *key || p["turn"]["attemptId"] == *key;
-                    } else {
+                    } else if !a.ended {
                         if wrong_target(p, key, &self.endpoint)
                             || wrong_target(&p["turn"], key, &self.endpoint)
                             || p["turn"]
@@ -198,6 +221,7 @@ impl Observer {
                 let Some(read) = a.pending_reads.remove(&msg["id"]) else {
                     continue;
                 };
+                a.pending_id_bytes -= rpc.len();
                 if a.dispatch.is_none_or(|dispatch| read.issued <= dispatch) {
                     continue;
                 }
@@ -211,7 +235,7 @@ impl Observer {
                     || id(&thread["id"]) != a.thread.as_deref();
                 // 桌面也会只读取状态。明确结束足以撤销旧快照，active 却不能证明首轮在执行。
                 let status = &thread["status"];
-                match status.as_str().or_else(|| status["type"].as_str()) {
+                match thread_status(status) {
                     Some(state) if state != "active" => a.ended = true,
                     _ if read.with_turns => {
                         a.snapshot(key, &self.endpoint, read.issued, seq, thread);
@@ -226,9 +250,7 @@ impl Observer {
     fn observation_gap(&mut self) {
         // 无法判断跳过的行是否为结束或冲突事件。冻结已有尝试，不影响以后的新 ID。
         for a in self.attempts.values_mut() {
-            a.ended = true;
-            a.pending_reads.clear();
-            a.view = None;
+            a.observation_gap();
         }
     }
 
@@ -273,6 +295,13 @@ impl Observer {
 }
 
 impl Attempt {
+    fn observation_gap(&mut self) {
+        self.ended = true;
+        self.pending_reads.clear();
+        self.pending_id_bytes = 0;
+        self.view = None;
+    }
+
     fn bind_turn(&mut self, value: &Value) -> bool {
         let Some(turn) = id(value) else {
             self.conflict = true;
@@ -328,7 +357,7 @@ impl Attempt {
             }
             "turn/completed" | "thread/closed" => self.ended = true,
             "thread/status/changed"
-                if self.calls.turn_start == 1 && p["status"]["type"] != "active" =>
+                if self.calls.turn_start == 1 && thread_status(&p["status"]) != Some("active") =>
             {
                 self.ended = true
             }
@@ -368,7 +397,16 @@ impl Attempt {
             self.ended = true;
             return;
         }
-        let Ok(mut thread) = DesktopThread::deserialize(value) else {
+        let normalized_thread;
+        let thread_value = if let Some(state) = value["status"].as_str() {
+            let mut cloned = value.clone();
+            cloned["status"] = serde_json::json!({ "type": state });
+            normalized_thread = cloned;
+            &normalized_thread
+        } else {
+            value
+        };
+        let Ok(mut thread) = DesktopThread::deserialize(thread_value) else {
             return;
         };
         let Some(context) = thread.context.normalize_local() else {
@@ -388,15 +426,22 @@ impl Attempt {
         if issued != self.view_floor {
             return;
         }
+        let Some(turn_id) = self.turn.clone() else {
+            return;
+        };
         self.view = Some(DesktopView {
             endpoint: endpoint.into(),
             sequence: seq,
             thread,
             first_turn: FirstTurn {
-                id: self.turn.clone().unwrap(),
+                id: turn_id,
                 attempt_id: key.into(),
                 status: "inProgress".into(),
             },
         });
     }
+}
+
+fn thread_status(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| value["type"].as_str())
 }

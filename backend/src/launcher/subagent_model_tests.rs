@@ -656,6 +656,7 @@ async fn subagent_catalog_fallback_keeps_live_routes_and_roles_until_restart() {
             RuntimeSubagentConfig::from_config(&config),
         )),
         olem_active: config.olem_enabled,
+        olem_startup_error: None,
         applied_config: config.clone(),
         subagent_route_catalog_installed: false,
         subagent_restart_config: RwLock::new(None),

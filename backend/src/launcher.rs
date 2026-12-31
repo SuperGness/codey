@@ -41,6 +41,7 @@ use crate::subagent_policy;
 mod platform;
 mod process;
 mod recovery;
+pub(crate) mod runtime_copy;
 #[cfg(any(windows, test))]
 mod windows_activation;
 #[cfg(any(windows, test))]
@@ -329,6 +330,7 @@ pub struct CodeyRuntime {
     pub applied_config: CodeyConfig,
     /// 本次实际注册了 Codey 管理的 Olem，遇到外部配置或程序缺失时跳过。
     pub(crate) olem_active: bool,
+    pub(crate) olem_startup_error: Option<String>,
     context_budgets: model_catalog::RuntimeContextBudgets,
     global_context_budget: crate::codex_config::GlobalContextBudget,
     context_budget_lease_active: bool,
@@ -622,6 +624,7 @@ struct StartupModelCatalog {
 
 struct PreparedProviderState {
     olem_active: bool,
+    olem_startup_error: Option<String>,
     runtime_config: CodeyConfig,
     runtime_config_overrides: Vec<String>,
     context_budgets: model_catalog::RuntimeContextBudgets,
@@ -1104,6 +1107,7 @@ async fn prepare_codex_startup_state(
         )?;
         Ok::<_, anyhow::Error>(PreparedProviderState {
             olem_active: applied.olem_active,
+            olem_startup_error: applied.olem_startup_error,
             runtime_config: runtime_subagent_config,
             runtime_config_overrides: applied.runtime_config_overrides,
             context_budgets,
@@ -1309,6 +1313,8 @@ impl PendingRuntimeCleanup {
         config_restore: impl std::future::Future<Output = Result<()>>,
     ) -> Result<()> {
         process_stop.await.context("清理 Codex 遗留进程失败")?;
+        #[cfg(windows)]
+        crate::desktop_evidence::pipe::close().await;
         if let Some(child) = self.child.lock().await.take() {
             reap_child_after_cleanup(child, "reap_child_after_failed_start_cleanup").await;
         }
@@ -1893,6 +1899,7 @@ async fn prepare_native_runtime_state(
     })??;
     Ok(PreparedProviderState {
         olem_active: applied.olem_active,
+        olem_startup_error: applied.olem_startup_error,
         runtime_config,
         runtime_config_overrides: applied.runtime_config_overrides,
         context_budgets: Default::default(),
@@ -2702,6 +2709,7 @@ impl CodeyRuntime {
             };
         let PreparedProviderState {
             olem_active,
+            olem_startup_error,
             runtime_config,
             runtime_config_overrides,
             context_budgets,
@@ -2847,6 +2855,7 @@ impl CodeyRuntime {
                     .iter()
                     .any(|entry| entry.starts_with("model_catalog_json=")),
                 olem_active,
+                olem_startup_error,
                 applied_config: runtime_config,
                 injection_statuses,
                 injection_scripts,
@@ -2933,6 +2942,8 @@ impl CodeyRuntime {
             );
             return Err(error.context("清理 Codex 遗留进程失败"));
         }
+        #[cfg(windows)]
+        crate::desktop_evidence::pipe::close().await;
         stop_runtime_watcher(
             &self.watchdog_shutdown,
             &self.watchdog_task,

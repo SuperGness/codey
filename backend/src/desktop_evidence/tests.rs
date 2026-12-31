@@ -404,6 +404,54 @@ fn observation_gaps_and_overlapping_read_ids_cannot_reuse_a_view() {
 }
 
 #[test]
+fn unanswered_reads_freeze_only_the_overflowing_attempt() {
+    let mut o = complete();
+    observe_frames(
+        &mut o,
+        complete_frames(Some("b"), "other", started(), thread()),
+    );
+    let other = o.read("b");
+    let before = o.read("a");
+    let mut status = read();
+    status["params"]["includeTurns"] = json!(false);
+    for i in 0..MAX_PENDING_READS {
+        status["id"] = json!(format!("pending-{i}"));
+        o.request(&status);
+    }
+    assert_eq!(o.read("a"), before);
+    o.request(&read());
+    assert!(o.attempts["a"].pending_reads.is_empty());
+    assert_eq!(o.attempts["a"].pending_id_bytes, 0);
+    o.output(&json!({"id":"pending-0","result":{"thread":thread()}}));
+    o.request(&read());
+    o.output(&json!({"id":7,"result":{"thread":thread()}}));
+    let after = o.read("a");
+    assert!(after.view.is_none());
+    assert_eq!(after.observed_calls, before.observed_calls);
+    assert_eq!(o.read("b"), other);
+}
+
+#[test]
+fn read_limits_apply_to_outstanding_requests_only() {
+    let mut o = complete();
+    let mut request = read();
+    for i in 0..=MAX_PENDING_READS {
+        request["id"] = json!(format!("read-{i}"));
+        o.request(&request);
+        o.output(&json!({"id":request["id"],"result":{"thread":thread()}}));
+    }
+    assert!(o.read("a").view.is_some());
+    assert_eq!(o.attempts["a"].pending_id_bytes, 0);
+    request["id"] = json!("a".repeat(MAX_PENDING_ID_BYTES));
+    o.request(&request);
+    assert!(!o.attempts["a"].ended);
+    request["id"] = json!("b");
+    o.request(&request);
+    assert!(o.attempts["a"].ended);
+    assert!(o.attempts["a"].pending_reads.is_empty());
+}
+
+#[test]
 fn missing_create_receipt_unmarked_traffic_and_exhausted_slots_never_bind() {
     let mut o = Observer::new();
     o.observe_line(br#"{"id":1,"method":"thread/start"}"#, true);
@@ -597,4 +645,68 @@ async fn bridge_reads_only_the_authenticated_relay_and_never_sends_app_server_re
     }
     relay::check().await;
     println!("{DONE}");
+}
+
+#[test]
+fn duplicate_read_id_at_quota_and_reserved_prefix_mark_conflict() {
+    let mut o = complete();
+    for i in 0..MAX_PENDING_READS {
+        o.request(&json!({
+            "id": i,
+            "method": "thread/read",
+            "params": {"threadId": "t", "includeTurns": false}
+        }));
+    }
+    o.request(&json!({
+        "id": 0,
+        "method": "thread/read",
+        "params": {"threadId": "t", "includeTurns": true}
+    }));
+    assert!(o.read("a").conflict);
+
+    let mut reserved = complete();
+    reserved.request(&json!({
+        "id": "turn/start:codey:other",
+        "method": "thread/read",
+        "params": {"threadId": "t", "includeTurns": true}
+    }));
+    assert!(reserved.read("a").conflict);
+}
+
+#[test]
+fn ended_attempt_still_rejects_reuse_on_another_thread() {
+    for params in [
+        json!({"threadId":"other","attemptId":"a"}),
+        json!({"threadId":"other","turn":{"attemptId":"a"}}),
+    ] {
+        let mut o = complete();
+        o.output(&json!({"method":"turn/completed","params":{"threadId":"t"}}));
+        assert!(o.read("a").dispatch.is_some());
+        o.output(&json!({"method":"turn/started","params":params}));
+        let evidence = o.read("a");
+        assert!(evidence.conflict);
+        assert!(evidence.dispatch.is_none() && evidence.local_start.is_none());
+    }
+}
+
+#[test]
+fn ended_attempt_ignores_later_notifications_and_accepts_string_active_status() {
+    let mut o = complete();
+    o.output(&json!({"method": "turn/completed", "params": {"threadId": "t"}}));
+    o.output(&json!({
+        "method": "turn/started",
+        "params": {"threadId": "t", "turn": {"id": "turn-2", "attemptId": "later"}}
+    }));
+    assert!(!o.read("a").conflict);
+
+    let mut string_status = complete();
+    string_status.output(&json!({
+        "method": "thread/status/changed",
+        "params": {"threadId": "t", "status": "active"}
+    }));
+    string_status.request(&read());
+    let mut active_thread = thread();
+    active_thread["status"] = json!("active");
+    string_status.output(&json!({"id": 7, "result": {"thread": active_thread}}));
+    assert!(string_status.read("a").view.is_some());
 }

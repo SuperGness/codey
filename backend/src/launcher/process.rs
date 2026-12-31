@@ -391,6 +391,7 @@ pub(super) async fn spawn_codex(
             let (mut spawned, wrapper_environment_applied) = match launch {
                 Ok(launch) => launch,
                 Err(error) => {
+                    crate::desktop_evidence::pipe::close().await;
                     let retry = should_retry_startup(&error, attempt);
                     error_log::record_failure(
                         "launch_failed",
@@ -432,6 +433,7 @@ pub(super) async fn spawn_codex(
             );
             let wrapper_handshake = wrapper_environment_applied.then(|| wrapper.into_handshake());
             let Some(wrapper_handshake) = wrapper_handshake else {
+                crate::desktop_evidence::pipe::close().await;
                 // The process is already running without the wrapper
                 // environment. It carries no constraints (see above), so keep
                 // it instead of stopping and relaunching the same configuration.
@@ -465,6 +467,7 @@ pub(super) async fn spawn_codex(
                     return Ok(spawned);
                 }
                 Err(error) => {
+                    crate::desktop_evidence::pipe::close().await;
                     let retryable = startup_error_allows_retry(&error);
                     // 启动入口的桌面子进程由进程跟踪器继续观察；无后继的正常
                     // 退出仍可能来自 Electron 的单实例转交。
@@ -560,9 +563,11 @@ pub(super) async fn spawn_codex(
                             );
                             return Ok(fallback);
                         }
-                        Err(fallback_error) => anyhow::bail!(
-                            "Codex 启动设置未能应用，且重试启动失败：{startup_error}；{fallback_error:#}"
-                        ),
+                        Err(fallback_error) => {
+                            anyhow::bail!(
+                                "Codex 启动设置未能应用，且重试启动失败：{startup_error}；{fallback_error:#}"
+                            );
+                        }
                     }
                 }
             }
@@ -777,33 +782,13 @@ async fn prepare_cli_wrapper_marker(token: &str) -> PathBuf {
 }
 
 #[cfg(any(windows, test))]
-const WINDOWS_CLI_RUNTIME_FILES: [&str; 4] = [
-    "codex.exe",
-    "codex-code-mode-host.exe",
-    "codex-windows-sandbox-setup.exe",
-    "codex-command-runner.exe",
-];
-
-#[cfg(any(windows, test))]
-fn sha256_file(path: &std::path::Path) -> Result<String> {
-    use crate::sha2::{Digest, Sha256};
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("读取 Codex 运行文件失败：{}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .with_context(|| format!("校验 Codex 运行文件失败：{}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
+use super::runtime_copy::{
+    STAGED_RUNTIME_MANIFEST, STAGED_RUNTIME_MANIFEST_VERSION, StagedRuntimeFile,
+    StagedRuntimeManifest, WINDOWS_CLI_RUNTIME_FILES, active_runtime_copy_keys,
+    is_complete_runtime_copy, lock_runtime_cache, read_staged_runtime_manifest,
+    remove_runtime_copy_safely, remove_runtime_trash, sha256_file, touch_manifest_mtime,
+    windows_local_app_data,
+};
 
 #[cfg(any(windows, test))]
 fn copy_windows_cli_runtime_file(
@@ -832,27 +817,6 @@ fn copy_windows_cli_runtime_file(
             destination.display()
         )
     })
-}
-
-#[cfg(any(windows, test))]
-const STAGED_RUNTIME_MANIFEST: &str = ".codey-staged.json";
-#[cfg(any(windows, test))]
-const STAGED_RUNTIME_MANIFEST_VERSION: u32 = 1;
-
-#[cfg(any(windows, test))]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct StagedRuntimeFile {
-    name: String,
-    len: u64,
-    source_modified_ms: Option<u64>,
-    sha256: String,
-}
-
-#[cfg(any(windows, test))]
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StagedRuntimeManifest {
-    version: u32,
-    files: Vec<StagedRuntimeFile>,
 }
 
 #[cfg(any(windows, test))]
@@ -996,48 +960,40 @@ fn prune_abandoned_runtime_staging(
     }
 }
 
-#[cfg(windows)]
-fn active_runtime_copy_keys() -> std::result::Result<HashSet<String>, String> {
-    let processes = codey_runtime_core::windows_enumerate_processes()
-        .map_err(|error| format!("无法检查 Codex 运行副本占用情况：{error}"))?;
-    Ok(processes
-        .into_iter()
-        .filter_map(|process| process.executable_path)
-        .filter_map(|path| path.parent().map(|parent| parent.to_path_buf()))
-        .map(|path| crate::fs_util::windows_path_comparison_key(&path))
-        .collect())
-}
-
-#[cfg(all(test, not(windows)))]
-fn active_runtime_copy_keys() -> std::result::Result<HashSet<String>, String> {
-    Ok(HashSet::new())
-}
-
 /// 保留当前副本和一个最近副本，避免每次 Codex 更新都永久增加整套运行文件。
-/// 删除失败时保留目录，Windows 上正在使用的文件会自然触发删除失败。
+/// 先原子隔离再删除，避免 Windows 上仅删掉辅助程序或清单文件破坏运行中实例。
 #[cfg(any(windows, test))]
 fn prune_published_runtime_copies(cache_root: &std::path::Path, current: &std::path::Path) {
     const KEEP_COUNT: usize = 2;
     let Ok(entries) = std::fs::read_dir(cache_root) else {
         return;
     };
-    let mut candidates = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            if name.starts_with('.') || !staged_runtime_complete(&path) {
-                return None;
-            }
-            let modified = std::fs::symlink_metadata(path.join(STAGED_RUNTIME_MANIFEST))
-                .or_else(|_| entry.metadata())
-                .ok()?
-                .modified()
-                .ok()?;
-            Some((path, modified))
-        })
-        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    let mut trash_dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(".trash-") {
+            trash_dirs.push(path);
+            continue;
+        }
+        if !is_complete_runtime_copy(&path) {
+            continue;
+        }
+        let Ok(modified) = std::fs::symlink_metadata(path.join(STAGED_RUNTIME_MANIFEST))
+            .or_else(|_| entry.metadata())
+            .and_then(|meta| meta.modified())
+        else {
+            continue;
+        };
+        candidates.push((path, modified));
+    }
+    if candidates.len() <= KEEP_COUNT && trash_dirs.is_empty() {
+        return;
+    }
     candidates.sort_by(|(pa, a), (pb, b)| b.cmp(a).then_with(|| pa.cmp(pb)));
 
     let active_copies = match active_runtime_copy_keys() {
@@ -1053,20 +1009,28 @@ fn prune_published_runtime_copies(cache_root: &std::path::Path, current: &std::p
             None
         }
     };
+    for trash in trash_dirs {
+        if active_copies.as_ref().is_some_and(|active| {
+            !active.contains(&crate::fs_util::windows_path_comparison_key(&trash))
+        }) {
+            let _ = remove_runtime_trash(&trash);
+        }
+    }
     let current_key = crate::fs_util::windows_path_comparison_key(current);
     let mut kept = 1usize;
     for (path, _) in candidates {
-        if crate::fs_util::windows_path_comparison_key(&path) == current_key {
+        let key = crate::fs_util::windows_path_comparison_key(&path);
+        if key == current_key {
             continue;
         }
         let is_active = active_copies
             .as_ref()
-            .is_none_or(|active| active.contains(&crate::fs_util::windows_path_comparison_key(&path)));
+            .is_none_or(|active| active.contains(&key));
         if kept < KEEP_COUNT || is_active {
             kept += 1;
             continue;
         }
-        let _ = std::fs::remove_dir_all(path);
+        let _ = remove_runtime_copy_safely(&path);
     }
 }
 
@@ -1156,31 +1120,6 @@ fn publish_windows_staged_runtime(
 /// without re-hashing several hundred megabytes on every launch; content is
 /// verified once, when the copy is made.
 #[cfg(any(windows, test))]
-fn read_staged_runtime_manifest(destination: &std::path::Path) -> Option<StagedRuntimeManifest> {
-    let bytes = std::fs::read(destination.join(STAGED_RUNTIME_MANIFEST)).ok()?;
-    serde_json::from_slice::<StagedRuntimeManifest>(&bytes).ok()
-}
-
-#[cfg(any(windows, test))]
-fn staged_runtime_complete(destination: &std::path::Path) -> bool {
-    let Some(manifest) = read_staged_runtime_manifest(destination) else {
-        return false;
-    };
-    manifest.version == STAGED_RUNTIME_MANIFEST_VERSION
-        && manifest.files.len() == WINDOWS_CLI_RUNTIME_FILES.len()
-        && WINDOWS_CLI_RUNTIME_FILES.iter().all(|name| {
-            manifest
-                .files
-                .iter()
-                .find(|file| file.name == *name)
-                .is_some_and(|file| {
-                    std::fs::symlink_metadata(destination.join(name))
-                        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == file.len)
-                })
-        })
-}
-
-#[cfg(any(windows, test))]
 fn staged_runtime_ready(
     destination: &std::path::Path,
     sources: &[WindowsCliRuntimeSource],
@@ -1225,9 +1164,13 @@ fn stage_windows_cli_runtime(
     let hash_name = &cache_hash[..16];
     // Codex 会清理自身 bin 中的旧哈希目录，Codey 的运行副本必须独立存放。
     let cache_root = local_app_data.join("Codey").join("codex-runtime");
+    std::fs::create_dir_all(&cache_root)
+        .with_context(|| format!("创建 Codex 用户运行目录失败：{}", cache_root.display()))?;
+    let _guard = lock_runtime_cache(&cache_root, Duration::from_secs(30))?;
     let destination = cache_root.join(hash_name);
     if let Some(ready) = find_ready_windows_runtime(&cache_root, &destination, hash_name, &sources)
     {
+        touch_manifest_mtime(&ready);
         prune_published_runtime_copies(&cache_root, &ready);
         return Ok(ready.join("codex.exe"));
     }
@@ -1243,8 +1186,6 @@ fn stage_windows_cli_runtime(
             sha256: sha256_file(&source.path)?,
         });
     }
-    std::fs::create_dir_all(&cache_root)
-        .with_context(|| format!("创建 Codex 用户运行目录失败：{}", cache_root.display()))?;
     prune_abandoned_runtime_staging(&cache_root, &sources);
 
     let staging = cache_root.join(format!(
@@ -1283,18 +1224,6 @@ fn stage_windows_cli_runtime(
         prune_published_runtime_copies(&cache_root, runtime_dir);
     }
     result
-}
-
-#[cfg(any(windows, test))]
-fn windows_local_app_data(value: Option<std::ffi::OsString>) -> Result<PathBuf> {
-    value
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        // 浏览器辅助进程可能过滤 LOCALAPPDATA；Windows 已知文件夹查询不依赖该变量。
-        .or_else(|| {
-            crate::directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf())
-        })
-        .context("无法定位 Windows 本地应用数据目录，无法准备 Codex 用户运行目录")
 }
 
 #[cfg(any(windows, test))]
@@ -1392,12 +1321,6 @@ async fn prepare_cli_wrapper(
             marker_path.to_string_lossy().to_string(),
         ),
     ];
-    #[cfg(windows)]
-    crate::desktop_evidence::pipe::prepare(
-        &mut environment,
-        crate::codex_startup_patch::local_router_runtime_enabled(runtime_config_overrides),
-    )
-    .await;
     if let Some(url) = native_resume_url {
         environment.push((
             crate::codex_startup_patch::CLI_WRAPPER_NATIVE_RESUME_URL_ENV.to_string(),
@@ -1509,6 +1432,12 @@ async fn prepare_cli_wrapper(
         .context("写入 macOS Codex CLI 兼容入口的任务异常退出")??;
         path
     };
+    #[cfg(windows)]
+    crate::desktop_evidence::pipe::prepare(
+        &mut environment,
+        crate::codex_startup_patch::local_router_runtime_enabled(runtime_config_overrides),
+    )
+    .await;
     set_desktop_cli_environment(&mut environment, &wrapper, input_relay_required);
     Ok(CliWrapperLaunch {
         listener,
@@ -2780,6 +2709,50 @@ mod cli_wrapper_tests {
     }
 
     #[test]
+    fn windows_cli_runtime_prunes_only_verified_trash_and_leaves_manual_recovery_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let resources = temp.path().join("resources");
+        std::fs::create_dir(&resources).unwrap();
+        for name in WINDOWS_CLI_RUNTIME_FILES {
+            std::fs::write(resources.join(name), name).unwrap();
+        }
+        let target = resources.join("codex.exe");
+        let local = temp.path().join("local");
+        let root = local.join("Codey/codex-runtime");
+        let trash = root.join(".trash-abandoned");
+        let staged = stage_windows_cli_runtime(&target, &local).unwrap();
+        std::fs::rename(staged.parent().unwrap(), &trash).unwrap();
+        std::fs::remove_file(trash.join("codex.exe")).unwrap();
+        for entry in std::fs::read_dir(&trash).unwrap() {
+            let entry = entry.unwrap();
+            let mut permissions = entry.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(entry.path(), permissions).unwrap();
+        }
+        let recovered = root.join(".cleanup-manual");
+        std::fs::create_dir(&recovered).unwrap();
+        std::fs::write(recovered.join("keep"), b"keep").unwrap();
+        let unknown = root.join(".trash-unverified");
+        std::fs::create_dir(&unknown).unwrap();
+        std::fs::write(unknown.join("keep"), b"keep").unwrap();
+        let new = stage_windows_cli_runtime(&target, &local).unwrap();
+        assert!(new.exists());
+        assert!(!trash.exists());
+        assert_eq!(std::fs::read(recovered.join("keep")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(unknown.join("keep")).unwrap(), b"keep");
+
+        let changed = root.join(".trash-changed");
+        std::fs::rename(new.parent().unwrap(), &changed).unwrap();
+        std::fs::write(changed.join("codex.exe"), b"modified!").unwrap();
+        stage_windows_cli_runtime(&target, &local).unwrap();
+        assert_eq!(
+            std::fs::read(changed.join("codex.exe")).unwrap(),
+            b"modified!"
+        );
+        assert!(changed.join(STAGED_RUNTIME_MANIFEST).exists());
+    }
+
+    #[test]
     fn windows_cli_runtime_is_staged_once_and_repaired_when_a_copy_is_damaged() {
         let temp = tempfile::tempdir().unwrap();
         let resources = temp.path().join("resources");
@@ -2855,7 +2828,7 @@ mod cli_wrapper_tests {
         let complete_copies = std::fs::read_dir(runtime_root)
             .unwrap()
             .flatten()
-            .filter(|entry| staged_runtime_complete(&entry.path()))
+            .filter(|entry| is_complete_runtime_copy(&entry.path()))
             .count();
         assert_eq!(complete_copies, 2);
     }

@@ -555,8 +555,9 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             let relay_input = app_server
                 && app_server_input_relay_required(&runtime_overrides, misc_model.as_deref());
             let observe_output = app_server && local_router_runtime_enabled(&runtime_overrides);
-            if managed_launch && relay_input && observe_output {
-                crate::desktop_evidence::pipe::start();
+            let spawn_evidence = managed_launch && relay_input && observe_output;
+            if spawn_evidence {
+                crate::desktop_evidence::pipe::init_observer();
             }
             if relay_input || observe_output {
                 in_process_relays = Some(InProcessStdioRelays::start(
@@ -569,9 +570,13 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             }
             use std::os::windows::process::CommandExt;
             command.creation_flags(codey_runtime_core::windows_create_no_window());
-            command
+            let child = command
                 .spawn()
-                .with_context(|| format!("启动 Codex CLI 失败：{}", target.display()))
+                .with_context(|| format!("启动 Codex CLI 失败：{}", target.display()))?;
+            if spawn_evidence {
+                crate::desktop_evidence::pipe::spawn_client();
+            }
+            Ok(child)
         }
     })();
     let mut child = match launch {
