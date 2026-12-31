@@ -335,7 +335,10 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 
 // 多读一个字节以检测文件增长及预算超限，避免依赖读取前的元数据。
 fn read_limited(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
-    safe_path(path)?;
+    // Windows 打开目录时会先报拒绝访问，因此在打开前就检查目标类型。
+    if let Some(meta) = safe_path_metadata(path)? {
+        ensure!(meta.is_file(), "目标不是普通文件: {}", path.display());
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
