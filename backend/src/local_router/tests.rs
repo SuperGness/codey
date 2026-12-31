@@ -15507,9 +15507,18 @@ async fn request_log_query_api_returns_400_with_field_reason_for_invalid_usage()
         "/codey/api/query_route_request_log_stats",
     ] {
         let cases = [
-            (json!({"protocol": "ftp"}), vec!["http_sse", "ws", "invalid_request_log_query"]),
-            (json!({"status": "ok"}), vec!["succeeded", "failed", "invalid_request_log_query"]),
-            (json!({"groupby": "model"}), vec!["groupBy", "unknown field"]),
+            (
+                json!({"protocol": "ftp"}),
+                vec!["http_sse", "ws", "invalid_request_log_query"],
+            ),
+            (
+                json!({"status": "ok"}),
+                vec!["succeeded", "failed", "invalid_request_log_query"],
+            ),
+            (
+                json!({"groupby": "model"}),
+                vec!["groupBy", "unknown field"],
+            ),
             (json!({"pageSize": 0}), vec!["pageSize"]),
             (json!({"page": 0}), vec!["page"]),
             (
@@ -15525,10 +15534,17 @@ async fn request_log_query_api_returns_400_with_field_reason_for_invalid_usage()
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "{path} {body}");
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{path} {body}"
+            );
             let text = response.text().await.unwrap();
             for needle in needles {
-                assert!(text.contains(needle), "{path} {body} -> {text} missing {needle}");
+                assert!(
+                    text.contains(needle),
+                    "{path} {body} -> {text} missing {needle}"
+                );
             }
         }
     }
@@ -15564,7 +15580,11 @@ async fn request_log_query_api_returns_400_with_field_reason_for_invalid_usage()
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "{path} {body}");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{path} {body}"
+        );
         let text = response.text().await.unwrap();
         assert!(text.contains("invalid_request_log_query"), "{text}");
         assert!(text.contains(needle), "{text} missing {needle}");

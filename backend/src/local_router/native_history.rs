@@ -2646,8 +2646,13 @@ mod tests {
 
     #[test]
     fn streamed_tool_arguments_win_over_empty_terminal_payload() {
-        for (custom, with_item_done) in [(false, false), (false, true), (true, false), (true, true)] {
-            let tool_type = if custom { "custom_tool_call" } else { "function_call" };
+        for (custom, with_item_done) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let tool_type = if custom {
+                "custom_tool_call"
+            } else {
+                "function_call"
+            };
             let payload_field = if custom { "input" } else { "arguments" };
             let arguments = r#"{"threadId":"thread-1"}"#;
             let mut history = NativeResponsesHistory::default();
@@ -2702,7 +2707,10 @@ mod tests {
             let mut history = NativeResponsesHistory::default();
             let key = [1; 32];
             history.prepare(key, &mut json!({"input":"task"}));
-            for (id, call, arguments) in [("first", "call-1", r#"{"old":true}"#), ("last", call_id, done)] {
+            for (id, call, arguments) in [
+                ("first", "call-1", r#"{"old":true}"#),
+                ("last", call_id, done),
+            ] {
                 history.observe(&json!({
                     "type":"response.output_item.done", "output_index":0,
                     "item":{"id":id,"type":"function_call","call_id":call,"name":"run","arguments":arguments}
@@ -2712,7 +2720,8 @@ mod tests {
                 "resp-merge",
                 vec![json!({"id":"final","type":"function_call","call_id":call_id,"name":"run","arguments":terminal})],
             ));
-            let mut next = json!({"previous_response_id":"resp-merge","input":[result(false, call_id)]});
+            let mut next =
+                json!({"previous_response_id":"resp-merge","input":[result(false, call_id)]});
             history.prepare(key, &mut next);
             history.restore(key, &mut next).unwrap();
             assert_eq!(next["input"][1]["arguments"], expected, "{next}");

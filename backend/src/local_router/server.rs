@@ -2077,7 +2077,11 @@ mod decision_tests {
         let snapshot = RouterSnapshot::from_config(&config);
         assert_eq!(snapshot.stream_retry_status_codes.as_ref(), [400, 502, 599]);
         config.local_router_enabled = false;
-        assert!(RouterSnapshot::from_config(&config).stream_retry_status_codes.is_empty());
+        assert!(
+            RouterSnapshot::from_config(&config)
+                .stream_retry_status_codes
+                .is_empty()
+        );
     }
 
     #[tokio::test]

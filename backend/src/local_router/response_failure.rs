@@ -621,7 +621,10 @@ mod tests {
         upstream.mark_upstream_http();
         let event = upstream.normalized_event_with_status_codes(&statuses);
         assert_eq!(event["response"]["error"]["code"], "server_error");
-        assert_eq!(event["response"]["error"]["codey"]["retryForcedByStatus"], true);
+        assert_eq!(
+            event["response"]["error"]["codey"]["retryForcedByStatus"],
+            true
+        );
         assert_eq!(event["response"]["error"]["codey"]["retryStatusCode"], 404);
     }
 

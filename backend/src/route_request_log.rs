@@ -17,10 +17,10 @@ mod test_support;
 mod writer;
 
 pub(crate) use collector::{
-    DETAIL_SCOPES, EventFields, RouteRequestLogController,
-    RouteRequestLogGuard, RouteRequestLogProbe, RouteRequestLogReconfigure, USAGE_INVALID, UsageMeta,
-    detail_scope_id, detail_target_slots, is_output_delta_event, observe_upstream_response_model,
-    usage_put, usage_scalar_mapping,
+    DETAIL_SCOPES, EventFields, RouteRequestLogController, RouteRequestLogGuard,
+    RouteRequestLogProbe, RouteRequestLogReconfigure, USAGE_INVALID, UsageMeta, detail_scope_id,
+    detail_target_slots, is_output_delta_event, observe_upstream_response_model, usage_put,
+    usage_scalar_mapping,
 };
 #[cfg(test)]
 pub(crate) use query::query_route_request_log_stats;
@@ -231,9 +231,11 @@ pub(crate) fn valid_usage(usage: &Value) -> bool {
             return valid_token_count(value);
         }
         value.is_object()
-            && details
-                .iter()
-                .all(|&field| value.get(field).is_none_or(|v| v.is_null() || valid_token_count(v)))
+            && details.iter().all(|&field| {
+                value
+                    .get(field)
+                    .is_none_or(|v| v.is_null() || valid_token_count(v))
+            })
     })
 }
 

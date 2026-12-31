@@ -41,9 +41,8 @@ fn sse_rewrite_microbenchmark() {
 #[test]
 #[ignore = "opt-in local router snapshot microbenchmark"]
 fn local_router_snapshot_microbenchmark() {
-    let (config, _, _) = crate::local_router::tests::router_config(
-        "http://127.0.0.1:9/v1".to_string(),
-    );
+    let (config, _, _) =
+        crate::local_router::tests::router_config("http://127.0.0.1:9/v1".to_string());
     let mut build_samples_us = Vec::new();
     let mut lookup_samples_us = Vec::new();
     for _ in 0..7 {

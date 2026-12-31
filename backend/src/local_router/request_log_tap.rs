@@ -309,7 +309,11 @@ impl Frame {
         Self {
             scope,
             array,
-            phase: if array { Phase::FirstItem } else { Phase::FirstKey },
+            phase: if array {
+                Phase::FirstItem
+            } else {
+                Phase::FirstKey
+            },
             key: FieldKey::None,
             meta,
             child_response: GroupMeta::default(),
@@ -358,7 +362,11 @@ fn apply_non_null(frame: &mut Frame, key: FieldKey, val: FieldVal) {
 fn stores_string(key: FieldKey) -> bool {
     matches!(
         key,
-        FieldKey::Type | FieldKey::Model | FieldKey::ServiceTier | FieldKey::Status | FieldKey::Code
+        FieldKey::Type
+            | FieldKey::Model
+            | FieldKey::ServiceTier
+            | FieldKey::Status
+            | FieldKey::Code
     )
 }
 
@@ -720,7 +728,11 @@ impl RequestLogMetadataProjector {
                 }
                 (Phase::AfterValue, b',') => {
                     let frame = self.stack.last_mut().unwrap();
-                    frame.phase = if frame.array { Phase::Value } else { Phase::Key };
+                    frame.phase = if frame.array {
+                        Phase::Value
+                    } else {
+                        Phase::Key
+                    };
                 }
                 (Phase::FirstItem | Phase::Value, b'{' | b'[') => {
                     if depth >= REQUEST_LOG_USAGE_NESTING_DEPTH {
@@ -729,7 +741,11 @@ impl RequestLogMetadataProjector {
                     let parent_key = frame.key;
                     let array = byte == b'[';
                     self.stack.push(Frame::new(
-                        if array { Scope::Other } else { child_scope(parent_key) },
+                        if array {
+                            Scope::Other
+                        } else {
+                            child_scope(parent_key)
+                        },
                         array,
                     ));
                 }
@@ -784,8 +800,9 @@ impl RequestLogMetadataProjector {
                     &mut meta.err_kind,
                 ] {
                     if let FieldVal::Str(offset, len) = *val {
-                        let new_offset = if let Some((_, new_off)) =
-                            remap.iter().find(|((off, l), _)| *off == offset && *l == len)
+                        let new_offset = if let Some((_, new_off)) = remap
+                            .iter()
+                            .find(|((off, l), _)| *off == offset && *l == len)
                         {
                             *new_off
                         } else {
@@ -849,8 +866,7 @@ fn decode_escaped_into(raw: &[u8], out: &mut Vec<u8>) -> std::result::Result<(),
                     if raw.get(i..i + 2) != Some(b"\\u") {
                         return Err(INVALID_METADATA);
                     }
-                    let lo =
-                        hex_u16(raw.get(i + 2..i + 6).ok_or(INVALID_METADATA)?)?;
+                    let lo = hex_u16(raw.get(i + 2..i + 6).ok_or(INVALID_METADATA)?)?;
                     if !(0xdc00..=0xdfff).contains(&lo) {
                         return Err(INVALID_METADATA);
                     }
@@ -868,7 +884,9 @@ fn decode_escaped_into(raw: &[u8], out: &mut Vec<u8>) -> std::result::Result<(),
             _ => return Err(INVALID_METADATA),
         }
     }
-    std::str::from_utf8(out).map(|_| ()).map_err(|_| INVALID_METADATA)
+    std::str::from_utf8(out)
+        .map(|_| ())
+        .map_err(|_| INVALID_METADATA)
 }
 
 fn hex_u16(bytes: &[u8]) -> std::result::Result<u16, &'static str> {
@@ -1018,12 +1036,7 @@ mod billing_tests {
 
     #[test]
     fn find_either_swar_matches_linear_scan_across_alignments_and_high_bytes() {
-        let needles = [
-            (b'"', b'\\'),
-            (b'\r', b'\n'),
-            (b'\r', b'\r'),
-            (0x80, 0xff),
-        ];
+        let needles = [(b'"', b'\\'), (b'\r', b'\n'), (b'\r', b'\r'), (0x80, 0xff)];
         for offset in 0..=17 {
             for len in 0..=70 {
                 let mut buf = vec![0x61_u8; offset + len];
@@ -1032,7 +1045,9 @@ mod billing_tests {
                         buf.fill(byte);
                         assert_eq!(
                             find_either::<false>(&buf[offset..offset + len], a, b),
-                            buf[offset..offset + len].iter().position(|&x| x == a || x == b),
+                            buf[offset..offset + len]
+                                .iter()
+                                .position(|&x| x == a || x == b),
                             "all-{byte:#x} offset={offset} len={len} seed={seed}"
                         );
                     }
@@ -1050,13 +1065,17 @@ mod billing_tests {
                             copy[offset + pos] = a;
                             assert_eq!(
                                 find_either::<false>(&copy[offset..offset + len], a, b),
-                                copy[offset..offset + len].iter().position(|&x| x == a || x == b),
+                                copy[offset..offset + len]
+                                    .iter()
+                                    .position(|&x| x == a || x == b),
                                 "pos={pos} offset={offset} len={len}"
                             );
                         } else {
                             assert_eq!(
                                 find_either::<false>(&copy[offset..offset + len], a, b),
-                                copy[offset..offset + len].iter().position(|&x| x == a || x == b),
+                                copy[offset..offset + len]
+                                    .iter()
+                                    .position(|&x| x == a || x == b),
                             );
                         }
                         if len > 2 {
@@ -1066,7 +1085,9 @@ mod billing_tests {
                             copy[offset + tail] = a;
                             assert_eq!(
                                 find_either::<false>(&copy[offset..offset + len], a, b),
-                                copy[offset..offset + len].iter().position(|&x| x == a || x == b),
+                                copy[offset..offset + len]
+                                    .iter()
+                                    .position(|&x| x == a || x == b),
                                 "multi-hit pos={pos} first={first} offset={offset} len={len}"
                             );
                         }
@@ -1080,7 +1101,10 @@ mod billing_tests {
     fn control_bytes_in_strings_fail_at_every_chunk_boundary() {
         for byte in 0..b' ' {
             for prefix in [r#"data: {"delta":"abcdefghijk"#, r#"{"model":"a"#] {
-                let wire = format!("{prefix}{}: \", \"usage\":{{\"total_tokens\":9}}}}\r\n", char::from(byte));
+                let wire = format!(
+                    "{prefix}{}: \", \"usage\":{{\"total_tokens\":9}}}}\r\n",
+                    char::from(byte)
+                );
                 let bytes = wire.as_bytes();
                 for cut in 0..=bytes.len() {
                     let probe = RouteRequestLogProbe::detached_test_probe();
@@ -1088,8 +1112,11 @@ mod billing_tests {
                     tap.observe(&bytes[..cut]);
                     tap.observe(&bytes[cut..]);
                     tap.finish();
-                    assert_eq!(probe.projected_metadata_for_test().2.as_deref(), Some(INVALID_METADATA),
-                        "byte={byte} cut={cut}");
+                    assert_eq!(
+                        probe.projected_metadata_for_test().2.as_deref(),
+                        Some(INVALID_METADATA),
+                        "byte={byte} cut={cut}"
+                    );
                     assert_eq!(probe.token_usage_for_test().total_tokens, None);
                 }
             }
@@ -1113,7 +1140,10 @@ mod billing_tests {
                 }
                 tap.finish();
                 assert_eq!(probe.token_usage_for_test().total_tokens, None);
-                assert_eq!(probe.projected_metadata_for_test().2.as_deref(), Some(METADATA_LIMIT));
+                assert_eq!(
+                    probe.projected_metadata_for_test().2.as_deref(),
+                    Some(METADATA_LIMIT)
+                );
             }
         }
 
@@ -1659,9 +1689,21 @@ mod billing_tests {
 
         // 重复键 + null 回退：null 不抹掉已写入的合法值，非法值覆盖旧值必须整体报 invalid。
         for (body, expected_input, expect_reason) in [
-            (r#"{"usage":{"input_tokens":5,"input_tokens":null}}"#, Some(5), None),
-            (r#"{"usage":{"input_tokens":"bad","input_tokens":7}}"#, Some(7), None),
-            (r#"{"usage":{"input_tokens":7,"input_tokens":"bad"}}"#, None, Some("invalid_token_usage")),
+            (
+                r#"{"usage":{"input_tokens":5,"input_tokens":null}}"#,
+                Some(5),
+                None,
+            ),
+            (
+                r#"{"usage":{"input_tokens":"bad","input_tokens":7}}"#,
+                Some(7),
+                None,
+            ),
+            (
+                r#"{"usage":{"input_tokens":7,"input_tokens":"bad"}}"#,
+                None,
+                Some("invalid_token_usage"),
+            ),
         ] {
             let p = RouteRequestLogProbe::detached_test_probe();
             let mut tap = RequestLogResponseTap::new(p.clone());
@@ -1669,8 +1711,16 @@ mod billing_tests {
                 tap.observe(&Bytes::from(chunk.to_vec()));
             }
             tap.finish();
-            assert_eq!(p.token_usage_for_test().input_tokens, expected_input, "{body}");
-            assert_eq!(p.projected_metadata_for_test().2.as_deref(), expect_reason, "{body}");
+            assert_eq!(
+                p.token_usage_for_test().input_tokens,
+                expected_input,
+                "{body}"
+            );
+            assert_eq!(
+                p.projected_metadata_for_test().2.as_deref(),
+                expect_reason,
+                "{body}"
+            );
         }
 
         // 双 detail 键顺序：后出现的非 null 对象完整替换前一个对象，不残留旧值。
@@ -1696,7 +1746,10 @@ mod billing_tests {
         for chunk in good.chunks(3) {
             p.observe(chunk, &probe, Instant::now()).unwrap();
         }
-        assert_eq!(probe.upstream_response_model_for_test().as_deref(), Some("emoji-\u{1F600}-é"));
+        assert_eq!(
+            probe.upstream_response_model_for_test().as_deref(),
+            Some("emoji-\u{1F600}-é")
+        );
 
         for bad in [
             br#"{"model":"\uD83D"}"#.as_slice(),
@@ -1713,7 +1766,9 @@ mod billing_tests {
     #[test]
     fn sse_projection_is_invariant_to_every_two_way_split_and_jitter_splits() {
         let mut wire = Vec::new();
-        wire.extend_from_slice(b"\xef\xbb\xbf: keepalive comment\r\nevent: response.output_text.delta\n");
+        wire.extend_from_slice(
+            b"\xef\xbb\xbf: keepalive comment\r\nevent: response.output_text.delta\n",
+        );
         wire.extend_from_slice(
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\\\"中😀\\n\\\\\"}\r\n\r\n".as_bytes(),
         );
@@ -1723,7 +1778,9 @@ mod billing_tests {
         wire.extend_from_slice(
             "data:   {\"type\":\"response.completed\",\"response\":{\"model\":\"vendor\\u002fmodel\",\"service_tier\":\"priority\",\"status\":\"completed\",\"error\":{\"code\":\"none_code\",\"type\":\"x\"},\"usage\":{\"input_tokens\":120,\"output_tokens\":34,\"input_tokens_details\":{\"cached_tokens\":50,\"cache_write_tokens\":7},\"output_tokens_details\":{\"reasoning_tokens\":9}}}}\n\n".as_bytes(),
         );
-        wire.extend_from_slice(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"tail-unclosed");
+        wire.extend_from_slice(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"tail-unclosed",
+        );
 
         let snapshot = |probe: &RouteRequestLogProbe| {
             (
@@ -1832,8 +1889,11 @@ mod billing_tests {
     fn repeated_string_flood_stays_bounded_in_arena_memory() {
         let mut frame = String::from("{\"model\":\"first\"");
         for i in 0..20_000 {
-            frame.push_str(&format!(",\"model\":\"{}\",\"junk\":\"{}\",\"status\":\"s{i}\"",
-                "m".repeat(200), "x".repeat(200)));
+            frame.push_str(&format!(
+                ",\"model\":\"{}\",\"junk\":\"{}\",\"status\":\"s{i}\"",
+                "m".repeat(200),
+                "x".repeat(200)
+            ));
         }
         frame.push('}');
         assert!(frame.len() > 10_000_000 / 2);
@@ -1841,9 +1901,16 @@ mod billing_tests {
         let mut p = RequestLogMetadataProjector::default();
         for chunk in frame.as_bytes().chunks(4096) {
             p.observe(chunk, &probe, Instant::now()).unwrap();
-            assert!(p.arena.len() <= ARENA_COMPACT_BYTES + 4096, "arena grew to {}", p.arena.len());
+            assert!(
+                p.arena.len() <= ARENA_COMPACT_BYTES + 4096,
+                "arena grew to {}",
+                p.arena.len()
+            );
         }
-        assert_eq!(probe.upstream_response_model_for_test().as_deref(), Some("m".repeat(200).as_str()));
+        assert_eq!(
+            probe.upstream_response_model_for_test().as_deref(),
+            Some("m".repeat(200).as_str())
+        );
     }
 }
 
@@ -1858,8 +1925,10 @@ mod perf_bench {
     }
 
     fn completed_wire() -> Vec<u8> {
-        let long_text = "流式输出 token with \"quoted\" path C:\\tmp\\a\n第二行中文与 emoji 🚀🧪 ".repeat(260);
-        let args_json = serde_json::to_string(&"grep -n \"fn main\" src/*.rs\n中文路径\n".repeat(90)).unwrap();
+        let long_text =
+            "流式输出 token with \"quoted\" path C:\\tmp\\a\n第二行中文与 emoji 🚀🧪 ".repeat(260);
+        let args_json =
+            serde_json::to_string(&"grep -n \"fn main\" src/*.rs\n中文路径\n".repeat(90)).unwrap();
         format!(
             "data: {{\"type\":\"response.completed\",\"response\":{{\"model\":\"gpt-5.1-codex\",\"service_tier\":\"default\",\"status\":\"completed\",\"output\":[{{\"type\":\"function_call\",\"arguments\":{args_json}}},{{\"type\":\"message\",\"content\":[{{\"type\":\"output_text\",\"text\":{}}}]}}],\"usage\":{{\"input_tokens\":12000,\"output_tokens\":3456,\"total_tokens\":15456,\"input_tokens_details\":{{\"cached_tokens\":8000}},\"output_tokens_details\":{{\"reasoning_tokens\":512}}}}}}}}\n\n",
             serde_json::to_string(&long_text).unwrap()
@@ -1889,7 +1958,9 @@ mod perf_bench {
         let rounds = 300;
         let mut samples = Vec::new();
         for _ in 0..15 {
-            let probes: Vec<_> = (0..rounds).map(|_| RouteRequestLogProbe::detached_test_probe()).collect();
+            let probes: Vec<_> = (0..rounds)
+                .map(|_| RouteRequestLogProbe::detached_test_probe())
+                .collect();
             let start = Instant::now();
             for (round, probe) in probes.iter().enumerate() {
                 let mut reader = RequestLogMetadataProjector::default();
@@ -1898,7 +1969,9 @@ mod perf_bench {
                 while offset < wire.len() {
                     let step = 97 + ((offset + slice_seed) % 401);
                     let end = (offset + step).min(wire.len());
-                    reader.observe(&wire[offset..end], probe, Instant::now()).unwrap();
+                    reader
+                        .observe(&wire[offset..end], probe, Instant::now())
+                        .unwrap();
                     offset = end;
                 }
             }
@@ -1907,11 +1980,16 @@ mod perf_bench {
             }
             samples.push(start.elapsed().as_secs_f64() * 1e6 / rounds as f64);
         }
-        eprintln!("AB_BENCH case=completed_sliced median_us={:.3}", median(samples));
+        eprintln!(
+            "AB_BENCH case=completed_sliced median_us={:.3}",
+            median(samples)
+        );
 
         let mut whole_samples = Vec::new();
         for _ in 0..20 {
-            let probes: Vec<_> = (0..1000).map(|_| RouteRequestLogProbe::detached_test_probe()).collect();
+            let probes: Vec<_> = (0..1000)
+                .map(|_| RouteRequestLogProbe::detached_test_probe())
+                .collect();
             let start = Instant::now();
             for probe in &probes {
                 let mut reader = RequestLogMetadataProjector::default();
@@ -1922,7 +2000,10 @@ mod perf_bench {
             }
             whole_samples.push(start.elapsed().as_secs_f64() * 1e6 / 1000.0);
         }
-        eprintln!("AB_BENCH case=completed_whole median_us={:.3}", median(whole_samples));
+        eprintln!(
+            "AB_BENCH case=completed_whole median_us={:.3}",
+            median(whole_samples)
+        );
 
         let delta_wire = delta_wire(5_000);
         let mut delta_samples = Vec::new();
@@ -1945,9 +2026,18 @@ mod perf_bench {
         );
 
         let cases = [
-            ("observe_completed_ns", r#"{"type":"response.completed","response":{"status":"completed","model":"gpt-5.1-codex","service_tier":"default","usage":{"input_tokens":12000,"output_tokens":3456,"total_tokens":15456,"input_tokens_details":{"cached_tokens":8000},"output_tokens_details":{"reasoning_tokens":512}}}}"#),
-            ("observe_delta_ns", r#"{"type":"response.output_text.delta","delta":"token 输出片段 alpha beta","item_id":"item_1","output_index":0}"#),
-            ("observe_created_ns", r#"{"type":"response.created","response":{"status":"in_progress","model":"gpt-5.1-codex","service_tier":"default"}}"#),
+            (
+                "observe_completed_ns",
+                r#"{"type":"response.completed","response":{"status":"completed","model":"gpt-5.1-codex","service_tier":"default","usage":{"input_tokens":12000,"output_tokens":3456,"total_tokens":15456,"input_tokens_details":{"cached_tokens":8000},"output_tokens_details":{"reasoning_tokens":512}}}}"#,
+            ),
+            (
+                "observe_delta_ns",
+                r#"{"type":"response.output_text.delta","delta":"token 输出片段 alpha beta","item_id":"item_1","output_index":0}"#,
+            ),
+            (
+                "observe_created_ns",
+                r#"{"type":"response.created","response":{"status":"in_progress","model":"gpt-5.1-codex","service_tier":"default"}}"#,
+            ),
         ];
         for (name, body) in cases {
             let value: Value = serde_json::from_str(body).unwrap();

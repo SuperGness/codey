@@ -1462,7 +1462,9 @@ impl RouteRequestLogRuntime {
                     },
                     serde_json::json!({"writerPanics": stats.writer_panics.load(Ordering::Relaxed)}),
                 );
-                anyhow::bail!("请求日志 writer 在就绪前异常退出（可能为 panic，详见 codey-errors.log）");
+                anyhow::bail!(
+                    "请求日志 writer 在就绪前异常退出（可能为 panic，详见 codey-errors.log）"
+                );
             }
         }
         Ok(Some((
@@ -1550,7 +1552,11 @@ pub(crate) struct UsageMeta {
 
 impl Default for UsageMeta {
     fn default() -> Self {
-        Self { present: false, shape_invalid: false, slots: [None; USAGE_SLOT_COUNT] }
+        Self {
+            present: false,
+            shape_invalid: false,
+            slots: [None; USAGE_SLOT_COUNT],
+        }
     }
 }
 
@@ -1564,14 +1570,21 @@ impl UsageMeta {
     }
 
     pub(crate) fn invalid_shape() -> Self {
-        Self { present: true, shape_invalid: true, ..Self::default() }
+        Self {
+            present: true,
+            shape_invalid: true,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn from_value(value: &Value) -> Self {
         let Some(map) = value.as_object() else {
             return Self::invalid_shape();
         };
-        let mut usage = Self { present: true, ..Self::default() };
+        let mut usage = Self {
+            present: true,
+            ..Self::default()
+        };
         for (key, item) in map {
             if item.is_null() {
                 continue;
@@ -1611,22 +1624,31 @@ impl UsageMeta {
         if !self.present {
             return Ok(());
         }
-        if self.shape_invalid || self.slots.iter().flatten().any(|(_, n)| *n == USAGE_INVALID) {
+        if self.shape_invalid
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .any(|(_, n)| *n == USAGE_INVALID)
+        {
             return Err("invalid_token_usage");
         }
         let previous = (target.input_tokens, target.output_tokens);
         let mut next = *target;
         next.input_tokens = self.slot(U_INPUT).or(next.input_tokens);
         next.output_tokens = self.slot(U_OUTPUT).or(next.output_tokens);
-        next.cached_input_tokens = self.slot(U_IN_CACHED)
+        next.cached_input_tokens = self
+            .slot(U_IN_CACHED)
             .or(self.slot(U_PROMPT_CACHED))
             .or(self.slot(U_FLAT_CACHED))
             .or(next.cached_input_tokens);
-        next.cache_creation_input_tokens = self.slot(U_IN_WRITE)
+        next.cache_creation_input_tokens = self
+            .slot(U_IN_WRITE)
             .or(self.slot(U_PROMPT_WRITE))
             .or(self.slot(U_FLAT_WRITE))
             .or(next.cache_creation_input_tokens);
-        next.reasoning_output_tokens = self.slot(U_OUT_REASON)
+        next.reasoning_output_tokens = self
+            .slot(U_OUT_REASON)
             .or(self.slot(U_COMP_REASON))
             .or(self.slot(U_FLAT_REASON))
             .or(next.reasoning_output_tokens);
@@ -1720,7 +1742,11 @@ pub(crate) fn usage_scalar_mapping(scope: &str, key: &str) -> Option<(u8, u8)> {
         },
         "output_tokens_details" | "completion_tokens_details" => {
             if key == "reasoning_tokens" {
-                let id = if scope == "output_tokens_details" { U_OUT_REASON } else { U_COMP_REASON };
+                let id = if scope == "output_tokens_details" {
+                    U_OUT_REASON
+                } else {
+                    U_COMP_REASON
+                };
                 Some((id as u8, 0))
             } else {
                 None
@@ -1754,7 +1780,11 @@ impl EventFields<'_> {
 }
 
 fn object_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    value.as_object()?.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v)
+    value
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.as_str() == key)
+        .map(|(_, v)| v)
 }
 
 fn error_codes(error: Option<&Value>) -> (Option<&Value>, Option<&Value>) {
@@ -1840,9 +1870,14 @@ fn extract_event_fields(value: &Value) -> EventFields<'_> {
     let raw_usage = resp_usage.or(root_usage).or(msg_usage);
     EventFields {
         event_type,
-        usage: raw_usage.filter(|v| !v.is_null()).map(UsageMeta::from_value),
+        usage: raw_usage
+            .filter(|v| !v.is_null())
+            .map(UsageMeta::from_value),
         service_tier: resp_tier.or(root_tier).and_then(Value::as_str),
-        model: resp_model.or(msg_model).or(root_model).and_then(Value::as_str),
+        model: resp_model
+            .or(msg_model)
+            .or(root_model)
+            .and_then(Value::as_str),
         status: resp_status.or(root_status).and_then(Value::as_str),
         error_code,
         metadata_present: raw_usage.is_some()
@@ -1870,7 +1905,11 @@ fn observe_terminal_value(entry: &mut PendingEntry, value: &Value) {
 }
 
 fn observe_terminal_fields(entry: &mut PendingEntry, fields: &EventFields<'_>) {
-    if let Err(reason) = fields.usage.as_ref().map_or(Ok(()), |u| u.merge_into(&mut entry.token_usage)) {
+    if let Err(reason) = fields
+        .usage
+        .as_ref()
+        .map_or(Ok(()), |u| u.merge_into(&mut entry.token_usage))
+    {
         entry.token_usage = RequestTokenUsage::default();
         entry.usage_unavailable_reason = Some(reason.to_owned());
     } else if entry.token_usage.reported() {

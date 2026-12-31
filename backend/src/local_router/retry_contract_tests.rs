@@ -314,8 +314,7 @@ async fn lifecycle_wrapped_adapted_stream_preserves_retry_after_and_ignores_loca
     let missing_error = &missing_events.last().unwrap()["response"]["error"];
     assert_eq!(missing_error["code"], "invalid_prompt", "{missing_error}");
     assert_eq!(
-        missing_error["codey"]["originalCode"],
-        "model_not_enabled",
+        missing_error["codey"]["originalCode"], "model_not_enabled",
         "{missing_error}"
     );
     assert_eq!(

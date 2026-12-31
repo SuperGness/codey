@@ -1603,7 +1603,8 @@ async fn clear_route_request_logs_raw(
 
 pub async fn clear_route_request_logs(state: &Arc<AppState>) -> Result<Value, String> {
     let result =
-        clear_route_request_logs_raw(state, codey_runtime_core::paths::default_app_state_dir()).await;
+        clear_route_request_logs_raw(state, codey_runtime_core::paths::default_app_state_dir())
+            .await;
     serde_json::to_value(result).map_err(|error| format!("请求日志清理结果序列化失败：{error}"))
 }
 

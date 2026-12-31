@@ -1366,7 +1366,9 @@ pub(super) fn scan_codex_caches(
             "browser-sessions",
             "内置浏览器历史会话缓存",
             codex,
-            list_children(&codex.join("browser/sessions"), |name| !is_session_named(name)),
+            list_children(&codex.join("browser/sessions"), |name| {
+                !is_session_named(name)
+            }),
             "项",
             Some(APP_LOG_IDLE),
         ),
@@ -1382,7 +1384,9 @@ pub(super) fn scan_codex_caches(
             "generated-images",
             "生成图片缓存",
             codex,
-            list_children(&codex.join("generated_images"), |name| !is_session_named(name)),
+            list_children(&codex.join("generated_images"), |name| {
+                !is_session_named(name)
+            }),
             "项",
             Some(APP_LOG_IDLE),
         ),
@@ -1390,7 +1394,9 @@ pub(super) fn scan_codex_caches(
             "visualizations",
             "可视化产物缓存",
             codex,
-            list_children(&codex.join("visualizations"), |name| !is_session_named(name)),
+            list_children(&codex.join("visualizations"), |name| {
+                !is_session_named(name)
+            }),
             "项",
             Some(APP_LOG_IDLE),
         ),

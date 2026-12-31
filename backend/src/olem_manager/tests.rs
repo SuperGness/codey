@@ -14,7 +14,10 @@ fn removes_managed_files_without_touching_user_paths() -> Result<()> {
     let version = root.join("v0.1.15-test");
     fs::create_dir_all(&version)?;
     fs::write(version.join("olem"), b"managed")?;
-    fs::write(root.join("current.json"), br#"{"directory":"v0.1.15-test","sha256":"00"}"#)?;
+    fs::write(
+        root.join("current.json"),
+        br#"{"directory":"v0.1.15-test","sha256":"00"}"#,
+    )?;
     fs::write(root.join("check.json"), b"cache")?;
     let user_path = tmp.path().join("user-olem");
     fs::write(&user_path, b"untouched")?;

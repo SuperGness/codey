@@ -923,7 +923,11 @@ fn merge_streamed_tool_payload(later: &mut Value, earlier: &mut Value) {
                         .is_some_and(|inner| inner.trim().is_empty())
             })
     });
-    if placeholder && earlier[field].as_str().is_some_and(|s| !s.trim().is_empty()) {
+    if placeholder
+        && earlier[field]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
         later[field] = earlier[field].take();
     }
 }

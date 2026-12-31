@@ -15,12 +15,11 @@ use rusqlite::{
 
 use super::{
     MAX_LOG_STRING_BYTES, NDJSON_FILE_NAME, RouteRequestLogAnalytics, RouteRequestLogClearResult,
-    RouteRequestLogCursor, RouteRequestLogDailyTrend, RouteRequestLogGroup,
-    RouteRequestLogGroupBy, RouteRequestLogGroupSort, RouteRequestLogModelPage,
-    RouteRequestLogModelQuery, RouteRequestLogQuery, RouteRequestLogQueryItem,
-    RouteRequestLogQueryPage, RouteRequestLogSummary, RouteRequestLogTrend, SQLITE_BUSY_TIMEOUT,
-    SQLITE_FILE_NAME, SessionGenerationTotals, to_i64,
-    unix_timestamp_ms,
+    RouteRequestLogCursor, RouteRequestLogDailyTrend, RouteRequestLogGroup, RouteRequestLogGroupBy,
+    RouteRequestLogGroupSort, RouteRequestLogModelPage, RouteRequestLogModelQuery,
+    RouteRequestLogQuery, RouteRequestLogQueryItem, RouteRequestLogQueryPage,
+    RouteRequestLogSummary, RouteRequestLogTrend, SQLITE_BUSY_TIMEOUT, SQLITE_FILE_NAME,
+    SessionGenerationTotals, to_i64, unix_timestamp_ms,
 };
 use crate::config::RouteRequestLogBackend;
 use crate::sqlite_util::table_columns;
@@ -153,16 +152,32 @@ impl RouteRequestLogQuery {
         if self.page_size == 0 || self.page_size > MAX_QUERY_PAGE_SIZE {
             anyhow::bail!("pageSize（每页条数）必须在 1 到 {MAX_QUERY_PAGE_SIZE} 之间");
         }
-        normalize_query_value(&mut self.search, MAX_QUERY_SEARCH_BYTES, "search（搜索内容）")?;
-        normalize_query_value(&mut self.provider, MAX_QUERY_FILTER_BYTES, "provider（供应商）")?;
+        normalize_query_value(
+            &mut self.search,
+            MAX_QUERY_SEARCH_BYTES,
+            "search（搜索内容）",
+        )?;
+        normalize_query_value(
+            &mut self.provider,
+            MAX_QUERY_FILTER_BYTES,
+            "provider（供应商）",
+        )?;
         normalize_query_value(&mut self.model, MAX_LOG_STRING_BYTES, "model（模型）")?;
-        normalize_query_value(&mut self.request_id, MAX_LOG_STRING_BYTES, "requestId（请求 ID）")?;
+        normalize_query_value(
+            &mut self.request_id,
+            MAX_LOG_STRING_BYTES,
+            "requestId（请求 ID）",
+        )?;
         normalize_query_value(
             &mut self.request_kind,
             MAX_QUERY_FILTER_BYTES,
             "requestKind（请求类型）",
         )?;
-        normalize_query_value(&mut self.session_id, MAX_LOG_STRING_BYTES, "sessionId（会话 ID）")?;
+        normalize_query_value(
+            &mut self.session_id,
+            MAX_LOG_STRING_BYTES,
+            "sessionId（会话 ID）",
+        )?;
         normalize_query_value(
             &mut self.official_account_id,
             MAX_LOG_STRING_BYTES,
@@ -211,9 +226,7 @@ fn check_stats_options(query: &RouteRequestLogQuery) -> anyhow::Result<()> {
             || query.cursor_mode
             || query.cursor.is_some())
     {
-        anyhow::bail!(
-            "allTime 为 true 时不能同时指定 fromUnixMs、toUnixMs 或 cursor/cursorMode"
-        );
+        anyhow::bail!("allTime 为 true 时不能同时指定 fromUnixMs、toUnixMs 或 cursor/cursorMode");
     }
     Ok(())
 }
@@ -234,7 +247,10 @@ fn normalize_model_query(
     query: &RouteRequestLogModelQuery,
 ) -> anyhow::Result<RouteRequestLogQuery> {
     anyhow::ensure!(
-        query.after_model.as_ref().is_none_or(|value| value.len() <= 4096),
+        query
+            .after_model
+            .as_ref()
+            .is_none_or(|value| value.len() <= 4096),
         "afterModel（模型游标）长度不能超过 4096 字节"
     );
     RouteRequestLogQuery {
@@ -878,11 +894,12 @@ impl StatisticsAggregate {
             speed_tokens,
             speed_generation,
         ] = self.token_sums.map(optional_u64_from_i64);
-        let avg_output_tokens_per_second = speed_tokens
-            .zip(speed_generation)
-            .and_then(|(tokens, generation)| {
-                (generation > 0).then(|| tokens as f64 * 1_000.0 / generation as f64)
-            });
+        let avg_output_tokens_per_second =
+            speed_tokens
+                .zip(speed_generation)
+                .and_then(|(tokens, generation)| {
+                    (generation > 0).then(|| tokens as f64 * 1_000.0 / generation as f64)
+                });
         RouteRequestLogSummary {
             total,
             succeeded_count,

@@ -154,9 +154,9 @@ fn unmanage_preserves_running_codey_olem_hooks() -> Result<()> {
     fs::write(
         fixture.home.join("config.toml"),
         format!(
-            "[mcp_servers.external]\ncommand = \"olem\"\nargs = [\"mcp\", \"--global\", \"--host\", \"codex\", \"--mode\", \"full\"]\n\n[projects.'{}']\ntrust_level = \"trusted\"\n\n[[hooks.SessionStart]]\nhooks = []\n\n[[hooks.SessionStart]]\nhooks = [{{ type = \"command\", command = \"{}\", timeout = 5 }}]\n",
+            "[mcp_servers.external]\ncommand = \"olem\"\nargs = [\"mcp\", \"--global\", \"--host\", \"codex\", \"--mode\", \"full\"]\n\n[projects.'{}']\ntrust_level = \"trusted\"\n\n[[hooks.SessionStart]]\nhooks = []\n\n[[hooks.SessionStart]]\nhooks = [{{ type = \"command\", command = {}, timeout = 5 }}]\n",
             project.display(),
-            session_start.command,
+            toml_edit::value(&session_start.command),
         ),
     )?;
     fs::write(
@@ -215,8 +215,19 @@ fn unmanage_preserves_running_codey_olem_hooks() -> Result<()> {
     assert!(report.changed());
     let config = fs::read_to_string(fixture.home.join("config.toml"))?;
     assert!(!config.contains("command = \"olem\""));
-    assert!(!config.contains(&session_start.command));
-    assert!(config.contains("hooks = []"), "应保留 config.toml 原有的空分组：{config}");
+    let doc = config.parse::<toml_edit::DocumentMut>()?;
+    let groups = doc["hooks"]["SessionStart"].as_array_of_tables().unwrap();
+    assert_eq!(groups.len(), 1, "{config}");
+    assert!(
+        groups.get(0).unwrap()["hooks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        config.contains("hooks = []"),
+        "应保留 config.toml 原有的空分组：{config}"
+    );
 
     let hooks: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.home.join("hooks.json"))?)?;
@@ -246,7 +257,8 @@ fn unmanage_uses_one_global_snapshot_and_rolls_back_through_config_manager() -> 
     let path = manager.path();
     fs::write(path, "[mcp_servers.external]\ncommand = 'olem'\n")?;
     let stale = manager.reload()?;
-    let original = "\u{feff}# 用户修改\r\nmodel = 'latest'\r\n[mcp_servers.external]\r\ncommand = 'olem'";
+    let original =
+        "\u{feff}# 用户修改\r\nmodel = 'latest'\r\n[mcp_servers.external]\r\ncommand = 'olem'";
     fs::write(path, original)?;
 
     let mut backups = Vec::new();

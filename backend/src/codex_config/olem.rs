@@ -522,7 +522,8 @@ fn value_is_empty_array(value: &Value) -> bool {
 }
 
 fn item_is_empty_array(item: &Item) -> bool {
-    item.as_array_of_tables().is_some_and(|array| array.is_empty())
+    item.as_array_of_tables()
+        .is_some_and(|array| array.is_empty())
         || item.as_array().is_some_and(|array| array.is_empty())
 }
 
@@ -579,9 +580,7 @@ fn remove_olem_hooks_from_document(doc: &mut DocumentMut) -> Result<bool> {
     let Some(hooks) = doc.get_mut("hooks") else {
         return Ok(false);
     };
-    let hooks = hooks
-        .as_table_like_mut()
-        .context("hooks 必须是 TOML 表")?;
+    let hooks = hooks.as_table_like_mut().context("hooks 必须是 TOML 表")?;
     let mut changed = false;
     for (event, _, verb) in HOOKS {
         let Some(groups) = hooks.get_mut(event) else {
@@ -599,10 +598,7 @@ fn remove_olem_hooks_from_document(doc: &mut DocumentMut) -> Result<bool> {
 }
 
 fn remove_olem_namespace(doc: &mut DocumentMut) -> bool {
-    let Some(features) = doc
-        .get_mut("features")
-        .and_then(Item::as_table_like_mut)
-    else {
+    let Some(features) = doc.get_mut("features").and_then(Item::as_table_like_mut) else {
         return false;
     };
     let Some(code_mode) = features
@@ -654,12 +650,9 @@ fn json_handler_has_olem_hook(handler: &serde_json::Value, event: &str) -> bool 
     })
 }
 
-fn remove_olem_hooks_json(
-    bytes: &[u8],
-    running: Option<&Path>,
-) -> Result<Option<Vec<u8>>> {
-    let mut document = serde_json::from_slice::<serde_json::Value>(bytes)
-        .context("解析 Codex hooks.json 失败")?;
+fn remove_olem_hooks_json(bytes: &[u8], running: Option<&Path>) -> Result<Option<Vec<u8>>> {
+    let mut document =
+        serde_json::from_slice::<serde_json::Value>(bytes).context("解析 Codex hooks.json 失败")?;
     let root = document
         .as_object_mut()
         .context("Codex hooks.json 顶层必须是 JSON object")?;
@@ -689,7 +682,9 @@ fn remove_olem_hooks_json(
                 return true;
             };
             let has_matcher = group.get("matcher").is_some();
-            let Some(handlers) = group.get_mut("hooks").and_then(serde_json::Value::as_array_mut)
+            let Some(handlers) = group
+                .get_mut("hooks")
+                .and_then(serde_json::Value::as_array_mut)
             else {
                 error = Some(anyhow::anyhow!("hooks.json 的 {event} 缺少 hooks 数组"));
                 return true;

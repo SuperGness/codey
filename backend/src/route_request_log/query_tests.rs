@@ -6,9 +6,9 @@ use super::super::test_support::{queued, sample_entry};
 use super::super::writer::SqliteSink;
 use super::super::{
     NDJSON_FILE_NAME, RequestProtocol, RequestStatus, RequestTokenUsage, RouteRequestLogCursor,
-    RouteRequestLogGroupBy, RouteRequestLogGroupSort,
-    RouteRequestLogModelQuery, RouteRequestLogQuery, RouteRequestLogQueryItem, SQLITE_FILE_NAME,
-    UpstreamTransport, unix_timestamp_ms,
+    RouteRequestLogGroupBy, RouteRequestLogGroupSort, RouteRequestLogModelQuery,
+    RouteRequestLogQuery, RouteRequestLogQueryItem, SQLITE_FILE_NAME, UpstreamTransport,
+    unix_timestamp_ms,
 };
 use super::{
     DAY_MS, MAX_QUERY_PAGE, MAX_QUERY_PAGE_SIZE, MAX_QUERY_SEARCH_BYTES,
@@ -1982,7 +1982,10 @@ fn query_enums_fail_at_deserialization_with_valid_options_in_error() {
         (r#"{"protocol":"HTTP_SSE"}"#, "http"),
         (r#"{"status":"SUCCEEDED"}"#, "succeeded"),
         (r#"{"status":"unknown"}"#, "cancelled"),
-        (r#"{"groupBy":"model; DROP TABLE route_request_logs"}"#, "provider"),
+        (
+            r#"{"groupBy":"model; DROP TABLE route_request_logs"}"#,
+            "provider",
+        ),
         (r#"{"groupBy":"modelName"}"#, "official_account"),
         (r#"{"groupSort":"count"}"#, "tokens"),
         (r#"{"groupSort":"arbitrary"}"#, "tokens"),
@@ -2117,14 +2120,18 @@ fn model_alias_groups_precedence_and_case_collision_without_udf() {
     let mut sink = SqliteSink::open(&directory.path().join(SQLITE_FILE_NAME), 30).unwrap();
     let rows = [
         // (id, requested_model, upstream model)
-        ("m-none", "Route/Org/Model", None),                       // model NULL -> requested_model 命中别名
-        ("m-case", "route/org/model", Some("ROUTE/ORG/MODEL")),    // 仅大小写差异 -> 视为选择器解析一次
-        ("m-chain", "route/org/model", Some("route/org/model")),   // 解析到 org/model 后不得二次命中历史别名 org/model->chained
-        ("m-raw-excl", "raw/hist", None),                          // raw_models 屏蔽同名历史别名（大小写不敏感）
-        ("m-priority", "shared/alias", None),                      // current 别名优先于历史别名与 raw_models
-        ("m-actual", "selector-a", Some("actual-selector")),       // 上游真实模型不同 -> 原样保留，即使它本身也是别名键
-        ("m-untrimmed", "u", Some("  Route/Org/Model  ")),        // trim+小写后能命中别名表
-        ("m-untrimmed-selector", "route/org/model", Some("  ROUTE/ORG/MODEL  ")), // equal 去空白后走 key 回退命中别名
+        ("m-none", "Route/Org/Model", None), // model NULL -> requested_model 命中别名
+        ("m-case", "route/org/model", Some("ROUTE/ORG/MODEL")), // 仅大小写差异 -> 视为选择器解析一次
+        ("m-chain", "route/org/model", Some("route/org/model")), // 解析到 org/model 后不得二次命中历史别名 org/model->chained
+        ("m-raw-excl", "raw/hist", None), // raw_models 屏蔽同名历史别名（大小写不敏感）
+        ("m-priority", "shared/alias", None), // current 别名优先于历史别名与 raw_models
+        ("m-actual", "selector-a", Some("actual-selector")), // 上游真实模型不同 -> 原样保留，即使它本身也是别名键
+        ("m-untrimmed", "u", Some("  Route/Org/Model  ")),   // trim+小写后能命中别名表
+        (
+            "m-untrimmed-selector",
+            "route/org/model",
+            Some("  ROUTE/ORG/MODEL  "),
+        ), // equal 去空白后走 key 回退命中别名
     ];
     let entries: Vec<_> = rows
         .into_iter()
@@ -2155,7 +2162,10 @@ fn model_alias_groups_precedence_and_case_collision_without_udf() {
                 ("route/org/model".into(), "org/model".into()),
                 ("org/model".into(), "must-not-chain".into()),
                 ("raw/hist".into(), "must-not-use-historical".into()),
-                ("shared/alias".into(), "must-not-use-historical-either".into()),
+                (
+                    "shared/alias".into(),
+                    "must-not-use-historical-either".into(),
+                ),
             ],
         ),
     )
@@ -2236,12 +2246,9 @@ fn stats_group_sort_binary_ties_and_top50_truncation_match_sql() {
             group_sort,
             ..Default::default()
         };
-        let stats = query_route_request_log_stats(
-            directory.path(),
-            RouteRequestLogBackend::Sqlite,
-            query,
-        )
-        .unwrap();
+        let stats =
+            query_route_request_log_stats(directory.path(), RouteRequestLogBackend::Sqlite, query)
+                .unwrap();
         assert!(stats.groups_truncated, "70 groups must report truncation");
         assert_eq!(stats.groups.len(), 50);
 

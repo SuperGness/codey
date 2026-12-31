@@ -357,7 +357,8 @@ impl ChatSseAccumulator {
         {
             self.model = model.to_string();
         }
-        self.usage.merge(chunk.get("usage"), Some(normalize_chat_usage_frame));
+        self.usage
+            .merge(chunk.get("usage"), Some(normalize_chat_usage_frame));
         let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
             return Ok(());
         };

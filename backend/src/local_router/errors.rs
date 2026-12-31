@@ -936,7 +936,10 @@ mod reasoning_fallback_tests {
 
     #[test]
     fn sanitizing_with_zero_character_limit_returns_no_text() {
-        assert_eq!(sanitize_upstream_error_text("upstream detail", &route(), 0), None);
+        assert_eq!(
+            sanitize_upstream_error_text("upstream detail", &route(), 0),
+            None
+        );
     }
 
     #[test]

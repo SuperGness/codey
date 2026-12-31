@@ -343,15 +343,14 @@ fn flush_batch(
                     if last_drain_attempt {
                         return false;
                     }
-                    let backoff = Duration::from_millis(25 * u64::from(attempt)).min(
-                        deadline.saturating_duration_since(Instant::now()),
-                    );
+                    let backoff = Duration::from_millis(25 * u64::from(attempt))
+                        .min(deadline.saturating_duration_since(Instant::now()));
                     thread::sleep(backoff);
                     continue;
                 }
                 // 正常运行的重试可被关闭信号立即唤醒，不阻塞退出。
-                let backoff = Duration::from_millis(25_u64 << (attempt - 1).min(7))
-                    .min(MAX_RETRY_BACKOFF);
+                let backoff =
+                    Duration::from_millis(25_u64 << (attempt - 1).min(7)).min(MAX_RETRY_BACKOFF);
                 if queue.wait_retry(backoff) {
                     return false;
                 }
@@ -405,7 +404,14 @@ fn log_write_failure(
         "write_batch",
         error_cause(error),
         FailureMetadata {
-            stage: Some(if dropping { "drop_batch" } else { "write_batch" }.to_owned()),
+            stage: Some(
+                if dropping {
+                    "drop_batch"
+                } else {
+                    "write_batch"
+                }
+                .to_owned(),
+            ),
             recoverable: Some(!dropping),
         },
         serde_json::json!({
@@ -933,7 +939,9 @@ fn open_private_file(path: &Path) -> std::io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         // 回滚需要修改文件长度，Windows 的仅追加句柄没有该权限。
-        options.write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        options
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
     }
     let file = options.open(path)?;
     check_log_file(&file.metadata()?)?;

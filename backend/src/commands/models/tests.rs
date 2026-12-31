@@ -2488,7 +2488,9 @@ fn official_websocket_transport_is_automatic_and_login_scoped() {
 fn model_merge_scale_bench() {
     for (count, selected) in [(50, 1), (50, 50), (1_000, 1_000), (10_000, 10_000)] {
         let upstream: Vec<_> = (0..count).map(|i| format!("vendor/model-{i:05}")).collect();
-        let manual: Vec<_> = (0..selected).map(|i| format!("Vendor/other-{i:05}")).collect();
+        let manual: Vec<_> = (0..selected)
+            .map(|i| format!("Vendor/other-{i:05}"))
+            .collect();
         let mut samples = vec![];
         for _ in 0..11 {
             let input = upstream.clone();
@@ -2498,6 +2500,9 @@ fn model_merge_scale_bench() {
             assert!(merged.iter().eq(upstream.iter().chain(&manual)));
         }
         samples[1..].sort();
-        println!("merge upstream={count} selected={selected} first={:?} p50={:?} p95={:?}", samples[0], samples[5], samples[10]);
+        println!(
+            "merge upstream={count} selected={selected} first={:?} p50={:?} p95={:?}",
+            samples[0], samples[5], samples[10]
+        );
     }
 }

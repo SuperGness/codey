@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -247,7 +247,11 @@ fn projected_delta_publishes_reported_usage_in_the_same_sample() {
 
     let empty = serde_json::json!({"type":"response.created","usage":{"output_tokens":0}});
     probe.observe_projected(&super::extract_event_fields(&empty), 400, now);
-    assert!(lock_unpoisoned(&probe.shared.live_output).first_output_at.is_none());
+    assert!(
+        lock_unpoisoned(&probe.shared.live_output)
+            .first_output_at
+            .is_none()
+    );
     let event = serde_json::json!({
         "type":"response.output_text.delta",
         "usage":{"output_tokens":150}
@@ -621,7 +625,10 @@ fn extracts_responses_usage_and_terminal_status() {
     let probe = RouteRequestLogProbe::detached_test_probe();
     probe.observe_event(&value);
     let usage = probe.token_usage_for_test();
-    assert_eq!(lock_unpoisoned(&probe.shared.entry).status, Some(RequestStatus::Succeeded));
+    assert_eq!(
+        lock_unpoisoned(&probe.shared.entry).status,
+        Some(RequestStatus::Succeeded)
+    );
     assert_eq!(usage.input_tokens, Some(10));
     assert_eq!(usage.output_tokens, Some(5));
     assert_eq!(usage.cached_input_tokens, Some(2));
@@ -1183,7 +1190,15 @@ fn retry_attempt_isolates_usage_from_failed_attempt() {
     assert_eq!(entry.token_usage.total_tokens, Some(17));
     assert_eq!(entry.token_usage.cached_input_tokens, None);
     assert_eq!(entry.usage_unavailable_reason, None);
-    assert_eq!(probe.shared.producer.stats.observer_panics.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        probe
+            .shared
+            .producer
+            .stats
+            .observer_panics
+            .load(Ordering::Relaxed),
+        0
+    );
 }
 
 #[test]
@@ -1193,7 +1208,11 @@ fn usage_overflow_and_invalid_detail_reset_atomically_without_partial_state() {
     let observe = |body: serde_json::Value| probe.observe_event_at(&body, at);
     let assert_clean_usage = || {
         let usage = probe.token_usage_for_test();
-        assert_eq!(usage, RequestTokenUsage::default(), "no partial fields survive invalid usage");
+        assert_eq!(
+            usage,
+            RequestTokenUsage::default(),
+            "no partial fields survive invalid usage"
+        );
         assert_eq!(
             probe.projected_metadata_for_test().2.as_deref(),
             Some("invalid_token_usage")
@@ -1234,7 +1253,15 @@ fn usage_overflow_and_invalid_detail_reset_atomically_without_partial_state() {
     assert_eq!(usage.input_tokens, Some(7));
     assert_eq!(usage.total_tokens, Some(10));
     assert_eq!(probe.projected_metadata_for_test().2, None);
-    assert_eq!(probe.shared.producer.stats.observer_panics.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        probe
+            .shared
+            .producer
+            .stats
+            .observer_panics
+            .load(Ordering::Relaxed),
+        0
+    );
 }
 
 #[test]
@@ -1310,7 +1337,10 @@ fn concurrent_observe_attempts_and_finish_never_panic_or_lose_accounting() {
     probe.finish_success();
     let first = queue.try_pop();
     assert!(first.is_some(), "terminal finish must submit one entry");
-    assert!(queue.try_pop().is_none(), "at most one entry may ever be submitted");
+    assert!(
+        queue.try_pop().is_none(),
+        "at most one entry may ever be submitted"
+    );
     assert_eq!(stats.observer_panics.load(Ordering::Relaxed), 0);
 }
 

@@ -3005,7 +3005,11 @@ fn state_delete_preserves_live_relations_and_rolls_back_only_the_failed_batch() 
 #[ignore = "测量完整清理清单归属到空间概览的耗时"]
 fn storage_attribution_scale_bench() {
     let sb = TestSandbox::new("1.0");
-    for root in [&sb.roots.codex_home, &sb.roots.codey_state_dir, &sb.roots.codey_config_dir] {
+    for root in [
+        &sb.roots.codex_home,
+        &sb.roots.codey_state_dir,
+        &sb.roots.codey_config_dir,
+    ] {
         for i in 0..16 {
             fs::write(root.join(format!("dir{i:02}")), vec![0; 8192]).unwrap();
         }
@@ -3014,10 +3018,12 @@ fn storage_attribution_scale_bench() {
     assert!(errors.is_empty());
     assert_eq!(roots.len(), 3);
     for n in [96, 9_600, 96_000] {
-        let paths: Vec<_> = (0..n).map(|i| {
-            let entry = &roots[i % 3].entries[i % 16];
-            (entry.members[0].join(format!("child/{i}")), 1)
-        }).collect();
+        let paths: Vec<_> = (0..n)
+            .map(|i| {
+                let entry = &roots[i % 3].entries[i % 16];
+                (entry.members[0].join(format!("child/{i}")), 1)
+            })
+            .collect();
         let mut samples = vec![];
         for _ in 0..11 {
             let start = std::time::Instant::now();
@@ -3025,11 +3031,18 @@ fn storage_attribution_scale_bench() {
             samples.push(start.elapsed());
             for root in &roots {
                 assert_eq!(root.cleanable_bytes, n as u64 / 3);
-                assert!(root.entries.iter().all(|e| e.cleanable_bytes == n as u64 / 48));
+                assert!(
+                    root.entries
+                        .iter()
+                        .all(|e| e.cleanable_bytes == n as u64 / 48)
+                );
             }
         }
         samples[1..].sort();
-        println!("attribute paths={n} first={:?} p50={:?} p95={:?}", samples[0], samples[5], samples[10]);
+        println!(
+            "attribute paths={n} first={:?} p50={:?} p95={:?}",
+            samples[0], samples[5], samples[10]
+        );
     }
 }
 
@@ -3039,37 +3052,58 @@ fn orphan_delete_scale_bench() {
     use crate::fs_util::FileFingerprint;
     let live = "01b00000-0000-7000-8000-000000000000";
     for (n, indexed) in [(32, false), (512, false), (512, true)] {
-        let ids: Vec<_> = (1..=n).map(|i| format!("01b00000-0000-7000-8000-{i:012}")).collect();
+        let ids: Vec<_> = (1..=n)
+            .map(|i| format!("01b00000-0000-7000-8000-{i:012}"))
+            .collect();
         let mut samples = vec![];
         for _ in 0..11 {
             let sb = TestSandbox::new("1.0");
             let home = &sb.roots.codex_home;
-            fs::write(home.join("session_index.jsonl"), json!({"id": live}).to_string()).unwrap();
+            fs::write(
+                home.join("session_index.jsonl"),
+                json!({"id": live}).to_string(),
+            )
+            .unwrap();
             let db = home.join("state_5.sqlite");
             let conn = rusqlite::Connection::open(&db).unwrap();
-            conn.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT);
+            conn.execute_batch(
+                "CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT);
                 CREATE TABLE thread_attachments(thread_id TEXT REFERENCES threads(id));
-                BEGIN;").unwrap();
+                BEGIN;",
+            )
+            .unwrap();
             for id in ids.iter().map(String::as_str).chain([live]) {
-                conn.execute("INSERT INTO threads VALUES (?1, 'missing')", [id]).unwrap();
+                conn.execute("INSERT INTO threads VALUES (?1, 'missing')", [id])
+                    .unwrap();
                 conn.execute("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 32)
                     INSERT INTO thread_attachments SELECT ?1 FROM seq", [id]).unwrap();
             }
             conn.execute_batch("COMMIT").unwrap();
             if indexed {
-                conn.execute_batch("CREATE INDEX by_thread ON thread_attachments(thread_id)").unwrap();
+                conn.execute_batch("CREATE INDEX by_thread ON thread_attachments(thread_id)")
+                    .unwrap();
             }
             drop(conn);
             let identity = FileFingerprint::from_metadata(&fs::metadata(&db).unwrap());
             let start = std::time::Instant::now();
-            let result = codex_threads::delete_orphan_state_threads(home, &db, &identity, &ids).unwrap();
+            let result =
+                codex_threads::delete_orphan_state_threads(home, &db, &identity, &ids).unwrap();
             samples.push(start.elapsed());
             assert_eq!((result.affected, result.skipped), (n, 0));
             let conn = codex_threads::open_read_only(&db).unwrap();
-            let remaining: (i64, i64) = conn.query_row("SELECT COUNT(*), SUM(thread_id = ?1) FROM thread_attachments", [live], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let remaining: (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), SUM(thread_id = ?1) FROM thread_attachments",
+                    [live],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
             assert_eq!(remaining, (32, 32));
         }
         samples[1..].sort();
-        println!("delete ids={n} indexed={indexed} first={:?} p50={:?} p95={:?}", samples[0], samples[5], samples[10]);
+        println!(
+            "delete ids={n} indexed={indexed} first={:?} p50={:?} p95={:?}",
+            samples[0], samples[5], samples[10]
+        );
     }
 }

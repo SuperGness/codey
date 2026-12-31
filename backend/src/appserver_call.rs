@@ -41,7 +41,10 @@ pub(crate) fn call_is_too_large(content_length: usize) -> bool {
 }
 
 pub(crate) fn too_large_response() -> (u16, Value) {
-    (413, codey_plugin_sdk::appserver::failure("app-server 请求过大"))
+    (
+        413,
+        codey_plugin_sdk::appserver::failure("app-server 请求过大"),
+    )
 }
 
 fn rejected(message: &str) -> (u16, Value) {

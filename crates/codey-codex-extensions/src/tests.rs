@@ -1561,8 +1561,10 @@ fn unrelated_symlink_and_broken_external_skill_do_not_block_valid_writes() {
             .contains("已存在名为 existing-valid")
     );
     // 无关符号链接和损坏的外部清单不得阻断其他正常 Skill 的创建与安装。
-    f.mutate(json!({"action":"create_skill","content":"---\nname: healthy-new\ndescription: ok\n---\n"}))
-        .unwrap();
+    f.mutate(
+        json!({"action":"create_skill","content":"---\nname: healthy-new\ndescription: ok\n---\n"}),
+    )
+    .unwrap();
     f.mutate(json!({"action":"install_skill","sourcePath":f.source}))
         .unwrap();
 }
@@ -2016,7 +2018,10 @@ fn uninstalling_managed_skill_removes_replaced_registered_symlink() {
             "confirmed": true
         }))
         .unwrap();
-    assert_eq!(uninstalled["inventory"]["skills"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        uninstalled["inventory"]["skills"].as_array().unwrap().len(),
+        0
+    );
     assert!(fs::symlink_metadata(&helper).is_err());
     assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-me");
 }

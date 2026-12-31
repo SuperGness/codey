@@ -361,8 +361,8 @@ fn request_log_index_cost() {
 #[test]
 #[ignore = "opt-in request log stats with aliases A/B benchmark"]
 fn stats_with_aliases_benchmark() {
-    use super::query_route_request_log_stats_with_model_aliases;
     use super::super::RouteRequestLogModelAliases;
+    use super::query_route_request_log_stats_with_model_aliases;
     let (dir, from, to) = seed(100_000);
     let query: RouteRequestLogQuery = serde_json::from_value(serde_json::json!({
         "fromUnixMs": from,
@@ -394,7 +394,10 @@ fn stats_with_aliases_benchmark() {
         if run == 0 {
             expected = Some(serde_json::to_string(&stats).unwrap());
         } else {
-            assert_eq!(serde_json::to_string(&stats).unwrap().as_str(), expected.as_ref().unwrap().as_str());
+            assert_eq!(
+                serde_json::to_string(&stats).unwrap().as_str(),
+                expected.as_ref().unwrap().as_str()
+            );
         }
     }
     samples.sort_by(f64::total_cmp);
@@ -407,8 +410,8 @@ fn stats_with_aliases_benchmark() {
 #[test]
 #[ignore = "opt-in request log model candidates provider-filter A/B benchmark"]
 fn models_provider_candidates_benchmark() {
-    use super::query_route_request_log_models;
     use super::super::RouteRequestLogModelQuery;
+    use super::query_route_request_log_models;
     let (dir, from, to) = seed(100_000);
     let db = rusqlite::Connection::open(dir.path().join(SQLITE_FILE_NAME)).unwrap();
     db.execute_batch("UPDATE route_request_logs SET model = printf('model-%04d', rowid % 2000)")

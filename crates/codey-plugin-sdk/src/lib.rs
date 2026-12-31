@@ -269,8 +269,8 @@ pub fn append_log(directory: &std::path::Path, name: &str, event: &str) -> Resul
             if !before.file_type().is_file() {
                 return Err(format!("日志文件必须是普通文件，{}", path.display()));
             }
-            let opened = fs::File::open(&path)
-                .map_err(|e| format!("打开 {name} 的轮转日志失败，{e}"))?;
+            let opened =
+                fs::File::open(&path).map_err(|e| format!("打开 {name} 的轮转日志失败，{e}"))?;
             let meta = opened
                 .metadata()
                 .map_err(|e| format!("读取 {name} 的轮转日志元数据失败，{e}"))?;

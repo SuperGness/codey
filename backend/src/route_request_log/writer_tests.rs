@@ -659,7 +659,8 @@ fn ndjson_retries_rollback_before_replaying_even_complete_uncommitted_lines() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(super::NDJSON_FILE_NAME);
     let mut sink = NdjsonSink::open(path.clone(), 1_000_000, 3).unwrap();
-    sink.write_batch(&[queued(sample_entry("previous"))]).unwrap();
+    sink.write_batch(&[queued(sample_entry("previous"))])
+        .unwrap();
     let batch = [queued(sample_entry("one")), queued(sample_entry("two"))];
     let file = sink.file.as_mut().unwrap();
     serde_json::to_writer(&mut *file, &batch[0].entry).unwrap();
@@ -1181,7 +1182,10 @@ fn normal_mode_flush_retry_wakes_on_shutdown_and_preserves_batch_for_drain() {
         .expect("shutdown signal must interrupt retry backoff promptly");
     let (written, remaining) = handle.join().unwrap();
     assert!(!written);
-    assert_eq!(remaining, 5, "failed batch is handed intact to shutdown drain");
+    assert_eq!(
+        remaining, 5,
+        "failed batch is handed intact to shutdown drain"
+    );
     assert_eq!(stats.write_dropped.load(Ordering::Relaxed), 0);
 }
 
@@ -1209,7 +1213,10 @@ fn ndjson_reopen_truncates_torn_tail_instead_of_sealing_garbage() {
     let lines: Vec<&str> = content.lines().collect();
     assert_eq!(lines.len(), 3);
     for line in &lines {
-        assert!(serde_json::from_str::<serde_json::Value>(line).is_ok(), "{line}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(line).is_ok(),
+            "{line}"
+        );
     }
 
     // 跨 64KB 分块边界的残行截断 + 全文无换行的纯垃圾文件清零。
