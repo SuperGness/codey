@@ -858,6 +858,9 @@ pub(crate) fn append_responses_message_object_with_mode(
         );
         message.entry("content".to_string()).or_insert(Value::Null);
     }
+    if role == "assistant" && append_text_to_open_tool_call_message(messages, &message) {
+        return Ok(());
+    }
     if message.contains_key("content")
         || message.contains_key("tool_calls")
         || message.contains_key("reasoning_content")
@@ -866,6 +869,36 @@ pub(crate) fn append_responses_message_object_with_mode(
         messages.push(Value::Object(message));
     }
     Ok(())
+}
+
+/// 同一轮回复在工具调用之后又输出文字时，并入带 `tool_calls` 的消息。
+/// 另起一条 assistant 会隔开调用与结果，严格上游会因此拒绝整段历史。
+fn append_text_to_open_tool_call_message(
+    messages: &mut [Value],
+    message: &serde_json::Map<String, Value>,
+) -> bool {
+    if message.contains_key("tool_calls") || message.contains_key("reasoning_content") {
+        return false;
+    }
+    let Some(text) = message.get("content").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(last) = messages
+        .last_mut()
+        .and_then(Value::as_object_mut)
+        .filter(|last| {
+            last.get("role").and_then(Value::as_str) == Some("assistant")
+                && last.contains_key("tool_calls")
+        })
+    else {
+        return false;
+    };
+    let merged = match last.get("content").and_then(Value::as_str) {
+        Some(existing) if !existing.is_empty() => format!("{existing}\n{text}"),
+        _ => text.to_string(),
+    };
+    last.insert("content".to_string(), Value::String(merged));
+    true
 }
 
 pub(crate) fn normalize_chat_role(role: &str) -> Result<&'static str> {
@@ -1178,6 +1211,7 @@ pub(crate) fn append_chat_assistant_tool_call(
             content.is_null()
                 || content.as_str() == Some("")
                 || last.contains_key("reasoning_content")
+                || last.contains_key("tool_calls")
         })
     {
         last.entry("content".to_string()).or_insert(Value::Null);
@@ -4002,6 +4036,66 @@ mod tests {
         assert!(parameters["$defs"]["__schema2"].get("allOf").is_none());
         assert_eq!(parameters["default"]["$ref"], "#/$defs/__schema2");
         assert!(!wrap_chat_tool_ref_siblings(&mut body));
+    }
+
+    #[test]
+    fn assistant_text_between_tool_calls_stays_in_the_tool_call_message() {
+        let call =
+            |id: &str| json!({"type":"function_call","call_id":id,"name":"run","arguments":"{}"});
+        let output = |id: &str| json!({"type":"function_call_output","call_id":id,"output":id});
+        let text = |text: &str| {
+            json!({"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":text}]})
+        };
+        let convert = |items: Vec<Value>| {
+            let mut input = vec![json!({"type":"message","role":"user","content":"start"})];
+            input.extend(items);
+            input.push(json!({"type":"message","role":"user","content":"next"}));
+            let body = json!({
+                "model":"provider-model","input":input,
+                "tools":[{"type":"function","name":"run","parameters":{"type":"object"}}]
+            });
+            let chat = responses_to_chat_completions_body(&body).unwrap();
+            chat["messages"].as_array().unwrap().clone()
+        };
+        let roles = |messages: &[Value]| {
+            messages
+                .iter()
+                .map(|message| message["role"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let single = convert(vec![call("a"), text("working"), output("a")]);
+        assert_eq!(roles(&single), ["user", "assistant", "tool", "user"]);
+        assert_eq!(single[1]["content"], "working");
+        assert_eq!(single[1]["tool_calls"][0]["id"], "a");
+
+        let parallel = convert(vec![
+            text("first"),
+            call("a"),
+            text("second"),
+            text("third"),
+            call("b"),
+            output("a"),
+            output("b"),
+        ]);
+        assert_eq!(
+            roles(&parallel),
+            ["user", "assistant", "assistant", "tool", "tool", "user"]
+        );
+        assert_eq!(parallel[1]["content"], "first");
+        assert_eq!(parallel[2]["content"], "second\nthird");
+        assert_eq!(parallel[2]["tool_calls"][0]["id"], "a");
+        assert_eq!(parallel[2]["tool_calls"][1]["id"], "b");
+
+        // 工具结果之后的文字属于下一条回复，不能并回上一轮调用。
+        let next_turn = convert(vec![call("a"), output("a"), text("done")]);
+        assert_eq!(
+            roles(&next_turn),
+            ["user", "assistant", "tool", "assistant", "user"]
+        );
+        assert!(next_turn[1]["content"].is_null());
+        assert_eq!(next_turn[3]["content"], "done");
     }
 
     #[test]
