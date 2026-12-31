@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { toast } from "@heroui/react";
-import { IconBrandGithub, IconChartBar, IconChevronDown, IconRefresh } from "@tabler/icons-react";
+import { IconAlertTriangle, IconBrandGithub, IconChartBar, IconChevronDown, IconRefresh } from "@tabler/icons-react";
 import { invoke } from "./api";
 import { errorText } from "./appUtils";
 import {
@@ -48,6 +48,15 @@ function GainSummary({ gain }: { gain: OlemGain }) {
   );
 }
 
+function GainWarning({ children }: { children: string }) {
+  return (
+    <p className="olem-warning">
+      <IconAlertTriangle size={16} aria-hidden="true" />
+      {children}
+    </p>
+  );
+}
+
 function ToolCallSummary({ gain }: { gain: OlemGain }) {
   const calls = gain.toolCalls;
   if (!calls) {
@@ -59,23 +68,35 @@ function ToolCallSummary({ gain }: { gain: OlemGain }) {
     );
   }
   const total = countOlemCalls(calls);
+  const rankedTypes = [...olemCallTypes].sort(([a], [b]) => calls[b] - calls[a]);
   return (
     <details className="olem-calls">
       <summary>
+        <IconChartBar size={17} aria-hidden="true" />
         <span>预计替代原生工具</span>
         <strong>{counts.format(total)} 次</strong>
         <IconChevronDown size={16} aria-hidden="true" />
       </summary>
       <dl className="olem-call-types">
-        {olemCallTypes.map(([key, label]) => (
-          <div key={key}>
-            <dt>{label}</dt>
-            <dd>{counts.format(calls[key])} 次</dd>
-          </div>
-        ))}
+        {rankedTypes.map(([key, label]) => {
+          const share = total ? calls[key] / total * 100 : 0;
+          const percentage = share > 0 && share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
+          return (
+            <div key={key}>
+              <dt>{label}</dt>
+              <dd>
+                <span className="olem-call-track" aria-hidden="true">
+                  <span style={{ width: `${share}%` }} />
+                </span>
+                <span>{counts.format(calls[key])} 次</span>
+                <span className="olem-call-share">{total ? percentage : "—"}</span>
+              </dd>
+            </div>
+          );
+        })}
       </dl>
       <p className="olem-note">
-        每次已完成的 Olem 调用按替代 1 次估算。只统计 Codex 本地索引中能匹配到已信任项目的调用，按调用 ID 去重。
+        每次已完成的 Olem 调用按替代 1 次估算。仅统计 Codex 本地索引中匹配到已信任项目的调用，按调用 ID 去重。
       </p>
     </details>
   );
@@ -133,13 +154,13 @@ export function OlemActions({ popupContainer }: { popupContainer: HTMLElement | 
             ) : gain && hasSavings ? (
               <>
                 <GainSummary gain={gain} />
-                {gain.incomplete && <p className="olem-warning">部分记录无法读取，未计入总览。</p>}
+                {gain.incomplete && <GainWarning>部分记录无法读取，未计入总览。</GainWarning>}
               </>
             ) : (
               <p className="olem-empty">{gain ? emptyOlemGainReason(gain) : "正在读取本地记录…"}</p>
             )}
             {gain && !gain.noTrustedProjects && <ToolCallSummary gain={gain} />}
-            {gain?.toolCalls && gain.toolCallError && <p className="olem-warning">{gain.toolCallError}</p>}
+            {gain?.toolCalls && gain.toolCallError && <GainWarning>{gain.toolCallError}</GainWarning>}
             {gain?.toolCalls && !gain.toolCallError && hasSavings && countOlemCalls(gain.toolCalls) === 0 && (
               <p className="olem-note">本地索引中没有匹配到已完成的调用。清理会话或更换 Codex 数据目录后，项目收益记录仍可能保留。</p>
             )}

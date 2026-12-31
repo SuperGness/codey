@@ -224,7 +224,7 @@ if (import.meta.env.DEV) {
     };
     let previewOlemOperation: { kind: "install" | "check"; version?: string; pollsRemaining: number } | null = null;
     const localPath = previewClientPlatform === "windows" ? "C:\\Users\\Demo\\AppData\\Local\\olem\\bin\\olem.exe" : "/Users/demo/.local/bin/olem";
-    const exampleLocal = { path: localPath, version: "0.1.16", sha256: "a".repeat(64) };
+    const exampleLocal = { path: localPath, version: "0.2.0", sha256: "a".repeat(64) };
     const localPreview = new URLSearchParams(window.location.search).get("localOlem");
     const manualPath = previewClientPlatform === "windows" ? "C:\\Program Files\\Olem\\olem.exe" : "/opt/homebrew/bin/olem";
     const olderPath = "/usr/local/bin/olem";
@@ -969,14 +969,14 @@ if (import.meta.env.DEV) {
         const versions: Record<string, LocalOlemVersion> = {};
         if (paths.includes(localPath) && localPreview !== "unknown" && localPreview !== "check-error") {
           const old = localPreview === "old";
-          versions[localPath] = { version: old ? "0.1.13" : "0.1.16", compatible: !old, source: "binary" };
+          versions[localPath] = { version: old ? "0.1.13" : "0.2.0", compatible: !old, source: "binary" };
         }
         if (paths.includes(olderPath)) versions[olderPath] = { version: "0.1.13", compatible: false, source: "binary" };
-        if (pickedLocal) versions[manualPath] = { version: "0.1.16", compatible: true, source: "binary" };
+        if (pickedLocal) versions[manualPath] = { version: "0.2.0", compatible: true, source: "binary" };
         Object.assign(versions, checkedVersions);
         if (selected && !changed) versions[selected.path] = { version: selected.version, compatible: true, source: "verified" };
         return {
-          paths, versions, minimum: "0.1.14", before: "0.2.0", selected,
+          paths, versions, minimum: "0.1.14", before: "0.3.0", selected,
           selectedError: changed ? changedOlemMessage : null,
         };
       }
@@ -988,7 +988,7 @@ if (import.meta.env.DEV) {
         if (localPreview === "check-error") throw new Error("检查 Olem 版本超时，请重试");
         const path = String(args.path);
         const compatible = path !== olderPath && localPreview !== "old";
-        const result: LocalOlemVersion = { version: compatible ? "0.1.16" : "0.1.13", compatible, source: "checked" };
+        const result: LocalOlemVersion = { version: compatible ? "0.2.0" : "0.1.13", compatible, source: "checked" };
         checkedVersions[path] = result;
         return result;
       }
@@ -1078,9 +1078,10 @@ if (import.meta.env.DEV) {
         const empty = mode === "empty" || mode === "calls-only" || mode === "no-projects";
         return {
           noTrustedProjects: mode === "no-projects",
+          toolCallError: mode === "partial-calls" ? "部分调用缺少工作目录和会话目录，未计入次数。" : undefined,
           toolCalls: mode === "no-history" || mode === "no-projects" ? null : mode === "empty" || mode === "savings-only"
-            ? { explore: 0, apply: 0, impact: 0, verify: 0, codeMode: 0 }
-            : { explore: 386, apply: 72, impact: 29, verify: 48, codeMode: 15 },
+            ? { explore: 0, apply: 0, impact: 0, verify: 0, codeMode: 0, exec: 0 }
+            : { explore: 386, apply: 72, impact: 29, verify: 48, codeMode: 15, exec: 24 },
           projectCount: empty ? 0 : 6,
           eventCount: empty ? 0 : 1248,
           duplicateReadSavedBytes: empty ? 0 : 1499635,

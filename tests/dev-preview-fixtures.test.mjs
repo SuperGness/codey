@@ -226,10 +226,11 @@ test("Olem preview reports local gains and supports empty, partial and failed re
   assert.equal(empty.eventCount, 0);
   assert.equal(estimateOlemGain(empty).cost, "$0.00");
   assert.equal(countOlemCalls(empty.toolCalls), 0);
-  assert.equal(countOlemCalls(gain.toolCalls), 550);
+  assert.equal(gain.toolCalls.exec, 24);
+  assert.equal(countOlemCalls(gain.toolCalls), 574);
   const callsOnly = await query("calls-only");
   assert.equal(callsOnly.eventCount, 0);
-  assert.equal(countOlemCalls(callsOnly.toolCalls), 550);
+  assert.equal(countOlemCalls(callsOnly.toolCalls), 574);
   assert.match(emptyOlemGainReason(callsOnly), /已有 Olem 调用/);
   assert.match(emptyOlemGainReason(await query("no-projects")), /未找到已信任/);
   const savingsOnly = await query("savings-only");
@@ -239,6 +240,9 @@ test("Olem preview reports local gains and supports empty, partial and failed re
   assert.equal(noHistory.toolCalls, null);
   assert.equal(estimateOlemGain(noHistory).total, 1246605);
   assert.equal((await query("partial")).incomplete, true);
+  const partialCalls = await query("partial-calls");
+  assert.match(partialCalls.toolCallError, /缺少工作目录和会话目录/);
+  assert.equal(countOlemCalls(partialCalls.toolCalls), 574);
   await assert.rejects(query("error"), /统计暂时不可用/);
 });
 

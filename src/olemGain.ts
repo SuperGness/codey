@@ -4,6 +4,7 @@ export const olemCallTypes = [
   ["impact", "影响分析"],
   ["verify", "项目检查"],
   ["codeMode", "代码模式"],
+  ["exec", "命令执行"],
 ] as const;
 
 type OlemToolCalls = Record<(typeof olemCallTypes)[number][0], number>;
