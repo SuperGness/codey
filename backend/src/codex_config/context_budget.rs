@@ -16,19 +16,38 @@ fn remove_fields(document: &mut DocumentMut) -> DocumentMut {
             removed[key] = item;
         }
     }
+    let mut removed_profiles = Table::new();
+    removed_profiles.set_implicit(true);
     if let Some(profiles) = document
         .get_mut("profiles")
         .and_then(Item::as_table_like_mut)
     {
-        for (name, profile) in profiles.iter_mut() {
-            if let Some(profile) = profile.as_table_like_mut() {
-                for key in KEYS {
-                    if let Some(item) = profile.remove(key) {
-                        removed["profiles"][name.get()][key] = item;
-                    }
+        for (name, item) in profiles.iter_mut() {
+            let Some(profile) = item.as_table_like_mut() else {
+                continue;
+            };
+            // 行尾注释随值保存，只能写进标准表；内联表带注释会变成无法解析的 TOML。
+            let mut fields = Table::new();
+            for key in KEYS {
+                if let Some(field) = profile.remove(key) {
+                    fields.insert(key, field);
                 }
             }
+            if fields.is_empty() {
+                continue;
+            }
+            // 点号写法的 profile 移空后不会再输出，改为显式空表，恢复时才不会误认为已被用户删除。
+            if profile.is_empty() {
+                profile.set_dotted(false);
+                if let Some(table) = item.as_table_mut() {
+                    table.set_implicit(false);
+                }
+            }
+            removed_profiles.insert(name.get(), Item::Table(fields));
         }
+    }
+    if !removed_profiles.is_empty() {
+        removed.insert("profiles", Item::Table(removed_profiles));
     }
     removed
 }
@@ -202,13 +221,13 @@ impl ContextBudgetLease {
         if !snapshot.exists() {
             return Ok(());
         }
-        let saved = parse_document(&self.removed)?;
         let raw = std::str::from_utf8(snapshot.raw())?;
         let marker = self.marker();
         // 租约先落盘、配置后提交；若尚未提交就崩溃，不恢复未曾移除的字段。
         if !raw.lines().any(|line| line == marker.trim_end()) {
             return Ok(());
         }
+        let saved = parse_document(&self.removed)?;
         let cleaned = raw
             .split_inclusive('\n')
             .filter(|line| line.trim_end_matches(['\r', '\n']) != marker.trim_end())
@@ -227,13 +246,21 @@ impl ContextBudgetLease {
                 if let Some(current) = document
                     .get_mut("profiles")
                     .and_then(|profiles| profiles.get_mut(name))
-                    .and_then(Item::as_table_like_mut)
                 {
+                    let inline = current.is_inline_table();
+                    let Some(current) = current.as_table_like_mut() else {
+                        continue;
+                    };
                     for key in KEYS {
                         if !current.contains_key(key)
                             && let Some(item) = profile.get(key)
                         {
-                            current.insert(key, item.clone());
+                            let mut item = item.clone();
+                            // 内联表不能保留行尾注释，否则会注释掉后面的内容。
+                            if inline && let Some(value) = item.as_value_mut() {
+                                value.decor_mut().clear();
+                            }
+                            current.insert(key, item);
                         }
                     }
                 }
@@ -348,6 +375,102 @@ mod tests {
         assert_eq!(restored[KEYS[1]].as_integer(), Some(300000));
         assert_eq!(restored["model"].as_str(), Some("user-selected"));
         assert!(!restored.contains_key("profiles"));
+    }
+
+    #[test]
+    fn context_budget_restores_commented_and_dotted_fields() {
+        let fields = |document: &DocumentMut| {
+            let profile = |name: &str, key: &str| {
+                let item = document.get("profiles")?.get(name)?.get(key)?;
+                Some(item.as_value()?.clone().decorated("", "").to_string())
+            };
+            (
+                document.get(KEYS[0]).and_then(Item::as_integer),
+                profile("work", KEYS[0]),
+                profile("work", "model"),
+                profile("other", "model"),
+            )
+        };
+        for (config, comment) in [
+            (
+                "model_context_window = 372000 # 根级\n[profiles.work]\nmodel_context_window = 420000 # 大仓库\n",
+                Some("# 大仓库"),
+            ),
+            (
+                "profiles.work.model_context_window = 420000 # 大仓库\n",
+                Some("# 大仓库"),
+            ),
+            (
+                "profiles.other.model = 'x'\nprofiles.work.model_context_window = 420000\n",
+                None,
+            ),
+            (
+                "profiles.work.model = 'x'\nprofiles.work.model_context_window = 420000\n",
+                None,
+            ),
+            (
+                "[profiles]\nwork.model_context_window = 420000\n[profiles.other]\nmodel = 'x'\n",
+                None,
+            ),
+            (
+                "[profiles]\nwork = { model_context_window = 420000 }\n",
+                None,
+            ),
+            ("profiles = { work.model_context_window = 420000 }\n", None),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let config = format!("model_catalog_json = 'catalog.json'\nprofile = 'work'\n{config}");
+            let (persistent, policies) = fixture(temp.path(), &config);
+            let lease = prepare(
+                temp.path(),
+                &persistent,
+                &mut persistent.clone(),
+                Some(&policies),
+            )
+            .unwrap()
+            .unwrap();
+            lease.apply(temp.path(), config.as_bytes()).unwrap();
+            let path = temp.path().join("config.toml");
+            let applied = read_codex_config_document(&path).unwrap();
+            assert!(applied["profiles"]["work"].is_table_like(), "{config}");
+            assert!(applied["profiles"]["work"].get(KEYS[0]).is_none());
+
+            lease.restore(temp.path()).unwrap();
+            let raw = fs::read_to_string(&path).unwrap();
+            let restored = parse_document(&raw).unwrap();
+            assert_eq!(fields(&restored), fields(&persistent), "{raw}");
+            assert!(comment.is_none_or(|comment| raw.contains(comment)), "{raw}");
+            assert!(!raw.contains("Codey context budget lease"));
+        }
+    }
+
+    #[test]
+    fn context_budget_restores_commented_fields_into_a_profile_rewritten_inline() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = "model_catalog_json = 'catalog.json'\nprofile = 'work'\n[profiles.work]\nmodel_context_window = 420000 # 大仓库\nmodel = 'x'\n";
+        let (persistent, policies) = fixture(temp.path(), config);
+        let lease = prepare(
+            temp.path(),
+            &persistent,
+            &mut persistent.clone(),
+            Some(&policies),
+        )
+        .unwrap()
+        .unwrap();
+        lease.apply(temp.path(), config.as_bytes()).unwrap();
+        // 用户在使用期间把 profile 改写为内联表。
+        let path = temp.path().join("config.toml");
+        let edited = format!(
+            "model_catalog_json = 'catalog.json'\nprofile = 'work'\nprofiles = {{ work = {{ model = 'y' }} }}\n{}",
+            lease.marker()
+        );
+        fs::write(&path, edited).unwrap();
+
+        lease.restore(temp.path()).unwrap();
+        let restored = read_codex_config_document(&path).unwrap();
+        let work = &restored["profiles"]["work"];
+        assert_eq!(work[KEYS[0]].as_integer(), Some(420000));
+        assert_eq!(work["model"].as_str(), Some("y"));
     }
 
     #[test]
