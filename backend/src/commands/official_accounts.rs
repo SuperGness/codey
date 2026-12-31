@@ -1113,11 +1113,11 @@ fn reconcile_updated_subagent_roles_with_model_state(
     if has_supported_official {
         let supported_fallback = model_state
             .available_model(&model_state.default_model)
-            .and_then(&target_for_slug)
+            .and_then(target_for_slug)
             .or_else(|| {
                 model_state
                     .first_available_model()
-                    .and_then(&target_for_slug)
+                    .and_then(target_for_slug)
             });
         if let Some(supported_fallback) = supported_fallback {
             for (role, selection) in &mut next.subagent_roles {
@@ -1195,15 +1195,15 @@ pub(super) async fn drop_derived_official_routes(
     .map_err(|error| format!("{error:#}"))?;
     let mut next = previous.clone();
     let keeps_official_route = |profile: &crate::config::ProviderProfile| {
-        profile.official_account_id.as_deref().map_or_else(
-            || !account_provider_ids.is_empty(),
-            |id| {
+        profile
+            .official_account_id
+            .as_deref()
+            .map_or(!account_provider_ids.is_empty(), |id| {
                 account_provider_ids_contains(
                     &account_provider_ids,
                     &crate::config::official_profile_id(id),
                 )
-            },
-        )
+            })
     };
     if previous
         .profiles

@@ -194,7 +194,8 @@ pub(crate) struct LiveSpeedSample {
 impl LiveSpeedSample {
     fn speed_at(&self, now: Instant) -> Option<f64> {
         let elapsed = now.saturating_duration_since(self.generation_started_at);
-        (elapsed >= Duration::from_millis(250)).then(|| self.output_tokens / elapsed.as_secs_f64())
+        (elapsed >= Duration::from_millis(250))
+            .then_some(self.output_tokens / elapsed.as_secs_f64())
     }
 }
 
@@ -518,7 +519,7 @@ impl ConversationStatsRegistry {
             step_scope: Some("runtime"),
             model_duration_ms: (stats.timing_request_count > 0).then_some(stats.model_duration_ms),
             average_ttft_ms: (stats.ttft_sample_count > 0)
-                .then(|| stats.ttft_total_ms as f64 / stats.ttft_sample_count as f64),
+                .then_some(stats.ttft_total_ms as f64 / stats.ttft_sample_count as f64),
             timing_source: Some("runtime"),
             timing_scope: Some("runtime"),
             timing_request_count: Some(stats.timing_request_count),

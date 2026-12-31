@@ -113,7 +113,7 @@ impl TurnRequestTotals {
         }
         snapshot.model_duration_ms = (self.model_samples > 0).then_some(self.model_duration_ms);
         snapshot.average_ttft_ms =
-            (self.ttft_samples > 0).then(|| self.ttft_total_ms / self.ttft_samples as f64);
+            (self.ttft_samples > 0).then_some(self.ttft_total_ms / self.ttft_samples as f64);
         snapshot.average_output_tokens_per_second = self.generation.speed();
     }
 

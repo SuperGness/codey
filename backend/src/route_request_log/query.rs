@@ -741,7 +741,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RouteRequestLog
         avg_upstream_first_byte: row.get(10)?,
         avg_downstream_first_content: row.get(11)?,
         avg_queue_delay: row.get(12)?,
-        success_rate: (total > 0).then(|| succeeded_count as f64 * 100.0 / total as f64),
+        success_rate: (total > 0).then_some(succeeded_count as f64 * 100.0 / total as f64),
         input_tokens_sum: row_optional_u64(row, 13)?,
         output_tokens_sum: row_optional_u64(row, 14)?,
         total_tokens_sum: row_optional_u64(row, 15)?,
@@ -885,7 +885,7 @@ impl StatisticsAggregate {
             avg_queue_delay,
         ] = self
             .timings
-            .map(|(sum, count)| (count > 0).then(|| sum as f64 / count as f64));
+            .map(|(sum, count)| (count > 0).then_some(sum as f64 / count as f64));
         let [
             input_tokens_sum,
             output_tokens_sum,
@@ -898,7 +898,7 @@ impl StatisticsAggregate {
             speed_tokens
                 .zip(speed_generation)
                 .and_then(|(tokens, generation)| {
-                    (generation > 0).then(|| tokens as f64 * 1_000.0 / generation as f64)
+                    (generation > 0).then_some(tokens as f64 * 1_000.0 / generation as f64)
                 });
         RouteRequestLogSummary {
             total,
@@ -914,7 +914,7 @@ impl StatisticsAggregate {
             avg_downstream_first_content,
             avg_queue_delay,
             avg_output_tokens_per_second,
-            success_rate: (total > 0).then(|| succeeded_count as f64 * 100.0 / total as f64),
+            success_rate: (total > 0).then_some(succeeded_count as f64 * 100.0 / total as f64),
             input_tokens_sum,
             output_tokens_sum,
             total_tokens_sum,

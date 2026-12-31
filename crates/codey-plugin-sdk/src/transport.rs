@@ -127,72 +127,6 @@ pub fn error_http_status(code: &str) -> u16 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn response_header_helpers_enforce_host_boundaries() {
-        let headers = BTreeMap::from([
-            ("Content-Type".into(), "text/event-stream".into()),
-            ("Set-Cookie".into(), "private=value".into()),
-        ]);
-        let value = serde_json::to_value(Frame::headers(200, headers).unwrap()).unwrap();
-        assert_eq!(value["headers"]["content-type"], "text/event-stream");
-        assert_eq!(value["headers"].as_object().unwrap().len(), 1);
-        for headers in [
-            BTreeMap::from([
-                ("Content-Type".into(), "text/event-stream".into()),
-                ("content-type".into(), "application/json".into()),
-            ]),
-            BTreeMap::from([("x-request-id".into(), "x".repeat(8193))]),
-            BTreeMap::from([("x-request-id".into(), "bad\r\nvalue".into())]),
-            (0..33)
-                .map(|index| (format!("x-{index}"), String::new()))
-                .collect(),
-        ] {
-            assert_eq!(
-                Frame::headers(200, headers).unwrap_err(),
-                "plugin_invalid_headers"
-            );
-        }
-        assert!(Frame::headers(199, BTreeMap::new()).is_err());
-        assert!(Frame::headers(600, BTreeMap::new()).is_err());
-        assert!(
-            Frame::headers(
-                599,
-                BTreeMap::from([("x-request-id".into(), "x".repeat(8192))])
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn error_frame_helper_redacts_unknown_errors() {
-        for (input, expected) in [
-            ("request_timeout", "request_timeout"),
-            ("Bearer secret", "plugin_upstream_failed"),
-        ] {
-            let value = serde_json::to_value(Frame::error(input)).unwrap();
-            assert_eq!(
-                value,
-                serde_json::json!({"type": "error", "code": expected})
-            );
-        }
-    }
-
-    #[test]
-    fn transport_error_codes_never_expose_unknown_text() {
-        assert_eq!(public_error_code("upstream_timeout"), "upstream_timeout");
-        assert_eq!(
-            public_error_code("Bearer private-token"),
-            "plugin_upstream_failed"
-        );
-        assert_eq!(error_http_status("request_limit"), 429);
-        assert_eq!(error_http_status("upstream_timeout"), 504);
-        assert_eq!(error_http_status("body_too_large"), 413);
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TransportOptions {
@@ -289,5 +223,71 @@ impl Frame {
         Self::Error {
             code: public_error_code(code).into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn response_header_helpers_enforce_host_boundaries() {
+        let headers = BTreeMap::from([
+            ("Content-Type".into(), "text/event-stream".into()),
+            ("Set-Cookie".into(), "private=value".into()),
+        ]);
+        let value = serde_json::to_value(Frame::headers(200, headers).unwrap()).unwrap();
+        assert_eq!(value["headers"]["content-type"], "text/event-stream");
+        assert_eq!(value["headers"].as_object().unwrap().len(), 1);
+        for headers in [
+            BTreeMap::from([
+                ("Content-Type".into(), "text/event-stream".into()),
+                ("content-type".into(), "application/json".into()),
+            ]),
+            BTreeMap::from([("x-request-id".into(), "x".repeat(8193))]),
+            BTreeMap::from([("x-request-id".into(), "bad\r\nvalue".into())]),
+            (0..33)
+                .map(|index| (format!("x-{index}"), String::new()))
+                .collect(),
+        ] {
+            assert_eq!(
+                Frame::headers(200, headers).unwrap_err(),
+                "plugin_invalid_headers"
+            );
+        }
+        assert!(Frame::headers(199, BTreeMap::new()).is_err());
+        assert!(Frame::headers(600, BTreeMap::new()).is_err());
+        assert!(
+            Frame::headers(
+                599,
+                BTreeMap::from([("x-request-id".into(), "x".repeat(8192))])
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn error_frame_helper_redacts_unknown_errors() {
+        for (input, expected) in [
+            ("request_timeout", "request_timeout"),
+            ("Bearer secret", "plugin_upstream_failed"),
+        ] {
+            let value = serde_json::to_value(Frame::error(input)).unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({"type": "error", "code": expected})
+            );
+        }
+    }
+
+    #[test]
+    fn transport_error_codes_never_expose_unknown_text() {
+        assert_eq!(public_error_code("upstream_timeout"), "upstream_timeout");
+        assert_eq!(
+            public_error_code("Bearer private-token"),
+            "plugin_upstream_failed"
+        );
+        assert_eq!(error_http_status("request_limit"), 429);
+        assert_eq!(error_http_status("upstream_timeout"), 504);
+        assert_eq!(error_http_status("body_too_large"), 413);
     }
 }

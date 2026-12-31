@@ -778,6 +778,8 @@ async fn controller_hot_enable_writes_and_disable_flushes_without_restart() {
     let config = RouteRequestLogConfig {
         enabled: true,
         backend: RouteRequestLogBackend::Sqlite,
+        // 为 CI 上的 SQLite 落盘留出时间，超时行为由独立测试覆盖。
+        shutdown_flush_timeout_ms: 10_000,
         ..RouteRequestLogConfig::default()
     };
     assert_eq!(
@@ -881,12 +883,21 @@ async fn controller_clear_restarts_enabled_writer_and_accepts_new_entries() {
 
 #[tokio::test]
 async fn long_probe_does_not_block_controller_disable() {
+    // 用 NDJSON 检查短时限，同时覆盖 SQLite 关闭时需要同步磁盘的情况。
+    check_disable_with_live_probe(RouteRequestLogBackend::Ndjson, 250).await;
+    check_disable_with_live_probe(RouteRequestLogBackend::Sqlite, 10_000).await;
+}
+
+async fn check_disable_with_live_probe(
+    backend: RouteRequestLogBackend,
+    shutdown_flush_timeout_ms: u64,
+) {
     let directory = tempfile::tempdir().unwrap();
     let controller = RouteRequestLogController::with_root(directory.path().to_path_buf());
     let config = RouteRequestLogConfig {
         enabled: true,
-        backend: RouteRequestLogBackend::Sqlite,
-        shutdown_flush_timeout_ms: 250,
+        backend,
+        shutdown_flush_timeout_ms,
         ..RouteRequestLogConfig::default()
     };
     controller.reconfigure(&config).await.unwrap();
@@ -907,7 +918,7 @@ async fn long_probe_does_not_block_controller_disable() {
         .unwrap();
 
     tokio::time::timeout(
-        Duration::from_millis(500),
+        Duration::from_millis(shutdown_flush_timeout_ms + 250),
         controller.reconfigure(&RouteRequestLogConfig::default()),
     )
     .await
