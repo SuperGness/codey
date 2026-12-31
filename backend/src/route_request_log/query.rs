@@ -1176,6 +1176,7 @@ pub(crate) fn query_route_request_log_stats_with_model_aliases(
                 timestamp_unix_ms: u64::try_from(bucket).unwrap_or_default(),
                 total: summary.total,
                 total_tokens_sum: summary.total_tokens_sum,
+                total_tokens_known_count: summary.total_tokens_known_count,
                 avg_duration: summary.avg_duration,
                 avg_ttft: summary.avg_ttft,
                 avg_output_tokens_per_second: summary.avg_output_tokens_per_second,

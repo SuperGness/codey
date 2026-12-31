@@ -169,7 +169,7 @@ export function UsageTimeline({ stats, focusTimestamp }: { stats: LogAnalytics; 
       <div className="usage-readout-value">
         <span>请求数</span>
         <strong>{formatUsageNumber(selected.total)}</strong>
-        <small>{selected.total > 0 && selected.tokens != null ? `平均 ${formatUsageNumber(Math.round(selected.tokens / selected.total))} Token/次` : "所选时段保留的记录"}</small>
+        <small>{selected.knownCount > 0 && selected.tokens != null ? `平均 ${formatUsageNumber(Math.round(selected.tokens / selected.knownCount))} Token/次` : "所选时段保留的记录"}</small>
       </div>
     </div>
     <div className="usage-timeline-chart">

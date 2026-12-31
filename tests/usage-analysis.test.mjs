@@ -429,6 +429,18 @@ test("鼠标悬停临时预览，点击固定时段，离开图表恢复固定�
   assert.doesNotMatch(textContent(tree), /预览时段/);
 });
 
+test("时段平均用量只按已上报的请求计算", () => {
+  const graph = createModuleGraph(new URL("../src/UsageTimeline.tsx", import.meta.url), { autoStub: true, stubs: { "./components/ui": autoStubModule("ui") } });
+  const averageText = (trend) => {
+    graph.restart();
+    return textContent(graph.exports.UsageTimeline({ stats: { fromUnixMs: 0, toUnixMs: 100, bucketMs: 100, trend: [trend] } }));
+  };
+  const partial = { ...bucket(0, 30_000, 3), totalTokensKnownCount: 1 };
+  assert.match(averageText(partial), /平均 30,000 Token\/次/, "未上报的请求不计入分母");
+  assert.match(averageText({ ...partial, totalTokensKnownCount: 3 }), /平均 10,000 Token\/次/);
+  assert.doesNotMatch(averageText({ ...bucket(0, null, 3), totalTokensKnownCount: 0 }), /Token\/次/);
+});
+
 test("模型用量可按请求数排序，展开后展示单个模型的明细且其他组不可展开", () => {
   const graph = createModuleGraph(new URL("../src/UsageModelBreakdown.tsx", import.meta.url), {
     autoStub: true,

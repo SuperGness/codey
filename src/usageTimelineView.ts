@@ -20,7 +20,7 @@ export function usageTimelineView(stats: TimelineStats) {
   const bucketAt = (index: number) => {
     const timestamp = origin + Math.max(0, Math.min(count - 1, index)) * bucketMs;
     const item = source.get(timestamp);
-    return { timestamp, start: Math.max(from, timestamp), end: Math.min(to, timestamp + bucketMs), total: item?.total ?? 0, tokens: item?.totalTokensSum ?? null };
+    return { timestamp, start: Math.max(from, timestamp), end: Math.min(to, timestamp + bucketMs), total: item?.total ?? 0, knownCount: item?.totalTokensKnownCount ?? 0, tokens: item?.totalTokensSum ?? null };
   };
   const windowAt = (start: number, size: number) => {
     const length = Math.max(1, Math.min(count, Math.floor(size)));

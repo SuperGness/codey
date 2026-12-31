@@ -23,7 +23,7 @@ for (const count of [24, 168]) {
   const from = Date.UTC(2026, 10, 1);
   const stats = {
     fromUnixMs: from, toUnixMs: from + count * hour, bucketMs: hour,
-    trend: Array.from({ length: count }, (_, index) => ({ timestampUnixMs: from + index * hour, total: 3, totalTokensSum: (index + 1) * 1234 })),
+    trend: Array.from({ length: count }, (_, index) => ({ timestampUnixMs: from + index * hour, total: 3, totalTokensKnownCount: 3, totalTokensSum: (index + 1) * 1234 })),
   };
   const render = () => { graph.restart(); return graph.exports.UsageTimeline({ stats }); };
   const started = performance.now();

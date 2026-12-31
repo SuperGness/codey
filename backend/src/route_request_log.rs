@@ -490,6 +490,7 @@ pub(crate) struct RouteRequestLogTrend {
     pub timestamp_unix_ms: u64,
     pub total: u64,
     pub total_tokens_sum: Option<u64>,
+    pub total_tokens_known_count: u64,
     pub avg_duration: Option<f64>,
     pub avg_ttft: Option<f64>,
     pub avg_output_tokens_per_second: Option<f64>,

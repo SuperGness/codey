@@ -61,7 +61,7 @@ fn query_baseline(root: &Path, query: &RouteRequestLogQuery) -> BaselineStatisti
     let trend = transaction
         .prepare(&format!(
             "SELECT timestamp_unix_ms / {bucket_ms} * {bucket_ms} AS bucket,
-            COUNT(*), SUM(total_tokens),
+            COUNT(*), SUM(total_tokens), COUNT(total_tokens),
             AVG(CASE WHEN total_duration_ms >= 0 THEN total_duration_ms END),
             AVG(CASE WHEN COALESCE(downstream_first_content_ms, ttft_ms) >= 0
                 THEN COALESCE(downstream_first_content_ms, ttft_ms) END),
@@ -76,10 +76,11 @@ fn query_baseline(root: &Path, query: &RouteRequestLogQuery) -> BaselineStatisti
                 timestamp_unix_ms: super::row_u64(row, 0)?,
                 total: super::row_u64(row, 1)?,
                 total_tokens_sum: super::row_optional_u64(row, 2)?,
-                avg_duration: row.get(3)?,
-                avg_ttft: row.get(4)?,
-                avg_output_tokens_per_second: row.get(5)?,
-                avg_downstream_first_content: row.get(6)?,
+                total_tokens_known_count: super::row_u64(row, 3)?,
+                avg_duration: row.get(4)?,
+                avg_ttft: row.get(5)?,
+                avg_output_tokens_per_second: row.get(6)?,
+                avg_downstream_first_content: row.get(7)?,
             })
         })
         .unwrap()
