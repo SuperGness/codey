@@ -70,6 +70,7 @@ function createEffectsHarness(invoke, initial = {}) {
       setStats: (value) => { state.statistics = value; },
       setStatsScopeKey: (value) => { state.statsScopeKey = value; },
       setStatsLoading: () => {}, setStatsError: () => {},
+      setModelsError: (error) => { state.modelsError = error; },
       setError: (error) => assert.fail(error), errorText: String,
       invoke,
     };
@@ -108,6 +109,25 @@ test("model catalog stays idle until the model filter is opened", async () => {
   await harness.render();
   assert.deepEqual(calls, ["query_route_request_log_stats"]);
   assert.equal(harness.state.candidatesWrites.length, 0);
+});
+
+test("a failed model candidate query keeps the loaded request list usable", async () => {
+  let failing = true;
+  const harness = createEffectsHarness(async (command) => {
+    if (command === "query_route_request_log_stats") return { queryable: true, total: 5, groups: [] };
+    if (failing) throw "模型候选查询超时";
+    return { queryable: true, models: ["model-a"], nextCursor: null };
+  }, { modelsCatalogNeeded: true });
+
+  // setError 会用整页错误替换已加载的列表，模型候选失败不能走到那里。
+  await harness.render();
+  assert.equal(harness.state.modelsError, "模型候选查询超时");
+  assert.equal(harness.state.statistics.total, 5);
+
+  failing = false;
+  await harness.render({ refreshRevision: 1 });
+  assert.equal(harness.state.modelsError, "");
+  assert.deepEqual(harness.state.candidates, ["model-a"]);
 });
 
 test("switching model filter values does not clear or re-fetch model candidates, while scope changes reload", async () => {

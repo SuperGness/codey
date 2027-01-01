@@ -1281,6 +1281,7 @@ export function RequestLogDialog({
   const [statsScopeKey, setStatsScopeKey] = useState<string | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
   const [statsError, setStatsError] = useState("");
+  const [modelsError, setModelsError] = useState("");
   const [refreshRevision, setRefreshRevision] = useState(0);
   const [result, setResult] = useState<RouteRequestLogQueryPage | null>(null);
   const [resultMeta, setResultMeta] = useState<{ scopeKey: string | null; exactTotal: boolean }>({
@@ -1452,6 +1453,7 @@ export function RequestLogDialog({
     if (!opened || !validRange || !shouldLoadModels) return;
     let active = true;
     setUsedModels([]);
+    setModelsError("");
     modelsTask.current = modelsTask.current.then(async () => {
       if (!active) return;
       try {
@@ -1464,7 +1466,7 @@ export function RequestLogDialog({
         }), () => active);
         if (active && models) setUsedModels(models);
       } catch (nextError) {
-        if (active) setError(errorText(nextError));
+        if (active) setModelsError(errorText(nextError));
       }
     });
     return () => {
@@ -1783,6 +1785,15 @@ export function RequestLogDialog({
             <Alert.Content>
               <Alert.Title>统计加载失败</Alert.Title>
               <Alert.Description>{statsError}</Alert.Description>
+            </Alert.Content>
+          </Alert>
+        ) : null}
+        {modelsError ? (
+          <Alert status="danger">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Title>模型筛选项加载失败</Alert.Title>
+              <Alert.Description>{modelsError}</Alert.Description>
             </Alert.Content>
           </Alert>
         ) : null}
