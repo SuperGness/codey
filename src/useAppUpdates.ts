@@ -133,11 +133,14 @@ export function useAppUpdates({
   const manualCheckVersion = useRef(0);
   const updateCheckInFlightRef = useRef<Promise<UpdateCheck> | null>(null);
   const policyRef = useRef(codeyUpdatePolicy);
-  const previousPolicyRef = useRef(codeyUpdatePolicy);
+  const previousPolicyRef = useRef<Config["codeyUpdatePolicy"] | null>(null);
   policyRef.current = codeyUpdatePolicy;
   useEffect(() => {
-    if (previousPolicyRef.current === codeyUpdatePolicy) return;
+    // 配置载入前传入的只是默认频道，载入后首次得到的频道不算切换。
+    if (!configLoaded) return;
+    const previousPolicy = previousPolicyRef.current;
     previousPolicyRef.current = codeyUpdatePolicy;
+    if (previousPolicy === null || previousPolicy === codeyUpdatePolicy) return;
     manualCheckVersion.current += 1;
     updateCheckInFlightRef.current = null;
     updateCheckRef.current = null;
@@ -147,7 +150,7 @@ export function useAppUpdates({
     publishUpdateAvailability(null);
     setPendingPrompt(null);
     setConfirmation(current => current && ["download-update", "install-update"].includes(current.action) ? null : current);
-  }, [codeyUpdatePolicy]);
+  }, [codeyUpdatePolicy, configLoaded]);
   const requestUpdateCheck = useCallback((forceRefresh = false, manual = false) => {
     if (policyRef.current === "off" && !manual) return Promise.reject(new Error("已关闭自动检查更新"));
     const current = updateCheckInFlightRef.current;
@@ -227,6 +230,7 @@ export function useAppUpdates({
   }, [active, configLoaded, setNotice]);
 
   useEffect(() => {
+    if (!configLoaded) return;
     const applyDetectedUpdate = (
       result: UpdateCheck | null | undefined,
     ) => {
@@ -253,7 +257,7 @@ export function useAppUpdates({
         handleUpdateAvailabilityChanged,
       );
     };
-  }, []);
+  }, [configLoaded]);
 
   useEffect(() => {
     if (embedded || !configLoaded || codeyUpdatePolicy === "off") return;
