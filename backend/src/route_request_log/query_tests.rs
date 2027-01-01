@@ -179,6 +179,7 @@ fn sqlite_cursor_and_range_statistics_preserve_boundaries_and_unknown_usage() {
     assert_eq!(stats.summary.usage_reported_count, 2);
     assert_eq!(stats.groups.len(), 3);
     assert_eq!(stats.trend[0].total, 3);
+    assert_eq!(stats.trend[0].total_tokens_known_count, 2);
     assert_eq!(
         stats.trend[0].avg_output_tokens_per_second,
         stats.summary.avg_output_tokens_per_second

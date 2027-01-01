@@ -28,7 +28,7 @@ export type LogAnalytics = LogSummary & {
   toUnixMs: number;
   groups: Array<LogSummary & { key: string }>;
   groupsTruncated: boolean;
-  trend: Array<{ timestampUnixMs: number; total: number; totalTokensSum: number | null; avgDuration: number | null; avgTtft: number | null; avgOutputTokensPerSecond: number | null; avgDownstreamFirstContent: number | null }>;
+  trend: Array<{ timestampUnixMs: number; total: number; totalTokensSum: number | null; totalTokensKnownCount: number; avgDuration: number | null; avgTtft: number | null; avgOutputTokensPerSecond: number | null; avgDownstreamFirstContent: number | null }>;
   bucketMs: number;
   dailyTrend?: UsageDay[];
   databaseBytes?: number;
