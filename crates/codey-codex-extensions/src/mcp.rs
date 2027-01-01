@@ -110,14 +110,14 @@ fn owned_table(item: &Item) -> Result<Table> {
     Ok(table)
 }
 
-fn document_text(table: Table) -> String {
-    let mut doc = DocumentMut::new();
-    *doc.as_table_mut() = table;
-    doc.to_string()
+pub fn object(table: &Item) -> Result<Value> {
+    table_object(owned_table(table)?)
 }
 
-pub fn object(table: &Item) -> Result<Value> {
-    let text = document_text(owned_table(table)?);
+fn table_object(table: Table) -> Result<Value> {
+    let mut doc = DocumentMut::new();
+    *doc.as_table_mut() = table;
+    let text = doc.to_string();
     toml_edit::de::from_str(&text)
         .map_err(|error| toml_error("MCP 配置解析失败", &text, error.span()))
 }
@@ -273,7 +273,7 @@ pub fn redacted(item: &Item) -> Result<Value> {
         }
     }
     // 只返回解析后的 JSON 值，避免注释和格式装饰携带的凭证进入界面或导出。
-    object(&Item::Table(table))
+    table_object(table)
 }
 
 fn sensitive(key: &str) -> bool {
@@ -436,16 +436,12 @@ fn restore_item(item: &mut Item, old: Option<&Item>) -> Result<()> {
 
 pub fn save(doc: &mut DocumentMut, id: &str, mut incoming: Table) -> Result<()> {
     validate_id(id)?;
-    let old = doc.get("mcp_servers").and_then(|t| t.get(id)).cloned();
+    let old = doc.get("mcp_servers").and_then(|t| t.get(id));
     let preserve_legacy_token = incoming.get("bearer_token").and_then(Item::as_str) == Some(MASK);
     for (key, item) in incoming.iter_mut() {
-        restore_item(item, old.as_ref().and_then(|o| o.get(key.get())))?;
+        restore_item(item, old.and_then(|o| o.get(key.get())))?;
     }
-    let mut merged = old
-        .as_ref()
-        .map(owned_table)
-        .transpose()?
-        .unwrap_or_default();
+    let mut merged = old.map(owned_table).transpose()?.unwrap_or_default();
     // 基础字段允许删除，未知字段保留，防止旧版界面丢失新版配置。
     for key in [
         "command",
@@ -476,7 +472,7 @@ pub fn save(doc: &mut DocumentMut, id: &str, mut incoming: Table) -> Result<()> 
     if old.is_none() {
         merged["enabled"] = toml_edit::value(true);
     }
-    let mut json = object(&Item::Table(merged.clone()))?;
+    let mut json = table_object(merged.clone())?;
     if json.to_string().contains(MASK) {
         bail!("凭证占位符只能用于保留原有敏感字段");
     }
