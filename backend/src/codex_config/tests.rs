@@ -3459,6 +3459,43 @@ fn reserved_provider_rename_keeps_taken_ids_and_inline_tables_working() {
 }
 
 #[test]
+fn reserved_provider_rename_updates_inline_profiles_inside_a_table() {
+    for profiles in [
+        "[profiles.work]\n# 公司线路\nmodel_provider = \"openai\"\nmodel = \"gpt-5\"\n",
+        "[profiles]\nwork = { model_provider = \"openai\", model = \"gpt-5\" }\n",
+        "[profiles]\nwork.model_provider = \"openai\"\nwork.model = \"gpt-5\"\n",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            home.join("config.toml"),
+            format!(
+                "[model_providers.openai]\nbase_url = \"https://relay.example/v1\"\n\n{profiles}"
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(repair_reserved_provider_ids(&home).unwrap().len(), 1);
+        let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        assert_eq!(
+            config.contains("# 公司线路"),
+            profiles.contains("# 公司线路")
+        );
+        let document = config.parse::<DocumentMut>().unwrap();
+        assert_eq!(
+            document["profiles"]["work"]["model_provider"].as_str(),
+            Some("openai-custom"),
+            "{profiles}"
+        );
+        assert_eq!(
+            document["profiles"]["work"]["model"].as_str(),
+            Some("gpt-5")
+        );
+    }
+}
+
+#[test]
 fn unrelated_provider_ids_and_missing_configs_stay_untouched() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("codex-home");

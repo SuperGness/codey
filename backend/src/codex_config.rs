@@ -1453,21 +1453,15 @@ fn reassign_provider_references(document: &mut DocumentMut, renames: &[ReservedP
         if document_model_provider(document).as_deref() == Some(rename.from.as_str()) {
             document["model_provider"] = value(rename.to.as_str());
         }
-        let Some(profiles) = document.get_mut("profiles") else {
+        let Some(profiles) = document
+            .get_mut("profiles")
+            .and_then(Item::as_table_like_mut)
+        else {
             continue;
         };
-        match profiles {
-            Item::Table(profiles) => {
-                for (_, profile) in profiles.iter_mut() {
-                    replace_model_provider_reference(profile, &rename.from, &rename.to);
-                }
-            }
-            Item::Value(Value::InlineTable(profiles)) => {
-                for (_, profile) in profiles.iter_mut() {
-                    replace_inline_model_provider_reference(profile, &rename.from, &rename.to);
-                }
-            }
-            _ => {}
+        // `[profiles]` 下也可能写成内联表，统一按表读取，避免漏改引用。
+        for (_, profile) in profiles.iter_mut() {
+            replace_model_provider_reference(profile, &rename.from, &rename.to);
         }
     }
 }
@@ -1481,36 +1475,17 @@ fn document_model_provider(document: &DocumentMut) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn replace_model_provider_reference(profile: &mut Item, from: &str, to: &str) -> bool {
-    let Some(table) = profile.as_table_mut() else {
-        return false;
+fn replace_model_provider_reference(profile: &mut Item, from: &str, to: &str) {
+    let Some(table) = profile.as_table_like_mut() else {
+        return;
     };
-    if table
-        .get("model_provider")
-        .and_then(Item::as_str)
-        .map(str::trim)
-        != Some(from)
+    if let Some(provider) = table
+        .get_mut("model_provider")
+        .filter(|provider| provider.as_str().map(str::trim) == Some(from))
     {
-        return false;
+        // 原地替换，保留键上方的注释。
+        *provider = value(to);
     }
-    table["model_provider"] = value(to);
-    true
-}
-
-fn replace_inline_model_provider_reference(profile: &mut Value, from: &str, to: &str) -> bool {
-    let Some(table) = profile.as_inline_table_mut() else {
-        return false;
-    };
-    if table
-        .get("model_provider")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        != Some(from)
-    {
-        return false;
-    }
-    table.insert("model_provider", Value::from(to));
-    true
 }
 
 /// Idle/restore disk table for `codey_router`. Codex Desktop looks up a
