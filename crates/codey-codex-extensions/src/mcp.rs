@@ -178,8 +178,17 @@ pub fn validate_existing(v: &Value) -> Result<()> {
             u.starts_with("https://") || u.starts_with("http://"),
             "只支持 HTTP 或 HTTPS MCP 地址"
         );
+        // 用户信息只会出现在主机名之前；路径中的 @ 是合法字符，例如 /@scope/server。
+        let authority = u
+            .split_once("://")
+            .and_then(|(_, rest)| {
+                rest.trim_start_matches(['/', '\\'])
+                    .split(['/', '\\', '?', '#'])
+                    .next()
+            })
+            .unwrap_or_default();
         ensure!(
-            !u.contains('@') && !u.chars().any(char::is_whitespace),
+            !authority.contains('@') && !u.chars().any(char::is_whitespace),
             "地址不能包含凭证或空白字符"
         );
         for key in ["args", "env", "env_vars", "cwd"] {
