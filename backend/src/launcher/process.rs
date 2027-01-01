@@ -1490,16 +1490,7 @@ fn local_router_proxy_bypass_environment(
     }
     #[cfg(target_os = "macos")]
     {
-        vec![
-            (
-                "NO_PROXY".to_string(),
-                crate::launch_proxy::merge_loopback_no_proxy(no_proxy),
-            ),
-            (
-                "no_proxy".to_string(),
-                crate::launch_proxy::merge_loopback_no_proxy(lowercase_no_proxy.or(no_proxy)),
-            ),
-        ]
+        crate::launch_proxy::unix_no_proxy_environment(no_proxy, lowercase_no_proxy).to_vec()
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {

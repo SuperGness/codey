@@ -126,23 +126,36 @@ fn proxy_environment(url: &str) -> Vec<(String, String)> {
     ));
     #[cfg(unix)]
     {
-        let uppercase = std::env::var("NO_PROXY").ok();
-        let lowercase = std::env::var("no_proxy").ok();
         environment.extend([
             ("http_proxy".to_string(), url.to_string()),
             ("https_proxy".to_string(), url.to_string()),
             ("all_proxy".to_string(), url.to_string()),
-            (
-                "NO_PROXY".to_string(),
-                merge_loopback_no_proxy(uppercase.as_deref()),
-            ),
-            (
-                "no_proxy".to_string(),
-                merge_loopback_no_proxy(lowercase.as_deref().or(uppercase.as_deref())),
-            ),
         ]);
+        environment.extend(unix_no_proxy_environment(
+            std::env::var("NO_PROXY").ok().as_deref(),
+            std::env::var("no_proxy").ok().as_deref(),
+        ));
     }
     environment
+}
+
+/// Unix 下两种写法各自独立，客户端可能只读其中一个；只设置了一种时，
+/// 另一种沿用同样的规则，避免用户的绕过地址失效。
+#[cfg(unix)]
+pub(crate) fn unix_no_proxy_environment(
+    uppercase: Option<&str>,
+    lowercase: Option<&str>,
+) -> [(String, String); 2] {
+    [
+        (
+            "NO_PROXY".to_string(),
+            merge_loopback_no_proxy(uppercase.or(lowercase)),
+        ),
+        (
+            "no_proxy".to_string(),
+            merge_loopback_no_proxy(lowercase.or(uppercase)),
+        ),
+    ]
 }
 
 /// 保留已有绕过规则并追加回环地址。本地路由、CDP 和 CLI 握手终结在
@@ -295,5 +308,29 @@ mod tests {
             "[::1],localhost,127.0.0.1"
         );
         assert_eq!(merge_loopback_no_proxy(None), "127.0.0.1,localhost,::1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_no_proxy_variables_share_rules_set_under_either_name() {
+        let merged = |rules: &str| format!("{rules},127.0.0.1,localhost,::1");
+        for (uppercase, lowercase, expected) in [
+            (None, Some("corp.internal"), ["corp.internal"; 2]),
+            (Some("corp.internal"), None, ["corp.internal"; 2]),
+            (
+                Some("a.internal"),
+                Some("b.internal"),
+                ["a.internal", "b.internal"],
+            ),
+        ] {
+            let environment = unix_no_proxy_environment(uppercase, lowercase);
+            assert_eq!(
+                environment,
+                [
+                    ("NO_PROXY".to_string(), merged(expected[0])),
+                    ("no_proxy".to_string(), merged(expected[1])),
+                ]
+            );
+        }
     }
 }
