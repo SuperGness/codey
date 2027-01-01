@@ -1306,6 +1306,127 @@ fn comments_opaque_fields_and_command_credentials_are_not_exposed() {
 }
 
 #[test]
+fn masked_arguments_keep_their_credentials_when_other_arguments_change() {
+    let config = "[mcp_servers.test]\ncommand='npx'\nargs=['-y','server','--token','private-token','--header','Authorization: private-header','--header','X-Api-Key: private-key']\n";
+    let edit = |change: fn(&mut Vec<Value>)| {
+        let f = Fixture::new(config);
+        let body = f
+            .service
+            .dispatch(json!({"action":"get_mcp","id":"test"}))
+            .unwrap();
+        let mut draft = body["configJson"].clone();
+        assert!(!draft.to_string().contains("private-"));
+        change(draft["args"].as_array_mut().unwrap());
+        f.mutate(json!({"action":"save_mcp","id":"test","configJson":draft}))
+            .unwrap();
+        f.service.mcp_configuration(&Scope::User, "test").unwrap()["args"].clone()
+    };
+    assert_eq!(
+        edit(|args| {
+            args.remove(0);
+        }),
+        json!([
+            "server",
+            "--token",
+            "private-token",
+            "--header",
+            "Authorization: private-header",
+            "--header",
+            "X-Api-Key: private-key"
+        ])
+    );
+    assert_eq!(
+        edit(|args| args.insert(1, json!("--verbose")))[4],
+        "private-token"
+    );
+    // 重复的参数名无法区分两个请求头，删除第一组后必须保留第二组的原值。
+    assert_eq!(
+        edit(|args| {
+            args.drain(4..6);
+        }),
+        json!([
+            "-y",
+            "server",
+            "--token",
+            "private-token",
+            "--header",
+            "X-Api-Key: private-key"
+        ])
+    );
+}
+
+#[test]
+fn masked_arguments_move_with_their_flags_and_never_become_plain_text() {
+    let f = Fixture::new(
+        "[mcp_servers.test]\ncommand='node'\nargs=['server','--token','private-first','--api-key','private-second']\n",
+    );
+    let read = || {
+        f.service
+            .dispatch(json!({"action":"get_mcp","id":"test"}))
+            .unwrap()["configJson"]["args"]
+            .clone()
+    };
+    let save = |args: Value| {
+        f.mutate(
+            json!({"action":"save_mcp","id":"test","configJson":{"command":"node","args":args}}),
+        )
+    };
+    let original = read();
+    assert!(!original.to_string().contains("private-"));
+    let token = &original[2];
+    let key = &original[4];
+    let before = fs::read(f.home.join("config.toml")).unwrap();
+    for invalid in [
+        json!(["server", token, "--api-key", key]),
+        json!(["server", "--name", token]),
+        json!(["server", "--api-key", token]),
+        json!(["server", "--token", key, "--api-key", token]),
+        json!(["server", "--token", token, "--token", token]),
+    ] {
+        let error = save(invalid).unwrap_err().to_string();
+        assert!(error.contains("占位符") && !error.contains("private-"));
+        assert_eq!(fs::read(f.home.join("config.toml")).unwrap(), before);
+    }
+    save(json!(["server", "--api-key", key, "--token", token])).unwrap();
+    assert!(!read().to_string().contains("private-"));
+    assert_eq!(
+        f.service.mcp_configuration(&Scope::User, "test").unwrap()["args"],
+        json!([
+            "server",
+            "--api-key",
+            "private-second",
+            "--token",
+            "private-first"
+        ])
+    );
+}
+
+#[test]
+fn masked_arguments_never_resolve_to_plain_or_missing_arguments() {
+    let f =
+        Fixture::new("[mcp_servers.test]\ncommand='npx'\nargs=['-y','--token','private-token']\n");
+    let before = fs::read(f.home.join("config.toml")).unwrap();
+    for args in [
+        json!(["--token", mcp::MASK]),
+        json!(["--token", format!("{}:1", mcp::MASK)]),
+        json!(["--token", format!("{}:9", mcp::MASK)]),
+        json!(["--token", format!("{}:x", mcp::MASK)]),
+        json!(["--token", format!("{}:02", mcp::MASK)]),
+        json!(["--token", format!("{}:+2", mcp::MASK)]),
+        json!(["-y", "--token", mcp::MASK]),
+        json!(["-y", "--token", format!("prefix-{}:2", mcp::MASK)]),
+    ] {
+        let error = f
+            .mutate(
+                json!({"action":"save_mcp","id":"test","configJson":{"command":"npx","args":args}}),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("占位符"), "{error:#}");
+        assert_eq!(fs::read(f.home.join("config.toml")).unwrap(), before);
+    }
+}
+
+#[test]
 fn new_mcp_is_enabled_and_existing_legacy_credentials_allow_toggle() {
     let f = Fixture::new(
         "[mcp_servers.legacy]\nurl='https://example.invalid'\nbearer_token='private-token'\nenabled=false\n",
