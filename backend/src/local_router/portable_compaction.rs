@@ -401,6 +401,11 @@ impl PortableAttempt {
         if ticket.state == "completed" {
             return Ok(None);
         }
+        // 令牌只在页面内存中；页面重载后无人能取消，超过保留期的失效任务不再阻止压缩。
+        if matches!(ticket.state, "failed" | "expired") && ticket.created.elapsed() >= RETAIN_TTL {
+            bindings.portable_tickets.remove(&key);
+            return Ok(None);
+        }
         anyhow::ensure!(
             ticket.state == "prepared",
             "可移植摘要任务已失效或正在运行，请重新准备"
@@ -1816,6 +1821,62 @@ mod tests {
         assert!(router.portable_compaction("confirm", &handle).is_err());
         upstream_task.await.unwrap();
         router.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn portable_compaction_abandoned_terminal_ticket_stops_blocking_after_retention() {
+        // Windows 的单调时钟从开机算起，刚开机时无法构造超过保留期的任务。
+        if Instant::now().checked_sub(RETAIN_TTL).is_none() {
+            return;
+        }
+        for state in ["prepared", "failed", "running"] {
+            let (router, _upstream, source, target, model) = fixture().await;
+            bind_source(&router, &source, &model);
+            router
+                .portable_compaction(
+                    "prepare",
+                    &json!({
+                        "threadId":"parent","targetProviderId":target,"targetModel":"target-model"
+                    }),
+                )
+                .unwrap();
+            let mut server = super::super::lifecycle_tests::test_server(&CodeyConfig::default());
+            server.bindings = Arc::clone(&router.bindings);
+            let request = HttpRequest {
+                method: "POST".into(),
+                path: "/responses".into(),
+                headers: vec![("thread-id".into(), "parent".into())],
+                body: vec![],
+                _body_budget_permit: None,
+            };
+            let acquire = || {
+                let snapshot = router.snapshot.read().unwrap();
+                PortableAttempt::acquire(&server, &request, true, &snapshot)
+            };
+            let age = |elapsed: Duration| {
+                let mut bindings = router.bindings.lock().unwrap();
+                let ticket = bindings
+                    .portable_tickets
+                    .get_mut("thread-id:parent")
+                    .unwrap();
+                ticket.state = state;
+                ticket.created = Instant::now().checked_sub(elapsed).unwrap();
+            };
+
+            age(PREPARE_TTL);
+            assert!(acquire().is_err(), "{state}: 保留期内仍需页面处理");
+            age(RETAIN_TTL);
+            if state == "running" {
+                assert!(acquire().is_err(), "执行中的任务不能按时间丢弃");
+            } else {
+                assert!(
+                    acquire().unwrap().is_none(),
+                    "{state}: 过期后应按原线路压缩"
+                );
+                assert!(router.bindings.lock().unwrap().portable_tickets.is_empty());
+            }
+            router.stop().await.unwrap();
+        }
     }
 
     #[tokio::test]
