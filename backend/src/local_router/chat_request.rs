@@ -311,9 +311,12 @@ pub(crate) fn merge_responses_tools<'a>(
                 if merged[index] == tool {
                     continue;
                 }
-                anyhow::bail!("additional_tools 包含定义冲突的工具 {identity}");
+                // 同一命名空间可以分多次加载不同工具，重复与冲突在展开时逐个检查。
+                if !identity.starts_with("namespace/") {
+                    anyhow::bail!("additional_tools 包含定义冲突的工具 {identity}");
+                }
             }
-            identities.insert(identity, merged.len());
+            identities.entry(identity).or_insert(merged.len());
         }
         merged.push(tool);
     }
