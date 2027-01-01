@@ -48,13 +48,7 @@ fn metadata_with_version(content: &[u8]) -> Result<(String, String, Option<Strin
     }
     ensure!(ended, "SKILL.md 元数据未闭合");
     ensure!(yaml.len() <= 32768, "Skill YAML 元数据超过大小限制");
-    // 元数据只读取简单值，拒绝标签、锚点和别名，避免解析不可信对象图。
-    ensure!(
-        !yaml
-            .split_whitespace()
-            .any(|token| token.starts_with(['!', '&', '*'])),
-        "Skill 元数据不支持 YAML 标签、锚点或别名"
-    );
+    // 元数据只读取简单值，解析器会拒绝标签、锚点和别名，避免解析不可信对象图。
     let value: Value = crate::simple_yaml::parse_yaml_to_json(&yaml)
         .map_err(|error| anyhow::anyhow!("SKILL.md 元数据无效，{error}"))?;
     let name = value
@@ -176,12 +170,6 @@ fn dependencies(path: &Path, cache: &mut fsutil::ReadCache) -> (Vec<Value>, Vec<
         };
         ensure!(bytes.len() <= 32768, "Skill 依赖声明超过大小限制");
         let text = std::str::from_utf8(bytes).context("Skill 依赖声明不是 UTF-8")?;
-        ensure!(
-            !text
-                .split_whitespace()
-                .any(|token| token.starts_with(['!', '&', '*'])),
-            "Skill 依赖声明不支持 YAML 标签、锚点或别名"
-        );
         let value: Value = crate::simple_yaml::parse_yaml_to_json(text)
             .map_err(|error| anyhow::anyhow!("agents/openai.yaml 依赖声明无效，{error}"))?;
         let Some(tools) = value.get("dependencies").and_then(|d| d.get("tools")) else {

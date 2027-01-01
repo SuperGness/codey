@@ -1124,6 +1124,41 @@ fn zip_symlink_is_rejected_and_yaml_is_bounded() {
 }
 
 #[test]
+fn skill_text_may_contain_yaml_indicator_characters() {
+    for (description, expected) in [
+        ("Search & replace text", "Search & replace text"),
+        (
+            "'Docs: *.md & !important rules'",
+            "Docs: *.md & !important rules",
+        ),
+        ("|-\n  * first\n  * second", "* first\n* second"),
+    ] {
+        let content = format!("---\nname: demo\ndescription: {description}\n---\n");
+        let (_, parsed) = skills::metadata(content.as_bytes()).unwrap();
+        assert_eq!(parsed, expected);
+    }
+    for description in ["&anchor text", "*anchor", "!tag text", "[ok, *anchor]"] {
+        let content = format!("---\nname: demo\ndescription: {description}\n---\n");
+        let error = skills::metadata(content.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("锚点"), "{error:#}");
+    }
+
+    let f = Fixture::new("");
+    fs::create_dir(f.source.join("agents")).unwrap();
+    fs::write(
+        f.source.join("agents/openai.yaml"),
+        "interface:\n  display_name: Plan & Track\ndependencies:\n  tools:\n    - type: mcp\n      value: demo\n",
+    )
+    .unwrap();
+    let installed = f
+        .mutate(json!({"action":"install_skill","sourcePath":f.source}))
+        .unwrap();
+    let skill = &installed["inventory"]["skills"][0];
+    assert_eq!(skill["dependencies"], json!([{"type":"mcp","name":"demo"}]));
+    assert_eq!(skill["dependencyWarnings"], json!([]));
+}
+
+#[test]
 fn project_skill_toggle_uses_user_path_rule_and_preserves_project_config() {
     let f = Fixture::new("model='keep'\n");
     let project = f.source.parent().unwrap().join("project");
