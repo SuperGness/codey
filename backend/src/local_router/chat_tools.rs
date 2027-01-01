@@ -822,34 +822,47 @@ pub(crate) fn append_responses_message_object_with_mode(
             tool_image_mode,
         );
     }
-    let mut message = serde_json::Map::new();
-    message.insert("role".to_string(), Value::String(role.to_string()));
-    if role == "assistant" {
-        if let Some(mut reasoning) = messages.pop_if(|last| {
-            last["role"] == "assistant"
-                && last.get("reasoning_content").is_some()
-                && last["content"].is_null()
-                && last.get("tool_calls").is_none()
-        }) {
-            message.insert(
-                "reasoning_content".to_string(),
-                reasoning["reasoning_content"].take(),
-            );
-        }
-        if let Some(reasoning) = object.get("reasoning_content").and_then(Value::as_str) {
-            message.insert("reasoning_content".to_string(), json!(reasoning));
-        }
-    }
-    let chat_content = object
+    let mut chat_content = object
         .get("content")
         .filter(|content| role != "assistant" || !content.is_null())
         .map(|content| responses_content_to_chat_content(content, role))
         .transpose()?
-        .flatten();
+        .flatten()
+        .or_else(|| first_text_field(object).map(|text| Value::String(text.to_string())));
+    let mut reasoning = None;
+    if role == "assistant" {
+        let explicit = object.get("reasoning_content").and_then(Value::as_str);
+        if let Some(last) = messages.last_mut().and_then(Value::as_object_mut)
+            && last.get("role").and_then(Value::as_str) == Some("assistant")
+        {
+            if has_chat_tool_calls(last)
+                && explicit.is_none()
+                && !object.contains_key("tool_calls")
+                && let Some(next) = chat_content.as_mut()
+                && let Some(current) = last.get_mut("content")
+                && append_text_to_open_tool_call_message(current, next)
+            {
+                return Ok(());
+            }
+            if last.contains_key("reasoning_content")
+                && last["content"].is_null()
+                && !last.contains_key("tool_calls")
+            {
+                reasoning = Some(last["reasoning_content"].take());
+                messages.pop();
+            }
+        }
+        if let Some(text) = explicit {
+            reasoning = Some(Value::String(text.to_string()));
+        }
+    }
+    let mut message = serde_json::Map::new();
+    message.insert("role".to_string(), Value::String(role.to_string()));
+    if let Some(reasoning) = reasoning {
+        message.insert("reasoning_content".to_string(), reasoning);
+    }
     if let Some(chat_content) = chat_content {
         message.insert("content".to_string(), chat_content);
-    } else if let Some(text) = first_text_field(object) {
-        message.insert("content".to_string(), Value::String(text.to_string()));
     }
     if let Some(tool_calls) = object.get("tool_calls") {
         message.insert(
@@ -857,9 +870,6 @@ pub(crate) fn append_responses_message_object_with_mode(
             normalize_chat_tool_calls(tool_calls, tool_bridge)?,
         );
         message.entry("content".to_string()).or_insert(Value::Null);
-    }
-    if role == "assistant" && append_text_to_open_tool_call_message(messages, &mut message) {
-        return Ok(());
     }
     if message.contains_key("content")
         || message.contains_key("tool_calls")
@@ -873,27 +883,7 @@ pub(crate) fn append_responses_message_object_with_mode(
 
 /// 同一轮回复在工具调用之后又输出文字时，并入带 `tool_calls` 的消息。
 /// 另起一条 assistant 会隔开调用与结果，严格上游会因此拒绝整段历史。
-fn append_text_to_open_tool_call_message(
-    messages: &mut [Value],
-    message: &mut serde_json::Map<String, Value>,
-) -> bool {
-    if message.contains_key("tool_calls") || message.contains_key("reasoning_content") {
-        return false;
-    }
-    let Some(next) = message.get_mut("content") else {
-        return false;
-    };
-    let Some(current) = messages
-        .last_mut()
-        .and_then(Value::as_object_mut)
-        .filter(|last| {
-            last.get("role").and_then(Value::as_str) == Some("assistant")
-                && has_chat_tool_calls(last)
-        })
-        .and_then(|last| last.get_mut("content"))
-    else {
-        return false;
-    };
+fn append_text_to_open_tool_call_message(current: &mut Value, next: &mut Value) -> bool {
     // 单个对象转换后是内容块数组。任一侧有内容块时都保留块的顺序和类型。
     let text_part = |text| {
         Value::Object(serde_json::Map::from_iter([
@@ -989,6 +979,12 @@ pub(crate) fn responses_content_to_chat_content(
                     anyhow::bail!(
                         "Chat Completions 只支持把用户消息中的 Responses 图片内容无损转换"
                     );
+                }
+                // 单段正文可直接移出，避免回放每条消息时再拼接、复制一遍文本。
+                if let [part] = chat_parts.as_mut_slice()
+                    && let Some(Value::String(text)) = part.get_mut("text")
+                {
+                    return Ok((!text.is_empty()).then(|| Value::String(std::mem::take(text))));
                 }
                 let text = chat_parts
                     .iter()
