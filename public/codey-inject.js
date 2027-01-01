@@ -4144,15 +4144,17 @@
     });
   };
 
-  const updateToolbar = () => {
+  const updateToolbar = ({ includeRows = true } = {}) => {
     const toolbar = document.getElementById(toolbarId);
     if (!toolbar) return;
     const sessionId = selectedLogicalMessageIdsByKey.size ? getSessionId() : "";
     const persistedCount = sessionId ? logicalMessageSelectionGroups(sessionId).length : 0;
-    const count = persistedCount || selectedRows().length;
-    toolbar.hidden = count === 0;
+    const count = persistedCount || (includeRows ? selectedRows().length : 0);
+    const hidden = count === 0;
+    if (toolbar.hidden !== hidden) toolbar.hidden = hidden;
     const label = toolbar.querySelector("[data-codey-count]");
-    if (label) label.textContent = `已选 ${count} 轮`;
+    const text = `已选 ${count} 轮`;
+    if (label && label.textContent !== text) label.textContent = text;
   };
 
   const updateSelectionButton = (row) => {
@@ -4571,7 +4573,13 @@
     mountToolbar();
     if (lastSelectedRow?.isConnected === false) lastSelectedRow = null;
     let rows = messageSelectionRowsWithin(root);
-    if (!rows.length) return;
+    if (!rows.length) {
+      // 侧栏等局部区域没有轮次，不能据此判断会话已切换。
+      if (root === document || root === document.body || root === document.documentElement) {
+        updateToolbar({ includeRows: false });
+      }
+      return;
+    }
     let installed = false;
     const directCanonicalRow = rows.length === 1 && rows[0] === root;
     let sessionId = "";
@@ -4769,10 +4777,17 @@
     scanBoundarySelector,
     interactiveControlSelector,
   ].join(", ");
+  const addedWithSessionSelector = `${relevantAddedSelector}, ${sessionIdentitySelector}`;
+  const removedWithSessionSelector = `${conversationTurnSelector}, ${sessionIdentitySelector}`;
   const pendingScanRoots = new Set();
   let pendingScanRootsByNode = new WeakMap();
   const pendingScanRootsByIdentity = new Map();
-  let pendingMessageSelectionScan = false;
+  let pendingMessageSelectionScan = null;
+  const queueToolbarSync = () => {
+    if (selectedLogicalMessageIdsByKey.size || document.getElementById(toolbarId)?.hidden === false) {
+      pendingMessageSelectionScan ??= "toolbar";
+    }
+  };
   const pendingScanCount = () => pendingScanRoots.size + (pendingMessageSelectionScan ? 1 : 0);
   const deferredMutationBatches = [];
   const deferredMutationSourceQueue = [];
@@ -4948,19 +4963,20 @@
     // addPendingScanRoot() maintains a nested-free queue, so the flush must
     // not repeat the same containment checks over every pending root.
     const roots = [...pendingScanRoots].filter((root) => root.isConnected !== false);
-    const shouldScanMessageSelection = pendingMessageSelectionScan;
+    const selectionScan = pendingMessageSelectionScan;
     pendingScanRoots.clear();
     pendingScanRootsByIdentity.clear();
-    pendingMessageSelectionScan = false;
+    pendingMessageSelectionScan = null;
     updateSessionMutationPending();
     const startedAt = nowMs();
     let scannedRoots = 0;
     if (
-      shouldScanMessageSelection
+      selectionScan
       && !roots.includes(document.body)
       && !roots.includes(document.documentElement)
     ) {
-      installMessageSelection(document);
+      if (selectionScan === "toolbar") updateToolbar({ includeRows: false });
+      else installMessageSelection(document);
       scannedRoots += 1;
     }
     for (let index = 0; index < roots.length; index += 1) {
@@ -5574,6 +5590,9 @@
     let processedNodes = 0;
     let sawNonTurnMutation = false;
     const removalTargets = new Set();
+    const hasSelection = selectedLogicalMessageIdsByKey.size > 0;
+    const addedSelector = hasSelection ? addedWithSessionSelector : relevantAddedSelector;
+    const removedSelector = hasSelection ? removedWithSessionSelector : conversationTurnSelector;
     const relevanceCache = new WeakMap();
     const removalRelevanceCache = new WeakMap();
     const targetContextCache = new WeakMap();
@@ -5617,14 +5636,14 @@
             const topologyRoot = threadRow || nearestScanRoot(target);
             if (addPendingScanRoot(topologyRoot)) {
               processedNodes += 1;
-            } else if (
-              !topologyRoot
-              && sessionIdentityAttributes.includes(mutation.attributeName)
-              && !pendingMessageSelectionScan
-            ) {
-              pendingMessageSelectionScan = true;
+            }
+            const identityChanged = sessionIdentityAttributes.includes(mutation.attributeName);
+            if (!topologyRoot && identityChanged && pendingMessageSelectionScan !== "rows") {
+              pendingMessageSelectionScan = "rows";
               updateSessionMutationPending();
               processedNodes += 1;
+            } else if (identityChanged || mutation.attributeName === "data-app-action-sidebar-thread-active") {
+              queueToolbarSync();
             }
           }
         }
@@ -5662,8 +5681,16 @@
           if (addPendingScanRoot(threadRow)) processedNodes += 1;
           continue;
         }
-        if (!containsRelevantElement(element, relevanceCache)) continue;
+        if (!containsRelevantElement(element, relevanceCache, addedSelector)) continue;
         if (addPendingScanRoot(addedSubtreeScanRoot(element))) processedNodes += 1;
+        // 会话标记可能和侧栏一起挂载，此时新页面还没有轮次。
+        if (
+          hasSelection && !pendingMessageSelectionScan
+          && !element.matches(conversationTurnSelector)
+          && (element.matches(sessionIdentitySelector) || element.querySelector(sessionIdentitySelector))
+        ) {
+          queueToolbarSync();
+        }
       }
       for (const node of mutation.removedNodes || []) {
         const element = node instanceof HTMLElement ? node : null;
@@ -5672,7 +5699,10 @@
           if (addPendingScanRoot(targetContext.threadRow)) processedNodes += 1;
           continue;
         }
-        if (!containsRelevantElement(element, removalRelevanceCache, conversationTurnSelector)) {
+        if (!containsRelevantElement(element, removalRelevanceCache, removedSelector)) continue;
+        if (hasSelection && !element.matches(conversationTurnSelector)
+          && !element.querySelector(conversationTurnSelector)) {
+          queueToolbarSync();
           continue;
         }
         if (target && !isCodeyOwned(target)) removalTargets.add(target);
@@ -5680,8 +5710,9 @@
     }
     removalTargets.forEach((target) => {
       const topologyRoot = addedSubtreeScanRoot(target) || nearestScanRoot(target);
-      if (!topologyRoot) return;
-      messageSelectionRowsWithin(topologyRoot).forEach((row) => {
+      const rows = topologyRoot ? messageSelectionRowsWithin(topologyRoot) : [];
+      if (!rows.length) queueToolbarSync();
+      rows.forEach((row) => {
         delete row.dataset.codeySelectionSignature;
       });
       if (addPendingScanRoot(topologyRoot)) processedNodes += 1;
@@ -5802,7 +5833,7 @@
     threadRunningRecheckTimers.clear();
     pendingScanRoots.clear();
     pendingScanRootsByIdentity.clear();
-    pendingMessageSelectionScan = false;
+    pendingMessageSelectionScan = null;
     pendingScanRootsByNode = new WeakMap();
     deferredMutationBatches.length = 0;
     deferredMutationSourceQueue.length = 0;

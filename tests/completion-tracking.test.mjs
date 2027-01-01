@@ -44,6 +44,10 @@ class FakeElement extends FakeElementCore {
     return selectors.some((candidate) => (
       candidate === "[data-turn-key]" && this.hasAttribute("data-turn-key")
     ) || (
+      candidate === "[data-above-composer-conversation-id]" && this.hasAttribute("data-above-composer-conversation-id")
+    ) || (
+      candidate === "[data-app-action-sidebar-thread-row]" && this.hasAttribute("data-app-action-sidebar-thread-row")
+    ) || (
       candidate === '[data-message-author-role="user"]' && this.getAttribute("data-message-author-role") === "user"
     ));
   }
@@ -351,6 +355,7 @@ function loadInjection({
       while (timers.length) timers.shift()();
     },
     getReloadCount: () => reloadCount,
+    removeTurnRows: () => rows.splice(0),
     getTurnRow: (index = 0) => rows[index] || null,
     getVisibleTurnIds: () => rows
       .filter((row) => !row.removed)
@@ -362,6 +367,7 @@ function loadInjection({
       const row = rows[index];
       if (row) row.textContent = String(value);
     },
+    toolbar,
     window,
   };
 }
@@ -944,6 +950,123 @@ test("switching retained conversations never copies selections into another sess
     sessionId: "second-session", messageIds: ["second-turn"],
   });
   assert.equal(runtime.getTurnRow(0).removed, false);
+});
+
+test("hides the selection toolbar when leaving for a page without turns", () => {
+  const runtime = loadInjection({ turnIds: ["turn-1"], selectedTurnIds: ["turn-1"] });
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, false);
+
+  // 同一会话的行被虚拟列表暂时移除时仍保留已选轮次。
+  const [row] = runtime.removeTurnRows();
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, false);
+
+  runtime.setSessionId("client-new-thread:draft");
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, true);
+
+  // 返回原对话时可能先扫描到没有轮次的区域，已选轮次仍在，工具条要重新出现。
+  runtime.setSessionId("session-1");
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, false);
+  runtime.appendExistingRow(row);
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, false);
+});
+
+test("syncs the toolbar through navigation mutations before turns mount", () => {
+  const runtime = loadInjection({ selectedTurnIds: ["turn-1"] });
+  const target = new TreeElement();
+  target.isConnected = true;
+  const composer = new TreeElement({ "data-above-composer-conversation-id": "session-1" });
+  const mutate = (mutation) => {
+    runtime.emitMutations([mutation]);
+    runtime.flushTimers();
+  };
+  assert.equal(runtime.toolbar.hidden, false);
+
+  const removedNodes = runtime.removeTurnRows();
+  mutate({ type: "childList", target, removedNodes, addedNodes: [] });
+  assert.equal(runtime.toolbar.hidden, false);
+  runtime.setSessionId("");
+  mutate({ type: "childList", target, removedNodes: [composer], addedNodes: [] });
+  assert.equal(runtime.toolbar.hidden, true);
+  runtime.setSessionId("session-1");
+  const wrapper = target.appendChild(new TreeElement());
+  wrapper.appendChild(new TreeElement({ "data-app-action-sidebar-thread-row": "true" }));
+  wrapper.appendChild(composer);
+  mutate({ type: "childList", target, removedNodes: [], addedNodes: [wrapper] });
+  assert.equal(runtime.toolbar.hidden, false);
+
+  runtime.setSessionId("client-new-thread:draft");
+  composer.setAttribute("data-above-composer-conversation-id", "client-new-thread:draft");
+  mutate({ type: "attributes", target: composer, attributeName: "data-above-composer-conversation-id" });
+  assert.equal(runtime.toolbar.hidden, true);
+  runtime.setSessionId("session-1");
+  composer.setAttribute("data-above-composer-conversation-id", "session-1");
+  mutate({ type: "attributes", target: composer, attributeName: "data-above-composer-conversation-id" });
+  assert.equal(runtime.toolbar.hidden, false);
+});
+
+test("syncs the toolbar when only the active sidebar thread changes", () => {
+  const sidebar = new TreeElement({
+    "data-app-action-sidebar-thread-row": "true",
+    "data-app-action-sidebar-thread-id": "local:session-1",
+  });
+  sidebar.isConnected = true;
+  const active = [sidebar];
+  const runtime = loadInjection({
+    initialSessionId: "",
+    selectedTurnIds: ["turn-1"],
+    sessionElements: { '[data-app-action-sidebar-thread-active="true"]': active },
+  });
+  runtime.removeTurnRows();
+  assert.equal(runtime.toolbar.hidden, false);
+  const mutation = { type: "attributes", target: sidebar, attributeName: "data-app-action-sidebar-thread-active" };
+  active.pop();
+  runtime.emitMutations([mutation]);
+  runtime.flushTimers();
+  assert.equal(runtime.toolbar.hidden, true);
+  active.push(sidebar);
+  runtime.emitMutations([mutation]);
+  runtime.flushTimers();
+  assert.equal(runtime.toolbar.hidden, false);
+});
+
+test("empty sidebar scans neither query the page nor rewrite the selection toolbar", () => {
+  const runtime = loadInjection({ selectedTurnIds: ["turn-1"] });
+  const sidebar = new TreeElement({ "data-app-action-sidebar-thread-row": "true" });
+  sidebar.isConnected = true;
+  const assertLocalScans = () => {
+    const { document, toolbar } = runtime;
+    const { querySelector, querySelectorAll } = document;
+    const hidden = toolbar.hidden;
+    document.querySelector = document.querySelectorAll = (selector) => assert.fail(`global query: ${selector}`);
+    Object.defineProperty(toolbar, "hidden", {
+      configurable: true,
+      get: () => hidden,
+      set: () => assert.fail("unexpected toolbar write"),
+    });
+    try {
+      for (let i = 0; i < 20; i += 1) runtime.window.__codeyInstallMessageSelection(sidebar);
+      runtime.emitMutations([{ type: "attributes", target: sidebar, attributeName: "class" }]);
+      runtime.flushTimers();
+    } finally {
+      Object.assign(document, { querySelector, querySelectorAll });
+      Object.defineProperty(toolbar, "hidden", { configurable: true, value: hidden, writable: true });
+    }
+  };
+  assert.equal(runtime.toolbar.hidden, false);
+  assertLocalScans();
+
+  runtime.removeTurnRows();
+  runtime.setSessionId("session-2");
+  const rows = Array.from({ length: 100 }, (_, index) => runtime.appendTurn(`second-${index}`));
+  runtime.window.__codeyInstallMessageSelection();
+  assert.equal(runtime.toolbar.hidden, true);
+  for (const row of rows) row.getClientRects = () => assert.fail("unexpected turn layout read");
+  assertLocalScans();
 });
 
 test("serializes concurrent partial deletion requests", async () => {
