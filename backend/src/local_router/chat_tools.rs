@@ -822,34 +822,47 @@ pub(crate) fn append_responses_message_object_with_mode(
             tool_image_mode,
         );
     }
-    let mut message = serde_json::Map::new();
-    message.insert("role".to_string(), Value::String(role.to_string()));
-    if role == "assistant" {
-        if let Some(mut reasoning) = messages.pop_if(|last| {
-            last["role"] == "assistant"
-                && last.get("reasoning_content").is_some()
-                && last["content"].is_null()
-                && last.get("tool_calls").is_none()
-        }) {
-            message.insert(
-                "reasoning_content".to_string(),
-                reasoning["reasoning_content"].take(),
-            );
-        }
-        if let Some(reasoning) = object.get("reasoning_content").and_then(Value::as_str) {
-            message.insert("reasoning_content".to_string(), json!(reasoning));
-        }
-    }
-    let chat_content = object
+    let mut chat_content = object
         .get("content")
         .filter(|content| role != "assistant" || !content.is_null())
         .map(|content| responses_content_to_chat_content(content, role))
         .transpose()?
-        .flatten();
+        .flatten()
+        .or_else(|| first_text_field(object).map(|text| Value::String(text.to_string())));
+    let mut reasoning = None;
+    if role == "assistant" {
+        let explicit = object.get("reasoning_content").and_then(Value::as_str);
+        if let Some(last) = messages.last_mut().and_then(Value::as_object_mut)
+            && last.get("role").and_then(Value::as_str) == Some("assistant")
+        {
+            if has_chat_tool_calls(last)
+                && explicit.is_none()
+                && !object.contains_key("tool_calls")
+                && let Some(next) = chat_content.as_mut()
+                && let Some(current) = last.get_mut("content")
+                && append_text_to_open_tool_call_message(current, next)
+            {
+                return Ok(());
+            }
+            if last.contains_key("reasoning_content")
+                && last["content"].is_null()
+                && !last.contains_key("tool_calls")
+            {
+                reasoning = Some(last["reasoning_content"].take());
+                messages.pop();
+            }
+        }
+        if let Some(text) = explicit {
+            reasoning = Some(Value::String(text.to_string()));
+        }
+    }
+    let mut message = serde_json::Map::new();
+    message.insert("role".to_string(), Value::String(role.to_string()));
+    if let Some(reasoning) = reasoning {
+        message.insert("reasoning_content".to_string(), reasoning);
+    }
     if let Some(chat_content) = chat_content {
         message.insert("content".to_string(), chat_content);
-    } else if let Some(text) = first_text_field(object) {
-        message.insert("content".to_string(), Value::String(text.to_string()));
     }
     if let Some(tool_calls) = object.get("tool_calls") {
         message.insert(
@@ -866,6 +879,46 @@ pub(crate) fn append_responses_message_object_with_mode(
         messages.push(Value::Object(message));
     }
     Ok(())
+}
+
+/// 同一轮回复在工具调用之后又输出文字时，并入带 `tool_calls` 的消息。
+/// 另起一条 assistant 会隔开调用与结果，严格上游会因此拒绝整段历史。
+fn append_text_to_open_tool_call_message(current: &mut Value, next: &mut Value) -> bool {
+    // 单个对象转换后是内容块数组。任一侧有内容块时都保留块的顺序和类型。
+    let text_part = |text| {
+        Value::Object(serde_json::Map::from_iter([
+            ("type".into(), Value::String("text".into())),
+            ("text".into(), text),
+        ]))
+    };
+    match (current, next) {
+        (_, Value::String(text)) if text.is_empty() => {}
+        (_, Value::Array(parts)) if parts.iter().all(|part| part["text"] == "") => {}
+        (current @ Value::Null, next) => *current = next.take(),
+        (Value::String(existing), Value::String(text)) => {
+            if !existing.is_empty() {
+                existing.push('\n');
+            }
+            existing.push_str(text);
+        }
+        (Value::Array(parts), Value::Array(next)) => parts.append(next),
+        (Value::Array(parts), text @ Value::String(_)) => parts.push(text_part(text.take())),
+        (current @ Value::String(_), Value::Array(parts)) => {
+            if current.as_str() != Some("") {
+                parts.insert(0, text_part(current.take()));
+            }
+            *current = Value::Array(std::mem::take(parts));
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn has_chat_tool_calls(message: &serde_json::Map<String, Value>) -> bool {
+    message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
 }
 
 pub(crate) fn normalize_chat_role(role: &str) -> Result<&'static str> {
@@ -926,6 +979,12 @@ pub(crate) fn responses_content_to_chat_content(
                     anyhow::bail!(
                         "Chat Completions 只支持把用户消息中的 Responses 图片内容无损转换"
                     );
+                }
+                // 单段正文可直接移出，避免回放每条消息时再拼接、复制一遍文本。
+                if let [part] = chat_parts.as_mut_slice()
+                    && let Some(Value::String(text)) = part.get_mut("text")
+                {
+                    return Ok((!text.is_empty()).then(|| Value::String(std::mem::take(text))));
                 }
                 let text = chat_parts
                     .iter()
@@ -1178,6 +1237,7 @@ pub(crate) fn append_chat_assistant_tool_call(
             content.is_null()
                 || content.as_str() == Some("")
                 || last.contains_key("reasoning_content")
+                || has_chat_tool_calls(last)
         })
     {
         last.entry("content".to_string()).or_insert(Value::Null);
@@ -4002,6 +4062,117 @@ mod tests {
         assert!(parameters["$defs"]["__schema2"].get("allOf").is_none());
         assert_eq!(parameters["default"]["$ref"], "#/$defs/__schema2");
         assert!(!wrap_chat_tool_ref_siblings(&mut body));
+    }
+
+    #[test]
+    fn assistant_text_between_tool_calls_stays_in_the_tool_call_message() {
+        let call =
+            |id: &str| json!({"type":"function_call","call_id":id,"name":"run","arguments":"{}"});
+        let output = |id: &str| json!({"type":"function_call_output","call_id":id,"output":id});
+        let text = |text: &str| {
+            json!({"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":text}]})
+        };
+        let convert = |items: Vec<Value>| {
+            let mut input = vec![json!({"type":"message","role":"user","content":"start"})];
+            input.extend(items);
+            input.push(json!({"type":"message","role":"user","content":"next"}));
+            let body = json!({
+                "model":"provider-model","input":input,
+                "tools":[{"type":"function","name":"run","parameters":{"type":"object"}}]
+            });
+            let chat = responses_to_chat_completions_body(&body).unwrap();
+            chat["messages"].as_array().unwrap().clone()
+        };
+        let roles = |messages: &[Value]| {
+            messages
+                .iter()
+                .map(|message| message["role"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let single = convert(vec![call("a"), text("working"), output("a")]);
+        assert_eq!(roles(&single), ["user", "assistant", "tool", "user"]);
+        assert_eq!(single[1]["content"], "working");
+        assert_eq!(single[1]["tool_calls"][0]["id"], "a");
+
+        let parallel = convert(vec![
+            text("first"),
+            call("a"),
+            text("second"),
+            text("third"),
+            call("b"),
+            output("a"),
+            output("b"),
+        ]);
+        assert_eq!(
+            roles(&parallel),
+            ["user", "assistant", "assistant", "tool", "tool", "user"]
+        );
+        assert_eq!(parallel[1]["content"], "first");
+        assert_eq!(parallel[2]["content"], "second\nthird");
+        assert_eq!(parallel[2]["tool_calls"][0]["id"], "a");
+        assert_eq!(parallel[2]["tool_calls"][1]["id"], "b");
+
+        let object = convert(vec![
+            json!({"type":"message","role":"assistant",
+                "content":{"type":"output_text","text":"first-part"},
+                "tool_calls":[{"id":"a","function":{"name":"run","arguments":"{}"}}]}),
+            text("second-part"),
+            output("a"),
+        ]);
+        assert_eq!(roles(&object), ["user", "assistant", "tool", "user"]);
+        assert_eq!(
+            object[1]["content"],
+            json!([{"type":"text","text":"first-part"}, {"type":"text","text":"second-part"}])
+        );
+        assert_eq!(object[1]["tool_calls"][0]["id"], "a");
+        assert_eq!(object[2]["tool_call_id"], "a");
+
+        let mixed = convert(vec![
+            json!({"type":"reasoning","content":[{"type":"reasoning_text","text":"think"}]}),
+            call("a"),
+            text("first"),
+            json!({"role":"assistant","text":""}),
+            json!({"role":"assistant","content":{"type":"output_text","text":""}}),
+            text("second"),
+            json!({"role":"assistant","content":{"type":"output_text","text":"third"}}),
+            json!({"role":"assistant","content":{"type":"refusal","refusal":"fourth"}}),
+            call("b"),
+            output("b"),
+            output("a"),
+        ]);
+        assert_eq!(roles(&mixed), ["user", "assistant", "tool", "tool", "user"]);
+        assert_eq!(
+            mixed[1]["content"],
+            json!([{"type":"text","text":"first\nsecond"},
+                {"type":"text","text":"third"}, {"type":"text","text":"fourth"}])
+        );
+        assert_eq!(mixed[1]["reasoning_content"], "think");
+        assert_eq!(mixed[1]["tool_calls"][0]["id"], "a");
+        assert_eq!(mixed[1]["tool_calls"][1]["id"], "b");
+        assert_eq!(mixed[2]["tool_call_id"], "b");
+        assert_eq!(mixed[3]["tool_call_id"], "a");
+
+        let empty_calls = convert(vec![
+            json!({"role":"assistant","content":"before","tool_calls":[]}),
+            text("after"),
+        ]);
+        assert_eq!(
+            roles(&empty_calls),
+            ["user", "assistant", "assistant", "user"]
+        );
+        assert_eq!(empty_calls[1]["content"], "before");
+        assert_eq!(empty_calls[2]["content"], "after");
+
+        // 工具结果之后的文字属于下一条回复，不能并回上一轮调用。
+        let next_turn = convert(vec![call("a"), output("a"), text("done")]);
+        assert_eq!(
+            roles(&next_turn),
+            ["user", "assistant", "tool", "assistant", "user"]
+        );
+        assert!(next_turn[1]["content"].is_null());
+        assert_eq!(next_turn[3]["content"], "done");
     }
 
     #[test]
