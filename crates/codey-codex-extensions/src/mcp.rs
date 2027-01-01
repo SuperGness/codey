@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use toml_edit::{DocumentMut, Item, Table};
 
 pub const MASK: &str = "__CODEY_SECRET_UNCHANGED__";
@@ -301,6 +301,20 @@ fn sensitive_url(value: &str) -> bool {
     value.contains("://") && value.contains(['?', '@', '#'])
 }
 
+fn sensitive_flag(text: &str) -> bool {
+    text.starts_with('-') && !text.contains('=') && sensitive(text.trim_start_matches('-'))
+}
+
+fn inline_credential(text: &str) -> bool {
+    sensitive_url(text)
+        || text
+            .split_once(['=', ':'])
+            .is_some_and(|(name, _)| sensitive(name.trim_start_matches('-')))
+        || text
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+}
+
 fn redact_value(value: &mut toml_edit::Value) {
     if value.as_str().is_some_and(sensitive_url) {
         *value = toml_edit::Value::from(MASK);
@@ -316,20 +330,12 @@ fn redact_value(value: &mut toml_edit::Value) {
         let mut secret_follows = false;
         for (index, value) in array.iter_mut().enumerate() {
             let text = value.as_str().unwrap_or_default();
-            let flag = text.trim_start_matches('-');
-            let next_secret = text.starts_with('-') && !text.contains('=') && sensitive(flag);
-            let inline_secret = text
-                .split_once(['=', ':'])
-                .is_some_and(|(name, _)| sensitive(name.trim_start_matches('-')))
-                || text.to_ascii_lowercase().starts_with("bearer ");
-            if secret_follows || inline_secret {
-                *value = toml_edit::Value::from(MASK);
-            } else {
-                redact_value(value);
-            }
-            // 数组元素没有键，占位符带上原下标，增删其他参数后仍能找回对应的原值。
-            if value.as_str() == Some(MASK) {
+            let next_secret = sensitive_flag(text);
+            if secret_follows || inline_credential(text) {
+                // 占位符记录原下标，允许用户移动整组参数。
                 *value = toml_edit::Value::from(format!("{MASK}:{index}"));
+            } else if !value.is_str() {
+                redact_value(value);
             }
             secret_follows = next_secret;
         }
@@ -366,40 +372,42 @@ fn restore_value(value: &mut toml_edit::Value, old: Option<&toml_edit::Value>) -
             )?;
         }
     } else if let Some(array) = value.as_array_mut() {
-        let old = old.and_then(|o| o.as_array());
-        let secrets = masked_elements(old);
-        for (index, value) in array.iter_mut().enumerate() {
-            match value.as_str().filter(|text| text.starts_with(MASK)) {
-                Some(placeholder) => {
-                    *value = secrets
-                        .get(placeholder)
-                        .cloned()
-                        .context("凭证占位符与原有参数不对应，请重新填写该参数")?;
-                }
-                None => restore_value(value, old.and_then(|o| o.get(index)))?,
-            }
-        }
+        restore_arguments(array, old.and_then(toml_edit::Value::as_array))?;
     }
     Ok(())
 }
 
-// 只收录确实被脱敏的元素：原配置变化后下标可能指向普通参数，不能当作凭证取回。
-fn masked_elements(old: Option<&toml_edit::Array>) -> BTreeMap<String, toml_edit::Value> {
-    let Some(old) = old else {
-        return BTreeMap::new();
-    };
-    let mut redacted = toml_edit::Value::Array(old.clone());
-    redact_value(&mut redacted);
-    redacted
-        .as_array()
-        .into_iter()
-        .flatten()
-        .zip(old)
-        .filter_map(|(shown, value)| {
-            let placeholder = shown.as_str().filter(|text| text.starts_with(MASK))?;
-            Some((placeholder.to_owned(), value.clone()))
-        })
-        .collect()
+fn restore_arguments(array: &mut toml_edit::Array, old: Option<&toml_edit::Array>) -> Result<()> {
+    const INVALID: &str = "凭证占位符与原有参数不对应，请重新填写该参数";
+    let mut used = HashSet::new();
+    let mut previous: Option<&str> = None;
+    for (index, value) in array.iter_mut().enumerate() {
+        if let Some(suffix) = value.as_str().and_then(|s| s.strip_prefix(MASK)) {
+            let source = suffix
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<usize>().ok())
+                .context(INVALID)?;
+            let old = old.context(INVALID)?;
+            let original = old.get(source).context(INVALID)?;
+            let flag = source
+                .checked_sub(1)
+                .and_then(|i| old.get(i)?.as_str())
+                .filter(|s| sensitive_flag(s));
+            // 只恢复原来就会脱敏的值。删掉或更换参数名后，不能把旧凭证写到新位置。
+            ensure!(
+                suffix == format!(":{source}")
+                    && used.insert(source)
+                    && flag == previous.filter(|s| sensitive_flag(s))
+                    && (flag.is_some() || original.as_str().is_some_and(inline_credential)),
+                "{INVALID}"
+            );
+            *value = original.clone();
+        } else if !value.is_str() {
+            restore_value(value, old.and_then(|o| o.get(index)))?;
+        }
+        previous = value.as_str();
+    }
+    Ok(())
 }
 
 fn restore_item(item: &mut Item, old: Option<&Item>) -> Result<()> {

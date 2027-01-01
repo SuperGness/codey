@@ -1297,6 +1297,52 @@ fn masked_arguments_keep_their_credentials_when_other_arguments_change() {
 }
 
 #[test]
+fn masked_arguments_move_with_their_flags_and_never_become_plain_text() {
+    let f = Fixture::new(
+        "[mcp_servers.test]\ncommand='node'\nargs=['server','--token','private-first','--api-key','private-second']\n",
+    );
+    let read = || {
+        f.service
+            .dispatch(json!({"action":"get_mcp","id":"test"}))
+            .unwrap()["configJson"]["args"]
+            .clone()
+    };
+    let save = |args: Value| {
+        f.mutate(
+            json!({"action":"save_mcp","id":"test","configJson":{"command":"node","args":args}}),
+        )
+    };
+    let original = read();
+    assert!(!original.to_string().contains("private-"));
+    let token = &original[2];
+    let key = &original[4];
+    let before = fs::read(f.home.join("config.toml")).unwrap();
+    for invalid in [
+        json!(["server", token, "--api-key", key]),
+        json!(["server", "--name", token]),
+        json!(["server", "--api-key", token]),
+        json!(["server", "--token", key, "--api-key", token]),
+        json!(["server", "--token", token, "--token", token]),
+    ] {
+        let error = save(invalid).unwrap_err().to_string();
+        assert!(error.contains("占位符") && !error.contains("private-"));
+        assert_eq!(fs::read(f.home.join("config.toml")).unwrap(), before);
+    }
+    save(json!(["server", "--api-key", key, "--token", token])).unwrap();
+    assert!(!read().to_string().contains("private-"));
+    assert_eq!(
+        f.service.mcp_configuration(&Scope::User, "test").unwrap()["args"],
+        json!([
+            "server",
+            "--api-key",
+            "private-second",
+            "--token",
+            "private-first"
+        ])
+    );
+}
+
+#[test]
 fn masked_arguments_never_resolve_to_plain_or_missing_arguments() {
     let f =
         Fixture::new("[mcp_servers.test]\ncommand='npx'\nargs=['-y','--token','private-token']\n");
@@ -1306,6 +1352,8 @@ fn masked_arguments_never_resolve_to_plain_or_missing_arguments() {
         json!(["--token", format!("{}:1", mcp::MASK)]),
         json!(["--token", format!("{}:9", mcp::MASK)]),
         json!(["--token", format!("{}:x", mcp::MASK)]),
+        json!(["--token", format!("{}:02", mcp::MASK)]),
+        json!(["--token", format!("{}:+2", mcp::MASK)]),
         json!(["-y", "--token", mcp::MASK]),
         json!(["-y", "--token", format!("prefix-{}:2", mcp::MASK)]),
     ] {
